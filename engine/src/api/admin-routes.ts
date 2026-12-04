@@ -1,0 +1,1707 @@
+import type { FastifyInstance } from "fastify"
+import type { PcBridgeHub } from "../agent/pc-bridge.js"
+import type { AgentSessionRunner } from "../agent/runner.js"
+import type { EngineEnv } from "../config/env.js"
+import { DEFAULT_USER_QUOTAS, type EngineDatabase, type ServerSettings, type UserQuotas } from "../db/database.js"
+import type { EventBus } from "../events/bus.js"
+import type { ProxyManager } from "../network/proxy-manager.js"
+import type { AccountManager } from "../providers/accounts.js"
+import { canonicalModelKey, cleanBaseDisplayName, parseEffortVariant } from "../providers/antigravity-client.js"
+import { BUILTIN_MODEL_CATALOG, PROVIDER_META } from "../providers/catalog.js"
+import type { OAuthManager } from "../providers/oauth.js"
+import { pricingRegistry } from "../providers/pricing.js"
+import type { GatewayRouter } from "../providers/router.js"
+import type { AccountTier, ProviderId } from "../providers/types.js"
+import type { AuthService } from "../security/auth.js"
+import { generateId, generateUserApiKey } from "../security/crypto.js"
+
+export function registerAdminAndManagementRoutes(
+  app: FastifyInstance,
+  deps: {
+    env: EngineEnv
+    database: EngineDatabase
+    authService: AuthService
+    accounts: AccountManager
+    oauth: OAuthManager
+    proxies: ProxyManager
+    router: GatewayRouter
+    pcBridge: PcBridgeHub
+    sessions: AgentSessionRunner
+    bus: EventBus
+  }
+): void {
+  const { env, database, authService, accounts, oauth, proxies, router, pcBridge, sessions, bus } = deps
+
+  // --- Auth Identity & Capabilities ---
+  app.get("/api/auth/me", { preHandler: authService.requireAuth }, async (req) => {
+    const auth = req.auth!
+    const settings = database.getSettings()
+    return {
+      user: {
+        id: auth.userId,
+        username: auth.username,
+        displayName: auth.displayName,
+        role: auth.role,
+        isMasterAdmin: auth.isMasterAdmin,
+        scopes: auth.scopes,
+        quotas: auth.quotas,
+      },
+      server: {
+        name: settings.serverName,
+        version: "1.1.0",
+        isLocalDeploy: env.isLocalDeploy,
+        adminKeySource: auth.role === "admin" ? env.adminKeySource : undefined,
+        singbox: {
+          available: proxies.singbox.getStatus().available,
+          running: proxies.singbox.getStatus().running,
+        },
+        agentCore: sessions.getRuntimeTelemetry(),
+        pcOnline: pcBridge.isPcOnlineForUser(auth.userId),
+      },
+    }
+  })
+
+  // --- Live FX Rates & Pricing Metadata ---
+  app.get("/api/pricing/fx", { preHandler: authService.requireAuth }, async () => {
+    return pricingRegistry.getFxRates()
+  })
+
+  // --- Dashboard Overview (Antigravity-Manager inspired!) ---
+  app.get("/api/dashboard/overview", { preHandler: authService.requireAuth }, async (req) => {
+    const auth = req.auth!
+    const visibleAccounts = accounts.listVisibleAccounts(auth)
+    const models = router.getUnifiedModelCatalog(auth)
+    const visibleProxies = proxies.listProxies(auth.role === "admin" ? undefined : auth.userId, true)
+    const bestAccount = accounts.recommendBestAccount(visibleAccounts)
+
+    // Group average quotas / API billing stats by provider
+    const providerStats: Record<
+      string,
+      {
+        total: number
+        healthy: number
+        rateLimited: number
+        forbidden: number
+        avgQuotaPct: number | null
+        totalTokens: number
+        isApiOnly: boolean
+        balanceAmount: number | null
+        balanceCurrency: string | null
+        spentUsd: number
+        spent24hUsd: number
+        spentNative: number
+        spent24hNative: number
+        apiObservedSpentNative: number
+        _subCount: number
+        _subQuotaSum: number
+      }
+    > = {}
+
+    for (const acc of visibleAccounts) {
+      const sanitized = accounts.sanitize(acc)
+      const isApi = acc.authType === "api_key" || acc.authType === "relay"
+      const bucket = providerStats[acc.provider] || {
+        total: 0,
+        healthy: 0,
+        rateLimited: 0,
+        forbidden: 0,
+        avgQuotaPct: null,
+        totalTokens: 0,
+        isApiOnly: true,
+        balanceAmount: null,
+        balanceCurrency: null,
+        spentUsd: 0,
+        spent24hUsd: 0,
+        spentNative: 0,
+        spent24hNative: 0,
+        apiObservedSpentNative: 0,
+        _subCount: 0,
+        _subQuotaSum: 0,
+      }
+      bucket.total++
+      if (acc.healthStatus === "healthy") bucket.healthy++
+      if (acc.healthStatus === "rate_limited") bucket.rateLimited++
+      if (acc.healthStatus === "forbidden_403") bucket.forbidden++
+      if (!isApi) {
+        bucket.isApiOnly = false
+        bucket._subCount++
+        bucket._subQuotaSum += acc.quota.overallRemainingPct ?? 100
+      } else if (sanitized.billing) {
+        const cur = sanitized.billing.balanceCurrency || "USD"
+        bucket.spentUsd += sanitized.billing.spentUsd ?? 0
+        bucket.spent24hUsd += sanitized.billing.spent24hUsd ?? 0
+        if (!bucket.balanceCurrency) bucket.balanceCurrency = cur
+        if (bucket.balanceCurrency === cur) {
+          bucket.spentNative += sanitized.billing.spentNative ?? sanitized.billing.spentUsd ?? 0
+          bucket.spent24hNative += sanitized.billing.spent24hNative ?? sanitized.billing.spent24hUsd ?? 0
+          bucket.apiObservedSpentNative += sanitized.billing.apiObservedSpentNative ?? 0
+        }
+        if (typeof sanitized.billing.balanceAmount === "number") {
+          if (bucket.balanceAmount === null) {
+            bucket.balanceAmount = sanitized.billing.balanceAmount
+            bucket.balanceCurrency = cur
+          } else if (bucket.balanceCurrency === cur) {
+            bucket.balanceAmount = Number((bucket.balanceAmount + sanitized.billing.balanceAmount).toFixed(4))
+          }
+        }
+      }
+      bucket.totalTokens += acc.totalTokens
+      providerStats[acc.provider] = bucket
+    }
+    const cleanProviderStats: Record<
+      string,
+      {
+        total: number
+        healthy: number
+        rateLimited: number
+        forbidden: number
+        avgQuotaPct: number | null
+        totalTokens: number
+        isApiOnly: boolean
+        balanceAmount: number | null
+        balanceCurrency: string | null
+        spentUsd: number
+        spent24hUsd: number
+        spentNative: number
+        spent24hNative: number
+        apiObservedSpentNative: number
+      }
+    > = {}
+    for (const [provider, p] of Object.entries(providerStats)) {
+      cleanProviderStats[provider] = {
+        total: p.total,
+        healthy: p.healthy,
+        rateLimited: p.rateLimited,
+        forbidden: p.forbidden,
+        avgQuotaPct: p._subCount > 0 ? Math.round(p._subQuotaSum / p._subCount) : null,
+        totalTokens: p.totalTokens,
+        isApiOnly: p.isApiOnly,
+        balanceAmount: p.balanceAmount,
+        balanceCurrency: p.balanceCurrency,
+        spentUsd: Number(p.spentUsd.toFixed(6)),
+        spent24hUsd: Number(p.spent24hUsd.toFixed(6)),
+        spentNative: Number(p.spentNative.toFixed(6)),
+        spent24hNative: Number(p.spent24hNative.toFixed(6)),
+        apiObservedSpentNative: Number(p.apiObservedSpentNative.toFixed(6)),
+      }
+    }
+
+    const since24h = new Date(Date.now() - 24 * 3600 * 1000).toISOString()
+    const stats24h = (
+      auth.role === "admin"
+        ? database.db
+            .prepare(
+              `SELECT
+                COUNT(*) as requests,
+                SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as successes,
+                COALESCE(SUM(input_tokens), 0) as input_tokens,
+                COALESCE(SUM(output_tokens), 0) as output_tokens,
+                COALESCE(SUM(cached_tokens), 0) as cached_tokens,
+                COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+                COALESCE(AVG(latency_ms), 0) as avg_latency_ms
+               FROM request_logs WHERE timestamp >= ?`
+            )
+            .get(since24h)
+        : database.db
+            .prepare(
+              `SELECT
+                COUNT(*) as requests,
+                SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as successes,
+                COALESCE(SUM(input_tokens), 0) as input_tokens,
+                COALESCE(SUM(output_tokens), 0) as output_tokens,
+                COALESCE(SUM(cached_tokens), 0) as cached_tokens,
+                COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+                COALESCE(AVG(latency_ms), 0) as avg_latency_ms
+               FROM request_logs WHERE user_id = ? AND timestamp >= ?`
+            )
+            .get(auth.userId, since24h)
+    ) as Record<string, number>
+
+    return {
+      summary: {
+        totalAccounts: visibleAccounts.length,
+        healthyAccounts: visibleAccounts.filter((a) => a.enabled && a.healthStatus === "healthy").length,
+        rateLimitedAccounts: visibleAccounts.filter((a) => a.healthStatus === "rate_limited").length,
+        forbiddenAccounts: visibleAccounts.filter((a) => a.healthStatus === "forbidden_403").length,
+        totalModels: models.length,
+        totalProxies: visibleProxies.length,
+        healthyProxies: visibleProxies.filter((p) => p.healthStatus === "healthy").length,
+        pcOnline: pcBridge.isPcOnlineForUser(auth.userId),
+        pendingPcApprovals: pcBridge.listApprovals(auth.userId, auth.role === "admin", "pending").length,
+      },
+      bestRecommendedAccount: bestAccount ? accounts.sanitize(bestAccount) : null,
+      providerStats: cleanProviderStats,
+      stats24h: {
+        requests: Number(stats24h?.requests || 0),
+        successes: Number(stats24h?.successes || 0),
+        inputTokens: Number(stats24h?.input_tokens || 0),
+        outputTokens: Number(stats24h?.output_tokens || 0),
+        cachedTokens: Number(stats24h?.cached_tokens || 0),
+        costUsd: Number(Number(stats24h?.cost_usd || 0).toFixed(3)),
+        costUsdExact: Number(Number(stats24h?.cost_usd || 0).toFixed(6)),
+        avgLatencyMs: Math.round(Number(stats24h?.avg_latency_ms || 0)),
+      },
+      fxRates: pricingRegistry.getFxRates(),
+      singbox: proxies.singbox.getStatus(),
+      agentCore: sessions.getRuntimeTelemetry(),
+    }
+  })
+
+  // --- Provider Metadata & Builtin Catalog ---
+  app.get("/api/providers/meta", { preHandler: authService.requireAuth }, async () => {
+    return { providers: PROVIDER_META, builtinModels: BUILTIN_MODEL_CATALOG }
+  })
+
+  // --- Accounts CRUD + OAuth + Quota Refresh + Batch Import/Export ---
+  app.get("/api/accounts", { preHandler: authService.requireAuth }, async (req) => {
+    const visible = accounts.listVisibleAccounts(req.auth!)
+    const best = accounts.recommendBestAccount(visible)
+    return {
+      accounts: visible.map((a) => accounts.sanitize(a)),
+      recommendedId: best?.id || null,
+    }
+  })
+
+  /**
+   * Rich quota & usage statistics per account — the same depth the session resources modal shows,
+   * aggregated from request_logs (24h / 7d / lifetime) plus live quota windows.
+   */
+  app.get("/api/accounts/stats", { preHandler: authService.requireAuth }, async (req) => {
+    const auth = req.auth!
+    const visible = accounts.listVisibleAccounts(auth)
+    const now = Date.now()
+    const since24h = new Date(now - 24 * 3600_000).toISOString()
+    const since7d = new Date(now - 7 * 86400_000).toISOString()
+    const since14d = new Date(now - 14 * 86400_000).toISOString()
+    const userFilter = auth.role === "admin" ? "" : " AND user_id = ?"
+    const withUser = (...args: string[]) => (auth.role === "admin" ? args : [...args, auth.userId])
+
+    interface AggRow {
+      account_id: string
+      requests: number
+      input_tokens: number
+      output_tokens: number
+      cached_tokens: number
+      cost_usd: number
+      cost_native: number
+      errors: number
+      avg_latency: number
+      max_latency: number
+      last_at: string | null
+    }
+    const AGG_SQL = `SELECT account_id,
+        COUNT(*) as requests,
+        COALESCE(SUM(input_tokens), 0) as input_tokens,
+        COALESCE(SUM(output_tokens), 0) as output_tokens,
+        COALESCE(SUM(cached_tokens), 0) as cached_tokens,
+        COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+        COALESCE(SUM(cost_native), 0) as cost_native,
+        COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0) as errors,
+        COALESCE(AVG(latency_ms), 0) as avg_latency,
+        COALESCE(MAX(latency_ms), 0) as max_latency,
+        MAX(timestamp) as last_at
+      FROM request_logs
+      WHERE account_id IS NOT NULL AND timestamp >= ?${userFilter}
+      GROUP BY account_id`
+
+    const agg24 = database.db.prepare(AGG_SQL).all(...withUser(since24h)) as unknown as AggRow[]
+    const agg7d = database.db.prepare(AGG_SQL).all(...withUser(since7d)) as unknown as AggRow[]
+    const by24h = new Map(agg24.map((r) => [r.account_id, r]))
+    const by7d = new Map(agg7d.map((r) => [r.account_id, r]))
+
+    const seriesRows = database.db
+      .prepare(
+        `SELECT account_id,
+            substr(timestamp, 1, 10) as day,
+            COUNT(*) as requests,
+            COALESCE(SUM(input_tokens + output_tokens), 0) as tokens,
+            COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+            COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0) as errors
+         FROM request_logs
+         WHERE account_id IS NOT NULL AND timestamp >= ?${userFilter}
+         GROUP BY account_id, day
+         ORDER BY day ASC`
+      )
+      .all(...withUser(since7d)) as unknown as Array<{
+      account_id: string
+      day: string
+      requests: number
+      tokens: number
+      cost_usd: number
+      errors: number
+    }>
+
+    const seriesByAccount = new Map<
+      string,
+      Array<{ day: string; requests: number; tokens: number; costUsd: number; errors: number }>
+    >()
+    for (const row of seriesRows) {
+      const list = seriesByAccount.get(row.account_id) || []
+      list.push({
+        day: row.day,
+        requests: Number(row.requests) || 0,
+        tokens: Number(row.tokens) || 0,
+        costUsd: Number(row.cost_usd) || 0,
+        errors: Number(row.errors) || 0,
+      })
+      seriesByAccount.set(row.account_id, list)
+    }
+
+    // 24h hourly series (zero-filled for continuous SVG charts)
+    const rawHourly = database.db
+      .prepare(
+        `SELECT substr(timestamp, 1, 13) as hour_key,
+            COUNT(*) as requests,
+            COALESCE(SUM(input_tokens), 0) as input_tokens,
+            COALESCE(SUM(output_tokens), 0) as output_tokens,
+            COALESCE(SUM(cached_tokens), 0) as cached_tokens,
+            COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+            COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0) as errors,
+            COALESCE(AVG(latency_ms), 0) as avg_latency
+         FROM request_logs
+         WHERE timestamp >= ?${userFilter}
+         GROUP BY hour_key
+         ORDER BY hour_key ASC`
+      )
+      .all(...withUser(since24h)) as unknown as Array<{
+      hour_key: string
+      requests: number
+      input_tokens: number
+      output_tokens: number
+      cached_tokens: number
+      cost_usd: number
+      errors: number
+      avg_latency: number
+    }>
+    const hourlyMap = new Map(rawHourly.map((r) => [r.hour_key, r]))
+    const hourly24h: Array<{
+      hour: string
+      label: string
+      requests: number
+      inputTokens: number
+      outputTokens: number
+      cachedTokens: number
+      tokens: number
+      costUsd: number
+      errors: number
+      avgLatencyMs: number
+    }> = []
+    for (let i = 23; i >= 0; i--) {
+      const d = new Date(now - i * 3600_000)
+      const key = d.toISOString().slice(0, 13)
+      const label = `${String(d.getHours()).padStart(2, "0")}:00`
+      const r = hourlyMap.get(key)
+      const inTok = Number(r?.input_tokens) || 0
+      const outTok = Number(r?.output_tokens) || 0
+      hourly24h.push({
+        hour: key,
+        label,
+        requests: Number(r?.requests) || 0,
+        inputTokens: inTok,
+        outputTokens: outTok,
+        cachedTokens: Number(r?.cached_tokens) || 0,
+        tokens: inTok + outTok,
+        costUsd: Number(r?.cost_usd) || 0,
+        errors: Number(r?.errors) || 0,
+        avgLatencyMs: Math.round(Number(r?.avg_latency) || 0),
+      })
+    }
+
+    // 14d daily series (zero-filled for continuous SVG charts)
+    const rawDaily = database.db
+      .prepare(
+        `SELECT substr(timestamp, 1, 10) as day_key,
+            COUNT(*) as requests,
+            COALESCE(SUM(input_tokens), 0) as input_tokens,
+            COALESCE(SUM(output_tokens), 0) as output_tokens,
+            COALESCE(SUM(cached_tokens), 0) as cached_tokens,
+            COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+            COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0) as errors,
+            COALESCE(AVG(latency_ms), 0) as avg_latency
+         FROM request_logs
+         WHERE timestamp >= ?${userFilter}
+         GROUP BY day_key
+         ORDER BY day_key ASC`
+      )
+      .all(...withUser(since14d)) as unknown as Array<{
+      day_key: string
+      requests: number
+      input_tokens: number
+      output_tokens: number
+      cached_tokens: number
+      cost_usd: number
+      errors: number
+      avg_latency: number
+    }>
+    const dailyMap = new Map(rawDaily.map((r) => [r.day_key, r]))
+    const daily14d: Array<{
+      day: string
+      label: string
+      requests: number
+      inputTokens: number
+      outputTokens: number
+      cachedTokens: number
+      tokens: number
+      costUsd: number
+      errors: number
+      avgLatencyMs: number
+    }> = []
+    for (let i = 13; i >= 0; i--) {
+      const d = new Date(now - i * 86400_000)
+      const key = d.toISOString().slice(0, 10)
+      const label = `${key.slice(8, 10)}.${key.slice(5, 7)}`
+      const r = dailyMap.get(key)
+      const inTok = Number(r?.input_tokens) || 0
+      const outTok = Number(r?.output_tokens) || 0
+      daily14d.push({
+        day: key,
+        label,
+        requests: Number(r?.requests) || 0,
+        inputTokens: inTok,
+        outputTokens: outTok,
+        cachedTokens: Number(r?.cached_tokens) || 0,
+        tokens: inTok + outTok,
+        costUsd: Number(r?.cost_usd) || 0,
+        errors: Number(r?.errors) || 0,
+        avgLatencyMs: Math.round(Number(r?.avg_latency) || 0),
+      })
+    }
+
+    // Top models breakdown (last 14d + 24h)
+    const rawModels = database.db
+      .prepare(
+        `SELECT resolved_model as model,
+            provider,
+            COUNT(*) as requests,
+            COALESCE(SUM(input_tokens), 0) as input_tokens,
+            COALESCE(SUM(output_tokens), 0) as output_tokens,
+            COALESCE(SUM(cached_tokens), 0) as cached_tokens,
+            COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+            COALESCE(AVG(latency_ms), 0) as avg_latency,
+            SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END) as requests_24h,
+            COALESCE(SUM(CASE WHEN timestamp >= ? THEN input_tokens + output_tokens ELSE 0 END), 0) as tokens_24h,
+            COALESCE(SUM(CASE WHEN timestamp >= ? THEN estimated_cost_usd ELSE 0 END), 0) as cost_usd_24h
+         FROM request_logs
+         WHERE timestamp >= ?${userFilter}
+         GROUP BY resolved_model, provider
+         ORDER BY (input_tokens + output_tokens) DESC
+         LIMIT 12`
+      )
+      .all(...(auth.role === "admin" ? [since24h, since24h, since24h, since14d] : [since24h, since24h, since24h, since14d, auth.userId])) as unknown as Array<{
+      model: string
+      provider: string
+      requests: number
+      input_tokens: number
+      output_tokens: number
+      cached_tokens: number
+      cost_usd: number
+      avg_latency: number
+      requests_24h: number
+      tokens_24h: number
+      cost_usd_24h: number
+    }>
+    const byModel = rawModels.map((r) => ({
+      model: r.model,
+      provider: r.provider,
+      requests: Number(r.requests) || 0,
+      inputTokens: Number(r.input_tokens) || 0,
+      outputTokens: Number(r.output_tokens) || 0,
+      cachedTokens: Number(r.cached_tokens) || 0,
+      tokens: (Number(r.input_tokens) || 0) + (Number(r.output_tokens) || 0),
+      costUsd: Number(r.cost_usd) || 0,
+      avgLatencyMs: Math.round(Number(r.avg_latency) || 0),
+      requests24h: Number(r.requests_24h) || 0,
+      tokens24h: Number(r.tokens_24h) || 0,
+      costUsd24h: Number(r.cost_usd_24h) || 0,
+    }))
+
+    // Cost source transparency breakdown (last 24h)
+    const rawCostSources = database.db
+      .prepare(
+        `SELECT COALESCE(NULLIF(cost_source, ''), 'estimated') as src, COUNT(*) as cnt
+         FROM request_logs
+         WHERE timestamp >= ?${userFilter}
+         GROUP BY src`
+      )
+      .all(...withUser(since24h)) as unknown as Array<{ src: string; cnt: number }>
+    const costSourceBreakdown24h: Record<string, number> = {
+      subscription: 0,
+      api_response: 0,
+      api_catalog: 0,
+      estimated: 0,
+    }
+    for (const r of rawCostSources) {
+      costSourceBreakdown24h[r.src] = (costSourceBreakdown24h[r.src] || 0) + (Number(r.cnt) || 0)
+    }
+
+    const stats = visible.map((acc) => {
+      const sanitized = accounts.sanitize(acc)
+      const d24 = by24h.get(acc.id)
+      const d7 = by7d.get(acc.id)
+      const windows: Array<{
+        group: string
+        id: string
+        label: string
+        remainingPct: number
+        resetAt: string | null
+        unlimited: boolean
+        used?: number
+        limit?: number
+        unit?: string
+      }> = []
+      for (const group of acc.quota.groups || []) {
+        for (const w of group.windows || []) {
+          windows.push({
+            group: group.displayName,
+            id: w.id,
+            label: w.label,
+            remainingPct: Number(w.remainingPct) || 0,
+            resetAt: w.resetAt ?? null,
+            unlimited: Boolean(w.unlimited),
+            used: w.used,
+            limit: w.limit,
+            unit: w.unit,
+          })
+        }
+      }
+      const requests24h = Number(d24?.requests) || 0
+      const errors24h = Number(d24?.errors) || 0
+      const nativeCurrency = sanitized.billing?.balanceCurrency || "USD"
+      return {
+        id: acc.id,
+        label: acc.label,
+        email: acc.email,
+        provider: acc.provider,
+        authType: acc.authType,
+        tier: acc.tier,
+        enabled: acc.enabled,
+        priority: acc.priority,
+        healthStatus: acc.healthStatus,
+        cooldownUntil: acc.cooldownUntil,
+        lastUsedAt: acc.lastUsedAt,
+        lastError: acc.lastError,
+        subscriptionName: acc.quota.subscriptionName || null,
+        billing: sanitized.billing || null,
+        quota: {
+          overallRemainingPct: Number(acc.quota.overallRemainingPct ?? 0),
+          fiveHourRemainingPct: acc.quota.fiveHourRemainingPct ?? null,
+          weeklyRemainingPct: acc.quota.weeklyRemainingPct ?? null,
+          resetAt: acc.quota.resetAt ?? null,
+          lastCheckedAt: acc.quota.lastCheckedAt ?? null,
+          source: acc.quota.source ?? null,
+          credits: acc.quota.credits ?? null,
+          windows,
+          models: Object.entries(acc.quota.perModel || {})
+            .slice(0, 24)
+            .map(([model, bucket]) => ({
+              model,
+              remainingPct: Number(bucket?.remainingPct ?? 0),
+              resetAt: bucket?.resetAt ?? null,
+              usedRequests: bucket?.usedRequests,
+              limitRequests: bucket?.limitRequests,
+            })),
+        },
+        stats: {
+          requests24h,
+          errors24h,
+          errorRate24h: requests24h > 0 ? errors24h / requests24h : 0,
+          inputTokens24h: Number(d24?.input_tokens) || 0,
+          outputTokens24h: Number(d24?.output_tokens) || 0,
+          cachedTokens24h: Number(d24?.cached_tokens) || 0,
+          tokens24h: (Number(d24?.input_tokens) || 0) + (Number(d24?.output_tokens) || 0),
+          costUsd24h: Number(d24?.cost_usd) || 0,
+          costNative24h:
+            Number(d24?.cost_native) > 0
+              ? Number(d24?.cost_native)
+              : pricingRegistry.convertCurrency(Number(d24?.cost_usd) || 0, "USD", nativeCurrency),
+          costCurrency: nativeCurrency,
+          avgLatencyMs: Math.round(Number(d24?.avg_latency) || 0),
+          maxLatencyMs: Math.round(Number(d24?.max_latency) || 0),
+          lastRequestAt: d24?.last_at ?? null,
+          requests7d: Number(d7?.requests) || 0,
+          tokens7d: (Number(d7?.input_tokens) || 0) + (Number(d7?.output_tokens) || 0),
+          costUsd7d: Number(d7?.cost_usd) || 0,
+          costNative7d:
+            Number(d7?.cost_native) > 0
+              ? Number(d7?.cost_native)
+              : pricingRegistry.convertCurrency(Number(d7?.cost_usd) || 0, "USD", nativeCurrency),
+          errors7d: Number(d7?.errors) || 0,
+          totalRequests: acc.totalRequests,
+          totalTokens: acc.totalTokens,
+          series: seriesByAccount.get(acc.id) || [],
+        },
+      }
+    })
+
+    // Provider aggregation for Donut / Matrix charts
+    const providerMap = new Map<
+      string,
+      {
+        provider: string
+        accounts: number
+        healthy: number
+        rateLimited: number
+        forbidden: number
+        isApiOnly: boolean
+        subCount: number
+        subQuotaSum: number
+        balanceAmount: number | null
+        balanceCurrency: string | null
+        spentNative: number
+        spent24hNative: number
+        requests24h: number
+        tokens24h: number
+        cachedTokens24h: number
+        costUsd24h: number
+        requests7d: number
+        tokens7d: number
+        costUsd7d: number
+      }
+    >()
+    for (const a of stats) {
+      const isApi = a.authType === "api_key" || a.authType === "relay"
+      const cur = providerMap.get(a.provider) || {
+        provider: a.provider,
+        accounts: 0,
+        healthy: 0,
+        rateLimited: 0,
+        forbidden: 0,
+        isApiOnly: true,
+        subCount: 0,
+        subQuotaSum: 0,
+        balanceAmount: null,
+        balanceCurrency: null,
+        spentNative: 0,
+        spent24hNative: 0,
+        requests24h: 0,
+        tokens24h: 0,
+        cachedTokens24h: 0,
+        costUsd24h: 0,
+        requests7d: 0,
+        tokens7d: 0,
+        costUsd7d: 0,
+      }
+      cur.accounts += 1
+      if (a.healthStatus === "healthy") cur.healthy += 1
+      if (a.healthStatus === "rate_limited") cur.rateLimited += 1
+      if (a.healthStatus === "forbidden_403") cur.forbidden += 1
+      if (!isApi) {
+        cur.isApiOnly = false
+        cur.subCount += 1
+        cur.subQuotaSum += a.quota.overallRemainingPct
+      } else if (a.billing) {
+        const bCur = a.billing.balanceCurrency || "USD"
+        if (!cur.balanceCurrency) cur.balanceCurrency = bCur
+        if (cur.balanceCurrency === bCur) {
+          cur.spentNative += a.billing.spentNative ?? a.billing.spentUsd ?? 0
+          cur.spent24hNative += a.billing.spent24hNative ?? a.billing.spent24hUsd ?? 0
+          if (typeof a.billing.balanceAmount === "number") {
+            cur.balanceAmount = Number(((cur.balanceAmount ?? 0) + a.billing.balanceAmount).toFixed(4))
+          }
+        }
+      }
+      cur.requests24h += a.stats.requests24h
+      cur.tokens24h += a.stats.tokens24h
+      cur.cachedTokens24h += a.stats.cachedTokens24h
+      cur.costUsd24h += a.stats.costUsd24h
+      cur.requests7d += a.stats.requests7d
+      cur.tokens7d += a.stats.tokens7d
+      cur.costUsd7d += a.stats.costUsd7d
+      providerMap.set(a.provider, cur)
+    }
+    const byProvider = Array.from(providerMap.values())
+      .map((p) => ({
+        provider: p.provider,
+        accounts: p.accounts,
+        healthy: p.healthy,
+        rateLimited: p.rateLimited,
+        forbidden: p.forbidden,
+        isApiOnly: p.isApiOnly,
+        avgRemainingPct: p.subCount > 0 ? Math.round(p.subQuotaSum / p.subCount) : null,
+        balanceAmount: p.balanceAmount,
+        balanceCurrency: p.balanceCurrency,
+        spentNative: Number(p.spentNative.toFixed(6)),
+        spent24hNative: Number(p.spent24hNative.toFixed(6)),
+        requests24h: p.requests24h,
+        tokens24h: p.tokens24h,
+        cachedTokens24h: p.cachedTokens24h,
+        costUsd24h: Number(p.costUsd24h.toFixed(6)),
+        requests7d: p.requests7d,
+        tokens7d: p.tokens7d,
+        costUsd7d: Number(p.costUsd7d.toFixed(6)),
+      }))
+      .sort((a, b) => b.tokens7d - a.tokens7d || b.accounts - a.accounts)
+
+    const totals = stats.reduce(
+      (acc, a) => {
+        const isApi = a.authType === "api_key" || a.authType === "relay"
+        acc.accounts += 1
+        if (isApi) acc.apiAccounts += 1
+        else acc.subscriptionAccounts += 1
+        if (a.enabled) acc.enabled += 1
+        if (a.healthStatus === "healthy") acc.healthy += 1
+        if (a.healthStatus === "rate_limited") acc.rateLimited += 1
+        if (a.healthStatus === "forbidden_403") acc.forbidden += 1
+        acc.requests24h += a.stats.requests24h
+        acc.inputTokens24h += a.stats.inputTokens24h
+        acc.outputTokens24h += a.stats.outputTokens24h
+        acc.tokens24h += a.stats.tokens24h
+        acc.cachedTokens24h += a.stats.cachedTokens24h
+        acc.costUsd24h += a.stats.costUsd24h
+        acc.errors24h += a.stats.errors24h
+        if (a.stats.requests24h > 0 && a.stats.avgLatencyMs > 0) {
+          acc._latencyWeighted += a.stats.avgLatencyMs * a.stats.requests24h
+          acc._latencyRequests += a.stats.requests24h
+        }
+        acc.requests7d += a.stats.requests7d
+        acc.tokens7d += a.stats.tokens7d
+        acc.costUsd7d += a.stats.costUsd7d
+        if (!isApi) {
+          acc.quotaSum += a.quota.overallRemainingPct
+          if (a.quota.overallRemainingPct <= 10) acc.critical += 1
+          else if (a.quota.overallRemainingPct <= 30) acc.low += 1
+        }
+        return acc
+      },
+      {
+        accounts: 0,
+        subscriptionAccounts: 0,
+        apiAccounts: 0,
+        enabled: 0,
+        healthy: 0,
+        rateLimited: 0,
+        forbidden: 0,
+        requests24h: 0,
+        inputTokens24h: 0,
+        outputTokens24h: 0,
+        tokens24h: 0,
+        cachedTokens24h: 0,
+        costUsd24h: 0,
+        errors24h: 0,
+        requests7d: 0,
+        tokens7d: 0,
+        costUsd7d: 0,
+        quotaSum: 0,
+        critical: 0,
+        low: 0,
+        _latencyWeighted: 0,
+        _latencyRequests: 0,
+      }
+    )
+
+    const settings = database.getSettings()
+    const lastChecked = stats
+      .map((a) => (a.quota.lastCheckedAt ? new Date(a.quota.lastCheckedAt).getTime() : 0))
+      .filter((t) => Number.isFinite(t) && t > 0)
+
+    const avgRemainingPct =
+      totals.subscriptionAccounts > 0
+        ? totals.quotaSum / totals.subscriptionAccounts
+        : totals.accounts > 0
+          ? 100
+          : 0
+
+    return {
+      generatedAt: new Date().toISOString(),
+      fxRates: pricingRegistry.getFxRates(),
+      sweep: accounts.getQuotaSweepStatus(),
+      settings: {
+        quotaPollIntervalSec: Number(settings.quotaPollIntervalSec) || 300,
+        autoQuotaRefreshEnabled: settings.autoQuotaRefreshEnabled !== false,
+      },
+      freshness: {
+        lastQuotaCheckAt: lastChecked.length ? new Date(Math.max(...lastChecked)).toISOString() : null,
+      },
+      totals: {
+        accounts: totals.accounts,
+        subscriptionAccounts: totals.subscriptionAccounts,
+        apiAccounts: totals.apiAccounts,
+        enabled: totals.enabled,
+        healthy: totals.healthy,
+        rateLimited: totals.rateLimited,
+        forbidden: totals.forbidden,
+        requests24h: totals.requests24h,
+        inputTokens24h: totals.inputTokens24h,
+        outputTokens24h: totals.outputTokens24h,
+        tokens24h: totals.tokens24h,
+        cachedTokens24h: totals.cachedTokens24h,
+        costUsd24h: totals.costUsd24h,
+        errors24h: totals.errors24h,
+        requests7d: totals.requests7d,
+        tokens7d: totals.tokens7d,
+        costUsd7d: totals.costUsd7d,
+        quotaSum: totals.quotaSum,
+        critical: totals.critical,
+        low: totals.low,
+        avgRemainingPct,
+        avgLatencyMs24h:
+          totals._latencyRequests > 0 ? Math.round(totals._latencyWeighted / totals._latencyRequests) : 0,
+        errorRate24h: totals.requests24h > 0 ? totals.errors24h / totals.requests24h : 0,
+      },
+      hourly24h,
+      daily14d,
+      byModel,
+      byProvider,
+      costSourceBreakdown24h,
+      accounts: stats,
+    }
+  })
+
+  /** Force a live quota sweep for every enabled account right now. */
+  app.post("/api/accounts/refresh-quotas", { preHandler: authService.requireAdmin }, async () => {
+    const res = await accounts.sweepAllQuotas(60_000)
+    return { ...res, status: accounts.getQuotaSweepStatus() }
+  })
+
+  app.post("/api/accounts", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const auth = req.auth!
+    if (auth.role !== "admin" && !auth.quotas.canAddOwnAccounts) {
+      return reply.code(403).send({ error: { message: "Your API key cannot add custom accounts" } })
+    }
+    const body = (req.body || {}) as Record<string, unknown>
+    const provider = String(body.provider || "") as ProviderId
+    if (!PROVIDER_META[provider]) {
+      return reply.code(400).send({ error: { message: `Invalid provider '${provider}'` } })
+    }
+
+    const isShared = auth.role === "admin" ? body.isShared !== false : false
+    const ownerUserId = auth.role === "admin" && isShared ? null : auth.userId
+
+    const created = accounts.createAccount({
+      ownerUserId,
+      isShared,
+      provider,
+      authType: body.authType as never,
+      label: String(body.label || `${PROVIDER_META[provider].name} Account`),
+      email: String(body.email || ""),
+      tier: (body.tier as AccountTier) || undefined,
+      credentials: (body.credentials as Record<string, never>) || {},
+      quota:
+        body.proxyCountry && body.proxyMode !== "direct"
+          ? { stickyCountry: String(body.proxyCountry).trim().toUpperCase() }
+          : undefined,
+      proxyMode: (body.proxyMode as never) || "auto",
+      proxyId: body.proxyId ? String(body.proxyId) : null,
+      models: Array.isArray(body.models) ? body.models.map(String) : undefined,
+      priority: typeof body.priority === "number" ? body.priority : undefined,
+      weight: typeof body.weight === "number" ? body.weight : 100,
+      enabled: body.enabled !== false,
+    })
+
+    // Automatically discover live models immediately when adding an API-key/relay account without explicit models
+    let finalSanitized = accounts.sanitize(created)
+    if (!Array.isArray(body.models) || body.models.length === 0) {
+      try {
+        const refreshed = await accounts.refreshAccountQuotaAndModels(created.id)
+        if (refreshed.account) finalSanitized = refreshed.account
+      } catch {
+        // non-fatal if upstream unreachable right now
+      }
+    }
+
+    database.addAuditLog({
+      actorUserId: auth.userId,
+      action: "account.create",
+      targetType: "account",
+      targetId: created.id,
+      details: { provider, label: created.label, isShared },
+      ipAddress: req.ip,
+    })
+    return { account: finalSanitized }
+  })
+
+  app.patch("/api/accounts/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const existing = accounts.getById(id)
+    if (!existing) return reply.code(404).send({ error: { message: "Account not found" } })
+    if (req.auth!.role !== "admin" && existing.ownerUserId !== req.auth!.userId) {
+      return reply.code(403).send({ error: { message: "Cannot edit another user's account" } })
+    }
+    const body = { ...((req.body || {}) as Record<string, unknown>) }
+    if (req.auth!.role !== "admin") {
+      delete body.isShared
+      delete body.ownerUserId
+    } else if (typeof body.isShared === "boolean") {
+      body.ownerUserId = body.isShared ? null : req.auth!.userId
+    }
+    const updated = accounts.updateAccount(id, body as never)
+    return { account: updated ? accounts.sanitize(updated) : null }
+  })
+
+  app.delete("/api/accounts/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const existing = accounts.getById(id)
+    if (!existing) return reply.code(404).send({ error: { message: "Account not found" } })
+    if (req.auth!.role !== "admin" && existing.ownerUserId !== req.auth!.userId) {
+      return reply.code(403).send({ error: { message: "Cannot delete another user's account" } })
+    }
+    accounts.deleteAccount(id)
+    database.addAuditLog({
+      actorUserId: req.auth!.userId,
+      action: "account.delete",
+      targetType: "account",
+      targetId: id,
+      ipAddress: req.ip,
+    })
+    return { ok: true }
+  })
+
+  app.post("/api/accounts/:id/refresh", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const existing = accounts.getById(id)
+    if (!existing) return reply.code(404).send({ error: { message: "Account not found" } })
+    return await accounts.refreshAccountQuotaAndModels(id)
+  })
+
+  app.post("/api/accounts/refresh-all", { preHandler: authService.requireAuth }, async (req) => {
+    const visible = accounts.listVisibleAccounts(req.auth!).filter((a) => a.enabled)
+    const results = []
+    for (const acc of visible) {
+      results.push(await accounts.refreshAccountQuotaAndModels(acc.id))
+    }
+    return { refreshed: results.length, results }
+  })
+
+  app.post("/api/accounts/import", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const auth = req.auth!
+    if (auth.role !== "admin" && !auth.quotas.canAddOwnAccounts) {
+      return reply.code(403).send({ error: { message: "Forbidden" } })
+    }
+    const body = (req.body || {}) as { payload?: unknown; isShared?: boolean }
+    const isShared = auth.role === "admin" ? body.isShared !== false : false
+    const ownerUserId = auth.role === "admin" && isShared ? null : auth.userId
+    const res = accounts.importBatchJson(body.payload ?? body, ownerUserId, isShared)
+    return res
+  })
+
+  app.get("/api/accounts/export", { preHandler: authService.requireAuth }, async (req) => {
+    const visible = accounts.listVisibleAccounts(req.auth!).filter(
+      (a) => req.auth!.role === "admin" || a.ownerUserId === req.auth!.userId
+    )
+    return {
+      exportedAt: new Date().toISOString(),
+      accounts: visible.map((a) => accounts.sanitize(a)),
+    }
+  })
+
+  // OAuth Start / Complete / Server Callback
+  app.post("/api/accounts/oauth/start", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const auth = req.auth!
+    const body = (req.body || {}) as Record<string, unknown>
+    try {
+      const result = oauth.startFlow({
+        provider: String(body.provider || "antigravity") as ProviderId,
+        userId: auth.userId,
+        isShared: auth.role === "admin" ? body.isShared !== false : false,
+        label: body.label ? String(body.label) : undefined,
+        proxyMode: body.proxyMode ? (String(body.proxyMode) as never) : undefined,
+        proxyId: body.proxyId ? String(body.proxyId) : null,
+        proxyCountry: body.proxyCountry ? String(body.proxyCountry) : null,
+        redirectUri: body.redirectUri ? String(body.redirectUri) : undefined,
+        clientIdOverride: body.clientId ? String(body.clientId) : undefined,
+        clientSecretOverride: body.clientSecret ? String(body.clientSecret) : undefined,
+      })
+      return result
+    } catch (err) {
+      return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+    }
+  })
+
+  app.post("/api/accounts/oauth/complete", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const body = (req.body || {}) as { state?: string; code?: string; callbackUrl?: string }
+    let state = body.state || ""
+    let code = body.code || ""
+    if (body.callbackUrl) {
+      try {
+        const u = new URL(body.callbackUrl)
+        code = code || u.searchParams.get("code") || ""
+        state = state || u.searchParams.get("state") || ""
+      } catch {
+        // ignore
+      }
+    }
+    if (!state || !code) {
+      return reply.code(400).send({ error: { message: "Both state and authorization code are required" } })
+    }
+    try {
+      return await oauth.completeFlow({ state, code })
+    } catch (err) {
+      return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+    }
+  })
+
+  app.get("/api/accounts/oauth/callback", async (req, reply) => {
+    const q = req.query as { code?: string; state?: string; error?: string }
+    if (q.error || !q.code || !q.state) {
+      return reply.type("text/html").send(`<html><body style="font-family:sans-serif;background:#09090d;color:#fff;padding:40px"><h2>OAuth Error</h2><p>${q.error || "Missing code/state"}</p></body></html>`)
+    }
+    try {
+      await oauth.completeFlow({ state: q.state, code: q.code })
+      return reply.type("text/html").send(`<html><body style="font-family:sans-serif;background:#09090d;color:#fff;padding:40px"><h2>Account Connected to Lessgravity Engine!</h2><p>You can close this tab and return to Lessgravity.</p><script>setTimeout(()=>window.close(),1000)</script></body></html>`)
+    } catch (err) {
+      return reply.code(400).type("text/html").send(`<html><body style="font-family:sans-serif;background:#09090d;color:#fff;padding:40px"><h2>Exchange Failed</h2><p>${err instanceof Error ? err.message : String(err)}</p></body></html>`)
+    }
+  })
+
+  // GitHub Copilot 1-Click Device Flow
+  app.post("/api/accounts/oauth/device/start", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const auth = req.auth!
+    const body = (req.body || {}) as {
+      isShared?: boolean
+      proxyMode?: "auto" | "direct" | "specific" | "pool"
+      proxyId?: string | null
+      proxyCountry?: string | null
+    }
+    try {
+      return await oauth.startCopilotDeviceFlow({
+        userId: auth.userId,
+        isShared: auth.role === "admin" ? body.isShared !== false : false,
+        proxyMode: body.proxyMode,
+        proxyId: body.proxyId ?? null,
+        proxyCountry: body.proxyCountry ?? null,
+      })
+    } catch (err) {
+      return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+    }
+  })
+
+  app.post("/api/accounts/oauth/device/poll", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const body = (req.body || {}) as { deviceCode?: string }
+    if (!body.deviceCode) {
+      return reply.code(400).send({ error: { message: "deviceCode is required" } })
+    }
+    try {
+      return await oauth.pollCopilotDeviceFlow(body.deviceCode)
+    } catch (err) {
+      return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+    }
+  })
+
+  // ZCode (Z.ai) 1-Click Browser OAuth Polling Flow
+  app.post("/api/accounts/oauth/zcode/start", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const auth = req.auth!
+    const body = (req.body || {}) as {
+      isShared?: boolean
+      zcodeProvider?: "zai" | "bigmodel"
+      proxyMode?: "auto" | "direct" | "specific" | "pool"
+      proxyId?: string | null
+      proxyCountry?: string | null
+    }
+    try {
+      return await oauth.startZCodeOAuthFlow({
+        userId: auth.userId,
+        isShared: auth.role === "admin" ? body.isShared !== false : false,
+        zcodeProvider: body.zcodeProvider,
+        proxyMode: body.proxyMode,
+        proxyId: body.proxyId ?? null,
+        proxyCountry: body.proxyCountry ?? null,
+      })
+    } catch (err) {
+      return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+    }
+  })
+
+  app.post("/api/accounts/oauth/zcode/poll", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const body = (req.body || {}) as { flowId?: string }
+    if (!body.flowId) {
+      return reply.code(400).send({ error: { message: "flowId is required" } })
+    }
+    try {
+      return await oauth.pollZCodeOAuthFlow(body.flowId)
+    } catch (err) {
+      return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+    }
+  })
+
+  // --- Proxies, Subscriptions, sing-box, Bypass Rules & DoH ---
+  app.get("/api/proxies", { preHandler: authService.requireAuth }, async (req) => {
+    const auth = req.auth!
+    const list = proxies.listProxies(auth.role === "admin" ? undefined : auth.userId, true)
+    const rawSubs = proxies.listSubscriptions()
+    const subscriptions =
+      auth.role === "admin"
+        ? rawSubs
+        : rawSubs.map((s) => ({
+            id: s.id,
+            name: s.name,
+            url: "",
+            autoUpdateMinutes: s.autoUpdateMinutes,
+            enabled: s.enabled,
+            lastSyncedAt: s.lastSyncedAt,
+            lastError: "",
+            nodeCount: s.nodeCount,
+          }))
+    return {
+      proxies: list.map((p) => proxies.sanitizeProxy(p)),
+      subscriptions,
+      bypassRules: proxies.listBypassRules(),
+      singbox: proxies.singbox.getStatus(),
+    }
+  })
+
+  app.post("/api/proxies", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const auth = req.auth!
+    if (auth.role !== "admin" && !auth.quotas.canManageOwnProxies) {
+      return reply.code(403).send({ error: { message: "Forbidden: cannot manage proxies" } })
+    }
+    const body = (req.body || {}) as {
+      uri?: string
+      uris?: string[]
+      name?: string
+      country?: string
+      tags?: string[]
+    }
+
+    try {
+      if (Array.isArray(body.uris) && body.uris.length > 0) {
+        const added = []
+        for (const u of body.uris) {
+          if (!u.trim()) continue
+          const created = await proxies.addProxy({
+            uri: u.trim(),
+            country: body.country,
+            tags: body.tags,
+            ownerUserId: auth.role === "admin" ? null : auth.userId,
+          })
+          added.push(proxies.sanitizeProxy(created))
+        }
+        return { imported: added.length, proxies: added }
+      }
+      if (!body.uri) {
+        return reply.code(400).send({ error: { message: "Proxy URI is required" } })
+      }
+      const created = await proxies.addProxy({
+        uri: body.uri,
+        name: body.name,
+        country: body.country,
+        tags: body.tags,
+        ownerUserId: auth.role === "admin" ? null : auth.userId,
+      })
+      return { proxy: proxies.sanitizeProxy(created) }
+    } catch (err) {
+      return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+    }
+  })
+
+  app.patch("/api/proxies/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const existing = proxies.getProxyById(id)
+    if (!existing) return reply.code(404).send({ error: { message: "Proxy not found" } })
+    if (req.auth!.role !== "admin" && existing.ownerUserId !== req.auth!.userId) {
+      return reply.code(403).send({ error: { message: "Forbidden" } })
+    }
+    const updated = await proxies.updateProxy(id, (req.body || {}) as never)
+    return { proxy: updated ? proxies.sanitizeProxy(updated) : null }
+  })
+
+  app.delete("/api/proxies/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const existing = proxies.getProxyById(id)
+    if (!existing) return reply.code(404).send({ error: { message: "Proxy not found" } })
+    if (req.auth!.role !== "admin" && existing.ownerUserId !== req.auth!.userId) {
+      return reply.code(403).send({ error: { message: "Forbidden" } })
+    }
+    await proxies.deleteProxy(id)
+    return { ok: true }
+  })
+
+  app.post("/api/proxies/:id/probe", { preHandler: authService.requireAuth }, async (req) => {
+    const { id } = req.params as { id: string }
+    const body = (req.body || {}) as { canaryUrl?: string }
+    const proxyId = id === "direct" ? null : id
+    const rules = proxies.listBypassRules().filter((r) => r.enabled && r.canaryUrl)
+
+    if (body.canaryUrl) {
+      const result = await proxies.probeProxyCanary(proxyId, body.canaryUrl)
+      return { results: [{ domain: new URL(body.canaryUrl).hostname, result }] }
+    }
+
+    const results = []
+    for (const r of rules.slice(0, 6)) {
+      results.push({ domain: r.domainPattern, result: await proxies.probeProxyCanary(proxyId, r.canaryUrl) })
+    }
+    return { results }
+  })
+
+  app.post("/api/proxies/canary-sweep", { preHandler: authService.requireAdmin }, async () => {
+    const results = await proxies.runCanarySweep()
+    return { probed: results.length, results }
+  })
+
+  app.post("/api/proxy-subscriptions", { preHandler: authService.requireAdmin }, async (req, reply) => {
+    const body = (req.body || {}) as { name?: string; url?: string; autoUpdateMinutes?: number }
+    if (!body.url) return reply.code(400).send({ error: { message: "Subscription URL required" } })
+    return await proxies.addSubscription({
+      name: body.name || "Proxy Subscription",
+      url: body.url,
+      autoUpdateMinutes: body.autoUpdateMinutes,
+    })
+  })
+
+  app.post("/api/proxy-subscriptions/:id/sync", { preHandler: authService.requireAdmin }, async (req) => {
+    const { id } = req.params as { id: string }
+    return await proxies.syncSubscription(id)
+  })
+
+  app.delete("/api/proxy-subscriptions/:id", { preHandler: authService.requireAdmin }, async (req) => {
+    const { id } = req.params as { id: string }
+    return { ok: await proxies.deleteSubscription(id) }
+  })
+
+  app.post("/api/bypass-rules", { preHandler: authService.requireAdmin }, async (req, reply) => {
+    const body = (req.body || {}) as Record<string, unknown>
+    if (!body.domainPattern || !body.service) {
+      return reply.code(400).send({ error: { message: "domainPattern and service are required" } })
+    }
+    return { rule: proxies.upsertBypassRule(body as never) }
+  })
+
+  app.delete("/api/bypass-rules/:id", { preHandler: authService.requireAdmin }, async (req) => {
+    const { id } = req.params as { id: string }
+    return { ok: proxies.deleteBypassRule(id) }
+  })
+
+  app.post("/api/singbox/reload", { preHandler: authService.requireAdmin }, async () => {
+    await proxies.syncSingbox()
+    return { singbox: proxies.singbox.getStatus() }
+  })
+
+  app.post("/api/doh/test", { preHandler: authService.requireAuth }, async (req) => {
+    const body = (req.body || {}) as { hostname?: string }
+    const settings = database.getSettings()
+    return await proxies.doh.resolve(body.hostname || "api.anthropic.com", {
+      dohServers: settings.dohServers,
+      forceIpv4: settings.forceIpv4,
+    })
+  })
+
+  // --- Model Router Center (Admins manage global/shared profiles; every user can manage personal profiles) ---
+  app.get("/api/model-routes", { preHandler: authService.requireAuth }, async (req) => {
+    return { routes: router.listModelRoutes(req.auth!) }
+  })
+
+  app.post("/api/model-routes", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const body = (req.body || {}) as Record<string, unknown>
+    const orch = body.orchestrator as { roles?: { worker?: { model?: string; fallbackModels?: string[] } } } | undefined
+    const derivedTarget =
+      (typeof body.targetModel === "string" && body.targetModel.trim()) ||
+      (typeof orch?.roles?.worker?.model === "string" && orch.roles.worker.model.trim()) ||
+      ""
+    if (!body.name || !body.pattern || !derivedTarget) {
+      return reply
+        .code(400)
+        .send({ error: { message: "name, pattern, and worker targetModel are required" } })
+    }
+    try {
+      const payload = {
+        ...body,
+        targetModel: derivedTarget,
+        fallbackModels: Array.isArray(body.fallbackModels)
+          ? body.fallbackModels
+          : Array.isArray(orch?.roles?.worker?.fallbackModels)
+            ? orch.roles.worker.fallbackModels
+            : [],
+      }
+      return { route: router.upsertModelRoute(payload as never, req.auth!) }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return reply.code(msg.includes("Forbidden") ? 403 : 400).send({ error: { message: msg } })
+    }
+  })
+
+  app.delete("/api/model-routes/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const res = router.deleteModelRoute(id, req.auth!)
+    if (res.forbidden) {
+      return reply.code(403).send({ error: { message: "Cannot delete another user's model profile" } })
+    }
+    return { ok: res.ok }
+  })
+
+  // --- Monitor & Token Analytics ---
+  app.get("/api/logs/requests", { preHandler: authService.requireAuth }, async (req) => {
+    const q = req.query as { limit?: string }
+    const limit = Math.min(500, Math.max(1, Number(q.limit || 100)))
+    const rows = (
+      req.auth!.role === "admin"
+        ? database.db.prepare("SELECT * FROM request_logs ORDER BY timestamp DESC LIMIT ?").all(limit)
+        : database.db
+            .prepare("SELECT * FROM request_logs WHERE user_id = ? ORDER BY timestamp DESC LIMIT ?")
+            .all(req.auth!.userId, limit)
+    ) as Array<Record<string, unknown>>
+    return {
+      logs: rows.map((r) => {
+        const parsed = parseEffortVariant(String(r.resolved_model || ""))
+        return {
+          ...r,
+          base_model: parsed.baseId,
+          effort: parsed.effort,
+          display_model: cleanBaseDisplayName(parsed.baseId),
+        }
+      }),
+    }
+  })
+
+  app.get("/api/stats/tokens", { preHandler: authService.requireAuth }, async (req) => {
+    const auth = req.auth!
+    const whereClause = auth.role === "admin" ? "" : "WHERE user_id = ?"
+    const params = auth.role === "admin" ? [] : [auth.userId]
+
+    // Lookup friendly display names from currently connected accounts
+    const knownDisplayNames = new Map<string, string>()
+    for (const acc of accounts.listVisibleAccounts(auth)) {
+      const dm = acc.quota.modelDisplayNames || {}
+      for (const [k, v] of Object.entries(dm)) {
+        const base = canonicalModelKey(parseEffortVariant(k).baseId)
+        if (v && !knownDisplayNames.has(base)) {
+          knownDisplayNames.set(base, cleanBaseDisplayName(base, v))
+        }
+      }
+    }
+
+    const rawByModel = database.db
+      .prepare(
+        `SELECT resolved_model as model, provider, COUNT(*) as requests,
+          COALESCE(SUM(input_tokens), 0) as input_tokens,
+          COALESCE(SUM(output_tokens), 0) as output_tokens,
+          COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+          COALESCE(SUM(latency_ms), 0) as total_latency_ms
+         FROM request_logs ${whereClause}
+         GROUP BY resolved_model, provider`
+      )
+      .all(...params) as Array<{
+      model: string
+      provider: string
+      requests: number
+      input_tokens: number
+      output_tokens: number
+      cost_usd: number
+      total_latency_ms: number
+    }>
+
+    // Collapse effort variants (e.g. gemini-4-neon-low + gemini-4-neon-medium -> gemini-4-neon)
+    const collapsedMap = new Map<
+      string,
+      {
+        model: string
+        displayName: string
+        provider: string
+        requests: number
+        input_tokens: number
+        output_tokens: number
+        cost_usd_exact: number
+        total_latency_ms: number
+        efforts: Set<string>
+      }
+    >()
+
+    for (const r of rawByModel) {
+      const parsed = parseEffortVariant(String(r.model || ""))
+      const baseId = canonicalModelKey(parsed.baseId || String(r.model || "unknown")) || "unknown"
+      const key = `${r.provider}::${baseId}`
+      let agg = collapsedMap.get(key)
+      if (!agg) {
+        agg = {
+          model: baseId,
+          displayName: knownDisplayNames.get(baseId) || cleanBaseDisplayName(baseId),
+          provider: r.provider,
+          requests: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          cost_usd_exact: 0,
+          total_latency_ms: 0,
+          efforts: new Set<string>(),
+        }
+        collapsedMap.set(key, agg)
+      }
+      agg.requests += Number(r.requests || 0)
+      agg.input_tokens += Number(r.input_tokens || 0)
+      agg.output_tokens += Number(r.output_tokens || 0)
+      agg.cost_usd_exact += Number(r.cost_usd || 0)
+      agg.total_latency_ms += Number(r.total_latency_ms || 0)
+      if (parsed.effort) agg.efforts.add(parsed.effort)
+    }
+
+    const byModel = Array.from(collapsedMap.values())
+      .map((a) => ({
+        model: a.model,
+        displayName: a.displayName,
+        provider: a.provider,
+        requests: a.requests,
+        input_tokens: a.input_tokens,
+        output_tokens: a.output_tokens,
+        cost_usd: Number(a.cost_usd_exact.toFixed(3)),
+        cost_usd_exact: Number(a.cost_usd_exact.toFixed(6)),
+        avg_latency_ms: Math.round(a.total_latency_ms / Math.max(1, a.requests)),
+        efforts: Array.from(a.efforts),
+      }))
+      .sort(
+        (a, b) =>
+          b.cost_usd_exact - a.cost_usd_exact ||
+          b.input_tokens + b.output_tokens - (a.input_tokens + a.output_tokens) ||
+          b.requests - a.requests
+      )
+      .slice(0, 40)
+
+    const rawByProvider = database.db
+      .prepare(
+        `SELECT provider, COUNT(*) as requests,
+          COALESCE(SUM(input_tokens), 0) as input_tokens,
+          COALESCE(SUM(output_tokens), 0) as output_tokens,
+          COALESCE(SUM(estimated_cost_usd), 0) as cost_usd
+         FROM request_logs ${whereClause}
+         GROUP BY provider ORDER BY requests DESC`
+      )
+      .all(...params) as Array<{
+      provider: string
+      requests: number
+      input_tokens: number
+      output_tokens: number
+      cost_usd: number
+    }>
+
+    const byProvider = rawByProvider.map((r) => {
+      const exact = Number(r.cost_usd || 0)
+      return {
+        provider: r.provider,
+        requests: Number(r.requests || 0),
+        input_tokens: Number(r.input_tokens || 0),
+        output_tokens: Number(r.output_tokens || 0),
+        cost_usd: Number(exact.toFixed(3)),
+        cost_usd_exact: Number(exact.toFixed(6)),
+      }
+    })
+
+    return { byModel, byProvider }
+  })
+
+  app.get("/api/logs/audit", { preHandler: authService.requireAdmin }, async () => {
+    const rows = database.db.prepare("SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT 200").all()
+    return { logs: rows }
+  })
+
+  // --- Admin: Users & Scoped User API Keys ---
+  app.get("/api/users", { preHandler: authService.requireAdmin }, async () => {
+    const users = database.db.prepare("SELECT * FROM users ORDER BY created_at ASC").all() as Record<string, unknown>[]
+    const keys = database.db
+      .prepare("SELECT id, user_id, name, key_prefix, scopes_json, revoked, expires_at, last_used_at, created_at FROM api_keys ORDER BY created_at DESC")
+      .all() as Record<string, unknown>[]
+
+    return {
+      users: users.map((u) => ({
+        id: u.id,
+        username: u.username,
+        displayName: u.display_name,
+        role: u.role,
+        enabled: Boolean(u.enabled),
+        quotas: JSON.parse(String(u.quotas_json || "{}")),
+        notes: u.notes,
+        createdAt: u.created_at,
+        apiKeys: keys
+          .filter((k) => k.user_id === u.id)
+          .map((k) => ({
+            id: k.id,
+            name: k.name,
+            keyPrefix: k.key_prefix,
+            scopes: JSON.parse(String(k.scopes_json || '["*"]')),
+            revoked: Boolean(k.revoked),
+            expiresAt: k.expires_at,
+            lastUsedAt: k.last_used_at,
+            createdAt: k.created_at,
+          })),
+      })),
+    }
+  })
+
+  app.post("/api/users", { preHandler: authService.requireAdmin }, async (req, reply) => {
+    const body = (req.body || {}) as {
+      username?: string
+      displayName?: string
+      role?: "admin" | "user"
+      quotas?: Partial<UserQuotas>
+      notes?: string
+      createInitialKey?: boolean
+    }
+    if (!body.username?.trim()) {
+      return reply.code(400).send({ error: { message: "username is required" } })
+    }
+    const id = generateId("usr")
+    const now = new Date().toISOString()
+    const quotas: UserQuotas = { ...DEFAULT_USER_QUOTAS, ...(body.quotas || {}) }
+
+    try {
+      database.db
+        .prepare(
+          `INSERT INTO users (id, username, display_name, role, enabled, quotas_json, notes, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)`
+        )
+        .run(
+          id,
+          body.username.trim(),
+          body.displayName?.trim() || body.username.trim(),
+          body.role === "admin" ? "admin" : "user",
+          JSON.stringify(quotas),
+          body.notes || "",
+          now,
+          now
+        )
+    } catch (err) {
+      return reply.code(409).send({ error: { message: err instanceof Error ? err.message : "Username exists" } })
+    }
+
+    let initialApiKey: { id: string; key: string; prefix: string } | null = null
+    if (body.createInitialKey !== false) {
+      const gen = generateUserApiKey()
+      const keyId = generateId("key")
+      database.db
+        .prepare(
+          `INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, scopes_json, revoked, created_at)
+           VALUES (?, ?, 'Default Key', ?, ?, '["*"]', 0, ?)`
+        )
+        .run(keyId, id, gen.prefix, gen.hash, now)
+      initialApiKey = { id: keyId, key: gen.plaintext, prefix: gen.prefix }
+    }
+
+    database.addAuditLog({
+      actorUserId: req.auth!.userId,
+      action: "user.create",
+      targetType: "user",
+      targetId: id,
+      details: { username: body.username, role: body.role || "user" },
+      ipAddress: req.ip,
+    })
+
+    return {
+      user: { id, username: body.username.trim(), displayName: body.displayName || body.username.trim(), role: body.role || "user", quotas },
+      initialApiKey,
+    }
+  })
+
+  app.patch("/api/users/:id", { preHandler: authService.requireAdmin }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const existing = database.db.prepare("SELECT * FROM users WHERE id = ?").get(id) as
+      | Record<string, unknown>
+      | undefined
+    if (!existing) return reply.code(404).send({ error: { message: "User not found" } })
+    const body = (req.body || {}) as {
+      displayName?: string
+      role?: "admin" | "user"
+      enabled?: boolean
+      quotas?: Partial<UserQuotas>
+      notes?: string
+    }
+    const mergedQuotas = {
+      ...DEFAULT_USER_QUOTAS,
+      ...JSON.parse(String(existing.quotas_json || "{}")),
+      ...(body.quotas || {}),
+    }
+    database.db
+      .prepare(
+        `UPDATE users SET display_name = ?, role = ?, enabled = ?, quotas_json = ?, notes = ?, updated_at = ? WHERE id = ?`
+      )
+      .run(
+        String(body.displayName ?? existing.display_name ?? ""),
+        id === "admin" ? "admin" : String(body.role ?? existing.role ?? "user"),
+        id === "admin" ? 1 : body.enabled === undefined ? Number(existing.enabled ?? 1) : body.enabled ? 1 : 0,
+        JSON.stringify(mergedQuotas),
+        String(body.notes ?? existing.notes ?? ""),
+        new Date().toISOString(),
+        id
+      )
+    return { ok: true, quotas: mergedQuotas }
+  })
+
+  app.delete("/api/users/:id", { preHandler: authService.requireAdmin }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    if (id === "admin") return reply.code(400).send({ error: { message: "Cannot delete built-in root admin" } })
+    database.db.prepare("DELETE FROM users WHERE id = ?").run(id)
+    return { ok: true }
+  })
+
+  app.post("/api/users/:id/api-keys", { preHandler: authService.requireAdmin }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const user = database.db.prepare("SELECT id FROM users WHERE id = ?").get(id)
+    if (!user) return reply.code(404).send({ error: { message: "User not found" } })
+    const body = (req.body || {}) as { name?: string; scopes?: string[]; expiresAt?: string | null }
+    const gen = generateUserApiKey()
+    const keyId = generateId("key")
+    const now = new Date().toISOString()
+
+    database.db
+      .prepare(
+        `INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, scopes_json, revoked, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`
+      )
+      .run(
+        keyId,
+        id,
+        body.name?.trim() || "API Key",
+        gen.prefix,
+        gen.hash,
+        JSON.stringify(body.scopes || ["*"]),
+        body.expiresAt ?? null,
+        now
+      )
+
+    database.addAuditLog({
+      actorUserId: req.auth!.userId,
+      action: "api_key.create",
+      targetType: "api_key",
+      targetId: keyId,
+      details: { userId: id, prefix: gen.prefix },
+      ipAddress: req.ip,
+    })
+
+    // Returned ONCE in plaintext on creation!
+    return { id: keyId, key: gen.plaintext, prefix: gen.prefix }
+  })
+
+  app.delete("/api/api-keys/:keyId", { preHandler: authService.requireAdmin }, async (req) => {
+    const { keyId } = req.params as { keyId: string }
+    database.db.prepare("UPDATE api_keys SET revoked = 1 WHERE id = ?").run(keyId)
+    return { ok: true }
+  })
+
+  // --- Admin: Full Server Settings & Runtime Controls (no SSH needed!) ---
+  app.get("/api/settings", { preHandler: authService.requireAuth }, async (req) => {
+    const settings = database.getSettings()
+    return {
+      settings,
+      canEdit: req.auth!.role === "admin",
+      singbox: proxies.singbox.getStatus(),
+    }
+  })
+
+  app.patch("/api/settings", { preHandler: authService.requireAdmin }, async (req) => {
+    const patch = (req.body || {}) as Partial<ServerSettings>
+    const updated = database.updateSettings(patch)
+    if (patch.dohServers) {
+      proxies.doh.clearCache()
+      await proxies.syncSingbox()
+    }
+    database.addAuditLog({
+      actorUserId: req.auth!.userId,
+      action: "settings.update",
+      targetType: "server_settings",
+      details: patch as Record<string, unknown>,
+      ipAddress: req.ip,
+    })
+    bus.publish({
+      type: "settings.updated",
+      userId: null,
+      payload: { settings: updated },
+    })
+    return { settings: updated }
+  })
+
+  app.post("/api/admin/clear-cooldowns", { preHandler: authService.requireAdmin }, async () => {
+    database.db
+      .prepare("UPDATE accounts SET cooldown_until = NULL, health_status = 'healthy', last_error = '' WHERE enabled = 1")
+      .run()
+    database.db
+      .prepare("UPDATE proxies SET cooldown_until = NULL, fail_count = 0, health_status = 'unchecked' WHERE enabled = 1")
+      .run()
+    proxies.doh.clearCache()
+    return { ok: true }
+  })
+}

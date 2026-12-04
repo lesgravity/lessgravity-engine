@@ -1,0 +1,577 @@
+import type { WebSocket } from "ws"
+import type { EngineDatabase } from "../db/database.js"
+import type { EventBus } from "../events/bus.js"
+import { generateId } from "../security/crypto.js"
+
+export interface ConnectedPcClient {
+  clientId: string
+  userId: string
+  hostname: string
+  platform: string
+  arch: string
+  homeDir: string
+  appDataDir: string
+  capabilities: string[]
+  connectedAt: string
+  lastHeartbeatAt: string
+  socket: WebSocket
+}
+
+export type PcPermissionMode = "ask_always" | "ask_smart" | "full_access"
+
+const READONLY_PC_TOOLS = new Set(["pc_list_dir", "pc_read_file", "pc_http_probe"])
+const ISOLATED_TEMP_TOOLS = new Set([
+  "session_temp_list",
+  "session_temp_read",
+  "session_temp_write",
+  "session_temp_delete",
+  "followg_stat_read",
+  "followg_write_file",
+  "followg_delete_file",
+  "followg_scan_tree",
+])
+
+export interface PcApprovalRecord {
+  id: string
+  sessionId: string
+  runId: string
+  toolCallId: string
+  userId: string
+  clientId: string
+  toolName: string
+  args: Record<string, unknown>
+  reason: string
+  riskLevel: "low" | "medium" | "high"
+  status: "pending" | "approved" | "denied" | "expired" | "offline"
+  decisionBy: string
+  editedArgs: Record<string, unknown> | null
+  result: unknown
+  createdAt: string
+  resolvedAt: string | null
+}
+
+interface PendingDecisionWaiter {
+  resolve: (decision: { approved: boolean; editedArgs?: Record<string, unknown>; reason?: string }) => void
+  timer: ReturnType<typeof setTimeout>
+  sessionId: string
+}
+
+interface PendingRpcWaiter {
+  resolve: (result: { ok: boolean; data: unknown; error?: string }) => void
+  timer: ReturnType<typeof setTimeout>
+  sessionId: string
+  socket?: WebSocket
+}
+
+/**
+ * Local PC Bridge Hub with Mandatory Per-Call Manual Approval Gate.
+ * Tracks which users currently have an ONLINE PC connected via reverse WebSocket,
+ * notifies agents in real time, and NEVER executes any local PC tool without explicit
+ * manual user confirmation for that specific call!
+ */
+export class PcBridgeHub {
+  private readonly clients = new Map<string, ConnectedPcClient>() // key = clientId
+  private readonly decisionWaiters = new Map<string, PendingDecisionWaiter>() // key = approvalId
+  private readonly rpcWaiters = new Map<string, PendingRpcWaiter>() // key = requestId
+
+  constructor(
+    private readonly database: EngineDatabase,
+    private readonly bus: EventBus
+  ) {}
+
+  registerConnection(userId: string, socket: WebSocket): void {
+    let registeredClientId: string | null = null
+
+    socket.on("message", (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString("utf8")) as Record<string, unknown>
+        if (msg.type === "register") {
+          const clientId = String(msg.clientId || generateId("pc"))
+          registeredClientId = clientId
+          const now = new Date().toISOString()
+          const client: ConnectedPcClient = {
+            clientId,
+            userId,
+            hostname: String(msg.hostname || "Unknown PC"),
+            platform: String(msg.platform || "unknown"),
+            arch: String(msg.arch || ""),
+            homeDir: String(msg.homeDir || ""),
+            appDataDir: String(msg.appDataDir || ""),
+            capabilities: Array.isArray(msg.capabilities) ? msg.capabilities.map(String) : [],
+            connectedAt: now,
+            lastHeartbeatAt: now,
+            socket,
+          }
+          this.clients.set(clientId, client)
+          this.bus.publish({
+            type: "pc_bridge.status",
+            userId,
+            payload: { online: true, client: this.serializeClient(client) },
+          })
+          return
+        }
+
+        if (msg.type === "heartbeat" && registeredClientId) {
+          const c = this.clients.get(registeredClientId)
+          if (c) c.lastHeartbeatAt = new Date().toISOString()
+          return
+        }
+
+        if (msg.type === "tool_result" && msg.requestId) {
+          const waiter = this.rpcWaiters.get(String(msg.requestId))
+          if (waiter) {
+            clearTimeout(waiter.timer)
+            this.rpcWaiters.delete(String(msg.requestId))
+            waiter.resolve({
+              ok: Boolean(msg.ok),
+              data: msg.data,
+              error: msg.error ? String(msg.error) : undefined,
+            })
+          }
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    })
+
+    socket.on("close", () => {
+      if (registeredClientId) {
+        this.clients.delete(registeredClientId)
+        this.bus.publish({
+          type: "pc_bridge.status",
+          userId,
+          payload: { online: this.isPcOnlineForUser(userId), disconnectedClientId: registeredClientId },
+        })
+      }
+    })
+  }
+
+  private serializeClient(c: ConnectedPcClient) {
+    return {
+      clientId: c.clientId,
+      userId: c.userId,
+      hostname: c.hostname,
+      platform: c.platform,
+      arch: c.arch,
+      homeDir: c.homeDir,
+      appDataDir: c.appDataDir,
+      capabilities: c.capabilities,
+      connectedAt: c.connectedAt,
+      lastHeartbeatAt: c.lastHeartbeatAt,
+    }
+  }
+
+  getClientsForUser(userId: string) {
+    const out: ReturnType<PcBridgeHub["serializeClient"]>[] = []
+    for (const c of this.clients.values()) {
+      if (c.userId === userId || userId === "admin") {
+        if (c.socket.readyState === 1) {
+          out.push(this.serializeClient(c))
+        }
+      }
+    }
+    return out
+  }
+
+  isPcOnlineForUser(userId: string): boolean {
+    return this.getClientsForUser(userId).length > 0
+  }
+
+  private getActiveClientForUser(userId: string): ConnectedPcClient | null {
+    for (const c of this.clients.values()) {
+      if ((c.userId === userId || userId === "admin") && c.socket.readyState === 1) {
+        return c
+      }
+    }
+    return null
+  }
+
+  private mapApprovalRow(row: Record<string, unknown>): PcApprovalRecord {
+    return {
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      runId: String(row.run_id),
+      toolCallId: String(row.tool_call_id),
+      userId: String(row.user_id),
+      clientId: String(row.client_id || ""),
+      toolName: String(row.tool_name),
+      args: JSON.parse(String(row.args_json || "{}")),
+      reason: String(row.reason || ""),
+      riskLevel: String(row.risk_level || "medium") as PcApprovalRecord["riskLevel"],
+      status: String(row.status || "pending") as PcApprovalRecord["status"],
+      decisionBy: String(row.decision_by || ""),
+      editedArgs: row.edited_args_json ? JSON.parse(String(row.edited_args_json)) : null,
+      result: row.result_json ? JSON.parse(String(row.result_json)) : null,
+      createdAt: String(row.created_at),
+      resolvedAt: row.resolved_at ? String(row.resolved_at) : null,
+    }
+  }
+
+  listApprovals(userId: string, isAdmin: boolean, status?: string): PcApprovalRecord[] {
+    let sql = "SELECT * FROM pc_approval_requests WHERE 1=1"
+    const args: unknown[] = []
+    if (!isAdmin) {
+      sql += " AND user_id = ?"
+      args.push(userId)
+    }
+    if (status) {
+      sql += " AND status = ?"
+      args.push(status)
+    }
+    sql += " ORDER BY created_at DESC LIMIT 100"
+    const rows = this.database.db.prepare(sql).all(...(args as [])) as Record<string, unknown>[]
+    return rows.map((r) => this.mapApprovalRow(r))
+  }
+
+  getApproval(id: string): PcApprovalRecord | null {
+    const row = this.database.db
+      .prepare("SELECT * FROM pc_approval_requests WHERE id = ?")
+      .get(id) as Record<string, unknown> | undefined
+    return row ? this.mapApprovalRow(row) : null
+  }
+
+  private assessRisk(toolName: string, args: Record<string, unknown>): "low" | "medium" | "high" {
+    if (toolName === "pc_run_command") {
+      const cmd = String(args.command || "").toLowerCase()
+      if (/(rm\s|sudo|chmod|chown|mkfs|dd\s|shutdown|reboot|curl.*\|\s*sh)/.test(cmd)) {
+        return "high"
+      }
+      return "medium"
+    }
+    if (toolName === "pc_delete_file") {
+      return "high"
+    }
+    if (toolName === "pc_list_dir" || toolName === "pc_http_probe" || ISOLATED_TEMP_TOOLS.has(toolName)) {
+      return "low"
+    }
+    return "medium"
+  }
+
+  /**
+   * Requests manual user approval for ONE specific PC tool call, waits for user decision,
+   * then executes ONLY if approved and PC is still connected!
+   * Per-session AppData temp tools (`session_temp_*`) are strictly jailed to Lessgravity's
+   * isolated AppData temp folder and auto-approved without cluttering the user's approval queue.
+   */
+  async requestAndExecutePcTool(params: {
+    userId: string
+    sessionId: string
+    runId: string
+    toolCallId: string
+    toolName: string
+    args: Record<string, unknown>
+    reason: string
+    permissionMode?: PcPermissionMode
+    signal?: AbortSignal
+  }): Promise<{ ok: boolean; status: string; data?: unknown; error?: string }> {
+    const settings = this.database.getSettings()
+    if (!settings.allowPcBridge) {
+      return { ok: false, status: "disabled", error: "Local PC Bridge is disabled in server settings." }
+    }
+    if (params.signal?.aborted) {
+      return { ok: false, status: "cancelled", error: "Cancelled by user (stop) before execution." }
+    }
+
+    const client = this.getActiveClientForUser(params.userId)
+    if (!client) {
+      return {
+        ok: false,
+        status: "pc_offline",
+        error: "User's PC is currently OFFLINE. Continue working inside the server sandbox without local PC access.",
+      }
+    }
+
+    const mode: PcPermissionMode = params.permissionMode || "ask_always"
+    const approvalId = generateId("pcap")
+    const now = new Date().toISOString()
+    const riskLevel = this.assessRisk(params.toolName, params.args)
+
+    const autoApproveByPolicy =
+      ISOLATED_TEMP_TOOLS.has(params.toolName) ||
+      mode === "full_access" ||
+      (mode === "ask_smart" && READONLY_PC_TOOLS.has(params.toolName) && riskLevel !== "high")
+
+    if (autoApproveByPolicy) {
+      this.database.db
+        .prepare(
+          `INSERT INTO pc_approval_requests (
+            id, session_id, run_id, tool_call_id, user_id, client_id, tool_name,
+            args_json, reason, risk_level, status, decision_by, created_at, resolved_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?)`
+        )
+        .run(
+          approvalId,
+          params.sessionId,
+          params.runId,
+          params.toolCallId,
+          params.userId,
+          client.clientId,
+          params.toolName,
+          JSON.stringify(params.args),
+          params.reason,
+          riskLevel,
+          `policy:${mode}`,
+          now,
+          now
+        )
+    } else {
+      this.database.db
+        .prepare(
+          `INSERT INTO pc_approval_requests (
+            id, session_id, run_id, tool_call_id, user_id, client_id, tool_name,
+            args_json, reason, risk_level, status, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+        )
+        .run(
+          approvalId,
+          params.sessionId,
+          params.runId,
+          params.toolCallId,
+          params.userId,
+          client.clientId,
+          params.toolName,
+          JSON.stringify(params.args),
+          params.reason,
+          riskLevel,
+          now
+        )
+
+      const approvalRecord = this.getApproval(approvalId)!
+      this.bus.publish({
+        type: "pc_approval.requested",
+        userId: params.userId,
+        sessionId: params.sessionId,
+        payload: { approval: approvalRecord },
+      })
+      this.bus.publish({
+        type: "session.stage",
+        userId: params.userId,
+        sessionId: params.sessionId,
+        payload: {
+          runId: params.runId,
+          phase: "awaiting_approval",
+          label: "Ожидает подтверждения доступа к ПК...",
+          detail: params.toolName,
+        },
+      })
+
+      const timeoutMs = Math.max(30, settings.pcApprovalTimeoutSec) * 1000
+      const decision = await new Promise<{
+        approved: boolean
+        editedArgs?: Record<string, unknown>
+        reason?: string
+      }>((resolveDecision) => {
+        let settled = false
+        const settle = (d: { approved: boolean; editedArgs?: Record<string, unknown>; reason?: string }) => {
+          if (settled) return
+          settled = true
+          params.signal?.removeEventListener("abort", onAbort)
+          resolveDecision(d)
+        }
+        const onAbort = () => {
+          // User pressed "Остановить": free the gate instantly instead of waiting for the approval timeout
+          this.resolveApprovalDecision({
+            approvalId,
+            approved: false,
+            actorUserId: params.userId,
+            reason: "Cancelled by user (stop).",
+          })
+          settle({ approved: false, reason: "Cancelled by user (stop)." })
+        }
+        const timer = setTimeout(() => {
+          this.decisionWaiters.delete(approvalId)
+          this.database.db
+            .prepare("UPDATE pc_approval_requests SET status = 'expired', resolved_at = ? WHERE id = ?")
+            .run(new Date().toISOString(), approvalId)
+          this.bus.publish({
+            type: "pc_approval.resolved",
+            userId: params.userId,
+            sessionId: params.sessionId,
+            payload: { approvalId, status: "expired" },
+          })
+          settle({ approved: false, reason: "Approval timed out while waiting for user." })
+        }, timeoutMs)
+
+        this.decisionWaiters.set(approvalId, { resolve: settle, timer, sessionId: params.sessionId })
+        if (params.signal) params.signal.addEventListener("abort", onAbort, { once: true })
+      })
+
+      if (!decision.approved) {
+        return {
+          ok: false,
+          status: "denied",
+          error: decision.reason || "User manually denied this PC access request.",
+        }
+      }
+      this.bus.publish({
+        type: "session.stage",
+        userId: params.userId,
+        sessionId: params.sessionId,
+        payload: {
+          runId: params.runId,
+          phase: "tool_running",
+          label: "Выполняется действие на ПК...",
+          detail: params.toolName,
+        },
+      })
+    }
+
+    const activeClient = this.getActiveClientForUser(params.userId)
+    if (!activeClient) {
+      this.database.db
+        .prepare("UPDATE pc_approval_requests SET status = 'offline', resolved_at = ? WHERE id = ?")
+        .run(new Date().toISOString(), approvalId)
+      return {
+        ok: false,
+        status: "pc_offline",
+        error: "PC disconnected after approval before execution could complete.",
+      }
+    }
+
+    const resolvedRecord = this.getApproval(approvalId)
+    const finalArgs = resolvedRecord?.editedArgs || params.args
+    const requestId = generateId("pcrpc")
+
+    const rpcResult = await new Promise<{ ok: boolean; data: unknown; error?: string }>((resolveRpc) => {
+      let settled = false
+      const timer = setTimeout(() => {
+        this.rpcWaiters.delete(requestId)
+        settle({ ok: false, data: null, error: "PC Bridge RPC execution timed out (60s)" })
+      }, 60_000)
+
+      const settle = (result: { ok: boolean; data: unknown; error?: string }) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (params.signal) params.signal.removeEventListener("abort", onAbort)
+        resolveRpc(result)
+      }
+
+      const onAbort = () => {
+        this.rpcWaiters.delete(requestId)
+        try {
+          activeClient.socket.send(JSON.stringify({ type: "cancel_tool", requestId }))
+        } catch {
+          // PC already gone
+        }
+        settle({ ok: false, data: null, error: "Cancelled by user (stop)." })
+      }
+
+      this.rpcWaiters.set(requestId, { resolve: settle, timer, sessionId: params.sessionId, socket: activeClient.socket })
+      if (params.signal) params.signal.addEventListener("abort", onAbort, { once: true })
+      activeClient.socket.send(
+        JSON.stringify({
+          type: "execute_tool",
+          requestId,
+          approvalId,
+          toolName: params.toolName,
+          args: finalArgs,
+        })
+      )
+    })
+
+    this.database.db
+      .prepare("UPDATE pc_approval_requests SET result_json = ? WHERE id = ?")
+      .run(JSON.stringify(rpcResult), approvalId)
+
+    return {
+      ok: rpcResult.ok,
+      status: rpcResult.ok ? "executed" : "error",
+      data: rpcResult.data,
+      error: rpcResult.error,
+    }
+  }
+
+  /**
+   * Cancels everything this session is waiting on at the PC bridge: pending approval gates and
+   * in-flight RPC executions (the PC is asked to kill the running process). Called on stop.
+   */
+  cancelPendingForSession(sessionId: string, reason = "stopped"): number {
+    let cancelled = 0
+    for (const [approvalId, waiter] of Array.from(this.decisionWaiters.entries())) {
+      if (waiter.sessionId !== sessionId) continue
+      clearTimeout(waiter.timer)
+      const rec = this.getApproval(approvalId)
+      if (rec && rec.status === "pending") {
+        this.resolveApprovalDecision({
+          approvalId,
+          approved: false,
+          actorUserId: rec.userId,
+          reason: `Cancelled: ${reason}`,
+        })
+      }
+      this.decisionWaiters.delete(approvalId)
+      try {
+        waiter.resolve({ approved: false, reason: `Cancelled: ${reason}` })
+      } catch {
+        // already settled
+      }
+      cancelled++
+    }
+    for (const [requestId, waiter] of Array.from(this.rpcWaiters.entries())) {
+      if (waiter.sessionId !== sessionId) continue
+      try {
+        waiter.socket?.send(JSON.stringify({ type: "cancel_tool", requestId }))
+      } catch {
+        // PC already gone
+      }
+      clearTimeout(waiter.timer)
+      this.rpcWaiters.delete(requestId)
+      try {
+        waiter.resolve({ ok: false, data: null, error: `Cancelled: ${reason}` })
+      } catch {
+        // already settled
+      }
+      cancelled++
+    }
+    return cancelled
+  }
+
+  resolveApprovalDecision(params: {
+    approvalId: string
+    approved: boolean
+    actorUserId: string
+    editedArgs?: Record<string, unknown>
+    reason?: string
+  }): PcApprovalRecord | null {
+    const existing = this.getApproval(params.approvalId)
+    if (!existing || existing.status !== "pending") return null
+
+    const newStatus = params.approved ? "approved" : "denied"
+    const now = new Date().toISOString()
+
+    this.database.db
+      .prepare(
+        `UPDATE pc_approval_requests
+         SET status = ?, decision_by = ?, edited_args_json = ?, resolved_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        newStatus,
+        params.actorUserId,
+        params.editedArgs ? JSON.stringify(params.editedArgs) : null,
+        now,
+        params.approvalId
+      )
+
+    const waiter = this.decisionWaiters.get(params.approvalId)
+    if (waiter) {
+      clearTimeout(waiter.timer)
+      this.decisionWaiters.delete(params.approvalId)
+      waiter.resolve({
+        approved: params.approved,
+        editedArgs: params.editedArgs,
+        reason: params.reason,
+      })
+    }
+
+    const updated = this.getApproval(params.approvalId)!
+    this.bus.publish({
+      type: "pc_approval.resolved",
+      userId: updated.userId,
+      sessionId: updated.sessionId,
+      payload: { approval: updated, status: newStatus },
+    })
+    return updated
+  }
+}

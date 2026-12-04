@@ -1,0 +1,13 @@
+* text=auto eol=lf
+
+# Shell entrypoints must keep LF to run inside the container
+*.sh text eol=lf
+Dockerfile text eol=lf
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.gif binary
+*.woff2 binary

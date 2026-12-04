@@ -1,0 +1,404 @@
+export type ProviderId =
+  | "antigravity"
+  | "claude"
+  | "codex"
+  | "gemini"
+  | "copilot"
+  | "zcode"
+  | "glm"
+  | "openai"
+  | "anthropic"
+  | "deepseek"
+  | "openrouter"
+  | "xai"
+  | "kimi"
+  | "cliproxyapi"
+  | "custom_openai"
+  | "custom_anthropic"
+
+export type AccountTier = "ultra" | "max" | "pro" | "plus" | "team" | "payg" | "free"
+export type AuthType = "oauth" | "api_key" | "session_token" | "relay"
+export type EffortLevel = "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+export type OrchestratorRoleId = "planner" | "worker" | "reviewer" | "fast"
+export type OrchestratorMode = "smart_stages" | "always_pipeline" | "single_chain"
+
+export interface OrchestratorRoleConfig {
+  enabled: boolean
+  model: string
+  fallbackModels?: string[]
+  effort?: EffortLevel | ""
+  instruction?: string
+}
+
+export interface OrchestratorSchema {
+  mode: OrchestratorMode
+  description?: string
+  roles: {
+    planner?: OrchestratorRoleConfig
+    worker: OrchestratorRoleConfig
+    reviewer?: OrchestratorRoleConfig
+    fast?: OrchestratorRoleConfig
+  }
+}
+
+export type SessionPlanStepStatus = "pending" | "in_progress" | "done" | "failed" | "skipped"
+
+export interface SessionPlanStep {
+  id: string
+  title: string
+  status: SessionPlanStepStatus
+  detail?: string
+}
+
+export interface SessionPlan {
+  title: string
+  steps: SessionPlanStep[]
+  updatedAt: string
+}
+
+export interface QueuedSessionMessage {
+  id: string
+  content: string
+  attachments?: ChatAttachment[]
+  model?: string
+  permissionMode?: "ask_always" | "ask_smart" | "full_access"
+  reasoningEffort?: EffortLevel
+  createdAt: string
+  updatedAt?: string
+}
+
+export interface AgentQuestionOption {
+  label: string
+  description?: string
+}
+
+export interface AgentQuestionItem {
+  id: string
+  question: string
+  options: AgentQuestionOption[]
+  multiSelect?: boolean
+  allowCustom?: boolean
+}
+
+export interface AgentQuestionPrompt {
+  id: string
+  sessionId: string
+  runId: string
+  toolCallId: string
+  title?: string
+  questions: AgentQuestionItem[]
+  createdAt: string
+}
+
+export interface AgentQuestionAnswer {
+  answers: Record<string, string[]>
+  customText?: Record<string, string>
+  cancelled?: boolean
+}
+export type AccountHealthStatus =
+  | "healthy"
+  | "rate_limited"
+  | "forbidden_403"
+  | "expired_401"
+  | "error"
+  | "disabled"
+
+export interface AccountCredentials {
+  apiKey?: string
+  accessToken?: string
+  refreshToken?: string
+  idToken?: string
+  expiresAt?: string
+  baseUrl?: string
+  projectId?: string
+  orgId?: string
+  accountId?: string
+  customHeaders?: Record<string, string>
+}
+
+export interface ModelQuotaBucket {
+  remainingPct: number
+  usedRequests?: number
+  limitRequests?: number
+  usedTokens?: number
+  limitTokens?: number
+  resetAt?: string | null
+  cooldownUntil?: string | null
+  lastError?: string
+  windowLabel?: string
+}
+
+export interface QuotaWindowLimit {
+  id: string
+  label: string
+  remainingPct: number
+  resetAt?: string | null
+  unlimited?: boolean
+  used?: number
+  remaining?: number
+  limit?: number
+  unit?: string
+}
+
+export interface QuotaGroup {
+  id: string
+  displayName: string
+  description?: string
+  models?: string[]
+  windows: QuotaWindowLimit[]
+}
+
+export interface AccountRateLimitSnapshot {
+  requestsLimit?: number | null
+  requestsRemaining?: number | null
+  tokensLimit?: number | null
+  tokensRemaining?: number | null
+  resetAt?: string | null
+  updatedAt?: string | null
+}
+
+export interface AccountBillingState {
+  mode: "payg"
+  balanceAvailable?: boolean
+  balanceAmount?: number | null
+  balanceCurrency?: string
+  grantedBalance?: number | null
+  toppedUpBalance?: number | null
+  spentUsd?: number
+  spent24hUsd?: number
+  /** Spend denominated in the account's native billing currency (e.g. CNY for DeepSeek CN, USD for OpenRouter). */
+  spentNative?: number
+  spent24hNative?: number
+  /** Real API-observed spend calibrated from balance drops on balance-reporting APIs. */
+  apiObservedSpentNative?: number
+  lastSyncedBalanceAmount?: number | null
+  requests24h?: number
+  tokens24h?: number
+  monthlyBudgetUsd?: number | null
+  rateLimit?: AccountRateLimitSnapshot
+  lastBalanceCheckedAt?: string | null
+}
+
+export interface AccountQuotaState {
+  overallRemainingPct: number
+  fiveHourRemainingPct?: number
+  weeklyRemainingPct?: number
+  resetAt?: string | null
+  subscriptionName?: string
+  stickyProxyId?: string | null
+  stickyProxyName?: string | null
+  stickyCountry?: string | null
+  groups?: QuotaGroup[]
+  billing?: AccountBillingState
+  perModel?: Record<string, ModelQuotaBucket>
+  /** Copilot-style metered credits (AI credits): the real entitlement/usage reported by the provider. */
+  credits?: {
+    unit: string
+    limit: number
+    remaining: number
+    used: number
+    unlimited: boolean
+    resetAt?: string | null
+  }
+  /** Per-model billing metadata discovered from the provider (Copilot: premium models cost credits). */
+  modelBilling?: Record<string, { premium: boolean; multiplier: number }>
+  modelDisplayNames?: Record<string, string>
+  modelEffortGroups?: Record<string, Record<string, string>>
+  lastCheckedAt?: string | null
+  source?: "live_api" | "estimated" | "manual"
+}
+
+export interface AccountRecord {
+  id: string
+  ownerUserId: string | null
+  isShared: boolean
+  provider: ProviderId
+  authType: AuthType
+  label: string
+  email: string
+  tier: AccountTier
+  credentials: AccountCredentials
+  proxyMode: "auto" | "direct" | "specific" | "pool"
+  proxyId: string | null
+  models: string[]
+  quota: AccountQuotaState
+  healthStatus: AccountHealthStatus
+  cooldownUntil: string | null
+  priority: number
+  weight: number
+  enabled: boolean
+  totalRequests: number
+  totalTokens: number
+  lastUsedAt: string | null
+  lastError: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ModelDefinition {
+  id: string
+  displayName: string
+  provider: ProviderId
+  upstreamModel: string
+  family: string
+  contextWindow: number
+  maxOutputTokens: number
+  supportsTools: boolean
+  supportsVision: boolean
+  supportsThinking: boolean
+  inputCostPer1M: number
+  outputCostPer1M: number
+  aliases?: string[]
+}
+
+export interface UnifiedModelEntry {
+  id: string
+  object: "model"
+  created: number
+  owned_by: string
+  displayName: string
+  family: string
+  providers: ProviderId[]
+  accountsReady: number
+  accountsTotal: number
+  avgQuotaPct: number
+  bestTier: AccountTier
+  contextWindow: number
+  maxOutputTokens: number
+  supportsTools: boolean
+  supportsVision: boolean
+  supportsThinking: boolean
+  availableEfforts?: EffortLevel[]
+  defaultEffort?: EffortLevel
+  effortVariants?: Record<string, string>
+  rawModelIds?: string[]
+  isProfile?: boolean
+  isOrchestrator?: boolean
+  orchestratorMode?: OrchestratorMode
+  orchestratorRoles?: Array<{
+    role: OrchestratorRoleId
+    label: string
+    model: string
+    effort?: EffortLevel
+  }>
+  profileModels?: string[]
+  profileStrategy?: string
+  ownerUserId?: string | null
+  inputCostPer1M: number
+  outputCostPer1M: number
+}
+
+export interface ChatAttachment {
+  id: string
+  name: string
+  mimeType: string
+  size: number
+  kind: "image" | "text" | "binary"
+  dataUrl?: string
+  textContent?: string
+  savedPath?: string
+}
+
+export interface CanonicalToolDefinition {
+  name: string
+  description?: string
+  parameters: Record<string, unknown>
+}
+
+export interface CanonicalToolCall {
+  id: string
+  name: string
+  arguments: string
+  thoughtSignature?: string
+}
+
+export interface CanonicalMessage {
+  role: "system" | "user" | "assistant" | "tool"
+  content:
+    | string
+    | Array<
+        | { type: "text"; text: string }
+        | { type: "image_url"; url: string; mimeType?: string; name?: string }
+      >
+  thinking?: string
+  thinkingSignature?: string
+  toolCalls?: CanonicalToolCall[]
+  toolCallId?: string
+  toolName?: string
+}
+
+export interface CanonicalChatRequest {
+  model: string
+  messages: CanonicalMessage[]
+  tools?: CanonicalToolDefinition[]
+  toolChoice?: "auto" | "none" | "required" | { name: string }
+  temperature?: number
+  maxTokens?: number
+  topP?: number
+  stop?: string[]
+  stream?: boolean
+  thinkingBudget?: number
+  reasoningEffort?: EffortLevel
+  overrideFallbackModels?: string[]
+  overrideStrategy?: "highest_quota" | "tiered_priority" | "round_robin" | "lowest_latency"
+  sessionId?: string
+  metadata?: Record<string, unknown>
+}
+
+export type CostSource = "api_response" | "api_catalog" | "estimated" | "subscription"
+
+export interface CanonicalUsage {
+  inputTokens: number
+  outputTokens: number
+  cachedTokens: number
+  cacheWriteTokens?: number
+  /** Exact upstream-billed USD cost when reported directly by the provider API (e.g. OpenRouter, xAI). */
+  reportedCostUsd?: number
+  reportedCostCurrency?: string
+  reportedCostNative?: number
+}
+
+export interface CanonicalChatResponse {
+  id: string
+  model: string
+  resolvedModel: string
+  provider: ProviderId
+  accountId: string
+  accountLabel: string
+  proxyId: string | null
+  proxyName: string
+  content: string
+  thinking?: string
+  thinkingSignature?: string
+  toolCalls: CanonicalToolCall[]
+  finishReason: "stop" | "tool_calls" | "length" | "error"
+  usage: CanonicalUsage
+  retries: number
+  latencyMs: number
+}
+
+export type CanonicalStreamChunk =
+  | {
+      type: "meta"
+      id: string
+      model: string
+      resolvedModel: string
+      provider: ProviderId
+      accountId: string
+      accountLabel: string
+      proxyId: string | null
+      proxyName: string
+    }
+  | { type: "thinking"; delta: string }
+  | { type: "thinking_signature"; signature: string; isDelta?: boolean }
+  | { type: "text"; delta: string }
+  | {
+      type: "tool_call_delta"
+      index: number
+      id?: string
+      name?: string
+      argumentsDelta?: string
+      thoughtSignature?: string
+    }
+  | { type: "usage"; usage: CanonicalUsage }
+  | { type: "done"; finishReason: "stop" | "tool_calls" | "length" }

@@ -1,0 +1,17 @@
+.DS_Store
+node_modules/
+dist/
+data/
+.env
+.env.local
+.env.*.local
+*.log
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+tsconfig.tsbuildinfo
+.idea/
+.vscode/
+tmp/
+# Built admin/harness console is produced at build time and copied into the image
+engine/web-dist/

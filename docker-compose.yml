@@ -1,0 +1,24 @@
+services:
+  lessgravity-engine:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ghcr.io/lesgravity/lessgravity-engine:latest
+    container_name: lessgravity-engine
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${PORT:-8787}:${PORT:-8787}"
+    volumes:
+      - lessgravity_data:/data
+      - lessgravity_workspaces:/data/workspaces
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:${PORT:-8787}/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  lessgravity_data:
+  lessgravity_workspaces:

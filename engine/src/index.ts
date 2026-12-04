@@ -1,0 +1,195 @@
+import cors from "@fastify/cors"
+import fastifyStatic from "@fastify/static"
+import websocket from "@fastify/websocket"
+import Fastify, { type FastifyInstance } from "fastify"
+import { existsSync } from "node:fs"
+import { join } from "node:path"
+import { PcBridgeHub } from "./agent/pc-bridge.js"
+import { AgentSessionRunner } from "./agent/runner.js"
+import { SandboxManager } from "./agent/sandbox.js"
+import { registerAdminAndManagementRoutes } from "./api/admin-routes.js"
+import { registerSessionAndBridgeRoutes } from "./api/session-routes.js"
+import { loadEnv, type EngineEnv } from "./config/env.js"
+import { EngineDatabase } from "./db/database.js"
+import { EventBus } from "./events/bus.js"
+import { registerGatewayRoutes } from "./gateway/routes.js"
+import { ProxyManager } from "./network/proxy-manager.js"
+import { AccountManager } from "./providers/accounts.js"
+import { OAuthManager } from "./providers/oauth.js"
+import { pricingRegistry } from "./providers/pricing.js"
+import { GatewayRouter } from "./providers/router.js"
+import { AuthService } from "./security/auth.js"
+import { CryptoVault } from "./security/crypto.js"
+
+export interface EngineServerBundle {
+  app: FastifyInstance
+  env: EngineEnv
+  database: EngineDatabase
+  proxies: ProxyManager
+  accounts: AccountManager
+  router: GatewayRouter
+  pcBridge: PcBridgeHub
+  sessions: AgentSessionRunner
+  close: () => Promise<void>
+}
+
+export async function createEngineServer(envOverride?: Partial<EngineEnv>): Promise<EngineServerBundle> {
+  const env: EngineEnv = { ...loadEnv(envOverride), ...(envOverride || {}) }
+  const vault = new CryptoVault(env.encryptionSecret)
+  const database = new EngineDatabase(env)
+  pricingRegistry.attachDatabase(database)
+  if (env.logLevel !== "silent") {
+    pricingRegistry.startBackgroundRefresh()
+  }
+  const bus = new EventBus()
+  const authService = new AuthService(env, database)
+  const proxies = new ProxyManager(env, database, vault, bus)
+  const accounts = new AccountManager(database, vault, proxies, bus)
+  const oauth = new OAuthManager(database, proxies, accounts)
+  accounts.setTokenRefresher((acc) => oauth.refreshAccountToken(acc))
+  const router = new GatewayRouter(database, accounts, oauth, proxies, bus)
+  const sandbox = new SandboxManager(env, database)
+  const pcBridge = new PcBridgeHub(database, bus)
+  const sessions = new AgentSessionRunner(database, router, sandbox, pcBridge, bus)
+
+  // Any run that was in flight died with the previous process -> never leave sessions stuck in "running".
+  try {
+    sessions.recoverInterruptedSessions()
+  } catch (err) {
+    console.log(`[sessions] stale run recovery failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  await proxies.initialize()
+  // Sessions of one project share a single sandbox workspace + temp folder: migrate legacy per-session dirs.
+  try {
+    const migrated = sandbox.migrateToProjectScopes()
+    if (migrated.sessionsMigrated > 0 || migrated.tempDirsMerged > 0) {
+      console.log(
+        `[sandbox] project scopes: ${migrated.sessionsMigrated} session(s) migrated, ${migrated.tempDirsMerged} temp dir(s) merged`
+      )
+    }
+  } catch (err) {
+    console.warn("[sandbox] project scope migration skipped:", err instanceof Error ? err.message : err)
+  }
+  // Personal agent files (PLAN.md / MEMORY.md) are per-session: seed them from the shared notes once.
+  try {
+    const seeded = sandbox.migratePersonalTempFiles()
+    if (seeded.sessionsSeeded > 0) {
+      console.log(`[sandbox] personal temp folders seeded: ${seeded.sessionsSeeded} session(s)`)
+    }
+  } catch (err) {
+    console.warn("[sandbox] personal temp migration skipped:", err instanceof Error ? err.message : err)
+  }
+  accounts.startActiveQuotaRefresher(30_000, () => {
+    const s = database.getSettings()
+    return {
+      enabled: s.autoQuotaRefreshEnabled !== false,
+      intervalMs: Math.max(60_000, Number(s.quotaPollIntervalSec || 300) * 1000),
+    }
+  })
+
+  const app = Fastify({
+    logger: env.logLevel === "silent" ? false : { level: env.logLevel },
+    bodyLimit: env.maxBodyMb * 1024 * 1024,
+  })
+
+  await app.register(cors, {
+    origin: true,
+    credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  })
+  await app.register(websocket)
+
+  // Public health endpoint (never exposes secrets!)
+  app.get("/health", async () => ({
+    status: "ok",
+    service: "lessgravity-engine",
+    serverName: database.getSettings().serverName,
+    version: "1.1.0",
+    uptimeSec: Math.round(process.uptime()),
+    isLocalDeploy: env.isLocalDeploy,
+    singboxRunning: proxies.singbox.getStatus().running,
+  }))
+
+  registerGatewayRoutes(app, authService, router)
+  registerAdminAndManagementRoutes(app, {
+    env,
+    database,
+    authService,
+    accounts,
+    oauth,
+    proxies,
+    router,
+    pcBridge,
+    sessions,
+    bus,
+  })
+  registerSessionAndBridgeRoutes(app, {
+    authService,
+    sessions,
+    sandbox,
+    pcBridge,
+    bus,
+  })
+
+  // Serve built Lessgravity Web UI / Admin Console if bundled into webDistDir
+  if (existsSync(join(env.webDistDir, "index.html"))) {
+    await app.register(fastifyStatic, {
+      root: env.webDistDir,
+      prefix: "/",
+    })
+    app.setNotFoundHandler((req, reply) => {
+      if (req.url.startsWith("/api/") || req.url.startsWith("/v1/") || req.url.startsWith("/v1beta/")) {
+        reply.code(404).send({ error: { message: `Route not found: ${req.method} ${req.url}` } })
+        return
+      }
+      reply.sendFile("index.html")
+    })
+  }
+
+  return {
+    app,
+    env,
+    database,
+    proxies,
+    accounts,
+    router,
+    pcBridge,
+    sessions,
+    close: async () => {
+      pricingRegistry.stopBackgroundRefresh()
+      accounts.stopActiveQuotaRefresher()
+      proxies.shutdown()
+      app.server.closeAllConnections?.()
+      await app.close()
+      database.close()
+    },
+  }
+}
+
+const isEntrypoint =
+  import.meta.url === `file://${process.argv[1]}` ||
+  process.argv[1]?.endsWith("dist/index.js") ||
+  process.argv[1]?.endsWith("src/index.ts")
+
+if (isEntrypoint) {
+  createEngineServer()
+    .then(async (bundle) => {
+      await bundle.app.listen({ host: bundle.env.host, port: bundle.env.port })
+      console.log(
+        `[Lessgravity Engine] Listening on http://${bundle.env.host}:${bundle.env.port} (Admin key source: ${bundle.env.adminKeySource})`
+      )
+
+      const shutdown = async () => {
+        console.log("[Lessgravity Engine] Shutting down gracefully...")
+        await bundle.close()
+        process.exit(0)
+      }
+      process.on("SIGINT", shutdown)
+      process.on("SIGTERM", shutdown)
+    })
+    .catch((err) => {
+      console.error("[Lessgravity Engine] Fatal startup error:", err)
+      process.exit(1)
+    })
+}

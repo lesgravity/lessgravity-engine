@@ -1,0 +1,1611 @@
+import type { ProxyManager, ResolvedRoute } from "../network/proxy-manager.js"
+import { generateId } from "../security/crypto.js"
+import { getAntigravityHubUserAgent } from "./antigravity-client.js"
+import { findModelDef, PROVIDER_META } from "./catalog.js"
+import type {
+  AccountRateLimitSnapshot,
+  AccountRecord,
+  CanonicalChatRequest,
+  CanonicalChatResponse,
+  CanonicalMessage,
+  CanonicalStreamChunk,
+  CanonicalToolCall,
+  CanonicalUsage,
+} from "./types.js"
+
+function extractRateLimitSnapshot(headers: Headers): AccountRateLimitSnapshot | undefined {
+  const num = (k: string): number | null => {
+    const v = headers.get(k)
+    if (!v) return null
+    const n = Number(v)
+    return Number.isFinite(n) ? n : null
+  }
+  const requestsLimit =
+    num("x-ratelimit-limit-requests") ?? num("anthropic-ratelimit-requests-limit")
+  const requestsRemaining =
+    num("x-ratelimit-remaining-requests") ?? num("anthropic-ratelimit-requests-remaining")
+  const tokensLimit =
+    num("x-ratelimit-limit-tokens") ?? num("anthropic-ratelimit-tokens-limit")
+  const tokensRemaining =
+    num("x-ratelimit-remaining-tokens") ?? num("anthropic-ratelimit-tokens-remaining")
+  const resetAt =
+    headers.get("anthropic-ratelimit-requests-reset") ||
+    headers.get("x-ratelimit-reset-requests") ||
+    null
+
+  if (
+    requestsLimit === null &&
+    requestsRemaining === null &&
+    tokensLimit === null &&
+    tokensRemaining === null
+  ) {
+    return undefined
+  }
+  return {
+    requestsLimit,
+    requestsRemaining,
+    tokensLimit,
+    tokensRemaining,
+    resetAt,
+    updatedAt: new Date().toISOString(),
+  }
+}
+
+export type UpstreamErrorKind =
+  | "rate_limit_429"
+  | "quota_exhausted"
+  | "model_unavailable"
+  | "auth_401"
+  | "forbidden_403"
+  | "geo_block"
+  | "tos_banned"
+  | "context_length"
+  | "upstream_5xx"
+  | "network"
+  | "bad_request"
+  | "unknown"
+
+export interface ParsedUpstreamError {
+  kind: UpstreamErrorKind
+  statusCode: number
+  retryAfterSec?: number
+  resetAt?: string | null
+  isModelSpecific: boolean
+  shortReason: string
+  rawSummary: string
+  /** For TOS bans: official appeal form URL returned by the provider. */
+  appealUrl?: string | null
+}
+
+export class UpstreamHttpError extends Error {
+  public readonly retryAfterHeader: string | null
+  public readonly resetHeader: string | null
+
+  constructor(
+    public readonly statusCode: number,
+    public readonly bodyText: string,
+    public readonly route: ResolvedRoute,
+    headers?: Headers
+  ) {
+    super(`Upstream HTTP ${statusCode}: ${bodyText.slice(0, 300)}`)
+    this.retryAfterHeader = headers?.get("retry-after") || headers?.get("retry-after-ms") || null
+    this.resetHeader =
+      headers?.get("x-ratelimit-reset-requests") ||
+      headers?.get("anthropic-ratelimit-requests-reset") ||
+      headers?.get("x-ratelimit-reset-tokens") ||
+      headers?.get("x-ratelimit-reset") ||
+      null
+  }
+}
+
+function parseDurationToSeconds(raw: string): number | undefined {
+  const s = raw.trim()
+  if (!s) return undefined
+  // Pure numeric seconds
+  if (/^\d+(?:\.\d+)?$/.test(s)) {
+    const n = Number(s)
+    return Number.isFinite(n) && n > 0 ? Math.ceil(n) : undefined
+  }
+  // Compound Google/OpenAI durations like "1h2m3s", "42.5s", "3m10s", "500ms"
+  let total = 0
+  let matched = false
+  const re = /(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)/gi
+  let m: RegExpExecArray | null
+  while ((m = re.exec(s)) !== null) {
+    matched = true
+    const val = Number(m[1])
+    const unit = m[2].toLowerCase()
+    if (unit === "ms") total += val / 1000
+    else if (unit.startsWith("s")) total += val
+    else if (unit.startsWith("m")) total += val * 60
+    else if (unit.startsWith("h")) total += val * 3600
+  }
+  if (matched && total > 0) return Math.ceil(total)
+  // HTTP-date or ISO timestamp
+  const ts = Date.parse(s)
+  if (Number.isFinite(ts) && ts > Date.now()) {
+    return Math.ceil((ts - Date.now()) / 1000)
+  }
+  return undefined
+}
+
+function extractRetryAndReset(
+  bodyText: string,
+  retryAfterHeader?: string | null,
+  resetHeader?: string | null
+): { retryAfterSec?: number; resetAt?: string | null } {
+  let retryAfterSec: number | undefined
+  let resetAt: string | null = null
+
+  if (retryAfterHeader) {
+    const sec = parseDurationToSeconds(retryAfterHeader)
+    if (sec && sec > 0) retryAfterSec = sec
+  }
+  if (resetHeader) {
+    const ts = Date.parse(resetHeader)
+    if (Number.isFinite(ts) && ts > Date.now()) {
+      resetAt = new Date(ts).toISOString()
+      if (!retryAfterSec) retryAfterSec = Math.ceil((ts - Date.now()) / 1000)
+    } else {
+      const sec = parseDurationToSeconds(resetHeader)
+      if (sec && sec > 0) {
+        if (!retryAfterSec) retryAfterSec = sec
+        resetAt = new Date(Date.now() + sec * 1000).toISOString()
+      }
+    }
+  }
+
+  // Inspect JSON error bodies (Google Cloud Code / Vertex / OpenAI / Anthropic / Copilot)
+  if (bodyText) {
+    try {
+      const json = JSON.parse(bodyText) as Record<string, unknown>
+      const flatStr = JSON.stringify(json)
+      const resetMatch = /"(?:quotaResetTimeStamp|resetTime|reset_at|resetAt)"\s*:\s*"([^"]+)"/i.exec(flatStr)
+      if (resetMatch?.[1]) {
+        const ts = Date.parse(resetMatch[1])
+        if (Number.isFinite(ts) && ts > Date.now()) {
+          resetAt = new Date(ts).toISOString()
+          retryAfterSec = Math.ceil((ts - Date.now()) / 1000)
+        }
+      }
+      if (!retryAfterSec) {
+        const delayMatch = /"(?:retryDelay|quotaResetDelay|retry_after)"\s*:\s*"?([0-9a-zA-Z.\s]+?)"?(?:[,}])/i.exec(flatStr)
+        if (delayMatch?.[1]) {
+          const sec = parseDurationToSeconds(delayMatch[1])
+          if (sec && sec > 0) retryAfterSec = sec
+        }
+      }
+    } catch {
+      // non-JSON body
+    }
+
+    if (!retryAfterSec) {
+      const textMatch =
+        /(?:try again in|retry after|reset(?:s)? in|wait)\s+([0-9]+(?:\.[0-9]+)?\s*(?:ms|s|sec|seconds|m|min|minutes|h|hr|hours)(?:\s*[0-9]+\s*(?:s|sec|m|min))?)/i.exec(
+          bodyText
+        )
+      if (textMatch?.[1]) {
+        const sec = parseDurationToSeconds(textMatch[1])
+        if (sec && sec > 0) retryAfterSec = sec
+      }
+    }
+  }
+
+  if (!resetAt && retryAfterSec && retryAfterSec > 0) {
+    resetAt = new Date(Date.now() + retryAfterSec * 1000).toISOString()
+  }
+  return { retryAfterSec, resetAt }
+}
+
+function extractRawErrorMessage(bodyText: string): string {
+  const trimmed = (bodyText || "").trim()
+  if (!trimmed) return ""
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      error?: { message?: string; code?: string; type?: string; status?: string } | string
+      message?: string
+      detail?: string
+    }
+    if (typeof parsed.error === "string" && parsed.error.trim()) return parsed.error.trim()
+    if (parsed.error && typeof parsed.error === "object") {
+      const parts = [parsed.error.message, parsed.error.code || parsed.error.status].filter(Boolean)
+      if (parts.length > 0) return parts.join(" · ").slice(0, 220)
+    }
+    if (typeof parsed.message === "string" && parsed.message.trim()) return parsed.message.trim().slice(0, 220)
+    if (typeof parsed.detail === "string" && parsed.detail.trim()) return parsed.detail.trim().slice(0, 220)
+  } catch {
+    // plain text
+  }
+  return trimmed.replace(/\s+/g, " ").slice(0, 220)
+}
+
+function formatWaitDurationRu(sec?: number): string {
+  if (!sec || !Number.isFinite(sec) || sec <= 0) return ""
+  if (sec < 60) return `${Math.ceil(sec)} сек.`
+  if (sec < 3600) {
+    const m = Math.floor(sec / 60)
+    const s = Math.round(sec % 60)
+    return s > 0 ? `${m} мин. ${s} сек.` : `${m} мин.`
+  }
+  const h = Math.floor(sec / 3600)
+  const m = Math.round((sec % 3600) / 60)
+  return m > 0 ? `${h} ч. ${m} мин.` : `${h} ч.`
+}
+
+export function parseUpstreamError(err: unknown): ParsedUpstreamError {
+  if (err instanceof UpstreamHttpError) {
+    const st = err.statusCode
+    const body = err.bodyText || ""
+    const lower = body.toLowerCase()
+    const rawSummary = extractRawErrorMessage(body) || `HTTP ${st}`
+    const { retryAfterSec, resetAt } = extractRetryAndReset(body, err.retryAfterHeader, err.resetHeader)
+
+    // Account-level ban for Terms of Service violation (Google Antigravity / Cloud Code returns
+    // 403 PERMISSION_DENIED with details[].reason = "TOS_VIOLATION" and an appeal form link).
+    // This is NOT geo, NOT quota and NOT fixable by rotating proxies — the account itself is blocked.
+    const isTosBanned =
+      st === 403 &&
+      (lower.includes("violation of terms") ||
+        lower.includes("tos_violation") ||
+        lower.includes("service has been disabled in this account") ||
+        lower.includes("submit an appeal"))
+    if (isTosBanned) {
+      const appealUrl = /https:\/\/forms\.gle\/[A-Za-z0-9_-]+/.exec(body)?.[0] || null
+      return {
+        kind: "tos_banned",
+        statusCode: st,
+        isModelSpecific: false,
+        shortReason: `Аккаунт заблокирован Google за нарушение условий (TOS_VIOLATION): ${rawSummary}`,
+        rawSummary,
+        appealUrl,
+      }
+    }
+
+    const isGeo =
+      st === 451 ||
+      ((st === 400 || st === 403) &&
+        (lower.includes("location is not supported") ||
+          lower.includes("user location is not supported") ||
+          lower.includes("unsupported_country") ||
+          lower.includes("country, region, or territory not supported") ||
+          lower.includes("region is not supported") ||
+          lower.includes("cloudflare")))
+    if (isGeo) {
+      return {
+        kind: "geo_block",
+        statusCode: st,
+        isModelSpecific: false,
+        shortReason: "Геоблокировка (прокси/регион не поддерживается)",
+        rawSummary,
+      }
+    }
+
+    const isModelUnavailable =
+      st === 404 ||
+      ((st === 400 || st === 403 || st === 422) &&
+        (lower.includes("model_not_supported") ||
+          lower.includes("model not supported") ||
+          lower.includes("model_not_found") ||
+          lower.includes("model not found") ||
+          lower.includes("does not exist") ||
+          lower.includes("not found for api version") ||
+          lower.includes("unsupported_model") ||
+          lower.includes("unsupported model") ||
+          lower.includes("not supported for this endpoint") ||
+          lower.includes("not available on your plan") ||
+          lower.includes("not enabled for your") ||
+          lower.includes("policy") && lower.includes("disabled") ||
+          lower.includes("invalid model")))
+    if (isModelUnavailable) {
+      return {
+        kind: "model_unavailable",
+        statusCode: st,
+        isModelSpecific: true,
+        shortReason: "Модель недоступна на этом аккаунте",
+        rawSummary,
+      }
+    }
+
+    if (st === 401) {
+      return {
+        kind: "auth_401",
+        statusCode: st,
+        isModelSpecific: false,
+        shortReason: "Токен авторизации или API-ключ истёк (401)",
+        rawSummary,
+      }
+    }
+
+    const isQuotaExhausted =
+      st === 402 ||
+      lower.includes("insufficient_quota") ||
+      lower.includes("insufficient balance") ||
+      lower.includes("exceeded your current quota") ||
+      lower.includes("quota_exhausted") ||
+      lower.includes("billing hard limit") ||
+      lower.includes("credit balance is too low")
+
+    if (st === 429 || isQuotaExhausted) {
+      const isPerModel =
+        lower.includes("model_capacity") ||
+        lower.includes("per-model") ||
+        lower.includes("quota_exhausted") ||
+        lower.includes("resource_exhausted") ||
+        lower.includes("model")
+      const waitText = formatWaitDurationRu(retryAfterSec)
+      return {
+        kind: isQuotaExhausted && st !== 429 ? "quota_exhausted" : "rate_limit_429",
+        statusCode: st,
+        retryAfterSec,
+        resetAt,
+        isModelSpecific: isPerModel,
+        shortReason: waitText
+          ? `Исчерпан лимит (429), сброс через ~${waitText}`
+          : "Превышен лимит запросов / квота исчерпана (429)",
+        rawSummary,
+      }
+    }
+
+    if (st === 403) {
+      return {
+        kind: "forbidden_403",
+        statusCode: st,
+        isModelSpecific: false,
+        shortReason: "Доступ запрещён провайдером (403)",
+        rawSummary,
+      }
+    }
+
+    // ZCode / Z.ai coding plan: HTTP 400 {"code":3006,"msg":"model not allowed"} — the requested
+    // model is simply not part of the plan. Treat it as model_unavailable so the router stops
+    // hammering this account+model pair and the UI shows a truthful reason.
+    const isModelNotAllowed =
+      st === 400 &&
+      (lower.includes("model not allowed") ||
+        /"code"\s*:\s*3006/.test(body) ||
+        lower.includes("model_not_allowed") ||
+        lower.includes("model is not allowed"))
+    if (isModelNotAllowed) {
+      return {
+        kind: "model_unavailable",
+        statusCode: st,
+        isModelSpecific: true,
+        shortReason: `Модель недоступна в вашем плане провайдера (model not allowed): ${rawSummary}`,
+        rawSummary,
+      }
+    }
+
+    const isContextTooLong =
+      st === 413 ||
+      (st === 400 &&
+        (lower.includes("context_length") ||
+          lower.includes("context window") ||
+          lower.includes("maximum context") ||
+          lower.includes("too many tokens") ||
+          lower.includes("prompt is too long") ||
+          lower.includes("exceeds the maximum")))
+    if (isContextTooLong) {
+      return {
+        kind: "context_length",
+        statusCode: st,
+        isModelSpecific: false,
+        shortReason: "Превышен максимальный размер контекста модели (используйте /compact или новую сессию)",
+        rawSummary,
+      }
+    }
+
+    if (st >= 500 || st === 529) {
+      return {
+        kind: "upstream_5xx",
+        statusCode: st,
+        retryAfterSec: retryAfterSec ?? 15,
+        isModelSpecific: false,
+        shortReason: `Сервер провайдера временно перегружен или недоступен (HTTP ${st})`,
+        rawSummary,
+      }
+    }
+
+    return {
+      kind: "bad_request",
+      statusCode: st,
+      isModelSpecific: false,
+      shortReason: `Ошибка запроса к API (HTTP ${st}): ${rawSummary}`,
+      rawSummary,
+    }
+  }
+
+  const msg = err instanceof Error ? err.message : String(err)
+  const lower = msg.toLowerCase()
+  if (
+    lower.includes("timeout") ||
+    lower.includes("econnreset") ||
+    lower.includes("econnrefused") ||
+    lower.includes("enotfound") ||
+    lower.includes("socket hang up") ||
+    lower.includes("premature close") ||
+    lower.includes("other side closed")
+  ) {
+    return {
+      kind: "network",
+      statusCode: 502,
+      isModelSpecific: false,
+      shortReason: `Сетевая ошибка / обрыв соединения (${msg.slice(0, 120)})`,
+      rawSummary: msg,
+    }
+  }
+
+  return {
+    kind: "unknown",
+    statusCode: 502,
+    isModelSpecific: false,
+    shortReason: msg.slice(0, 220),
+    rawSummary: msg,
+  }
+}
+
+export function formatFriendlyFailureMessage(
+  requestedModel: string,
+  attempts: Array<{
+    accountLabel: string
+    provider: string
+    resolvedModel: string
+    parsed: ParsedUpstreamError
+  }>
+): string {
+  if (attempts.length === 0) {
+    return `Нет доступных аккаунтов для модели «${requestedModel}». Проверьте подключённые аккаунты и их квоты во вкладке «Аккаунты».`
+  }
+
+  const allRateLimited = attempts.every(
+    (a) => a.parsed.kind === "rate_limit_429" || a.parsed.kind === "quota_exhausted"
+  )
+  const allModelUnavailable = attempts.every((a) => a.parsed.kind === "model_unavailable")
+  const allAuthFailed = attempts.every((a) => a.parsed.kind === "auth_401" || a.parsed.kind === "forbidden_403")
+  const anyContextTooLong = attempts.find((a) => a.parsed.kind === "context_length")
+
+  if (anyContextTooLong) {
+    return `Контекст диалога слишком большой для модели «${requestedModel}». Выполните команду /compact или начните новую сессию.`
+  }
+
+  const bannedAttempt = attempts.find((a) => a.parsed.kind === "tos_banned")
+  if (bannedAttempt) {
+    const appeal = bannedAttempt.parsed.appealUrl
+    return [
+      `Аккаунт «${bannedAttempt.accountLabel}» (${bannedAttempt.provider}) заблокирован Google за нарушение условий использования (TOS_VIOLATION).`,
+      `Смена прокси, переподключение аккаунта и новый токен не помогут — блокировка на уровне самого аккаунта Google.`,
+      appeal ? `Подать апелляцию: ${appeal}` : `Нужно подать апелляцию в поддержку Google.`,
+      `Пока блокировка активна — подключите другой аккаунт или выберите другую модель/провайдера.`,
+    ].join("\n")
+  }
+
+  const summaryLines = attempts.map(
+    (a) => `• ${a.accountLabel} (${a.provider}, ${a.resolvedModel}): ${a.parsed.shortReason}`
+  )
+
+  if (allRateLimited) {
+    const shortestWait = attempts
+      .map((a) => a.parsed.retryAfterSec)
+      .filter((n): n is number => typeof n === "number" && n > 0)
+      .sort((a, b) => a - b)[0]
+    const waitHint = shortestWait
+      ? ` Ближайший сброс лимита примерно через ${formatWaitDurationRu(shortestWait)}.`
+      : ""
+    return `Лимит запросов (429) исчерпан на всех аккаунтах для модели «${requestedModel}».${waitHint} Переключитесь на другую модель или подождите сброса квоты.\n${summaryLines.join("\n")}`
+  }
+
+  if (allModelUnavailable) {
+    return `Модель «${requestedModel}» отклонена API провайдера как недоступная на всех проверенных аккаунтах. Обновите список моделей аккаунта во вкладке «Аккаунты».\n${summaryLines.join("\n")}`
+  }
+
+  if (allAuthFailed) {
+    return `Ошибка авторизации (401/403) при обращении к модели «${requestedModel}». Переподключите аккаунт или проверьте подписку во вкладке «Аккаунты».\n${summaryLines.join("\n")}`
+  }
+
+  const last = attempts[attempts.length - 1]
+  return `Не удалось получить ответ от модели «${requestedModel}» (${last.parsed.shortReason}).\n${summaryLines.join("\n")}`
+}
+
+function messageText(content: CanonicalMessage["content"]): string {
+  if (typeof content === "string") return content
+  return content
+    .map((p) => (p.type === "text" ? p.text : `[attachment:${p.name || p.mimeType || "image"}]`))
+    .join("\n")
+}
+
+function parseDataUrl(url: string): { mimeType: string; data: string } | null {
+  const m = /^data:([^;,]+);base64,([\s\S]+)$/i.exec((url || "").trim())
+  if (!m) return null
+  return { mimeType: m[1].toLowerCase(), data: m[2].replace(/\s+/g, "") }
+}
+
+function getUpstreamModelName(account: AccountRecord, modelId: string): string {
+  const def = findModelDef(modelId, account.provider)
+  return def?.upstreamModel || modelId
+}
+
+/**
+ * Normalizes tool call IDs so every provider's strict regex & length rules pass:
+ * - Anthropic / Vertex Claude require `^[a-zA-Z0-9_-]+$` (non-empty)
+ * - OpenAI requires <= 40 chars
+ * Keeps a deterministic mapping within a single request so assistant tool_use IDs
+ * and subsequent tool_result IDs ALWAYS match 1:1.
+ */
+function createToolIdNormalizer(maxLen = 64) {
+  const map = new Map<string, string>()
+  let counter = 0
+  return (rawId: string | undefined, prefix = "call"): string => {
+    const key = (rawId || "").trim()
+    if (key && map.has(key)) return map.get(key)!
+    let clean = key.replace(/[^a-zA-Z0-9_-]/g, "_")
+    if (!clean) clean = `${prefix}_${++counter}`
+    if (clean.length > maxLen) {
+      clean = `${clean.slice(0, Math.max(8, maxLen - 6))}_${++counter}`
+    }
+    if (key) map.set(key, clean)
+    return clean
+  }
+}
+
+/**
+ * Recursively sanitizes JSON Schema objects for Gemini / Vertex `functionDeclarations.parameters`,
+ * removing fields that cause HTTP 400 Invalid Argument errors ($schema, additionalProperties, etc.).
+ */
+function sanitizeGeminiSchema(schema: unknown): Record<string, unknown> {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
+    return { type: "object", properties: {} }
+  }
+  const src = schema as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  const forbidden = new Set([
+    "$schema",
+    "$id",
+    "$defs",
+    "definitions",
+    "additionalProperties",
+    "default",
+    "const",
+    "examples",
+    "title",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "propertyNames",
+  ])
+
+  for (const [k, v] of Object.entries(src)) {
+    if (forbidden.has(k) || v === undefined) continue
+    if (k === "type" && Array.isArray(v)) {
+      const nonNull = v.find((t) => t !== "null")
+      out.type = typeof nonNull === "string" ? nonNull : "string"
+      if (v.includes("null")) out.nullable = true
+      continue
+    }
+    if (k === "properties" && v && typeof v === "object" && !Array.isArray(v)) {
+      const cleanProps: Record<string, unknown> = {}
+      for (const [pk, pv] of Object.entries(v as Record<string, unknown>)) {
+        cleanProps[pk] = sanitizeGeminiSchema(pv)
+      }
+      out.properties = cleanProps
+      continue
+    }
+    if (k === "items" && v && typeof v === "object") {
+      out.items = sanitizeGeminiSchema(v)
+      continue
+    }
+    out[k] = v
+  }
+
+  if (out.type === "object" && !out.properties) {
+    out.properties = {}
+  }
+  if (Array.isArray(out.required) && out.properties && typeof out.properties === "object") {
+    const propKeys = new Set(Object.keys(out.properties as Record<string, unknown>))
+    const filteredReq = (out.required as unknown[]).filter(
+      (r): r is string => typeof r === "string" && propKeys.has(r)
+    )
+    if (filteredReq.length > 0) out.required = filteredReq
+    else delete out.required
+  }
+  return out
+}
+
+export function buildOpenAIBody(
+  req: CanonicalChatRequest,
+  upstreamModel: string,
+  stream: boolean,
+  provider?: AccountRecord["provider"],
+  baseUrl?: string
+) {
+  const normId = createToolIdNormalizer(40)
+  const knownCallIds = new Set<string>()
+  const messages: Array<Record<string, unknown>> = []
+
+  // DeepSeek thinking mode is enabled by default. Whenever the request carries `tools`,
+  // the API requires `reasoning_content` to be replayed on every previous assistant turn —
+  // otherwise continuing an open tool loop fails with HTTP 400
+  // "The `reasoning_content` in the thinking mode must be passed back to the API".
+  // Turns produced by other models (or by older runs) have no reasoning text, so an empty
+  // string is sent to keep the field present (verified accepted by the official DeepSeek API).
+  const isDeepSeekTarget =
+    provider === "deepseek" || /(?:^|[/.:])deepseek\.com(?:[/:]|$)/i.test(baseUrl || "")
+  const replayDeepSeekReasoning = isDeepSeekTarget && Boolean(req.tools && req.tools.length > 0)
+  const deepSeekReasoningFields = (m: CanonicalMessage): Record<string, unknown> => {
+    if (m.role !== "assistant" || !isDeepSeekTarget) return {}
+    if (!replayDeepSeekReasoning && !m.thinking) return {}
+    return { reasoning_content: m.thinking || "" }
+  }
+
+  for (const m of req.messages) {
+    if (m.role === "tool") {
+      const callId = normId(m.toolCallId, "call")
+      // Skip orphan tool messages that have no matching preceding assistant tool_call
+      if (knownCallIds.size > 0 && !knownCallIds.has(callId)) continue
+      messages.push({
+        role: "tool",
+        tool_call_id: callId,
+        content: messageText(m.content),
+      })
+      continue
+    }
+    if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
+      const mappedCalls = m.toolCalls.map((tc) => {
+        const id = normId(tc.id, "call")
+        knownCallIds.add(id)
+        let argsStr = (tc.arguments || "").trim()
+        if (!argsStr) argsStr = "{}"
+        return {
+          id,
+          type: "function",
+          function: { name: tc.name, arguments: argsStr },
+        }
+      })
+      const entry: Record<string, unknown> = {
+        role: "assistant",
+        content: messageText(m.content) || null,
+        tool_calls: mappedCalls,
+        ...deepSeekReasoningFields(m),
+      }
+      messages.push(entry)
+      continue
+    }
+    if (Array.isArray(m.content)) {
+      const mappedParts: Array<Record<string, unknown>> = []
+      for (const p of m.content) {
+        if (p.type === "text") {
+          if (p.text) mappedParts.push({ type: "text", text: p.text })
+        } else {
+          const parsed = parseDataUrl(p.url)
+          if (!parsed || parsed.mimeType.startsWith("image/")) {
+            mappedParts.push({ type: "image_url", image_url: { url: p.url } })
+          } else {
+            mappedParts.push({
+              type: "text",
+              text: `[Прикреплённый файл: ${p.name || "file"} (${parsed.mimeType})]`,
+            })
+          }
+        }
+      }
+      messages.push({
+        role: m.role,
+        content: mappedParts.length > 0 ? mappedParts : "",
+        ...deepSeekReasoningFields(m),
+      })
+      continue
+    }
+    const entry: Record<string, unknown> = {
+      role: m.role,
+      content: m.content,
+      ...deepSeekReasoningFields(m),
+    }
+    messages.push(entry)
+  }
+
+  const lowerModel = upstreamModel.toLowerCase()
+  const isOpenAIReasoningModel =
+    (provider === "openai" || provider === "codex" || provider === "openrouter") &&
+    (/(?:^|\/)(?:o1|o3|o4|gpt-5)/i.test(lowerModel) || lowerModel.includes("codex"))
+  const supportsReasoningEffort =
+    isOpenAIReasoningModel ||
+    (provider === "xai" && /grok-(?:3-mini|4)/i.test(lowerModel))
+
+  const body: Record<string, unknown> = {
+    model: upstreamModel,
+    messages,
+    stream,
+  }
+  if (stream) body.stream_options = { include_usage: true }
+  // Ask OpenRouter to include exact server-billed USD cost inside `usage.cost`
+  if (provider === "openrouter") body.usage = { include: true }
+
+  // OpenAI o1/o3/o4 reasoning models reject non-default temperature/top_p and require max_completion_tokens
+  const isStrictOSeries = /(?:^|\/)(?:o1|o3|o4)/i.test(lowerModel)
+  if (req.temperature !== undefined && !isStrictOSeries) body.temperature = req.temperature
+  if (req.topP !== undefined && !isStrictOSeries) body.top_p = req.topP
+  if (req.maxTokens !== undefined) {
+    if (isOpenAIReasoningModel) body.max_completion_tokens = req.maxTokens
+    else body.max_tokens = req.maxTokens
+  }
+  if (req.stop && req.stop.length > 0 && !isStrictOSeries) body.stop = req.stop
+  if (req.reasoningEffort && supportsReasoningEffort) {
+    body.reasoning_effort = req.reasoningEffort === "max" ? "high" : req.reasoningEffort
+  }
+  if (req.tools && req.tools.length > 0) {
+    body.tools = req.tools.map((t) => ({
+      type: "function",
+      function: {
+        name: t.name,
+        description: t.description || "",
+        parameters: t.parameters,
+      },
+    }))
+    if (req.toolChoice) {
+      body.tool_choice =
+        typeof req.toolChoice === "string"
+          ? req.toolChoice
+          : { type: "function", function: { name: req.toolChoice.name } }
+    }
+  }
+  return body
+}
+
+function buildAnthropicBody(req: CanonicalChatRequest, upstreamModel: string, stream: boolean) {
+  const normId = createToolIdNormalizer(64)
+  const systemParts: string[] = []
+  const messages: Array<{ role: "user" | "assistant"; content: Array<Record<string, unknown>> }> = []
+  let hasUnsignedAssistantToolTurn = false
+
+  const pushMerged = (role: "user" | "assistant", blocks: Array<Record<string, unknown>>) => {
+    if (blocks.length === 0) return
+    const prev = messages[messages.length - 1]
+    if (prev && prev.role === role) {
+      prev.content.push(...blocks)
+    } else {
+      messages.push({ role, content: [...blocks] })
+    }
+  }
+
+  for (const m of req.messages) {
+    if (m.role === "system") {
+      const s = messageText(m.content).trim()
+      if (s) systemParts.push(s)
+      continue
+    }
+    if (m.role === "tool") {
+      pushMerged("user", [
+        {
+          type: "tool_result",
+          tool_use_id: normId(m.toolCallId, "toolu"),
+          content: messageText(m.content),
+        },
+      ])
+      continue
+    }
+    if (m.role === "assistant") {
+      const blocks: Array<Record<string, unknown>> = []
+      if (m.thinking && m.thinkingSignature) {
+        blocks.push({
+          type: "thinking",
+          thinking: m.thinking,
+          signature: m.thinkingSignature,
+        })
+      } else if (m.toolCalls && m.toolCalls.length > 0) {
+        hasUnsignedAssistantToolTurn = true
+      }
+      const txt = messageText(m.content)
+      if (txt) blocks.push({ type: "text", text: txt })
+      if (m.toolCalls) {
+        for (const tc of m.toolCalls) {
+          let input: Record<string, unknown> = {}
+          try {
+            const parsed = JSON.parse(tc.arguments || "{}")
+            input = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : { raw: tc.arguments }
+          } catch {
+            input = { raw: tc.arguments }
+          }
+          blocks.push({
+            type: "tool_use",
+            id: normId(tc.id, "toolu"),
+            name: tc.name,
+            input,
+          })
+        }
+      }
+      // Never emit empty text blocks (Anthropic rejects `{ type: "text", text: "" }`)
+      pushMerged("assistant", blocks)
+      continue
+    }
+
+    if (Array.isArray(m.content)) {
+      const blocks: Array<Record<string, unknown>> = []
+      for (const p of m.content) {
+        if (p.type === "text") {
+          if (p.text) blocks.push({ type: "text", text: p.text })
+        } else {
+          const parsed = parseDataUrl(p.url)
+          if (parsed) {
+            if (parsed.mimeType === "application/pdf") {
+              blocks.push({
+                type: "document",
+                source: { type: "base64", media_type: "application/pdf", data: parsed.data },
+              })
+            } else if (parsed.mimeType.startsWith("image/")) {
+              blocks.push({
+                type: "image",
+                source: { type: "base64", media_type: parsed.mimeType, data: parsed.data },
+              })
+            } else {
+              blocks.push({
+                type: "text",
+                text: `[Прикреплённый файл: ${p.name || "file"} (${parsed.mimeType})]`,
+              })
+            }
+          } else {
+            blocks.push({ type: "image", source: { type: "url", url: p.url } })
+          }
+        }
+      }
+      pushMerged("user", blocks)
+    } else if (m.content) {
+      pushMerged("user", [{ type: "text", text: m.content }])
+    }
+  }
+
+  const body: Record<string, unknown> = {
+    model: upstreamModel,
+    max_tokens: req.maxTokens || 8192,
+    messages,
+    stream,
+  }
+  if (systemParts.length > 0) body.system = systemParts.join("\n\n")
+  if (req.stop && req.stop.length > 0) body.stop_sequences = req.stop
+
+  // Only enable Anthropic extended thinking when history doesn't contain unsigned cross-model tool turns
+  let thinkingEnabled = false
+  if (!hasUnsignedAssistantToolTurn) {
+    let budget = 0
+    if (req.thinkingBudget && req.thinkingBudget > 0) {
+      budget = Math.max(1024, req.thinkingBudget)
+    } else if (req.reasoningEffort) {
+      const budgetByEffort: Record<string, number> = {
+        minimal: 1024,
+        low: 4096,
+        medium: 10000,
+        high: 20000,
+        xhigh: 28000,
+        max: 32000,
+      }
+      budget = budgetByEffort[req.reasoningEffort] || 10000
+    }
+    if (budget > 0) {
+      body.thinking = { type: "enabled", budget_tokens: budget }
+      if ((body.max_tokens as number) <= budget) {
+        body.max_tokens = budget + 4096
+      }
+      thinkingEnabled = true
+    }
+  }
+
+  // Anthropic strictly rejects temperature != 1 or top_p when thinking is enabled
+  if (!thinkingEnabled) {
+    if (req.temperature !== undefined) body.temperature = req.temperature
+    if (req.topP !== undefined) body.top_p = req.topP
+  }
+
+  if (req.tools && req.tools.length > 0) {
+    body.tools = req.tools.map((t) => ({
+      name: t.name,
+      description: t.description || "",
+      input_schema: t.parameters,
+    }))
+  }
+  return body
+}
+
+function buildGeminiBody(
+  req: CanonicalChatRequest,
+  upstreamModel?: string,
+  accountProvider?: AccountRecord["provider"]
+) {
+  const normId = createToolIdNormalizer(64)
+  const systemTexts: string[] = []
+  const contents: Array<{ role: "user" | "model"; parts: Array<Record<string, unknown>> }> = []
+  const isGeminiModel = !upstreamModel || /gemini/i.test(upstreamModel)
+  const isClaudeModel = Boolean(upstreamModel && /claude/i.test(upstreamModel))
+  // Antigravity Hub / Vertex requires matching `id` on functionCall & functionResponse
+  // (mandatory for Claude & GPT-OSS models, and supported on Gemini 4 models too!).
+  // Direct Google AI Studio v1beta (`provider === "gemini"`) omits `id` for widest compatibility.
+  const includeFunctionCallIds = accountProvider === "antigravity" || !isGeminiModel
+
+  const pushMerged = (role: "user" | "model", parts: Array<Record<string, unknown>>) => {
+    if (parts.length === 0) return
+    const prev = contents[contents.length - 1]
+    if (prev && prev.role === role) {
+      prev.parts.push(...parts)
+    } else {
+      contents.push({ role, parts: [...parts] })
+    }
+  }
+
+  for (const m of req.messages) {
+    if (m.role === "system") {
+      const s = messageText(m.content).trim()
+      if (s) systemTexts.push(s)
+      continue
+    }
+    if (m.role === "tool") {
+      let parsedResp: Record<string, unknown> = { result: messageText(m.content) }
+      try {
+        const j = JSON.parse(messageText(m.content))
+        if (j && typeof j === "object" && !Array.isArray(j)) {
+          parsedResp = j as Record<string, unknown>
+        } else {
+          parsedResp = { result: j }
+        }
+      } catch {
+        // keep wrapper
+      }
+      const fnRespObj: Record<string, unknown> = {
+        name: m.toolName || "tool",
+        response: parsedResp,
+      }
+      if (includeFunctionCallIds) {
+        fnRespObj.id = normId(m.toolCallId, isClaudeModel ? "toolu" : "call")
+      }
+      pushMerged("user", [{ functionResponse: fnRespObj }])
+      continue
+    }
+    if (m.role === "assistant") {
+      const parts: Array<Record<string, unknown>> = []
+      // Replay signed thinking block on Claude via Antigravity when available
+      if (isClaudeModel && m.thinking && m.thinkingSignature) {
+        parts.push({
+          thought: true,
+          text: m.thinking,
+          thoughtSignature: m.thinkingSignature,
+        })
+      }
+      const txt = messageText(m.content)
+      if (txt) parts.push({ text: txt })
+      if (m.toolCalls) {
+        for (const tc of m.toolCalls) {
+          let args: Record<string, unknown> = {}
+          try {
+            const parsed = JSON.parse(tc.arguments || "{}")
+            args = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}
+          } catch {
+            args = {}
+          }
+          const fcObj: Record<string, unknown> = { name: tc.name, args }
+          if (includeFunctionCallIds) {
+            fcObj.id = normId(tc.id, isClaudeModel ? "toolu" : "call")
+          }
+          const part: Record<string, unknown> = {
+            functionCall: fcObj,
+          }
+          // Gemini 3 / Gemini 4 strictly require thoughtSignature on every functionCall part in conversation history.
+          if (tc.thoughtSignature) {
+            part.thoughtSignature = tc.thoughtSignature
+          } else if (isGeminiModel) {
+            part.thoughtSignature = "skip_thought_signature_validator"
+          }
+          parts.push(part)
+        }
+      }
+      pushMerged("model", parts)
+      continue
+    }
+    if (Array.isArray(m.content)) {
+      const userParts: Array<Record<string, unknown>> = []
+      for (const p of m.content) {
+        if (p.type === "text") {
+          if (p.text) userParts.push({ text: p.text })
+        } else {
+          const parsed = parseDataUrl(p.url)
+          if (parsed && (parsed.mimeType.startsWith("image/") || parsed.mimeType === "application/pdf")) {
+            userParts.push({
+              inlineData: {
+                mimeType: parsed.mimeType,
+                data: parsed.data,
+              },
+            })
+          } else {
+            userParts.push({ text: `[attachment:${p.name || p.url}]` })
+          }
+        }
+      }
+      if (userParts.length > 0) {
+        pushMerged("user", userParts)
+      }
+    } else {
+      const userTxt = messageText(m.content)
+      if (userTxt) {
+        pushMerged("user", [{ text: userTxt }])
+      }
+    }
+  }
+
+  const body: Record<string, unknown> = {
+    contents,
+    generationConfig: {
+      temperature: req.temperature,
+      maxOutputTokens: req.maxTokens,
+      topP: req.topP,
+      stopSequences: req.stop,
+    },
+  }
+  if (systemTexts.length > 0) {
+    body.systemInstruction = { parts: [{ text: systemTexts.join("\n\n") }] }
+  }
+  if (req.tools && req.tools.length > 0) {
+    body.tools = [
+      {
+        functionDeclarations: req.tools.map((t) => ({
+          name: t.name,
+          description: t.description || "",
+          parameters: sanitizeGeminiSchema(t.parameters),
+        })),
+      },
+    ]
+  }
+  return body
+}
+
+function getProtocolFamily(provider: AccountRecord["provider"]): "openai" | "anthropic" | "gemini" {
+  if (
+    provider === "claude" ||
+    provider === "anthropic" ||
+    provider === "custom_anthropic" ||
+    provider === "zcode"
+  ) {
+    return "anthropic"
+  }
+  if (provider === "gemini" || provider === "antigravity") {
+    return "gemini"
+  }
+  return "openai"
+}
+
+function buildUpstreamRequest(
+  account: AccountRecord,
+  req: CanonicalChatRequest,
+  resolvedModel: string,
+  stream: boolean
+): { url: string; headers: Record<string, string>; body: string; family: "openai" | "anthropic" | "gemini" } {
+  const family = getProtocolFamily(account.provider)
+  const upstreamModel = getUpstreamModelName(account, resolvedModel)
+  const baseUrl = (account.credentials.baseUrl || PROVIDER_META[account.provider].defaultBaseUrl).replace(
+    /\/+$/,
+    ""
+  )
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(stream ? { "Accept-Encoding": "identity", Accept: "text/event-stream" } : {}),
+    ...(account.credentials.customHeaders || {}),
+  }
+
+  if (family === "anthropic") {
+    headers["anthropic-version"] = "2023-06-01"
+    if (account.provider === "zcode") {
+      const zToken = account.credentials.accessToken || account.credentials.apiKey || ""
+      if (zToken) {
+        headers.Authorization = `Bearer ${zToken}`
+        headers["x-api-key"] = zToken
+      }
+    } else if (account.credentials.apiKey) {
+      headers["x-api-key"] = account.credentials.apiKey
+    } else if (account.credentials.accessToken) {
+      headers.Authorization = `Bearer ${account.credentials.accessToken}`
+      headers["anthropic-beta"] = "oauth-2025-04-20,interleaved-thinking-2025-05-14"
+    }
+    const anthUrl = baseUrl.endsWith("/v1/messages")
+      ? baseUrl
+      : baseUrl.endsWith("/v1")
+        ? `${baseUrl}/messages`
+        : `${baseUrl}/v1/messages`
+    return {
+      url: anthUrl,
+      headers,
+      body: JSON.stringify(buildAnthropicBody(req, upstreamModel, stream)),
+      family,
+    }
+  }
+
+  if (family === "gemini") {
+    const geminiPayload = buildGeminiBody(req, upstreamModel, account.provider)
+    const hasEffortSuffix = /-(minimal|extra-low|low|medium|high|xhigh|max)$/i.test(upstreamModel)
+    const isClaudeOnVertex = /claude-(opus|sonnet)/i.test(upstreamModel)
+    const isThinkingCapable =
+      hasEffortSuffix ||
+      /thinking|gemini-4|gemini-3|gemini-2\.5-(pro|flash(?!-lite))|claude-(opus|sonnet)/i.test(upstreamModel)
+    const genCfg = (geminiPayload.generationConfig as Record<string, unknown>) || {}
+
+    if (hasEffortSuffix && !/gpt-oss/i.test(upstreamModel)) {
+      if (isClaudeOnVertex) {
+        const effMatch = /-(minimal|extra-low|low|medium|high|xhigh|max)$/i.exec(upstreamModel)?.[1]?.toLowerCase()
+        const claudeBudget: Record<string, number> = {
+          minimal: 1024,
+          "extra-low": 1024,
+          low: 4096,
+          medium: 10000,
+          high: 20000,
+          xhigh: 28000,
+          max: 32000,
+        }
+        const budget = (effMatch && claudeBudget[effMatch]) || 10000
+        genCfg.thinkingConfig = {
+          includeThoughts: true,
+          thinkingBudget: budget,
+        }
+        // Vertex Claude rejects temperature != 1 / topP when thinking is enabled, and requires maxOutputTokens > budget
+        delete genCfg.temperature
+        delete genCfg.topP
+        if (typeof genCfg.maxOutputTokens === "number" && genCfg.maxOutputTokens <= budget) {
+          genCfg.maxOutputTokens = budget + 4096
+        }
+      } else {
+        genCfg.thinkingConfig = { includeThoughts: true }
+      }
+      geminiPayload.generationConfig = genCfg
+    } else if (!hasEffortSuffix && req.reasoningEffort && isThinkingCapable) {
+      const budgetByEffort: Record<string, number> = {
+        minimal: 1024,
+        low: 4096,
+        medium: 12000,
+        high: 24576,
+        xhigh: 32768,
+        max: 32768,
+      }
+      const budget = budgetByEffort[req.reasoningEffort] || 12000
+      genCfg.thinkingConfig = {
+        includeThoughts: true,
+        thinkingBudget: budget,
+      }
+      if (isClaudeOnVertex) {
+        delete genCfg.temperature
+        delete genCfg.topP
+        if (typeof genCfg.maxOutputTokens === "number" && genCfg.maxOutputTokens <= budget) {
+          genCfg.maxOutputTokens = budget + 4096
+        }
+      }
+      geminiPayload.generationConfig = genCfg
+    } else if (isThinkingCapable && !/gpt-oss/i.test(upstreamModel)) {
+      genCfg.thinkingConfig = { includeThoughts: true }
+      geminiPayload.generationConfig = genCfg
+    }
+    if (account.provider === "antigravity") {
+      if (account.credentials.accessToken) {
+        headers.Authorization = `Bearer ${account.credentials.accessToken}`
+      }
+      headers["User-Agent"] = getAntigravityHubUserAgent()
+      // NEVER request gzip on SSE streams — gzip buffers 4-16KB blocks before flushing thinking/text deltas!
+      headers["Accept-Encoding"] = stream ? "identity" : "gzip"
+      const action = stream ? "streamGenerateContent?alt=sse" : "generateContent"
+      return {
+        url: `${baseUrl}/v1internal:${action}`,
+        headers,
+        body: JSON.stringify({
+          project: account.credentials.projectId || "",
+          model: upstreamModel,
+          request: geminiPayload,
+        }),
+        family,
+      }
+    }
+
+    const action = stream ? "streamGenerateContent?alt=sse" : "generateContent"
+    let url = `${baseUrl}/v1beta/models/${encodeURIComponent(upstreamModel)}:${action}`
+    if (account.credentials.apiKey) {
+      url += `${url.includes("?") ? "&" : "?"}key=${encodeURIComponent(account.credentials.apiKey)}`
+    } else if (account.credentials.accessToken) {
+      headers.Authorization = `Bearer ${account.credentials.accessToken}`
+    }
+    return { url, headers, body: JSON.stringify(geminiPayload), family }
+  }
+
+  // OpenAI-compatible (OpenAI, Codex, GLM, DeepSeek, OpenRouter, CLIProxyAPI, Custom)
+  const token = account.credentials.apiKey || account.credentials.accessToken || ""
+  if (token) headers.Authorization = `Bearer ${token}`
+  if (account.credentials.orgId) headers["OpenAI-Organization"] = account.credentials.orgId
+  if (account.provider === "openrouter") {
+    headers["HTTP-Referer"] = "https://github.com/lesgravity/Lessgravity"
+    headers["X-Title"] = "Lessgravity Engine"
+  }
+  if (account.provider === "copilot") {
+    headers["Editor-Version"] = "vscode/1.100.0"
+    headers["Copilot-Integration-Id"] = "vscode-chat"
+  }
+  if (stream) {
+    headers["Accept-Encoding"] = "identity"
+  }
+  const url = baseUrl.endsWith("/chat/completions") ? baseUrl : `${baseUrl}/chat/completions`
+  return {
+    url,
+    headers,
+    body: JSON.stringify(buildOpenAIBody(req, upstreamModel, stream, account.provider, baseUrl)),
+    family,
+  }
+}
+
+export async function invokeUpstreamChat(params: {
+  account: AccountRecord
+  request: CanonicalChatRequest
+  resolvedModel: string
+  proxies: ProxyManager
+  avoidProxyIds?: string[]
+  excludeProxyIds?: string[]
+  signal?: AbortSignal
+}): Promise<{
+  response: CanonicalChatResponse
+  route: ResolvedRoute
+  rateLimit?: AccountRateLimitSnapshot
+}> {
+  const started = Date.now()
+  const built = buildUpstreamRequest(params.account, params.request, params.resolvedModel, false)
+
+  const { response, route } = await params.proxies.routedFetch(built.url, {
+    method: "POST",
+    headers: built.headers,
+    body: built.body,
+    timeoutMs: 120_000,
+    signal: params.signal,
+    preferredProxyMode: params.account.proxyMode,
+    preferredProxyId: params.account.proxyId,
+    stickyProxyId: params.account.quota.stickyProxyId,
+    stickyCountry: params.account.quota.stickyCountry,
+    avoidProxyIds: params.avoidProxyIds,
+    ownerUserId: params.account.ownerUserId,
+    excludeProxyIds: params.excludeProxyIds,
+  })
+
+  const rawText = await response.text()
+  if (!response.ok) {
+    throw new UpstreamHttpError(response.status, rawText, route, response.headers)
+  }
+  const rateLimit = extractRateLimitSnapshot(response.headers)
+
+  const json = JSON.parse(rawText) as Record<string, unknown>
+  let content = ""
+  let thinking = ""
+  let thinkingSignature = ""
+  const toolCalls: CanonicalToolCall[] = []
+  let finishReason: CanonicalChatResponse["finishReason"] = "stop"
+  const usage: CanonicalUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 }
+
+  if (built.family === "openai") {
+    const choice = (json.choices as Array<Record<string, unknown>> | undefined)?.[0]
+    const msg = (choice?.message as Record<string, unknown>) || {}
+    content = typeof msg.content === "string" ? msg.content : ""
+    thinking =
+      typeof msg.reasoning_content === "string"
+        ? msg.reasoning_content
+        : typeof msg.reasoning === "string"
+          ? msg.reasoning
+          : ""
+    if (Array.isArray(msg.tool_calls)) {
+      for (const tc of msg.tool_calls as Array<Record<string, unknown>>) {
+        const fn = (tc.function as Record<string, unknown>) || {}
+        toolCalls.push({
+          id: String(tc.id || generateId("call")),
+          name: String(fn.name || ""),
+          arguments: typeof fn.arguments === "string" ? fn.arguments : JSON.stringify(fn.arguments || {}),
+        })
+      }
+    }
+    const fr = String(choice?.finish_reason || "stop")
+    finishReason = fr === "tool_calls" || toolCalls.length > 0 ? "tool_calls" : fr === "length" ? "length" : "stop"
+    const u = (json.usage as Record<string, unknown>) || {}
+    usage.inputTokens = Number(u.prompt_tokens || 0)
+    usage.outputTokens = Number(u.completion_tokens || 0)
+    usage.cachedTokens = Number(
+      ((u.prompt_tokens_details as Record<string, unknown> | undefined)?.cached_tokens) ||
+        u.prompt_cache_hit_tokens ||
+        0
+    )
+    const directCost = Number(u.cost ?? u.total_cost ?? u.cost_usd)
+    if (Number.isFinite(directCost) && directCost >= 0 && (u.cost !== undefined || u.total_cost !== undefined || u.cost_usd !== undefined)) {
+      usage.reportedCostUsd = directCost
+    } else if (typeof u.cost_in_usd_ticks === "number" && Number.isFinite(u.cost_in_usd_ticks) && u.cost_in_usd_ticks >= 0) {
+      usage.reportedCostUsd = u.cost_in_usd_ticks / 10_000_000_000
+    }
+  } else if (built.family === "anthropic") {
+    const blocks = (json.content as Array<Record<string, unknown>>) || []
+    for (const b of blocks) {
+      if (b.type === "thinking") {
+        if (typeof b.thinking === "string") thinking += b.thinking
+        if (typeof b.signature === "string" && b.signature) thinkingSignature = b.signature
+      }
+      if (b.type === "text" && typeof b.text === "string") content += b.text
+      if (b.type === "tool_use") {
+        toolCalls.push({
+          id: String(b.id || generateId("toolu")),
+          name: String(b.name || ""),
+          arguments: JSON.stringify(b.input || {}),
+        })
+      }
+    }
+    const sr = String(json.stop_reason || "end_turn")
+    finishReason = sr === "tool_use" || toolCalls.length > 0 ? "tool_calls" : sr === "max_tokens" ? "length" : "stop"
+    const u = (json.usage as Record<string, unknown>) || {}
+    const cacheRead = Number(u.cache_read_input_tokens || 0)
+    const cacheCreate = Number(u.cache_creation_input_tokens || 0)
+    usage.inputTokens = Number(u.input_tokens || 0) + cacheRead + cacheCreate
+    usage.outputTokens = Number(u.output_tokens || 0)
+    usage.cachedTokens = cacheRead
+    if (cacheCreate > 0) usage.cacheWriteTokens = cacheCreate
+  } else {
+    const inner = (json.response as Record<string, unknown>) || json
+    const cand = (inner.candidates as Array<Record<string, unknown>> | undefined)?.[0]
+    const parts = ((cand?.content as Record<string, unknown> | undefined)?.parts as Array<Record<string, unknown>>) || []
+    let lastThoughtSignature: string | undefined
+    for (const p of parts) {
+      const partSig =
+        (typeof p.thoughtSignature === "string" && p.thoughtSignature) ||
+        (typeof p.thought_signature === "string" && p.thought_signature) ||
+        undefined
+      if (partSig) lastThoughtSignature = partSig
+      if (p.thought && typeof p.text === "string") {
+        thinking += p.text
+        if (partSig) thinkingSignature = partSig
+      } else if (typeof p.thought === "string" && p.thought) {
+        thinking += p.thought
+        if (partSig) thinkingSignature = partSig
+      } else if (typeof p.text === "string") {
+        content += p.text
+      }
+      if (p.functionCall && typeof p.functionCall === "object") {
+        const fc = p.functionCall as Record<string, unknown>
+        toolCalls.push({
+          id: typeof fc.id === "string" && fc.id ? fc.id : generateId("call"),
+          name: String(fc.name || ""),
+          arguments: JSON.stringify(fc.args || {}),
+          thoughtSignature: partSig || lastThoughtSignature,
+        })
+      }
+    }
+    finishReason = toolCalls.length > 0 ? "tool_calls" : "stop"
+    const u = (inner.usageMetadata as Record<string, unknown>) || {}
+    usage.inputTokens = Number(u.promptTokenCount || 0)
+    usage.outputTokens = Number(u.candidatesTokenCount || 0) + Number(u.thoughtsTokenCount || 0)
+    usage.cachedTokens = Number(u.cachedContentTokenCount || 0)
+  }
+
+  return {
+    route,
+    rateLimit,
+    response: {
+      id: String(json.id || generateId("chatcmpl")),
+      model: params.request.model,
+      resolvedModel: params.resolvedModel,
+      provider: params.account.provider,
+      accountId: params.account.id,
+      accountLabel: params.account.label,
+      proxyId: route.proxy?.id || null,
+      proxyName: route.proxy?.name || "direct",
+      content,
+      thinking: thinking || undefined,
+      thinkingSignature: thinkingSignature || undefined,
+      toolCalls,
+      finishReason,
+      usage,
+      retries: 0,
+      latencyMs: Date.now() - started,
+    },
+  }
+}
+
+export async function* streamUpstreamChat(params: {
+  account: AccountRecord
+  request: CanonicalChatRequest
+  resolvedModel: string
+  proxies: ProxyManager
+  avoidProxyIds?: string[]
+  excludeProxyIds?: string[]
+  signal?: AbortSignal
+}): AsyncGenerator<
+  CanonicalStreamChunk,
+  { usage: CanonicalUsage; route: ResolvedRoute; rateLimit?: AccountRateLimitSnapshot },
+  void
+> {
+  const built = buildUpstreamRequest(params.account, params.request, params.resolvedModel, true)
+  const { response, route } = await params.proxies.routedFetch(built.url, {
+    method: "POST",
+    headers: built.headers,
+    body: built.body,
+    timeoutMs: 180_000,
+    signal: params.signal,
+    preferredProxyMode: params.account.proxyMode,
+    preferredProxyId: params.account.proxyId,
+    stickyProxyId: params.account.quota.stickyProxyId,
+    stickyCountry: params.account.quota.stickyCountry,
+    avoidProxyIds: params.avoidProxyIds,
+    ownerUserId: params.account.ownerUserId,
+    excludeProxyIds: params.excludeProxyIds,
+  })
+
+  if (!response.ok) {
+    const errText = await response.text()
+    throw new UpstreamHttpError(response.status, errText, route, response.headers)
+  }
+  const rateLimit = extractRateLimitSnapshot(response.headers)
+
+  const streamId = generateId("chatcmpl")
+  yield {
+    type: "meta",
+    id: streamId,
+    model: params.request.model,
+    resolvedModel: params.resolvedModel,
+    provider: params.account.provider,
+    accountId: params.account.id,
+    accountLabel: params.account.label,
+    proxyId: route.proxy?.id || null,
+    proxyName: route.proxy?.name || "direct",
+  }
+
+  const usage: CanonicalUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 }
+  let finishReason: "stop" | "tool_calls" | "length" = "stop"
+  const reader = response.body?.getReader()
+  if (!reader) {
+    yield { type: "done", finishReason }
+    return { usage, route, rateLimit }
+  }
+
+  const decoder = new TextDecoder()
+  let buffer = ""
+  let toolIndexCounter = 0
+  let lastThoughtSignature: string | undefined
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    const lines = buffer.split(/\r?\n/)
+    buffer = lines.pop() || ""
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim()
+      if (!line.startsWith("data:")) continue
+      const dataStr = line.slice(5).trim()
+      if (!dataStr || dataStr === "[DONE]") continue
+
+      let parsed: Record<string, unknown>
+      try {
+        parsed = JSON.parse(dataStr) as Record<string, unknown>
+      } catch {
+        continue
+      }
+
+      if (built.family === "openai") {
+        const choice = (parsed.choices as Array<Record<string, unknown>> | undefined)?.[0]
+        const delta = (choice?.delta as Record<string, unknown>) || {}
+        if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
+          yield { type: "thinking", delta: delta.reasoning_content }
+        }
+        if (typeof delta.content === "string" && delta.content) {
+          yield { type: "text", delta: delta.content }
+        }
+        if (Array.isArray(delta.tool_calls)) {
+          for (const tc of delta.tool_calls as Array<Record<string, unknown>>) {
+            const fn = (tc.function as Record<string, unknown>) || {}
+            yield {
+              type: "tool_call_delta",
+              index: Number(tc.index ?? 0),
+              id: tc.id ? String(tc.id) : undefined,
+              name: fn.name ? String(fn.name) : undefined,
+              argumentsDelta: typeof fn.arguments === "string" ? fn.arguments : undefined,
+            }
+          }
+          finishReason = "tool_calls"
+        }
+        if (choice?.finish_reason === "tool_calls") finishReason = "tool_calls"
+        if (choice?.finish_reason === "length") finishReason = "length"
+        if (parsed.usage && typeof parsed.usage === "object") {
+          const u = parsed.usage as Record<string, unknown>
+          usage.inputTokens = Number(u.prompt_tokens || usage.inputTokens)
+          usage.outputTokens = Number(u.completion_tokens || usage.outputTokens)
+          const cached = Number(
+            ((u.prompt_tokens_details as Record<string, unknown> | undefined)?.cached_tokens) ||
+              u.prompt_cache_hit_tokens ||
+              0
+          )
+          if (cached > 0) usage.cachedTokens = cached
+          const directCost = Number(u.cost ?? u.total_cost ?? u.cost_usd)
+          if (Number.isFinite(directCost) && directCost >= 0 && (u.cost !== undefined || u.total_cost !== undefined || u.cost_usd !== undefined)) {
+            usage.reportedCostUsd = directCost
+          } else if (typeof u.cost_in_usd_ticks === "number" && Number.isFinite(u.cost_in_usd_ticks) && u.cost_in_usd_ticks >= 0) {
+            usage.reportedCostUsd = u.cost_in_usd_ticks / 10_000_000_000
+          }
+          yield { type: "usage", usage: { ...usage } }
+        }
+      } else if (built.family === "anthropic") {
+        const evType = String(parsed.type || "")
+        if (evType === "content_block_start") {
+          const cb = (parsed.content_block as Record<string, unknown>) || {}
+          if (cb.type === "tool_use") {
+            finishReason = "tool_calls"
+            yield {
+              type: "tool_call_delta",
+              index: Number(parsed.index ?? toolIndexCounter++),
+              id: String(cb.id || generateId("toolu")),
+              name: String(cb.name || ""),
+              argumentsDelta: "",
+            }
+          }
+        } else if (evType === "content_block_delta") {
+          const delta = (parsed.delta as Record<string, unknown>) || {}
+          if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+            yield { type: "thinking", delta: delta.thinking }
+          } else if (delta.type === "signature_delta" && typeof delta.signature === "string") {
+            yield { type: "thinking_signature", signature: delta.signature, isDelta: true }
+          } else if (delta.type === "text_delta" && typeof delta.text === "string") {
+            yield { type: "text", delta: delta.text }
+          } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
+            yield {
+              type: "tool_call_delta",
+              index: Number(parsed.index ?? 0),
+              argumentsDelta: delta.partial_json,
+            }
+          }
+        } else if (evType === "message_start") {
+          const m = (parsed.message as Record<string, unknown>) || {}
+          const u = (m.usage as Record<string, unknown>) || {}
+          const cacheRead = Number(u.cache_read_input_tokens || 0)
+          const cacheCreate = Number(u.cache_creation_input_tokens || 0)
+          usage.inputTokens = Number(u.input_tokens || 0) + cacheRead + cacheCreate || usage.inputTokens
+          if (cacheRead > 0) usage.cachedTokens = cacheRead
+          if (cacheCreate > 0) usage.cacheWriteTokens = cacheCreate
+        } else if (evType === "message_delta") {
+          const u = (parsed.usage as Record<string, unknown>) || {}
+          usage.outputTokens = Number(u.output_tokens || usage.outputTokens)
+          const delta = (parsed.delta as Record<string, unknown>) || {}
+          if (delta.stop_reason === "tool_use") finishReason = "tool_calls"
+          if (delta.stop_reason === "max_tokens") finishReason = "length"
+          yield { type: "usage", usage: { ...usage } }
+        }
+      } else {
+        const inner = (parsed.response as Record<string, unknown>) || parsed
+        const cand = (inner.candidates as Array<Record<string, unknown>> | undefined)?.[0]
+        const parts = ((cand?.content as Record<string, unknown> | undefined)?.parts as Array<Record<string, unknown>>) || []
+        for (const p of parts) {
+          const partSig =
+            (typeof p.thoughtSignature === "string" && p.thoughtSignature) ||
+            (typeof p.thought_signature === "string" && p.thought_signature) ||
+            undefined
+          if (partSig) lastThoughtSignature = partSig
+          if (p.thought && typeof p.text === "string") {
+            yield { type: "thinking", delta: p.text }
+            if (partSig) yield { type: "thinking_signature", signature: partSig }
+          } else if (typeof p.thought === "string" && p.thought) {
+            yield { type: "thinking", delta: p.thought }
+            if (partSig) yield { type: "thinking_signature", signature: partSig }
+          } else if (p.thought && partSig) {
+            yield { type: "thinking_signature", signature: partSig }
+          } else if (typeof p.text === "string" && p.text) {
+            yield { type: "text", delta: p.text }
+          }
+          if (p.functionCall && typeof p.functionCall === "object") {
+            const fc = p.functionCall as Record<string, unknown>
+            finishReason = "tool_calls"
+            yield {
+              type: "tool_call_delta",
+              index: toolIndexCounter++,
+              id: typeof fc.id === "string" && fc.id ? fc.id : generateId("call"),
+              name: String(fc.name || ""),
+              argumentsDelta: JSON.stringify(fc.args || {}),
+              thoughtSignature: partSig || lastThoughtSignature,
+            }
+          }
+        }
+        if (inner.usageMetadata && typeof inner.usageMetadata === "object") {
+          const u = inner.usageMetadata as Record<string, unknown>
+          usage.inputTokens = Number(u.promptTokenCount || usage.inputTokens)
+          const candOut = Number(u.candidatesTokenCount || 0) + Number(u.thoughtsTokenCount || 0)
+          if (candOut > 0) usage.outputTokens = candOut
+          usage.cachedTokens = Number(u.cachedContentTokenCount || usage.cachedTokens)
+          yield { type: "usage", usage: { ...usage } }
+        }
+      }
+    }
+  }
+
+  yield { type: "done", finishReason }
+  return { usage, route, rateLimit }
+}

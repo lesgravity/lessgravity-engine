@@ -1,0 +1,703 @@
+import { spawn, execFileSync, type ChildProcess } from "node:child_process"
+import { mkdirSync, writeFileSync } from "node:fs"
+import { resolve } from "node:path"
+import type { EngineEnv } from "../config/env.js"
+
+export type ProxyProtocol =
+  | "http"
+  | "https"
+  | "socks5"
+  | "vless"
+  | "vmess"
+  | "shadowsocks"
+  | "trojan"
+  | "hysteria2"
+
+export interface ParsedProxyUri {
+  name: string
+  protocol: ProxyProtocol
+  host: string
+  port: number
+  country?: string
+  rawUri: string
+  singboxOutbound?: Record<string, unknown>
+  xrayOutbound?: Record<string, unknown>
+}
+
+export function isSingboxProtocol(protocol: string): boolean {
+  return ["vless", "vmess", "shadowsocks", "trojan", "hysteria2"].includes(protocol)
+}
+
+const COUNTRY_NAME_PATTERNS: Array<[RegExp, string]> = [
+  [/герман|germany|frankfurt|berlin|\bde\b/i, "DE"],
+  [/нидерланд|голлан|netherlands|amsterdam|\bnl\b/i, "NL"],
+  [/польш|poland|warsaw|\bpl\b/i, "PL"],
+  [/сша|америк|usa|united states|new york|dallas|ashburn|\bus\b/i, "US"],
+  [/швец|sweden|stockholm|\bse\b/i, "SE"],
+  [/франц|france|paris|\bfr\b/i, "FR"],
+  [/румын|romania|bucharest|\bro\b/i, "RO"],
+  [/болгар|bulgaria|sofia|\bbg\b/i, "BG"],
+  [/македон|macedonia|skopje|\bmk\b/i, "MK"],
+  [/росси|russia|moscow|spb|\bru\b/i, "RU"],
+  [/инди|india|mumbai|\bin\b/i, "IN"],
+  [/гонконг|hong\s*kong|\bhk\b/i, "HK"],
+  [/финлянд|finland|helsinki|\bfi\b/i, "FI"],
+  [/великобрит|англия|лондон|united kingdom|london|\buk\b|\bgb\b/i, "GB"],
+  [/сингапур|singapore|\bsg\b/i, "SG"],
+  [/япон|japan|tokyo|\bjp\b/i, "JP"],
+  [/турц|turkey|istanbul|\btr\b/i, "TR"],
+  [/канад|canada|toronto|\bca\b/i, "CA"],
+  [/швейцар|switzerland|zurich|\bch\b/i, "CH"],
+  [/австри|austria|vienna|\bat\b/i, "AT"],
+  [/латви|latvia|riga|\blv\b/i, "LV"],
+  [/литв|lithuania|vilnius|\blt\b/i, "LT"],
+  [/эстон|estonia|tallinn|\bee\b/i, "EE"],
+  [/чехи|czech|prague|\bcz\b/i, "CZ"],
+  [/испан|spain|madrid|\bes\b/i, "ES"],
+  [/итал|italy|milan|\bit\b/i, "IT"],
+  [/казахстан|kazakhstan|\bkz\b/i, "KZ"],
+  [/европ|europe|\beu\b/i, "EU"],
+]
+
+/**
+ * Extracts an ISO-2 country code from regional-indicator flag emojis (e.g. 🇩🇪 -> DE)
+ * or Russian/English country names in a proxy label.
+ */
+export function detectCountryFromName(name: string): string {
+  if (!name) return ""
+  // 1. Check Regional Indicator Flag Emoji pairs (U+1F1E6..U+1F1FF)
+  const chars = Array.from(name)
+  for (let i = 0; i < chars.length - 1; i++) {
+    const c1 = chars[i].codePointAt(0) || 0
+    const c2 = chars[i + 1].codePointAt(0) || 0
+    if (c1 >= 0x1f1e6 && c1 <= 0x1f1ff && c2 >= 0x1f1e6 && c2 <= 0x1f1ff) {
+      const code = String.fromCharCode(65 + (c1 - 0x1f1e6), 65 + (c2 - 0x1f1e6))
+      if (code !== "EU") return code
+    }
+  }
+  // 2. Keyword match (Russian + English)
+  for (const [re, code] of COUNTRY_NAME_PATTERNS) {
+    if (re.test(name)) return code
+  }
+  return ""
+}
+
+function decodeBase64Flexible(input: string): string {
+  const cleaned = input.trim().replace(/-/g, "+").replace(/_/g, "/")
+  const padded = cleaned + "=".repeat((4 - (cleaned.length % 4)) % 4)
+  return Buffer.from(padded, "base64").toString("utf8")
+}
+
+export function parseProxyUri(rawInput: string, fallbackName?: string): ParsedProxyUri {
+  const rawUri = rawInput.trim()
+
+  if (rawUri.startsWith("http://") || rawUri.startsWith("https://")) {
+    const u = new URL(rawUri)
+    const protocol: ProxyProtocol = rawUri.startsWith("https://") ? "https" : "http"
+    const name =
+      fallbackName ||
+      decodeURIComponent(u.hash.slice(1)) ||
+      `${protocol}-${u.hostname}:${u.port || (protocol === "https" ? 443 : 80)}`
+    return {
+      name,
+      protocol,
+      host: u.hostname,
+      port: Number(u.port || (protocol === "https" ? 443 : 80)),
+      rawUri,
+    }
+  }
+
+  if (
+    rawUri.startsWith("socks5://") ||
+    rawUri.startsWith("socks5h://") ||
+    rawUri.startsWith("socks://")
+  ) {
+    const normalized = rawUri.replace(/^socks(5h)?:\/\//, "socks5://")
+    const u = new URL(normalized)
+    const name =
+      fallbackName || decodeURIComponent(u.hash.slice(1)) || `socks5-${u.hostname}:${u.port || 1080}`
+    return {
+      name,
+      protocol: "socks5",
+      host: u.hostname,
+      port: Number(u.port || 1080),
+      rawUri: normalized,
+    }
+  }
+
+  if (rawUri.startsWith("vless://")) {
+    const u = new URL(rawUri)
+    const params = u.searchParams
+    const host = u.hostname
+    const port = Number(u.port || 443)
+    const uuid = decodeURIComponent(u.username)
+    const name = fallbackName || decodeURIComponent(u.hash.slice(1)) || `vless-${host}:${port}`
+    const security = params.get("security") || "none"
+    const transportType = params.get("type") || "tcp"
+
+    const outbound: Record<string, unknown> = {
+      type: "vless",
+      server: host,
+      server_port: port,
+      uuid,
+    }
+
+    const flow = params.get("flow")
+    if (flow) outbound.flow = flow
+
+    if (security === "tls" || security === "reality") {
+      const allowInsecure =
+        params.get("allowInsecure") === "1" ||
+        params.get("allowInsecure") === "true" ||
+        params.get("insecure") === "1" ||
+        params.get("insecure") === "true"
+      const tls: Record<string, unknown> = {
+        enabled: true,
+        server_name: params.get("sni") || host,
+        insecure: allowInsecure,
+      }
+      const fp = params.get("fp")
+      if (fp) {
+        tls.utls = { enabled: true, fingerprint: fp }
+      } else if (security === "reality") {
+        tls.utls = { enabled: true, fingerprint: "chrome" }
+      }
+      const alpn = params.get("alpn")
+      if (alpn) tls.alpn = alpn.split(",").map((s) => s.trim()).filter(Boolean)
+      if (security === "reality") {
+        tls.reality = {
+          enabled: true,
+          public_key: params.get("pbk") || "",
+          short_id: params.get("sid") || "",
+        }
+      }
+      outbound.tls = tls
+    }
+
+    if (transportType === "ws") {
+      outbound.transport = {
+        type: "ws",
+        path: params.get("path") || "/",
+        headers: params.get("host") ? { Host: params.get("host") } : undefined,
+      }
+    } else if (transportType === "grpc") {
+      outbound.transport = { type: "grpc", service_name: params.get("serviceName") || "" }
+    } else if (transportType === "httpupgrade") {
+      outbound.transport = {
+        type: "httpupgrade",
+        path: params.get("path") || "/",
+        host: params.get("host") || undefined,
+      }
+    }
+
+    // Build native Xray-core v26+ outbound (supports X25519MLKEM768 REALITY, VLESS ML-KEM encryption, XHTTP, gRPC, WS, Vision)
+    const allowInsecureX =
+      params.get("allowInsecure") === "1" ||
+      params.get("allowInsecure") === "true" ||
+      params.get("insecure") === "1" ||
+      params.get("insecure") === "true"
+    const fpX = params.get("fp") || "chrome"
+    const alpnX = params.get("alpn")
+      ? params.get("alpn")!.split(",").map((s) => s.trim()).filter(Boolean)
+      : undefined
+    const sniX = params.get("sni") || host
+    const xrayNetwork =
+      transportType === "tcp" || transportType === "raw"
+        ? "raw"
+        : transportType === "splithttp"
+          ? "xhttp"
+          : transportType
+    const streamSettings: Record<string, unknown> = {
+      network: xrayNetwork,
+      security,
+    }
+    if (security === "reality") {
+      streamSettings.realitySettings = {
+        show: false,
+        fingerprint: fpX,
+        serverName: sniX,
+        publicKey: params.get("pbk") || "",
+        shortId: params.get("sid") || "",
+        spiderX: params.get("spx") || "/",
+      }
+    } else if (security === "tls") {
+      streamSettings.tlsSettings = {
+        serverName: sniX,
+        allowInsecure: allowInsecureX,
+        fingerprint: fpX,
+        ...(alpnX && alpnX.length > 0 ? { alpn: alpnX } : {}),
+      }
+    }
+    if (xrayNetwork === "ws") {
+      streamSettings.wsSettings = {
+        path: params.get("path") || "/",
+        ...(params.get("host") ? { host: params.get("host") } : {}),
+      }
+    } else if (xrayNetwork === "grpc") {
+      streamSettings.grpcSettings = {
+        serviceName: params.get("serviceName") || "",
+        multiMode: params.get("mode") === "multi",
+      }
+    } else if (xrayNetwork === "httpupgrade") {
+      streamSettings.httpupgradeSettings = {
+        path: params.get("path") || "/",
+        ...(params.get("host") ? { host: params.get("host") } : {}),
+      }
+    } else if (xrayNetwork === "xhttp") {
+      streamSettings.xhttpSettings = {
+        path: params.get("path") || "/",
+        ...(params.get("host") ? { host: params.get("host") } : {}),
+        ...(params.get("mode") ? { mode: params.get("mode") } : {}),
+      }
+    }
+    const xrayOutbound: Record<string, unknown> = {
+      protocol: "vless",
+      settings: {
+        vnext: [
+          {
+            address: host,
+            port,
+            users: [
+              {
+                id: uuid,
+                encryption: params.get("encryption") || "none",
+                ...(flow ? { flow } : {}),
+              },
+            ],
+          },
+        ],
+      },
+      streamSettings,
+    }
+
+    return {
+      name,
+      protocol: "vless",
+      host,
+      port,
+      country: detectCountryFromName(name),
+      rawUri,
+      singboxOutbound: outbound,
+      xrayOutbound,
+    }
+  }
+
+  if (rawUri.startsWith("vmess://")) {
+    const json = JSON.parse(decodeBase64Flexible(rawUri.slice(8))) as Record<string, unknown>
+    const host = String(json.add || "")
+    const port = Number(json.port || 443)
+    const name = fallbackName || String(json.ps || `vmess-${host}:${port}`)
+    const outbound: Record<string, unknown> = {
+      type: "vmess",
+      server: host,
+      server_port: port,
+      uuid: String(json.id || ""),
+      security: String(json.scy || "auto"),
+      alter_id: Number(json.aid || 0),
+    }
+    if (json.tls === "tls") {
+      outbound.tls = { enabled: true, server_name: String(json.sni || json.host || host) }
+    }
+    if (json.net === "ws") {
+      outbound.transport = {
+        type: "ws",
+        path: String(json.path || "/"),
+        headers: json.host ? { Host: String(json.host) } : undefined,
+      }
+    } else if (json.net === "grpc") {
+      outbound.transport = { type: "grpc", service_name: String(json.path || "") }
+    }
+    return { name, protocol: "vmess", host, port, rawUri, singboxOutbound: outbound }
+  }
+
+  if (rawUri.startsWith("ss://")) {
+    const hashIdx = rawUri.indexOf("#")
+    const fragment = hashIdx >= 0 ? decodeURIComponent(rawUri.slice(hashIdx + 1)) : ""
+    const body = hashIdx >= 0 ? rawUri.slice(5, hashIdx) : rawUri.slice(5)
+
+    let method = ""
+    let password = ""
+    let host = ""
+    let port = 8388
+
+    if (body.includes("@")) {
+      const [userInfoRaw, serverPartRaw] = body.split("@")
+      const serverPart = serverPartRaw.split("?")[0]
+      const decodedUser = userInfoRaw.includes(":")
+        ? decodeURIComponent(userInfoRaw)
+        : decodeBase64Flexible(userInfoRaw)
+      const colonIdx = decodedUser.indexOf(":")
+      method = decodedUser.slice(0, colonIdx)
+      password = decodedUser.slice(colonIdx + 1)
+      const lastColon = serverPart.lastIndexOf(":")
+      host = serverPart.slice(0, lastColon).replace(/^\[|\]$/g, "")
+      port = Number(serverPart.slice(lastColon + 1))
+    } else {
+      const decoded = decodeBase64Flexible(body.split("?")[0])
+      const atIdx = decoded.lastIndexOf("@")
+      const userPart = decoded.slice(0, atIdx)
+      const serverPart = decoded.slice(atIdx + 1)
+      const colonIdx = userPart.indexOf(":")
+      method = userPart.slice(0, colonIdx)
+      password = userPart.slice(colonIdx + 1)
+      const lastColon = serverPart.lastIndexOf(":")
+      host = serverPart.slice(0, lastColon).replace(/^\[|\]$/g, "")
+      port = Number(serverPart.slice(lastColon + 1))
+    }
+
+    const name = fallbackName || fragment || `ss-${host}:${port}`
+    return {
+      name,
+      protocol: "shadowsocks",
+      host,
+      port,
+      rawUri,
+      singboxOutbound: { type: "shadowsocks", server: host, server_port: port, method, password },
+    }
+  }
+
+  if (rawUri.startsWith("trojan://")) {
+    const u = new URL(rawUri)
+    const params = u.searchParams
+    const host = u.hostname
+    const port = Number(u.port || 443)
+    const name = fallbackName || decodeURIComponent(u.hash.slice(1)) || `trojan-${host}:${port}`
+    const outbound: Record<string, unknown> = {
+      type: "trojan",
+      server: host,
+      server_port: port,
+      password: decodeURIComponent(u.username),
+      tls: {
+        enabled: true,
+        server_name: params.get("sni") || host,
+        insecure: params.get("allowInsecure") === "1",
+      },
+    }
+    if (params.get("type") === "ws") {
+      outbound.transport = {
+        type: "ws",
+        path: params.get("path") || "/",
+        headers: params.get("host") ? { Host: params.get("host") } : undefined,
+      }
+    }
+    return { name, protocol: "trojan", host, port, rawUri, singboxOutbound: outbound }
+  }
+
+  if (rawUri.startsWith("hysteria2://") || rawUri.startsWith("hy2://")) {
+    const normalized = rawUri.replace(/^hy2:\/\//, "hysteria2://")
+    const u = new URL(normalized)
+    const params = u.searchParams
+    const host = u.hostname
+    const port = Number(u.port || 443)
+    const name = fallbackName || decodeURIComponent(u.hash.slice(1)) || `hy2-${host}:${port}`
+    const outbound: Record<string, unknown> = {
+      type: "hysteria2",
+      server: host,
+      server_port: port,
+      password: decodeURIComponent(u.username),
+      tls: {
+        enabled: true,
+        server_name: params.get("sni") || host,
+        insecure: params.get("insecure") === "1",
+      },
+    }
+    if (params.get("obfs") === "salamander" && params.get("obfs-password")) {
+      outbound.obfs = { type: "salamander", password: params.get("obfs-password") }
+    }
+    return { name, protocol: "hysteria2", host, port, rawUri: normalized, singboxOutbound: outbound }
+  }
+
+  throw new Error(`Unsupported proxy URI protocol: ${rawUri.slice(0, 24)}`)
+}
+
+export function parseSubscriptionPayload(rawBody: string): ParsedProxyUri[] {
+  const trimmed = rawBody.trim()
+  let text = trimmed
+  const uriPrefixes = [
+    "vless://",
+    "vmess://",
+    "ss://",
+    "trojan://",
+    "hysteria2://",
+    "hy2://",
+    "http://",
+    "https://",
+    "socks5://",
+  ]
+
+  const hasDirectUris = uriPrefixes.some((p) => trimmed.includes(p))
+  if (!hasDirectUris) {
+    try {
+      const decoded = decodeBase64Flexible(trimmed)
+      if (uriPrefixes.some((p) => decoded.includes(p))) text = decoded
+    } catch {
+      // keep raw
+    }
+  }
+
+  const parsed: ParsedProxyUri[] = []
+  for (const line of text.split(/\r?\n/).map((l) => l.trim())) {
+    if (!line || line.startsWith("#")) continue
+    try {
+      parsed.push(parseProxyUri(line))
+    } catch {
+      // skip invalid lines
+    }
+  }
+  return parsed
+}
+
+export interface SingboxNodeBinding {
+  proxyId: string
+  name: string
+  localPort: number
+  outbound: Record<string, unknown>
+  xrayOutbound?: Record<string, unknown>
+}
+
+export interface SingboxStatus {
+  available: boolean
+  binary: string
+  version: string | null
+  running: boolean
+  pid: number | null
+  activeNodes: Array<{ proxyId: string; name: string; localPort: number; core?: "xray" | "sing-box" }>
+  lastReloadAt: string | null
+  lastError: string | null
+  recentLogs: string[]
+}
+
+export class SingboxManager {
+  private proc: ChildProcess | null = null
+  private xrayProc: ChildProcess | null = null
+  private available = false
+  private xrayAvailable = false
+  private version: string | null = null
+  private xrayVersion: string | null = null
+  private activeNodes: Array<SingboxNodeBinding & { core: "xray" | "sing-box" }> = []
+  private lastReloadAt: string | null = null
+  private lastError: string | null = null
+  private readonly logs: string[] = []
+  private readonly configDir: string
+  private readonly configPath: string
+  private readonly xrayConfigPath: string
+
+  constructor(private readonly env: EngineEnv) {
+    this.configDir = resolve(env.dataDir, "singbox")
+    this.configPath = resolve(this.configDir, "config.json")
+    this.xrayConfigPath = resolve(this.configDir, "xray-config.json")
+    mkdirSync(this.configDir, { recursive: true })
+    this.detectBinary()
+  }
+
+  private pushLog(line: string): void {
+    this.logs.push(`[${new Date().toISOString()}] ${line.trim()}`)
+    if (this.logs.length > 200) this.logs.splice(0, this.logs.length - 200)
+  }
+
+  private detectBinary(): void {
+    try {
+      const out = execFileSync(this.env.singboxBin, ["version"], { encoding: "utf8", timeout: 3000 })
+      this.available = true
+      this.version = out.split(/\r?\n/)[0]?.trim() || "unknown"
+    } catch {
+      this.available = false
+      this.version = null
+    }
+    try {
+      const out = execFileSync(this.env.xrayBin, ["version"], { encoding: "utf8", timeout: 3000 })
+      this.xrayAvailable = true
+      this.xrayVersion = out.split(/\r?\n/)[0]?.trim() || "xray"
+    } catch {
+      this.xrayAvailable = false
+      this.xrayVersion = null
+    }
+  }
+
+  hasXray(): boolean {
+    return this.xrayAvailable
+  }
+
+  getStatus(): SingboxStatus {
+    const sbRunning = Boolean(this.proc && this.proc.exitCode === null)
+    const xrRunning = Boolean(this.xrayProc && this.xrayProc.exitCode === null)
+    const combinedVersion = [this.xrayVersion, this.version].filter(Boolean).join(" + ") || null
+    return {
+      available: this.available || this.xrayAvailable,
+      binary: this.xrayAvailable ? `${this.env.xrayBin} + ${this.env.singboxBin}` : this.env.singboxBin,
+      version: combinedVersion,
+      running: sbRunning || xrRunning,
+      pid: this.xrayProc?.pid ?? this.proc?.pid ?? null,
+      activeNodes: this.activeNodes.map((n) => ({
+        proxyId: n.proxyId,
+        name: n.name,
+        localPort: n.localPort,
+        core: n.core,
+      })),
+      lastReloadAt: this.lastReloadAt,
+      lastError: this.lastError,
+      recentLogs: this.logs.slice(-80),
+    }
+  }
+
+  async reload(nodes: SingboxNodeBinding[], dohServers: string[]): Promise<SingboxStatus> {
+    this.stop()
+    this.lastReloadAt = new Date().toISOString()
+    this.lastError = null
+    void dohServers
+
+    if (nodes.length === 0) {
+      this.activeNodes = []
+      this.pushLog("No tunnel nodes active; sidecars stopped.")
+      return this.getStatus()
+    }
+
+    // Route VLESS (Xray v26 REALITY + ML-KEM + gRPC/WS/XHTTP) through Xray-core when available,
+    // and Hysteria2 / non-Xray protocols (or fallback) through sing-box!
+    const xrayNodes = this.xrayAvailable ? nodes.filter((n) => Boolean(n.xrayOutbound)) : []
+    const sbNodes = this.xrayAvailable ? nodes.filter((n) => !n.xrayOutbound) : nodes
+    this.activeNodes = [
+      ...xrayNodes.map((n) => ({ ...n, core: "xray" as const })),
+      ...sbNodes.map((n) => ({ ...n, core: "sing-box" as const })),
+    ]
+
+    if (xrayNodes.length > 0 && this.xrayAvailable) {
+      const xrayConfig = {
+        log: { loglevel: "warning" },
+        inbounds: xrayNodes.map((n) => ({
+          tag: `in_${n.proxyId}`,
+          listen: "127.0.0.1",
+          port: n.localPort,
+          protocol: "socks",
+          settings: { auth: "noauth", udp: true },
+        })),
+        outbounds: [
+          ...xrayNodes.map((n) => ({ ...n.xrayOutbound, tag: `out_${n.proxyId}` })),
+          { tag: "direct", protocol: "freedom" },
+        ],
+        routing: {
+          domainStrategy: "AsIs",
+          rules: xrayNodes.map((n) => ({
+            type: "field",
+            inboundTag: [`in_${n.proxyId}`],
+            outboundTag: `out_${n.proxyId}`,
+          })),
+        },
+      }
+      writeFileSync(this.xrayConfigPath, JSON.stringify(xrayConfig, null, 2), { mode: 0o600 })
+      try {
+        const child = spawn(this.env.xrayBin, ["run", "-c", this.xrayConfigPath], {
+          stdio: ["ignore", "pipe", "pipe"],
+        })
+        this.xrayProc = child
+        child.stdout?.on("data", (chunk: Buffer) => {
+          for (const l of chunk.toString("utf8").split(/\r?\n/)) if (l.trim()) this.pushLog(`[xray] ${l}`)
+        })
+        child.stderr?.on("data", (chunk: Buffer) => {
+          for (const l of chunk.toString("utf8").split(/\r?\n/)) if (l.trim()) this.pushLog(`[xray:err] ${l}`)
+        })
+        child.on("exit", (code, signal) => {
+          this.pushLog(`xray exited (code=${code}, signal=${signal})`)
+          if (this.xrayProc === child) this.xrayProc = null
+        })
+        child.on("error", (err) => {
+          this.lastError = err.message
+          this.pushLog(`xray error: ${err.message}`)
+        })
+        this.pushLog(`xray started with ${xrayNodes.length} isolated per-node loopback SOCKS5 inbounds`)
+      } catch (err) {
+        this.lastError = err instanceof Error ? err.message : String(err)
+        this.pushLog(`Failed to spawn xray: ${this.lastError}`)
+      }
+    }
+
+    if (sbNodes.length > 0) {
+      const inbounds = sbNodes.map((n) => ({
+        type: "mixed",
+        tag: `in_${n.proxyId}`,
+        listen: "127.0.0.1",
+        listen_port: n.localPort,
+      }))
+      const outbounds: Array<Record<string, unknown>> = [
+        ...sbNodes.map((n) => ({ ...n.outbound, tag: `out_${n.proxyId}` })),
+        { type: "direct", tag: "direct" },
+      ]
+      const rules = sbNodes.map((n) => ({ inbound: [`in_${n.proxyId}`], outbound: `out_${n.proxyId}` }))
+
+      const isLegacy11 = Boolean(this.version && /\b1\.(?:9|10|11)\./.test(this.version))
+      const dnsBlock = isLegacy11
+        ? {
+            servers: [{ tag: "local", address: "local", detour: "direct" }],
+            final: "local",
+            strategy: "ipv4_only",
+          }
+        : {
+            servers: [{ tag: "local", type: "local" }],
+            final: "local",
+            strategy: "ipv4_only",
+          }
+
+      const config = {
+        log: { level: "warn", timestamp: false },
+        dns: dnsBlock,
+        inbounds,
+        outbounds,
+        route: { rules, final: "direct", default_domain_resolver: isLegacy11 ? undefined : "local" },
+      }
+
+      writeFileSync(this.configPath, JSON.stringify(config, null, 2), { mode: 0o600 })
+
+      if (!this.available) {
+        this.lastError = `sing-box binary '${this.env.singboxBin}' not found locally`
+        this.pushLog(this.lastError)
+        return this.getStatus()
+      }
+
+      try {
+        const child = spawn(this.env.singboxBin, ["run", "-c", this.configPath], {
+          stdio: ["ignore", "pipe", "pipe"],
+        })
+        this.proc = child
+        child.stdout?.on("data", (chunk: Buffer) => {
+          for (const l of chunk.toString("utf8").split(/\r?\n/)) if (l.trim()) this.pushLog(`[sb] ${l}`)
+        })
+        child.stderr?.on("data", (chunk: Buffer) => {
+          for (const l of chunk.toString("utf8").split(/\r?\n/)) if (l.trim()) this.pushLog(`[sb:err] ${l}`)
+        })
+        child.on("exit", (code, signal) => {
+          this.pushLog(`sing-box exited (code=${code}, signal=${signal})`)
+          if (this.proc === child) this.proc = null
+        })
+        child.on("error", (err) => {
+          this.lastError = err.message
+          this.pushLog(`sing-box error: ${err.message}`)
+        })
+        this.pushLog(`sing-box started with ${sbNodes.length} isolated per-node loopback inbounds`)
+      } catch (err) {
+        this.lastError = err instanceof Error ? err.message : String(err)
+        this.pushLog(`Failed to spawn sing-box: ${this.lastError}`)
+      }
+    }
+
+    return this.getStatus()
+  }
+
+  stop(): void {
+    if (this.xrayProc && this.xrayProc.exitCode === null) {
+      try {
+        this.xrayProc.kill("SIGTERM")
+      } catch {
+        // ignore
+      }
+    }
+    this.xrayProc = null
+    if (this.proc && this.proc.exitCode === null) {
+      try {
+        this.proc.kill("SIGTERM")
+      } catch {
+        // ignore
+      }
+    }
+    this.proc = null
+  }
+}

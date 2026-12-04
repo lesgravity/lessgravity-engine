@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json.schemastore.org/package.json",
+  "name": "lessgravity-engine",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Lessgravity Engine — self-hosted multi-account AI gateway, anti-block router and persistent agent sandbox in a single Docker container",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "install:engine": "npm --prefix engine install",
+    "build": "npm --prefix engine run build",
+    "dev": "npm --prefix engine run dev",
+    "start": "npm --prefix engine run start",
+    "typecheck": "npm --prefix engine run typecheck",
+    "test": "npm --prefix engine run test",
+    "docker:build": "docker build -t ghcr.io/lesgravity/lessgravity-engine:latest .",
+    "docker:up": "docker compose up -d --build",
+    "docker:down": "docker compose down",
+    "docker:logs": "docker compose logs -f lessgravity-engine"
+  }
+}

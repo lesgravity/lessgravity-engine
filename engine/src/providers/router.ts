@@ -1,0 +1,1520 @@
+import type { EngineDatabase } from "../db/database.js"
+import type { EventBus } from "../events/bus.js"
+import type { ProxyManager } from "../network/proxy-manager.js"
+import type { AuthContext } from "../security/auth.js"
+import { generateId } from "../security/crypto.js"
+import type { AccountManager } from "./accounts.js"
+import {
+  formatFriendlyFailureMessage,
+  invokeUpstreamChat,
+  parseUpstreamError,
+  streamUpstreamChat,
+  UpstreamHttpError,
+  type ParsedUpstreamError,
+} from "./adapters.js"
+import {
+  canonicalModelKey,
+  cleanBaseDisplayName,
+  EFFORT_ORDER,
+  isAntigravityNonChatModel,
+  parseEffortVariant,
+  pickDefaultEffort,
+  sortEfforts,
+} from "./antigravity-client.js"
+import { findModelDef, TIER_RANK } from "./catalog.js"
+import type { OAuthManager } from "./oauth.js"
+import { pricingRegistry } from "./pricing.js"
+import {
+  activeRoles,
+  normalizeOrchestrator,
+  ORCHESTRATOR_ROLE_LABELS,
+  pickOrchestratorStage,
+  type OrchestratorStage,
+  type OrchestratorStageContext,
+} from "./orchestrator.js"
+import type {
+  AccountRecord,
+  CanonicalChatRequest,
+  CanonicalChatResponse,
+  CanonicalStreamChunk,
+  CanonicalUsage,
+  EffortLevel,
+  OrchestratorSchema,
+  ProviderId,
+  UnifiedModelEntry,
+} from "./types.js"
+
+const NATIVE_REASONING_MODEL_RE =
+  /^(?:gemini-(?:2\.5|3|4)|claude-(?:opus|sonnet)-(?:4|5)|o[134](?:-|$)|gpt-5|deepseek-(?:r1|reasoner)|glm-5)/i
+
+/**
+ * Given a base or explicit model ID and an optional desired EffortLevel, find the exact
+ * upstream model ID supported by `acc` (or null if `acc` cannot serve this model).
+ * Supports cross-provider canonical matching (e.g. "claude-opus-5.5" <-> "claude-opus-5-5-medium")
+ * while always returning the exact upstream model ID expected by `acc`.
+ */
+function resolveAccountVariantModel(
+  acc: AccountRecord,
+  requestedModel: string,
+  desiredEffort?: EffortLevel
+): string | null {
+  if (acc.models.length === 0) {
+    // Plan-scoped providers must never behave as a wildcard: ZCode/Z.ai rejects arbitrary model
+    // ids with HTTP 400 {"code":3006,"msg":"model not allowed"}, so an empty allowlist means
+    // "not yet discovered" -> this account cannot serve an arbitrary requested model.
+    if (acc.provider === "zcode") return null
+    return requestedModel
+  }
+  if (acc.models.includes("*") || acc.provider === "openrouter" || acc.provider === "cliproxyapi") {
+    return requestedModel
+  }
+
+  const modelSet = new Set(acc.models)
+  const effortGroups = acc.quota.modelEffortGroups || {}
+  const reqCanon = canonicalModelKey(requestedModel)
+  const reqParsed = parseEffortVariant(requestedModel)
+  const reqBaseCanon = canonicalModelKey(reqParsed.baseId)
+  const effectiveEffort = desiredEffort || reqParsed.effort || undefined
+
+  // 1. Check declared groupedModels mapping first (e.g. Antigravity's native groupedModels)
+  let declaredGroup = effortGroups[requestedModel]
+  if (!declaredGroup) {
+    for (const [groupKey, groupVariants] of Object.entries(effortGroups)) {
+      const groupCanon = canonicalModelKey(groupKey)
+      if (groupCanon === reqCanon || (reqParsed.effort && groupCanon === reqBaseCanon)) {
+        declaredGroup = groupVariants
+        break
+      }
+    }
+  }
+  if (declaredGroup && Object.keys(declaredGroup).length > 0) {
+    if (effectiveEffort && declaredGroup[effectiveEffort] && modelSet.has(declaredGroup[effectiveEffort])) {
+      return declaredGroup[effectiveEffort]
+    }
+    if (effectiveEffort) {
+      const targetIdx = EFFORT_ORDER.indexOf(effectiveEffort)
+      let bestEffort: EffortLevel | null = null
+      let bestDist = Infinity
+      for (const eff of Object.keys(declaredGroup) as EffortLevel[]) {
+        if (!modelSet.has(declaredGroup[eff])) continue
+        const dist = Math.abs(EFFORT_ORDER.indexOf(eff) - targetIdx)
+        if (dist < bestDist) {
+          bestDist = dist
+          bestEffort = eff
+        }
+      }
+      if (bestEffort && declaredGroup[bestEffort]) return declaredGroup[bestEffort]
+    }
+    const ordered = sortEfforts(Object.keys(declaredGroup) as EffortLevel[])
+    const fallbackEff = pickDefaultEffort(ordered)
+    if (fallbackEff && declaredGroup[fallbackEff] && modelSet.has(declaredGroup[fallbackEff])) {
+      return declaredGroup[fallbackEff]
+    }
+  }
+
+  // 2. Check suffix variants matching `requestedModel` (exact or canonical base ID)
+  const variantsByEffort = new Map<EffortLevel, string>()
+  let directCanonicalMatch: string | null = null
+  for (const m of acc.models) {
+    const parsed = parseEffortVariant(m, modelSet)
+    const mBaseCanon = canonicalModelKey(parsed.baseId)
+    if (parsed.effort && (parsed.baseId === requestedModel || mBaseCanon === reqCanon || (reqParsed.effort && mBaseCanon === reqBaseCanon))) {
+      variantsByEffort.set(parsed.effort, m)
+    }
+    if (!directCanonicalMatch && (m === requestedModel || canonicalModelKey(m) === reqCanon || (reqParsed.effort && !parsed.effort && mBaseCanon === reqBaseCanon))) {
+      directCanonicalMatch = m
+    }
+  }
+
+  if (variantsByEffort.size > 0) {
+    if (effectiveEffort && variantsByEffort.has(effectiveEffort)) {
+      return variantsByEffort.get(effectiveEffort)!
+    }
+    // If requested effort isn't exact (e.g. user chose "max" on a model with "high"), pick closest effort!
+    if (effectiveEffort) {
+      const targetIdx = EFFORT_ORDER.indexOf(effectiveEffort)
+      let bestEffort: EffortLevel | null = null
+      let bestDist = Infinity
+      for (const eff of variantsByEffort.keys()) {
+        const dist = Math.abs(EFFORT_ORDER.indexOf(eff) - targetIdx)
+        if (dist < bestDist) {
+          bestDist = dist
+          bestEffort = eff
+        }
+      }
+      if (bestEffort) return variantsByEffort.get(bestEffort)!
+    }
+    // If bare base model also exists verbatim, prefer it when no effort was explicitly requested
+    if (modelSet.has(requestedModel)) return requestedModel
+    if (directCanonicalMatch && !effectiveEffort) return directCanonicalMatch
+    const defEff = pickDefaultEffort(sortEfforts(variantsByEffort.keys()))
+    if (defEff && variantsByEffort.has(defEff)) return variantsByEffort.get(defEff)!
+  }
+
+  // 3. Exact or canonical match (handles non-effort models across dot/dash naming conventions)
+  if (modelSet.has(requestedModel)) {
+    return requestedModel
+  }
+  if (directCanonicalMatch) {
+    return directCanonicalMatch
+  }
+
+  return null
+}
+
+export interface ModelRouteRule {
+  id: string
+  ownerUserId: string | null
+  name: string
+  pattern: string
+  matchType: "exact" | "prefix" | "regex"
+  targetModel: string
+  targetProvider: string
+  strategy: "highest_quota" | "tiered_priority" | "round_robin" | "lowest_latency"
+  fallbackModels: string[]
+  orchestrator: OrchestratorSchema
+  isBackgroundDowngrade: boolean
+  enabled: boolean
+  priority: number
+  createdAt: string
+}
+
+export class GatewayRouter {
+  private rrCounter = 0
+
+  constructor(
+    private readonly database: EngineDatabase,
+    private readonly accounts: AccountManager,
+    private readonly oauth: OAuthManager,
+    private readonly proxies: ProxyManager,
+    private readonly bus: EventBus
+  ) {}
+
+  private mapRouteRow(r: Record<string, unknown>): ModelRouteRule {
+    const targetModel = String(r.target_model)
+    const fallbackModels: string[] = JSON.parse(String(r.fallback_models_json || "[]"))
+    let rawOrch: unknown = undefined
+    try {
+      rawOrch = r.orchestrator_json ? JSON.parse(String(r.orchestrator_json)) : undefined
+    } catch {
+      rawOrch = undefined
+    }
+    const orchestrator = normalizeOrchestrator(rawOrch, { targetModel, fallbackModels })
+    return {
+      id: String(r.id),
+      ownerUserId: r.owner_user_id ? String(r.owner_user_id) : null,
+      name: String(r.name),
+      pattern: String(r.pattern),
+      matchType: String(r.match_type || "exact") as ModelRouteRule["matchType"],
+      targetModel: orchestrator.roles.worker.model || targetModel,
+      targetProvider: String(r.target_provider || ""),
+      strategy: String(r.strategy || "highest_quota") as ModelRouteRule["strategy"],
+      fallbackModels: orchestrator.roles.worker.fallbackModels || fallbackModels,
+      orchestrator,
+      isBackgroundDowngrade: Boolean(r.is_background_downgrade),
+      enabled: Boolean(r.enabled),
+      priority: Number(r.priority || 50),
+      createdAt: String(r.created_at),
+    }
+  }
+
+  listModelRoutes(auth?: AuthContext): ModelRouteRule[] {
+    if (!auth) {
+      const rows = this.database.db
+        .prepare("SELECT * FROM model_routes ORDER BY priority ASC, created_at ASC")
+        .all() as Record<string, unknown>[]
+      return rows.map((r) => this.mapRouteRow(r))
+    }
+    if (auth.role === "admin") {
+      const rows = this.database.db
+        .prepare(
+          `SELECT * FROM model_routes
+           ORDER BY CASE WHEN owner_user_id IS NULL THEN 0 WHEN owner_user_id = ? THEN 1 ELSE 2 END, priority ASC, created_at ASC`
+        )
+        .all(auth.userId) as Record<string, unknown>[]
+      return rows.map((r) => this.mapRouteRow(r))
+    }
+    const rows = this.database.db
+      .prepare(
+        `SELECT * FROM model_routes
+         WHERE owner_user_id IS NULL OR owner_user_id = ?
+         ORDER BY CASE WHEN owner_user_id = ? THEN 0 ELSE 1 END, priority ASC, created_at ASC`
+      )
+      .all(auth.userId, auth.userId) as Record<string, unknown>[]
+    return rows.map((r) => this.mapRouteRow(r))
+  }
+
+  upsertModelRoute(
+    rule: Partial<ModelRouteRule> & { name: string; pattern: string; targetModel: string; isShared?: boolean },
+    auth?: AuthContext
+  ): ModelRouteRule {
+    const id = rule.id || generateId("route")
+    const now = new Date().toISOString()
+
+    const existingRow = rule.id
+      ? (this.database.db.prepare("SELECT * FROM model_routes WHERE id = ?").get(rule.id) as Record<string, unknown> | undefined)
+      : undefined
+
+    let ownerUserId: string | null = null
+    if (existingRow) {
+      const existingOwner = existingRow.owner_user_id ? String(existingRow.owner_user_id) : null
+      if (auth && auth.role !== "admin" && existingOwner !== auth.userId) {
+        throw new Error("Forbidden: cannot edit another user's or global model profile")
+      }
+      ownerUserId =
+        auth?.role === "admin" && rule.isShared !== undefined
+          ? rule.isShared
+            ? null
+            : auth.userId
+          : existingOwner
+    } else if (auth) {
+      ownerUserId = auth.role === "admin" && rule.isShared !== false ? null : auth.userId
+    }
+
+    const orchestrator = normalizeOrchestrator(rule.orchestrator, {
+      targetModel: rule.targetModel,
+      fallbackModels: rule.fallbackModels || [],
+    })
+    const effectiveTargetModel = orchestrator.roles.worker.model || rule.targetModel
+    const effectiveFallbackModels = orchestrator.roles.worker.fallbackModels || rule.fallbackModels || []
+
+    this.database.db
+      .prepare(
+        `INSERT INTO model_routes (id, owner_user_id, name, pattern, match_type, target_model, target_provider, strategy, fallback_models_json, orchestrator_json, is_background_downgrade, enabled, priority, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           owner_user_id = excluded.owner_user_id,
+           name = excluded.name,
+           pattern = excluded.pattern,
+           match_type = excluded.match_type,
+           target_model = excluded.target_model,
+           target_provider = excluded.target_provider,
+           strategy = excluded.strategy,
+           fallback_models_json = excluded.fallback_models_json,
+           orchestrator_json = excluded.orchestrator_json,
+           is_background_downgrade = excluded.is_background_downgrade,
+           enabled = excluded.enabled,
+           priority = excluded.priority`
+      )
+      .run(
+        id,
+        ownerUserId,
+        rule.name,
+        rule.pattern,
+        rule.matchType || "exact",
+        effectiveTargetModel,
+        rule.targetProvider || "",
+        rule.strategy || "highest_quota",
+        JSON.stringify(effectiveFallbackModels),
+        JSON.stringify(orchestrator),
+        rule.isBackgroundDowngrade ? 1 : 0,
+        rule.enabled === false ? 0 : 1,
+        rule.priority ?? 50,
+        now
+      )
+    this.bus.publish({
+      type: "routes.updated",
+      userId: ownerUserId,
+      payload: { action: "upsert", routeId: id },
+    })
+    return this.listModelRoutes(auth).find((r) => r.id === id)!
+  }
+
+  deleteModelRoute(id: string, auth?: AuthContext): { ok: boolean; forbidden?: boolean } {
+    const existingRow = this.database.db
+      .prepare("SELECT owner_user_id FROM model_routes WHERE id = ?")
+      .get(id) as { owner_user_id?: string | null } | undefined
+    if (!existingRow) return { ok: false }
+    const existingOwner = existingRow.owner_user_id ? String(existingRow.owner_user_id) : null
+    if (auth && auth.role !== "admin" && existingOwner !== auth.userId) {
+      return { ok: false, forbidden: true }
+    }
+    const res = this.database.db.prepare("DELETE FROM model_routes WHERE id = ?").run(id)
+    const ok = Number(res.changes) > 0
+    if (ok) {
+      this.bus.publish({
+        type: "routes.updated",
+        userId: existingOwner,
+        payload: { action: "delete", routeId: id },
+      })
+    }
+    return { ok }
+  }
+
+  /**
+   * Unified Mixed Model List combining all subscriptions & API keys visible to the caller.
+   * Effort-suffixed variants (e.g. model-low, model-medium, model-high, model-xhigh) are
+   * collapsed into a single model entry with `availableEfforts` and `effortVariants`.
+   */
+  getUnifiedModelCatalog(auth: AuthContext): UnifiedModelEntry[] {
+    const visibleAccounts = this.accounts.listVisibleAccounts(auth).filter((a) => a.enabled)
+    const now = Date.now()
+    const byBaseModel = new Map<
+      string,
+      {
+        providers: Set<ProviderId>
+        readyAccounts: Set<string>
+        totalAccounts: Set<string>
+        quotaSum: number
+        quotaSamples: number
+        bestTier: AccountRecord["tier"]
+        efforts: Set<EffortLevel>
+        effortVariants: Record<string, string>
+        rawModelIds: Set<string>
+        upstreamDisplayName?: string
+        hasDirectBase: boolean
+      }
+    >()
+
+    for (const acc of visibleAccounts) {
+      if (
+        !auth.isMasterAdmin &&
+        auth.quotas.allowedProviders.length > 0 &&
+        !auth.quotas.allowedProviders.includes("*") &&
+        !auth.quotas.allowedProviders.includes(acc.provider)
+      ) {
+        continue
+      }
+
+      const isReady =
+        acc.healthStatus !== "forbidden_403" &&
+        acc.healthStatus !== "disabled" &&
+        (!acc.cooldownUntil || new Date(acc.cooldownUntil).getTime() <= now)
+
+      const accModelSet = new Set(acc.models)
+      const displayNames = acc.quota.modelDisplayNames || {}
+
+      // Reverse map from Antigravity's native groupedModels: memberId -> { baseId, effort }
+      const declaredMemberMap = new Map<string, { baseId: string; effort: EffortLevel }>()
+      for (const [groupKey, variants] of Object.entries(acc.quota.modelEffortGroups || {})) {
+        for (const [eff, memberId] of Object.entries(variants)) {
+          declaredMemberMap.set(memberId, { baseId: groupKey, effort: eff as EffortLevel })
+        }
+      }
+
+      for (const rawModelId of acc.models) {
+        if (/(?:^|[-_])disabled(?:[-_]|$)/i.test(rawModelId)) {
+          continue
+        }
+        if (acc.provider === "antigravity" && isAntigravityNonChatModel(rawModelId)) {
+          continue
+        }
+
+        const declared = declaredMemberMap.get(rawModelId)
+        const parsed = declared || parseEffortVariant(rawModelId, accModelSet)
+        const rawBaseId = parsed.baseId
+        const baseId = canonicalModelKey(rawBaseId) || rawBaseId
+
+        if (
+          !auth.isMasterAdmin &&
+          auth.quotas.allowedModels.length > 0 &&
+          !auth.quotas.allowedModels.includes("*") &&
+          !auth.quotas.allowedModels.some(
+            (pat) =>
+              pat === rawModelId ||
+              pat === rawBaseId ||
+              pat === baseId ||
+              canonicalModelKey(pat) === baseId ||
+              (pat.endsWith("*") &&
+                (rawModelId.startsWith(pat.slice(0, -1)) ||
+                  rawBaseId.startsWith(pat.slice(0, -1)) ||
+                  baseId.startsWith(pat.slice(0, -1))))
+          )
+        ) {
+          continue
+        }
+
+        let agg = byBaseModel.get(baseId)
+        if (!agg) {
+          agg = {
+            providers: new Set<ProviderId>(),
+            readyAccounts: new Set<string>(),
+            totalAccounts: new Set<string>(),
+            quotaSum: 0,
+            quotaSamples: 0,
+            bestTier: acc.tier,
+            efforts: new Set<EffortLevel>(),
+            effortVariants: {},
+            rawModelIds: new Set<string>(),
+            hasDirectBase: false,
+          }
+          byBaseModel.set(baseId, agg)
+        }
+
+        agg.providers.add(acc.provider)
+        agg.totalAccounts.add(acc.id)
+        agg.rawModelIds.add(rawModelId)
+
+        const perModelBucket = acc.quota.perModel?.[rawModelId] || acc.quota.perModel?.[baseId]
+        const modelCooldownActive = Boolean(
+          perModelBucket?.cooldownUntil && Date.parse(perModelBucket.cooldownUntil) > now
+        )
+        const modelQuota = modelCooldownActive
+          ? 0
+          : typeof perModelBucket?.remainingPct === "number"
+            ? perModelBucket.remainingPct
+            : acc.quota.overallRemainingPct ?? 100
+        if (isReady && !modelCooldownActive && modelQuota > 0) {
+          agg.readyAccounts.add(acc.id)
+        }
+        agg.quotaSum += modelQuota
+        agg.quotaSamples++
+
+        if ((TIER_RANK[acc.tier] || 0) > (TIER_RANK[agg.bestTier] || 0)) {
+          agg.bestTier = acc.tier
+        }
+
+        if (parsed.effort) {
+          agg.efforts.add(parsed.effort)
+          if (!agg.effortVariants[parsed.effort]) {
+            agg.effortVariants[parsed.effort] = rawModelId
+          }
+        } else {
+          agg.hasDirectBase = true
+        }
+
+        if (!agg.upstreamDisplayName) {
+          const rawName = displayNames[rawBaseId] || displayNames[baseId] || displayNames[rawModelId]
+          if (rawName) agg.upstreamDisplayName = rawName
+        }
+      }
+    }
+
+    const created = Math.floor(Date.now() / 1000)
+    const entries: UnifiedModelEntry[] = []
+
+    // Include dynamic "auto" virtual alias ONLY when at least one real live model exists
+    if (byBaseModel.size > 0) {
+      const visibleRoutes = this.listModelRoutes(auth).filter((r) => r.enabled)
+
+      const computeProfileMetrics = (rt: ModelRouteRule) => {
+        const roles = activeRoles(rt.orchestrator)
+        const allRoleModels: string[] = []
+        for (const { cfg } of roles) {
+          if (cfg.model) allRoleModels.push(cfg.model)
+          for (const fb of cfg.fallbackModels || []) {
+            if (fb) allRoleModels.push(fb)
+          }
+        }
+        const profileModels = Array.from(
+          new Set(
+            (allRoleModels.length > 0 ? allRoleModels : [rt.targetModel, ...(rt.fallbackModels || [])]).filter(Boolean)
+          )
+        )
+        const orchestratorRoles = roles.map(({ role, cfg }) => ({
+          role,
+          label: ORCHESTRATOR_ROLE_LABELS[role],
+          model: cfg.model,
+          ...(cfg.effort ? { effort: cfg.effort } : {}),
+        }))
+        const provSet = new Set<ProviderId>()
+        const readyAccs = new Set<string>()
+        const totalAccs = new Set<string>()
+        const effortSet = new Set<EffortLevel>()
+        let bestQuota = -1
+        let supportsVision = false
+        let supportsThinking = false
+        for (const mid of profileModels) {
+          const agg = byBaseModel.get(mid) || byBaseModel.get(canonicalModelKey(mid))
+          if (agg) {
+            for (const p of agg.providers) provSet.add(p)
+            for (const a of agg.readyAccounts) readyAccs.add(a)
+            for (const a of agg.totalAccounts) totalAccs.add(a)
+            for (const e of agg.efforts) effortSet.add(e)
+            if (agg.efforts.size === 0 && NATIVE_REASONING_MODEL_RE.test(mid)) {
+              effortSet.add("low")
+              effortSet.add("medium")
+              effortSet.add("high")
+            }
+            const q = Math.round(agg.quotaSum / Math.max(1, agg.quotaSamples))
+            if (q > bestQuota) bestQuota = q
+            const def = findModelDef(mid)
+            if (def?.supportsVision ?? /gemini|claude|gpt/i.test(mid)) supportsVision = true
+            if (def?.supportsThinking || agg.efforts.size > 0 || /thinking|reasoner|r1|neon|carbon|opus|sonnet/i.test(mid)) {
+              supportsThinking = true
+            }
+          }
+        }
+        let availableEfforts = sortEfforts(effortSet)
+        if (availableEfforts.length === 0) {
+          availableEfforts = ["low", "medium", "high"]
+        }
+        const defaultEffort = pickDefaultEffort(availableEfforts)
+        return {
+          profileModels,
+          orchestratorMode: rt.orchestrator.mode,
+          orchestratorRoles,
+          providers:
+            provSet.size > 0
+              ? Array.from(provSet)
+              : Array.from(new Set(visibleAccounts.map((a) => a.provider))),
+          accountsReady:
+            totalAccs.size > 0
+              ? readyAccs.size
+              : visibleAccounts.filter((a) => a.healthStatus === "healthy").length,
+          accountsTotal: totalAccs.size > 0 ? totalAccs.size : visibleAccounts.length,
+          avgQuotaPct:
+            bestQuota >= 0
+              ? bestQuota
+              : Math.round(
+                  visibleAccounts.reduce((s, a) => s + (a.quota.overallRemainingPct ?? 100), 0) /
+                    Math.max(1, visibleAccounts.length)
+                ),
+          supportsVision,
+          supportsThinking,
+          availableEfforts,
+          defaultEffort,
+        }
+      }
+
+      const existingAuto = visibleRoutes.find((r) => r.matchType === "exact" && r.pattern === "auto")
+      if (!byBaseModel.has("auto")) {
+        const autoMetrics = existingAuto ? computeProfileMetrics(existingAuto) : null
+        entries.push({
+          id: "auto",
+          object: "model",
+          created,
+          owned_by: "lessgravity-router",
+          displayName: existingAuto ? existingAuto.name : "Auto (лучший доступный аккаунт)",
+          family: "router",
+          providers:
+            autoMetrics?.providers || Array.from(new Set(visibleAccounts.map((a) => a.provider))),
+          accountsReady:
+            autoMetrics?.accountsReady ?? visibleAccounts.filter((a) => a.healthStatus === "healthy").length,
+          accountsTotal: autoMetrics?.accountsTotal ?? visibleAccounts.length,
+          avgQuotaPct:
+            autoMetrics?.avgQuotaPct ??
+            Math.round(
+              visibleAccounts.reduce((s, a) => s + (a.quota.overallRemainingPct ?? 100), 0) /
+                Math.max(1, visibleAccounts.length)
+            ),
+          bestTier: "ultra",
+          contextWindow: 200_000,
+          maxOutputTokens: 32_768,
+          supportsTools: true,
+          supportsVision: autoMetrics ? autoMetrics.supportsVision : true,
+          supportsThinking: autoMetrics ? autoMetrics.supportsThinking : true,
+          ...(existingAuto && autoMetrics
+            ? {
+                isProfile: true,
+                isOrchestrator: true,
+                orchestratorMode: autoMetrics.orchestratorMode,
+                orchestratorRoles: autoMetrics.orchestratorRoles,
+                profileModels: autoMetrics.profileModels,
+                profileStrategy: existingAuto.strategy,
+                ownerUserId: existingAuto.ownerUserId,
+                availableEfforts: autoMetrics.availableEfforts,
+                defaultEffort: autoMetrics.defaultEffort,
+              }
+            : {}),
+          inputCostPer1M: 0,
+          outputCostPer1M: 0,
+        })
+      }
+
+      const exactRoutes = visibleRoutes.filter(
+        (r) => r.matchType === "exact" && r.pattern !== "auto"
+      )
+      const seenPatterns = new Set<string>(["auto"])
+      for (const rt of exactRoutes) {
+        if (byBaseModel.has(rt.pattern) || seenPatterns.has(rt.pattern)) continue
+        seenPatterns.add(rt.pattern)
+        const metrics = computeProfileMetrics(rt)
+        entries.push({
+          id: rt.pattern,
+          object: "model",
+          created,
+          owned_by: "lessgravity-router",
+          displayName: rt.name,
+          family: "router",
+          providers: metrics.providers,
+          accountsReady: metrics.accountsReady,
+          accountsTotal: metrics.accountsTotal,
+          avgQuotaPct: metrics.avgQuotaPct,
+          bestTier: "ultra",
+          contextWindow: 200_000,
+          maxOutputTokens: 32_768,
+          supportsTools: true,
+          supportsVision: metrics.supportsVision,
+          supportsThinking: metrics.supportsThinking,
+          availableEfforts: metrics.availableEfforts,
+          defaultEffort: metrics.defaultEffort,
+          isProfile: true,
+          isOrchestrator: true,
+          orchestratorMode: metrics.orchestratorMode,
+          orchestratorRoles: metrics.orchestratorRoles,
+          profileModels: metrics.profileModels,
+          profileStrategy: rt.strategy,
+          ownerUserId: rt.ownerUserId,
+          inputCostPer1M: 0,
+          outputCostPer1M: 0,
+        })
+      }
+    }
+
+    // Drop redundant "-tiered" internal routing aliases when the clean base model already exists
+    for (const baseId of Array.from(byBaseModel.keys())) {
+      if (baseId.endsWith("-tiered") && byBaseModel.has(baseId.slice(0, -"-tiered".length))) {
+        byBaseModel.delete(baseId)
+      }
+    }
+
+    const builtModelEntries: UnifiedModelEntry[] = []
+    for (const [baseId, agg] of byBaseModel.entries()) {
+      const def = findModelDef(baseId)
+      const providers = Array.from(agg.providers)
+      let availableEfforts = sortEfforts(agg.efforts)
+      if (availableEfforts.length === 0 && NATIVE_REASONING_MODEL_RE.test(baseId)) {
+        availableEfforts = ["low", "medium", "high"]
+      }
+      const defaultEffort = pickDefaultEffort(availableEfforts)
+      const supportsThinking =
+        def?.supportsThinking ||
+        availableEfforts.length > 0 ||
+        /thinking|reasoner|r1|neon|carbon|opus|sonnet/i.test(baseId)
+
+      builtModelEntries.push({
+        id: baseId,
+        object: "model",
+        created,
+        owned_by: providers.join("+"),
+        displayName: def?.displayName || cleanBaseDisplayName(baseId, agg.upstreamDisplayName),
+        family: def?.family || providers[0] || "custom",
+        providers,
+        accountsReady: agg.readyAccounts.size,
+        accountsTotal: agg.totalAccounts.size,
+        avgQuotaPct: Math.round(agg.quotaSum / Math.max(1, agg.quotaSamples)),
+        bestTier: agg.bestTier,
+        contextWindow: def?.contextWindow || 200_000,
+        maxOutputTokens: def?.maxOutputTokens || 32_768,
+        supportsTools: def?.supportsTools ?? true,
+        supportsVision: def?.supportsVision ?? /gemini|claude|gpt/i.test(baseId),
+        supportsThinking,
+        ...(availableEfforts.length > 0 ? { availableEfforts, defaultEffort } : {}),
+        ...(Object.keys(agg.effortVariants).length > 0 ? { effortVariants: agg.effortVariants } : {}),
+        rawModelIds: Array.from(agg.rawModelIds),
+        inputCostPer1M: def?.inputCostPer1M ?? 0,
+        outputCostPer1M: def?.outputCostPer1M ?? 0,
+      })
+    }
+
+    // Final safety deduplication: merge any remaining entries that have the exact same displayName
+    const mergedByDisplay = new Map<string, UnifiedModelEntry>()
+    for (const entry of builtModelEntries) {
+      const key = entry.displayName.trim().toLowerCase()
+      const existing = mergedByDisplay.get(key)
+      if (!existing) {
+        mergedByDisplay.set(key, entry)
+        continue
+      }
+      const preferNewId = entry.id.length < existing.id.length && !entry.id.includes("preview")
+      const mergedProviders = Array.from(new Set([...existing.providers, ...entry.providers]))
+      const mergedEfforts = sortEfforts([
+        ...(existing.availableEfforts || []),
+        ...(entry.availableEfforts || []),
+      ])
+      const mergedRaw = Array.from(new Set([...(existing.rawModelIds || []), ...(entry.rawModelIds || [])]))
+      mergedByDisplay.set(key, {
+        ...existing,
+        id: preferNewId ? entry.id : existing.id,
+        owned_by: mergedProviders.join("+"),
+        providers: mergedProviders,
+        accountsReady: Math.max(existing.accountsReady, entry.accountsReady),
+        accountsTotal: Math.max(existing.accountsTotal, entry.accountsTotal),
+        avgQuotaPct: Math.max(existing.avgQuotaPct, entry.avgQuotaPct),
+        supportsThinking: existing.supportsThinking || entry.supportsThinking,
+        supportsVision: existing.supportsVision || entry.supportsVision,
+        ...(mergedEfforts.length > 0
+          ? { availableEfforts: mergedEfforts, defaultEffort: pickDefaultEffort(mergedEfforts) }
+          : {}),
+        ...(existing.effortVariants || entry.effortVariants
+          ? { effortVariants: { ...(entry.effortVariants || {}), ...(existing.effortVariants || {}) } }
+          : {}),
+        rawModelIds: mergedRaw,
+      })
+    }
+    entries.push(...mergedByDisplay.values())
+
+    return entries.sort((a, b) => {
+      if (a.family === "router" && b.family !== "router") return -1
+      if (b.family === "router" && a.family !== "router") return 1
+      return b.avgQuotaPct - a.avgQuotaPct || a.id.localeCompare(b.id)
+    })
+  }
+
+  findMatchingRoute(auth: AuthContext, requestedModel: string): ModelRouteRule | null {
+    const routes = this.listModelRoutes(auth).filter((r) => r.enabled)
+    let probe = requestedModel
+    if (probe.includes(":")) {
+      const [, rest] = probe.split(":", 2)
+      if (rest) probe = rest
+    }
+    for (const rule of routes) {
+      if (rule.matchType === "exact" && rule.pattern === probe) return rule
+      if (rule.matchType === "prefix" && probe.startsWith(rule.pattern)) return rule
+      if (rule.matchType === "regex") {
+        try {
+          if (new RegExp(rule.pattern, "i").test(probe)) return rule
+        } catch {
+          // ignore malformed regex
+        }
+      }
+    }
+    return null
+  }
+
+  resolveOrchestratorStage(
+    auth: AuthContext,
+    requestedModel: string,
+    ctx: OrchestratorStageContext
+  ): {
+    route: ModelRouteRule
+    stage: OrchestratorStage
+    strategy: ModelRouteRule["strategy"]
+  } | null {
+    const route = this.findMatchingRoute(auth, requestedModel)
+    if (!route) return null
+    const stage = pickOrchestratorStage(route.orchestrator, ctx)
+    return { route, stage, strategy: route.strategy }
+  }
+
+  private isBackgroundTaskPrompt(req: CanonicalChatRequest): boolean {
+    if (req.messages.length > 3) return false
+    const last = req.messages[req.messages.length - 1]
+    const txt = typeof last?.content === "string" ? last.content.toLowerCase() : ""
+    if (!txt || txt.length > 320) return false
+    return (
+      txt.includes("generate a short title") ||
+      txt.includes("summarize this conversation title") ||
+      txt.includes("suggest a title") ||
+      txt.includes("write a 3-5 word title")
+    )
+  }
+
+  private resolveCandidates(
+    auth: AuthContext,
+    req: CanonicalChatRequest
+  ): Array<{ account: AccountRecord; resolvedModel: string }> {
+    const settings = this.database.getSettings()
+    const routes = this.listModelRoutes(auth).filter((r) => r.enabled)
+
+    let primaryModel = req.model
+    let targetProvider = ""
+    let fallbackModels: string[] = Array.isArray(req.overrideFallbackModels)
+      ? [...req.overrideFallbackModels]
+      : []
+    let strategy = req.overrideStrategy || settings.rotationStrategy
+    let matchedRoute = Boolean(req.overrideFallbackModels || req.overrideStrategy)
+
+    // Explicit provider prefix support: e.g. "provider:model-id"
+    if (primaryModel.includes(":")) {
+      const [prov, rest] = primaryModel.split(":", 2)
+      if (rest) {
+        targetProvider = prov
+        primaryModel = rest
+      }
+    }
+
+    // Silent background downgrading (only when explicitly configured with a real model)
+    if (
+      settings.backgroundDowngradeEnabled &&
+      settings.backgroundDowngradeModel &&
+      this.isBackgroundTaskPrompt(req)
+    ) {
+      primaryModel = settings.backgroundDowngradeModel
+    }
+
+    // Apply Model Router Center rules unless explicit orchestrator stage overrides were supplied
+    if (!req.overrideFallbackModels && !req.overrideStrategy) {
+      for (const rule of routes) {
+        let matched = false
+        if (rule.matchType === "exact") matched = rule.pattern === primaryModel
+        else if (rule.matchType === "prefix") matched = primaryModel.startsWith(rule.pattern)
+        else if (rule.matchType === "regex") {
+          try {
+            matched = new RegExp(rule.pattern, "i").test(primaryModel)
+          } catch {
+            matched = false
+          }
+        }
+        if (matched) {
+          primaryModel = rule.targetModel
+          if (rule.targetProvider) targetProvider = rule.targetProvider
+          fallbackModels = rule.fallbackModels
+          strategy = rule.strategy
+          matchedRoute = true
+          break
+        }
+      }
+    }
+
+    const visibleAccounts = this.accounts.listVisibleAccounts(auth)
+    const now = Date.now()
+    const modelSequence = Array.from(new Set([primaryModel, ...fallbackModels]))
+    const result: Array<{ account: AccountRecord; resolvedModel: string }> = []
+
+    const eligibleAccounts = visibleAccounts.filter((a) => {
+      if (!a.enabled) return false
+      if (a.healthStatus === "forbidden_403" || a.healthStatus === "disabled") return false
+      if (a.cooldownUntil && new Date(a.cooldownUntil).getTime() > now) return false
+      return true
+    })
+
+    const getModelBucket = (acc: AccountRecord, modelKey: string) => {
+      const pm = acc.quota.perModel
+      if (!pm) return undefined
+      if (pm[modelKey]) return pm[modelKey]
+      const canon = canonicalModelKey(parseEffortVariant(modelKey).baseId)
+      if (pm[canon]) return pm[canon]
+      for (const [k, v] of Object.entries(pm)) {
+        if (canonicalModelKey(parseEffortVariant(k).baseId) === canon) return v
+      }
+      return undefined
+    }
+
+    const isModelCooledDown = (acc: AccountRecord, modelKey: string): boolean => {
+      const b = getModelBucket(acc, modelKey)
+      return Boolean(b?.cooldownUntil && Date.parse(b.cooldownUntil) > now)
+    }
+
+    // Copilot-style metered credits: the provider reports a hard entitlement (AI credits). When it is
+    // used up, premium models are NOT usable — the account must not be advertised as healthy for them.
+    const creditsExhausted = (acc: AccountRecord): boolean => {
+      const c = acc.quota.credits
+      if (!c || c.unlimited) return false
+      return c.remaining <= 0
+    }
+
+    const requiresPremiumCredits = (acc: AccountRecord, modelKey: string): boolean => {
+      const billing = acc.quota.modelBilling
+      const canon = canonicalModelKey(parseEffortVariant(modelKey).baseId)
+      if (!billing) return acc.provider === "copilot"
+      const direct = billing[modelKey] || billing[canon]
+      if (direct) return direct.premium
+      for (const [k, v] of Object.entries(billing)) {
+        if (canonicalModelKey(parseEffortVariant(k).baseId) === canon) return v.premium
+      }
+      return acc.provider === "copilot"
+    }
+
+    const getModelQuotaPct = (acc: AccountRecord, modelKey: string): number => {
+      if (isModelCooledDown(acc, modelKey)) return 0
+      if (creditsExhausted(acc) && requiresPremiumCredits(acc, modelKey)) return 0
+      const isPayg = acc.authType === "api_key" || acc.authType === "relay"
+      if (isPayg) {
+        const billing = acc.quota.billing
+        const depleted =
+          billing?.balanceAvailable === false ||
+          (typeof billing?.balanceAmount === "number" && billing.balanceAmount <= 0)
+        const overBudget =
+          typeof billing?.monthlyBudgetUsd === "number" &&
+          billing.monthlyBudgetUsd > 0 &&
+          (billing.spentUsd || 0) >= billing.monthlyBudgetUsd
+        return depleted || overBudget ? 0 : 100
+      }
+      const bucket = getModelBucket(acc, modelKey)
+      if (bucket && typeof bucket.remainingPct === "number") return bucket.remainingPct
+      return acc.quota.overallRemainingPct ?? 50
+    }
+
+    const scoreAccountCandidate = (acc: AccountRecord, modelKey: string) => {
+      const isPayg = acc.authType === "api_key" || acc.authType === "relay"
+      const tierScore = (TIER_RANK[acc.tier] || 1) * 40
+      const priorityScore = acc.priority * 20
+      const cooledDown = isModelCooledDown(acc, modelKey)
+      const quotaPct = getModelQuotaPct(acc, modelKey)
+      if (cooledDown) return -10_000 + priorityScore
+      if (isPayg) {
+        const paygBase = quotaPct <= 0 ? -5000 : 200
+        return paygBase + priorityScore + tierScore
+      }
+      const subBonus = quotaPct > 0 ? 600 : -2000
+      return subBonus + quotaPct * 6 + priorityScore + tierScore
+    }
+
+    interface CandidateEntry {
+      account: AccountRecord
+      resolvedModel: string
+      modelIdx: number
+      quotaPct: number
+    }
+
+    const allCandidates: CandidateEntry[] = []
+    for (let modelIdx = 0; modelIdx < modelSequence.length; modelIdx++) {
+      const candidateModel = modelSequence[modelIdx]
+      for (const acc of eligibleAccounts) {
+        if (targetProvider && acc.provider !== targetProvider) continue
+        const resolved = resolveAccountVariantModel(acc, candidateModel, req.reasoningEffort)
+        if (resolved) {
+          allCandidates.push({
+            account: acc,
+            resolvedModel: resolved,
+            modelIdx,
+            quotaPct: getModelQuotaPct(acc, resolved),
+          })
+        }
+      }
+    }
+
+    if (allCandidates.length > 0) {
+      if (matchedRoute && modelSequence.length > 1 && strategy === "highest_quota") {
+        // Pool mode: pick whichever model + account inside the user's profile has the highest available quota!
+        allCandidates.sort((a, b) => {
+          const scoreDiff =
+            scoreAccountCandidate(b.account, b.resolvedModel) -
+            scoreAccountCandidate(a.account, a.resolvedModel)
+          if (scoreDiff !== 0) return scoreDiff
+          return a.modelIdx - b.modelIdx
+        })
+      } else if (strategy === "round_robin") {
+        allCandidates.sort((a, b) => {
+          const aExhausted = a.quotaPct <= 0 ? 1 : 0
+          const bExhausted = b.quotaPct <= 0 ? 1 : 0
+          if (aExhausted !== bExhausted) return aExhausted - bExhausted
+          const aPayg = a.account.authType === "api_key" || a.account.authType === "relay" ? 1 : 0
+          const bPayg = b.account.authType === "api_key" || b.account.authType === "relay" ? 1 : 0
+          if (aPayg !== bPayg) return aPayg - bPayg
+          return (a.account.lastUsedAt || "").localeCompare(b.account.lastUsedAt || "") || a.modelIdx - b.modelIdx
+        })
+        if (allCandidates.length > 1) {
+          const healthyCount = allCandidates.filter((c) => c.quotaPct > 0).length
+          if (healthyCount > 1) {
+            const shift = this.rrCounter++ % healthyCount
+            const head = allCandidates.slice(0, healthyCount)
+            const tail = allCandidates.slice(healthyCount)
+            head.push(...head.splice(0, shift))
+            allCandidates.splice(0, allCandidates.length, ...head, ...tail)
+          }
+        }
+      } else {
+        // Strict profile fallback order (tiered_priority / default), skipping known 0%-exhausted models first
+        allCandidates.sort((a, b) => {
+          const aExhausted = a.quotaPct <= 0 ? 1 : 0
+          const bExhausted = b.quotaPct <= 0 ? 1 : 0
+          if (aExhausted !== bExhausted) return aExhausted - bExhausted
+          if (a.modelIdx !== b.modelIdx) return a.modelIdx - b.modelIdx
+          if (strategy === "tiered_priority") {
+            const aPayg = a.account.authType === "api_key" || a.account.authType === "relay" ? 1 : 0
+            const bPayg = b.account.authType === "api_key" || b.account.authType === "relay" ? 1 : 0
+            return (
+              b.account.priority - a.account.priority ||
+              aPayg - bPayg ||
+              (TIER_RANK[b.account.tier] || 0) - (TIER_RANK[a.account.tier] || 0) ||
+              b.quotaPct - a.quotaPct
+            )
+          }
+          return (
+            scoreAccountCandidate(b.account, b.resolvedModel) -
+            scoreAccountCandidate(a.account, a.resolvedModel)
+          )
+        })
+      }
+
+      // If any non-cooled-down healthy candidates exist, skip actively cooled-down models so we never waste a doomed request
+      const hasHealthyCandidate = allCandidates.some((c) => !isModelCooledDown(c.account, c.resolvedModel))
+      for (const c of allCandidates) {
+        if (hasHealthyCandidate && isModelCooledDown(c.account, c.resolvedModel)) continue
+        result.push({ account: c.account, resolvedModel: c.resolvedModel })
+      }
+    }
+
+    // Last-resort fallback: if "auto" was requested and none matched explicit routes, use best subscription first, then API keys
+    if (result.length === 0 && (req.model === "auto" || req.model === "fast") && eligibleAccounts.length > 0) {
+      const rankedFallback = [...eligibleAccounts]
+        .filter((acc) => acc.models.length > 0)
+        .sort((a, b) => scoreAccountCandidate(b, b.models[0]) - scoreAccountCandidate(a, a.models[0]))
+      for (const acc of rankedFallback) {
+        result.push({ account: acc, resolvedModel: acc.models[0] })
+      }
+    }
+
+    return result
+  }
+
+  private logRequest(entry: {
+    userId: string
+    apiKeyId: string | null
+    protocol: string
+    requestedModel: string
+    resolvedModel: string
+    provider: string
+    accountId: string | null
+    accountLabel: string
+    proxyId: string | null
+    proxyName: string
+    statusCode: number
+    latencyMs: number
+    usage: CanonicalUsage
+    retries: number
+    errorMessage?: string
+  }): void {
+    const id = generateId("req")
+    const timestamp = new Date().toISOString()
+    const billingAccount = entry.accountId ? this.accounts.getById(entry.accountId) : null
+    const resolvedCost = pricingRegistry.resolveRequestCost({
+      modelId: entry.resolvedModel,
+      provider: entry.provider as ProviderId,
+      authType: billingAccount?.authType,
+      usage: entry.usage,
+      accountCurrency: billingAccount?.quota.billing?.balanceCurrency,
+    })
+
+    this.database.db
+      .prepare(
+        `INSERT INTO request_logs (
+          id, timestamp, user_id, api_key_id, protocol, requested_model, resolved_model,
+          provider, account_id, account_label, proxy_id, proxy_name, status_code,
+          latency_ms, input_tokens, output_tokens, cached_tokens, estimated_cost_usd,
+          cost_currency, cost_native, cost_source,
+          retries, error_message
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        timestamp,
+        entry.userId,
+        entry.apiKeyId,
+        entry.protocol,
+        entry.requestedModel,
+        entry.resolvedModel,
+        entry.provider,
+        entry.accountId,
+        entry.accountLabel,
+        entry.proxyId,
+        entry.proxyName,
+        entry.statusCode,
+        entry.latencyMs,
+        entry.usage.inputTokens,
+        entry.usage.outputTokens,
+        entry.usage.cachedTokens,
+        resolvedCost.costUsd,
+        resolvedCost.costCurrency,
+        resolvedCost.costNative,
+        resolvedCost.costSource,
+        entry.retries,
+        (entry.errorMessage || "").slice(0, 500)
+      )
+
+    this.bus.publish({
+      type: "request.logged",
+      userId: entry.userId,
+      payload: {
+        id,
+        timestamp,
+        protocol: entry.protocol,
+        requestedModel: entry.requestedModel,
+        resolvedModel: entry.resolvedModel,
+        provider: entry.provider,
+        accountLabel: entry.accountLabel,
+        proxyName: entry.proxyName,
+        statusCode: entry.statusCode,
+        latencyMs: entry.latencyMs,
+        inputTokens: entry.usage.inputTokens,
+        outputTokens: entry.usage.outputTokens,
+        estimatedCostUsd: resolvedCost.costUsd,
+        costNative: resolvedCost.costNative,
+        costCurrency: resolvedCost.costCurrency,
+        costSource: resolvedCost.costSource,
+        retries: entry.retries,
+      },
+    })
+  }
+
+  private async handleAccountError(
+    account: AccountRecord,
+    resolvedModel: string,
+    err: unknown,
+    excludeProxyIds: string[]
+  ): Promise<{
+    retrySameAccount: boolean
+    stopRotating?: boolean
+    refreshedAccount?: AccountRecord
+    parsed: ParsedUpstreamError
+  }> {
+    const settings = this.database.getSettings()
+    const parsed = parseUpstreamError(err)
+
+    if (err instanceof UpstreamHttpError) {
+      // 1. OAuth token expiry (401, or Copilot's 403 'forbidden: access denied' when 30m JWT expires)
+      const isRefreshableAuth =
+        (parsed.kind === "auth_401" ||
+          (account.provider === "copilot" && parsed.kind === "forbidden_403")) &&
+        settings.autoRefreshOn401 &&
+        Boolean(account.credentials.refreshToken)
+
+      if (isRefreshableAuth) {
+        const refreshed = await this.oauth.refreshAccountToken(account)
+        if (refreshed) {
+          return { retrySameAccount: true, refreshedAccount: refreshed, parsed }
+        }
+        this.accounts.markAccountIssue(account.id, "expired_401", parsed.shortReason)
+        return { retrySameAccount: false, parsed }
+      }
+
+      if (parsed.kind === "auth_401") {
+        this.accounts.markAccountIssue(account.id, "expired_401", parsed.shortReason)
+        return { retrySameAccount: false, parsed }
+      }
+
+      // 2. Rate limit (429) or quota exhausted -> immediately mark model quota = 0% + resetAt and rotate!
+      if (parsed.kind === "rate_limit_429" || parsed.kind === "quota_exhausted") {
+        const cooldownSec = parsed.retryAfterSec || settings.rateLimitCooldownSec
+        this.accounts.markModelRateLimited(account.id, resolvedModel, {
+          errorMessage: parsed.shortReason,
+          cooldownSec,
+          resetAt: parsed.resetAt,
+          isAccountWide: !parsed.isModelSpecific,
+        })
+        return {
+          retrySameAccount: false,
+          stopRotating: !settings.autoRotateOn429,
+          parsed,
+        }
+      }
+
+      // 3. Model unavailable / policy disabled / not supported on this account -> skip this account for this model and rotate!
+      if (parsed.kind === "model_unavailable") {
+        this.accounts.markModelUnavailable(account.id, resolvedModel, parsed.shortReason)
+        return { retrySameAccount: false, parsed }
+      }
+
+      // 4. Geo-block on proxy -> ban proxy for this request and retry same account on another proxy
+      if (parsed.kind === "geo_block") {
+        if (err.route.proxy) {
+          excludeProxyIds.push(err.route.proxy.id)
+          this.proxies.recordProxyOutcome(err.route.proxy.id, "upstream", {
+            ok: false,
+            statusCode: err.statusCode,
+            latencyMs: 0,
+            blocked: true,
+            error: "Geo-blocked on live request",
+          })
+          return { retrySameAccount: true, parsed }
+        }
+        return { retrySameAccount: false, parsed }
+      }
+
+      // 5. Context too long -> retrying another account with the same prompt won't help unless another model has bigger context
+      if (parsed.kind === "context_length") {
+        return { retrySameAccount: false, stopRotating: true, parsed }
+      }
+
+      // 5b. Account-level ToS ban (Google "TOS_VIOLATION") -> hard 24h lock, NO proxy rotation,
+      // NO retries on this account: neither another proxy nor a new token can lift it.
+      if (parsed.kind === "tos_banned") {
+        const reason = parsed.appealUrl
+          ? `${parsed.shortReason} | Апелляция: ${parsed.appealUrl}`
+          : parsed.shortReason
+        this.accounts.markAccountIssue(account.id, "forbidden_403", reason, 24 * 60 * 60)
+        return { retrySameAccount: false, stopRotating: true, parsed }
+      }
+
+      // 6. Non-geo 403 Forbidden -> mark account issue and rotate to next account
+      if (parsed.kind === "forbidden_403") {
+        if (settings.autoSkipOn403) {
+          this.accounts.markAccountIssue(account.id, "forbidden_403", parsed.shortReason, settings.forbiddenCooldownSec)
+        }
+        return { retrySameAccount: false, parsed }
+      }
+
+      // 7. Upstream 5xx -> exclude proxy if present and retry/rotate cleanly
+      if (parsed.kind === "upstream_5xx") {
+        if (err.route.proxy) excludeProxyIds.push(err.route.proxy.id)
+        return { retrySameAccount: false, parsed }
+      }
+    }
+
+    return { retrySameAccount: false, parsed }
+  }
+
+  async dispatchChat(
+    auth: AuthContext,
+    req: CanonicalChatRequest,
+    protocol: string,
+    signal?: AbortSignal
+  ): Promise<CanonicalChatResponse> {
+    const started = Date.now()
+    const candidates = this.resolveCandidates(auth, req)
+    if (candidates.length === 0) {
+      throw new Error(formatFriendlyFailureMessage(req.model, []))
+    }
+
+    const excludeProxyIds: string[] = []
+    const failedAttempts: Array<{
+      accountLabel: string
+      provider: string
+      resolvedModel: string
+      parsed: ParsedUpstreamError
+    }> = []
+    let lastError: Error = new Error("All candidate accounts failed")
+    let retries = 0
+
+    for (let i = 0; i < candidates.length; i++) {
+      let { account, resolvedModel } = candidates[i]
+      let stopAll = false
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const avoidProxyIds = this.accounts.getSameServiceUsedProxyIds(account.provider, account.id)
+          const { response, route, rateLimit } = await invokeUpstreamChat({
+            account,
+            request: req,
+            resolvedModel,
+            proxies: this.proxies,
+            avoidProxyIds,
+            excludeProxyIds,
+            signal,
+          })
+          if (route.proxy) {
+            this.accounts.pinStickyProxy(account.id, route.proxy)
+          }
+          response.retries = retries
+          const totalTokens = response.usage.inputTokens + response.usage.outputTokens
+          const reqCost = pricingRegistry.resolveRequestCost({
+            modelId: resolvedModel,
+            provider: account.provider,
+            authType: account.authType,
+            usage: response.usage,
+            accountCurrency: account.quota.billing?.balanceCurrency,
+          })
+          this.accounts.recordUsage(
+            account.id,
+            totalTokens,
+            resolvedModel,
+            reqCost.costUsd,
+            rateLimit,
+            reqCost.costNative,
+            reqCost.costCurrency
+          )
+          this.logRequest({
+            userId: auth.userId,
+            apiKeyId: auth.apiKeyId,
+            protocol,
+            requestedModel: req.model,
+            resolvedModel,
+            provider: account.provider,
+            accountId: account.id,
+            accountLabel: account.label,
+            proxyId: response.proxyId,
+            proxyName: response.proxyName,
+            statusCode: 200,
+            latencyMs: Date.now() - started,
+            usage: response.usage,
+            retries,
+          })
+          return response
+        } catch (err) {
+          lastError = err instanceof Error ? err : new Error(String(err))
+          retries++
+          const recovery = await this.handleAccountError(account, resolvedModel, err, excludeProxyIds)
+          if (recovery.retrySameAccount && attempt === 0) {
+            if (recovery.refreshedAccount) account = recovery.refreshedAccount
+            continue
+          }
+          failedAttempts.push({
+            accountLabel: account.label,
+            provider: account.provider,
+            resolvedModel,
+            parsed: recovery.parsed,
+          })
+          if (recovery.stopRotating) stopAll = true
+          break
+        }
+      }
+      if (stopAll) break
+    }
+
+    const friendlyMessage = formatFriendlyFailureMessage(req.model, failedAttempts)
+    this.logRequest({
+      userId: auth.userId,
+      apiKeyId: auth.apiKeyId,
+      protocol,
+      requestedModel: req.model,
+      resolvedModel: candidates[0].resolvedModel,
+      provider: candidates[0].account.provider,
+      accountId: candidates[0].account.id,
+      accountLabel: candidates[0].account.label,
+      proxyId: null,
+      proxyName: "none",
+      statusCode: lastError instanceof UpstreamHttpError ? lastError.statusCode : 502,
+      latencyMs: Date.now() - started,
+      usage: { inputTokens: 0, outputTokens: 0, cachedTokens: 0 },
+      retries,
+      errorMessage: friendlyMessage,
+    })
+    throw new Error(friendlyMessage)
+  }
+
+  async *dispatchChatStream(
+    auth: AuthContext,
+    req: CanonicalChatRequest,
+    protocol: string,
+    signal?: AbortSignal,
+    onStage?: (stage: { phase: string; label: string; detail?: string }) => void
+  ): AsyncGenerator<CanonicalStreamChunk, void, void> {
+    const started = Date.now()
+    const candidates = this.resolveCandidates(auth, req)
+    if (candidates.length === 0) {
+      throw new Error(formatFriendlyFailureMessage(req.model, []))
+    }
+
+    const excludeProxyIds: string[] = []
+    const failedAttempts: Array<{
+      accountLabel: string
+      provider: string
+      resolvedModel: string
+      parsed: ParsedUpstreamError
+    }> = []
+    let lastError: Error = new Error("All candidate accounts failed")
+    let retries = 0
+
+    for (let i = 0; i < candidates.length; i++) {
+      let { account, resolvedModel } = candidates[i]
+      let emittedAny = false
+      let stopAll = false
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const prevFail = failedAttempts[failedAttempts.length - 1]
+          onStage?.({
+            phase: i === 0 && attempt === 0 ? "waiting_api" : "retrying",
+            label:
+              i === 0 && attempt === 0
+                ? "Ожидание ответа от API..."
+                : prevFail
+                  ? `${prevFail.parsed.shortReason} — переключение на ${account.label}...`
+                  : "Переключение маршрута и повторный запрос к API...",
+            detail: `${resolvedModel} · ${account.label}`,
+          })
+          const avoidProxyIds = this.accounts.getSameServiceUsedProxyIds(account.provider, account.id)
+          const gen = streamUpstreamChat({
+            account,
+            request: req,
+            resolvedModel,
+            proxies: this.proxies,
+            avoidProxyIds,
+            excludeProxyIds,
+            signal,
+          })
+
+          let usage: CanonicalUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 }
+          let proxyId: string | null = null
+          let proxyName = "direct"
+          let rateLimit: import("./types.js").AccountRateLimitSnapshot | undefined
+
+          while (true) {
+            const next = await gen.next()
+            if (next.done) {
+              usage = next.value.usage
+              proxyId = next.value.route.proxy?.id || null
+              proxyName = next.value.route.proxy?.name || "direct"
+              rateLimit = next.value.rateLimit
+              if (next.value.route.proxy) {
+                this.accounts.pinStickyProxy(account.id, next.value.route.proxy)
+              }
+              break
+            }
+            if (next.value.type === "meta") {
+              proxyId = next.value.proxyId
+              proxyName = next.value.proxyName
+            } else if (
+              next.value.type === "text" ||
+              next.value.type === "thinking" ||
+              next.value.type === "tool_call_delta"
+            ) {
+              // Only mark emittedAny once REAL model output arrived (NOT on synthetic meta!)
+              emittedAny = true
+            }
+            yield next.value
+          }
+
+          const streamCost = pricingRegistry.resolveRequestCost({
+            modelId: resolvedModel,
+            provider: account.provider,
+            authType: account.authType,
+            usage,
+            accountCurrency: account.quota.billing?.balanceCurrency,
+          })
+          this.accounts.recordUsage(
+            account.id,
+            usage.inputTokens + usage.outputTokens,
+            resolvedModel,
+            streamCost.costUsd,
+            rateLimit,
+            streamCost.costNative,
+            streamCost.costCurrency
+          )
+          this.logRequest({
+            userId: auth.userId,
+            apiKeyId: auth.apiKeyId,
+            protocol,
+            requestedModel: req.model,
+            resolvedModel,
+            provider: account.provider,
+            accountId: account.id,
+            accountLabel: account.label,
+            proxyId,
+            proxyName,
+            statusCode: 200,
+            latencyMs: Date.now() - started,
+            usage,
+            retries,
+          })
+          return
+        } catch (err) {
+          lastError = err instanceof Error ? err : new Error(String(err))
+          if (signal?.aborted) throw lastError
+          if (emittedAny) throw lastError
+          retries++
+          // Transient mid-stream network/proxy disconnect before any content was emitted -> retry!
+          const msgLower = lastError.message.toLowerCase()
+          const isTransientDrop =
+            msgLower === "aborted" ||
+            msgLower.includes("premature close") ||
+            msgLower.includes("econnreset") ||
+            msgLower.includes("socket hang up") ||
+            msgLower.includes("other side closed") ||
+            msgLower.includes("timeout")
+          if (isTransientDrop && attempt === 0) {
+            await new Promise((r) => setTimeout(r, 700))
+            continue
+          }
+          const recovery = await this.handleAccountError(account, resolvedModel, err, excludeProxyIds)
+          if (recovery.retrySameAccount && attempt === 0) {
+            if (recovery.refreshedAccount) account = recovery.refreshedAccount
+            continue
+          }
+          failedAttempts.push({
+            accountLabel: account.label,
+            provider: account.provider,
+            resolvedModel,
+            parsed: recovery.parsed,
+          })
+          if (recovery.stopRotating) stopAll = true
+          break
+        }
+      }
+      if (stopAll) break
+    }
+
+    const friendlyMessage = formatFriendlyFailureMessage(req.model, failedAttempts)
+    this.logRequest({
+      userId: auth.userId,
+      apiKeyId: auth.apiKeyId,
+      protocol,
+      requestedModel: req.model,
+      resolvedModel: candidates[0].resolvedModel,
+      provider: candidates[0].account.provider,
+      accountId: candidates[0].account.id,
+      accountLabel: candidates[0].account.label,
+      proxyId: null,
+      proxyName: "none",
+      statusCode: lastError instanceof UpstreamHttpError ? lastError.statusCode : 502,
+      latencyMs: Date.now() - started,
+      usage: { inputTokens: 0, outputTokens: 0, cachedTokens: 0 },
+      retries,
+      errorMessage: friendlyMessage,
+    })
+    throw new Error(friendlyMessage)
+  }
+}
