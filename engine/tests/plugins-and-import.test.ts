@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { after, before, describe, it } from "node:test"
+import { ENGINE_VERSION } from "../src/config/version.js"
 import { createEngineServer, type EngineServerBundle } from "../src/index.js"
 import { parsePluginFiles } from "../src/plugins/parser.js"
 
@@ -333,7 +334,7 @@ describe("Claude-Compatible Plugins & Skills, PC AI App Session Import & Update 
       compatible: boolean
       requiresSyncUpdate: boolean
     }
-    assert.equal(okBody.serverVersion, "2.0")
+    assert.equal(okBody.serverVersion, ENGINE_VERSION)
     assert.equal(okBody.compatible, true)
     assert.equal(okBody.requiresSyncUpdate, false)
 

@@ -602,7 +602,27 @@ export class PluginManager {
     )
   }
 
-  private async runGitHubSearch(searchQuery: string): Promise<
+  private readonly ghSearchCache = new Map<
+    string,
+    {
+      at: number
+      items: Array<{
+        fullName: string
+        name: string
+        description: string
+        stars: number
+        url: string
+        topics: string[]
+        updatedAt: string
+        author: string
+      }>
+    }
+  >()
+
+  private async runGitHubSearch(
+    searchQuery: string,
+    perPage = 15
+  ): Promise<
     Array<{
       fullName: string
       name: string
@@ -614,12 +634,16 @@ export class PluginManager {
       author: string
     }>
   > {
-    const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(searchQuery)}&sort=stars&order=desc&per_page=20`
+    const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(searchQuery)}&sort=stars&order=desc&per_page=${perPage}`
+    const ghToken = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || ""
+    const headers: Record<string, string> = {
+      Accept: "application/vnd.github+json",
+      "User-Agent": "Lessgravity-Engine/2.1",
+    }
+    if (ghToken) headers.Authorization = `Bearer ${ghToken}`
+
     const res = await fetch(url, {
-      headers: {
-        Accept: "application/vnd.github+json",
-        "User-Agent": "Lessgravity-Engine/2.0",
-      },
+      headers,
       signal: AbortSignal.timeout(10_000),
     })
     if (!res.ok) return []
@@ -647,9 +671,30 @@ export class PluginManager {
     }))
   }
 
+  private mergeAndRankGitHubHits<
+    T extends { fullName: string; stars: number; topics: string[] },
+  >(batches: T[][], limit = 24): T[] {
+    const seen = new Map<string, T>()
+    for (const list of batches) {
+      for (const hit of list) {
+        const key = hit.fullName.toLowerCase()
+        if (!seen.has(key)) seen.set(key, hit)
+      }
+    }
+    const hasLgTopic = (h: T) => h.topics.some((t) => t.toLowerCase() === "lessgravity-plugin")
+    return Array.from(seen.values())
+      .sort((a, b) => {
+        const aLg = hasLgTopic(a) ? 1 : 0
+        const bLg = hasLgTopic(b) ? 1 : 0
+        if (aLg !== bLg) return bLg - aLg
+        return b.stars - a.stars
+      })
+      .slice(0, limit)
+  }
+
   /**
    * GitHub marketplace discovery: searches public GitHub repositories compatible with
-   * Lessgravity and Claude Code (`lessgravity-plugin`, `claude-code-plugin`, `claude-skills`, `agent-skills`).
+   * Lessgravity and Claude Code without parenthesized OR syntax (which GitHub API rejects with 0 hits).
    */
   async searchGitHubPlugins(query: string): Promise<
     Array<{
@@ -664,14 +709,59 @@ export class PluginManager {
     }>
   > {
     const q = String(query || "").trim()
-    const primary = q
-      ? `${q} (topic:lessgravity-plugin OR topic:claude-code-plugin OR topic:claude-skills OR topic:agent-skills OR topic:claude-code)`
-      : "topic:lessgravity-plugin OR topic:claude-code-plugin OR topic:claude-skills OR topic:agent-skills"
-    const hits = await this.runGitHubSearch(primary)
-    if (hits.length > 0) return hits
-    const fallback = q
-      ? `${q} ("claude code" OR "SKILL.md" OR "claude skill" OR "lessgravity") in:name,description,readme`
-      : '"claude-code" skills in:name,description'
-    return await this.runGitHubSearch(fallback)
+    const cacheKey = q.toLowerCase()
+    const cached = this.ghSearchCache.get(cacheKey)
+    if (cached && Date.now() - cached.at < 90_000) {
+      return cached.items
+    }
+
+    let results: Array<{
+      fullName: string
+      name: string
+      description: string
+      stars: number
+      url: string
+      topics: string[]
+      updatedAt: string
+      author: string
+    }> = []
+
+    if (!q) {
+      const batches = await Promise.all([
+        this.runGitHubSearch("topic:lessgravity-plugin", 12),
+        this.runGitHubSearch("topic:claude-code-plugin", 12),
+        this.runGitHubSearch("topic:claude-skills", 12),
+      ])
+      results = this.mergeAndRankGitHubHits(batches)
+      if (results.length < 5) {
+        const extra = await this.runGitHubSearch("topic:agent-skills", 15)
+        results = this.mergeAndRankGitHubHits([results, extra])
+      }
+    } else if (/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(q)) {
+      const batches = await Promise.all([
+        this.runGitHubSearch(`repo:${q}`, 5),
+        this.runGitHubSearch(`${q.replace("/", " ")} claude in:name,description`, 10),
+      ])
+      results = this.mergeAndRankGitHubHits(batches)
+    } else {
+      const primary = await Promise.all([
+        this.runGitHubSearch(`${q} claude skill in:name,description`, 15),
+        this.runGitHubSearch(`${q} claude plugin in:name,description`, 15),
+      ])
+      results = this.mergeAndRankGitHubHits(primary)
+      if (results.length === 0) {
+        const secondary = await Promise.all([
+          this.runGitHubSearch(`${q} agent skill in:name,description`, 15),
+          this.runGitHubSearch(`${q} mcp in:name,description`, 15),
+        ])
+        results = this.mergeAndRankGitHubHits(secondary)
+      }
+      if (results.length === 0) {
+        results = await this.runGitHubSearch(`${q} lessgravity in:name,description,readme`, 15)
+      }
+    }
+
+    this.ghSearchCache.set(cacheKey, { at: Date.now(), items: results })
+    return results
   }
 }
