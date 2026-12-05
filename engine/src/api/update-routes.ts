@@ -21,6 +21,7 @@ export interface ReleaseDescriptor {
 import type { EngineDatabase } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
 import type { AuthService } from "../security/auth.js"
+import { ServerSelfUpdater } from "../updater/self-updater.js"
 
 const DESKTOP_REPO = "lesgravity/Lessgravity"
 const ENGINE_REPO = "lesgravity/lessgravity-engine"
@@ -126,6 +127,7 @@ export function registerUpdateRoutes(
   }
 ): void {
   const { env, database, authService, bus } = deps
+  const selfUpdater = new ServerSelfUpdater(env.port)
 
   app.get("/api/updates/status", { preHandler: authService.requireAuth }, async (req) => {
     const q = req.query as { clientVersion?: string; force?: string }
@@ -151,6 +153,7 @@ export function registerUpdateRoutes(
       Boolean(latestEngine && compareTwoDigitVersions(latestEngine.version, ENGINE_VERSION) > 0)
 
     const targetCommonTag = common?.serverVersion || latestEngine?.version || ENGINE_VERSION
+    const selfUpdateSupported = await selfUpdater.isSupported()
 
     return {
       serverVersion: ENGINE_VERSION,
@@ -178,8 +181,57 @@ export function registerUpdateRoutes(
       pinnedServerVersion: settings.pinnedServerVersion || "",
       dockerImage: DOCKER_IMAGE,
       isLocalDeploy: env.isLocalDeploy,
+      selfUpdateSupported,
+      serverUpdateProgress: selfUpdater.getProgress(),
       checkedAt: new Date(catalog.fetchedAt).toISOString(),
       fetchError: catalog.error || null,
+    }
+  })
+
+  app.get("/api/updates/server-progress", { preHandler: authService.requireAuth }, async () => {
+    const supported = await selfUpdater.isSupported()
+    return {
+      supported,
+      progress: selfUpdater.getProgress(),
+    }
+  })
+
+  app.post("/api/updates/apply-server", { preHandler: authService.requireAdmin }, async (req, reply) => {
+    const body = (req.body || {}) as { targetVersion?: string }
+    const rawTag = String(body.targetVersion || "latest").trim().replace(/^v/i, "") || "latest"
+    if (!/^[a-zA-Z0-9._-]{1,40}$/.test(rawTag)) {
+      return reply.code(400).send({ error: "Некорректный формат версии сервера" })
+    }
+    const supported = await selfUpdater.isSupported()
+    if (!supported) {
+      return reply.code(409).send({
+        ok: false,
+        supported: false,
+        error: "На этом сервере не включён доступ контейнера к Docker Engine для самообновления.",
+      })
+    }
+
+    const current = selfUpdater.getProgress()
+    if (["pulling", "preparing", "restarting"].includes(current.status)) {
+      return { ok: true, alreadyRunning: true, progress: current }
+    }
+
+    await database.addAuditLog({
+      actorUserId: req.auth!.userId,
+      action: "updates.apply_server",
+      targetType: "server",
+      details: { targetVersion: rawTag },
+      ipAddress: req.ip,
+    })
+
+    // Fire and forget so large image pulls never hit HTTP request timeouts; clients poll /api/updates/server-progress
+    selfUpdater.applyUpdate(rawTag).catch(() => {})
+    return {
+      ok: true,
+      started: true,
+      targetVersion: rawTag,
+      image: `${DOCKER_IMAGE}:${rawTag}`,
+      progress: selfUpdater.getProgress(),
     }
   })
 

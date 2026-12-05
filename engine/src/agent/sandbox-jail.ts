@@ -303,7 +303,7 @@ const FORBIDDEN_HOST_PATH_PATTERNS: Array<{ re: RegExp; reason: string }> = [
   { re: /(?:^|[\s"'=:(;`])\/app(?:\/|$|[\s"'`;&|)])/i, reason: "access to server /app directory is forbidden" },
   { re: /(?:^|[\s"'=:(;`])\/proc\/(?:1|self|\d+)\/(?:environ|cmdline|root|cwd|maps|mem)/i, reason: "reading host process secrets in /proc is forbidden" },
   { re: /(?:^|[\s"'=:(;`])\/etc\/(?:shadow|gshadow|passwd|sudoers|hosts\.allow|ssh)/i, reason: "access to sensitive /etc files is forbidden" },
-  { re: /(?:^|[\s"'=:(;`])\/var\/run\/docker\.sock/i, reason: "access to Docker socket is forbidden" },
+  { re: /(?:^|[\s"'=:(;`\/])docker\.sock/i, reason: "access to Docker socket is forbidden" },
   { re: /(?:^|[\s"'=:(;`])\/root(?:\/|$|[\s"'`;&|)])/i, reason: "access to /root is forbidden" },
   { re: /(?:^|[\s"'=:(;`])~\/?\.(?:ssh|aws|kube|gnupg|claude|codex|gemini|npmrc|netrc|env)/i, reason: "access to host credential dotfiles is forbidden" },
   { re: /\bln\s+-[a-zA-Z]*s[a-zA-Z]*\s+[^\n]*?(?:\/|\.\.\/)/i, reason: "creating symlinks targeting paths outside sandbox is forbidden" },

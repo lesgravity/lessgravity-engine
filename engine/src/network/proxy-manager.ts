@@ -204,7 +204,7 @@ export class ProxyManager {
       ownerUserId: row.owner_user_id ? String(row.owner_user_id) : null,
       name: String(row.name),
       protocol: String(row.protocol) as ProxyProtocol,
-      rawUri: this.vault.decrypt(String(row.raw_uri_enc || "")),
+      rawUri: this.vault.decryptSafe(String(row.raw_uri_enc || ""), ""),
       host: String(row.host || ""),
       port: Number(row.port || 0),
       country: String(row.country || ""),
@@ -425,7 +425,13 @@ export class ProxyManager {
     )
     if (!row) return { importedCount: 0, error: "Subscription not found" }
 
-    const url = this.vault.decrypt(String(row.url_enc))
+    const url = this.vault.decryptSafe(String(row.url_enc || ""), "")
+    if (!url) {
+      return {
+        importedCount: 0,
+        error: "Не удалось расшифровать URL подписки (ключ шифрования сервера был изменён).",
+      }
+    }
     try {
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), 15_000)

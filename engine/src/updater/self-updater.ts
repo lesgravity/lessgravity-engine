@@ -1,0 +1,346 @@
+import { existsSync } from "node:fs"
+import { hostname as osHostname } from "node:os"
+import {
+  DEFAULT_DOCKER_SOCKET,
+  dockerPullImageViaSocket,
+  dockerSocketJson,
+} from "./docker-socket.js"
+
+const DOCKER_IMAGE_REPO = "ghcr.io/lesgravity/lessgravity-engine"
+
+export interface ServerSelfUpdateProgress {
+  status: "idle" | "pulling" | "preparing" | "restarting" | "done" | "error"
+  targetTag: string
+  image: string
+  percent: number
+  message: string
+  error?: string
+  updatedAt: string
+}
+
+interface DockerInspectContainer {
+  Id: string
+  Name: string
+  Image: string
+  Config: {
+    Hostname?: string
+    Domainname?: string
+    User?: string
+    ExposedPorts?: Record<string, unknown>
+    Env?: string[]
+    Cmd?: string[]
+    Healthcheck?: Record<string, unknown>
+    Image?: string
+    Volumes?: Record<string, unknown>
+    WorkingDir?: string
+    Entrypoint?: string[]
+    Labels?: Record<string, string>
+    StopSignal?: string
+    StopTimeout?: number
+  }
+  HostConfig: Record<string, unknown>
+  NetworkSettings?: {
+    Networks?: Record<
+      string,
+      {
+        Aliases?: string[] | null
+        IPAMConfig?: Record<string, unknown> | null
+      }
+    >
+  }
+}
+
+export class ServerSelfUpdater {
+  private readonly socketPath: string
+  private cachedSelfId: string | null | undefined = undefined
+  private progress: ServerSelfUpdateProgress = {
+    status: "idle",
+    targetTag: "",
+    image: "",
+    percent: 0,
+    message: "",
+    updatedAt: new Date().toISOString(),
+  }
+  private activeUpdate: Promise<{
+    ok: boolean
+    status: ServerSelfUpdateProgress["status"]
+    image: string
+    message: string
+    error?: string
+  }> | null = null
+
+  constructor(private readonly serverPort = 8787, socketPath = DEFAULT_DOCKER_SOCKET) {
+    this.socketPath = socketPath
+  }
+
+  getProgress(): ServerSelfUpdateProgress {
+    return { ...this.progress }
+  }
+
+  private setProgress(patch: Partial<ServerSelfUpdateProgress>): void {
+    this.progress = {
+      ...this.progress,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    }
+  }
+
+  private async detectSelfContainer(): Promise<DockerInspectContainer | null> {
+    if (!existsSync(this.socketPath)) {
+      this.cachedSelfId = null
+      return null
+    }
+    const candidateId = this.cachedSelfId || osHostname()
+    if (candidateId) {
+      const res = await dockerSocketJson<DockerInspectContainer>({
+        socketPath: this.socketPath,
+        method: "GET",
+        path: `/containers/${encodeURIComponent(candidateId)}/json`,
+        timeoutMs: 5000,
+      }).catch(() => null)
+      if (res && res.statusCode === 200 && res.data?.Id) {
+        this.cachedSelfId = res.data.Id
+        return res.data
+      }
+    }
+
+    // Fallback: search running containers matching our hostname
+    const listRes = await dockerSocketJson<Array<{ Id: string; Names?: string[] }>>({
+      socketPath: this.socketPath,
+      method: "GET",
+      path: "/containers/json",
+      timeoutMs: 5000,
+    }).catch(() => null)
+    if (!listRes || listRes.statusCode !== 200 || !Array.isArray(listRes.data)) {
+      return null
+    }
+    const host = osHostname()
+    for (const c of listRes.data) {
+      if (c.Id.startsWith(host)) {
+        const insp = await dockerSocketJson<DockerInspectContainer>({
+          socketPath: this.socketPath,
+          method: "GET",
+          path: `/containers/${c.Id}/json`,
+          timeoutMs: 5000,
+        }).catch(() => null)
+        if (insp?.statusCode === 200 && insp.data?.Id) {
+          this.cachedSelfId = insp.data.Id
+          return insp.data
+        }
+      }
+    }
+    return null
+  }
+
+  async isSupported(): Promise<boolean> {
+    const self = await this.detectSelfContainer()
+    return Boolean(self)
+  }
+
+  /**
+   * Pulls the requested engine tag directly on the Docker host and launches a detached
+   * self-swapper container that atomically replaces this container with automatic rollback.
+   */
+  async applyUpdate(targetTagRaw = "latest"): Promise<{
+    ok: boolean
+    status: ServerSelfUpdateProgress["status"]
+    image: string
+    message: string
+    error?: string
+  }> {
+    if (this.activeUpdate) {
+      return await this.activeUpdate
+    }
+
+    const cleanTag = String(targetTagRaw || "latest").trim().replace(/^v/i, "") || "latest"
+    const targetImage = `${DOCKER_IMAGE_REPO}:${cleanTag}`
+
+    const run = async () => {
+      try {
+        const self = await this.detectSelfContainer()
+        if (!self) {
+          const err = "Самообновление недоступно: контейнер не подключён к Docker Engine."
+          this.setProgress({ status: "error", targetTag: cleanTag, image: targetImage, percent: 0, message: err, error: err })
+          return { ok: false, status: "error" as const, image: targetImage, message: err, error: err }
+        }
+
+        this.setProgress({
+          status: "pulling",
+          targetTag: cleanTag,
+          image: targetImage,
+          percent: 5,
+          message: `Загрузка образа ${targetImage}...`,
+          error: undefined,
+        })
+
+        const pullRes = await dockerPullImageViaSocket({
+          socketPath: this.socketPath,
+          image: DOCKER_IMAGE_REPO,
+          tag: cleanTag,
+          onProgress: (p) => {
+            this.setProgress({
+              status: "pulling",
+              targetTag: cleanTag,
+              image: targetImage,
+              percent: p.percent,
+              message: p.message,
+            })
+          },
+        })
+
+        if (!pullRes.ok) {
+          const isDenied = /denied|unauthorized|403|forbidden|not found|manifest unknown/i.test(pullRes.error || "")
+          const err = isDenied
+            ? `Образ сервера (${targetImage}) временно недоступен для загрузки. Попробуйте позже или выберите другую версию.`
+            : `Не удалось загрузить образ сервера (${targetImage}): ${pullRes.error || "ошибка сети"}`
+          this.setProgress({ status: "error", targetTag: cleanTag, image: targetImage, percent: 0, message: err, error: err })
+          return { ok: false, status: "error" as const, image: targetImage, message: err, error: err }
+        }
+
+        this.setProgress({
+          status: "preparing",
+          targetTag: cleanTag,
+          image: targetImage,
+          percent: 96,
+          message: "Подготовка безопасного перезапуска сервера...",
+        })
+
+        const containerName = self.Name.replace(/^\/+/, "") || "lessgravity-engine"
+        const shortSelfId = self.Id.slice(0, 12)
+
+        // Preserve all custom Docker networks (e.g. Compose network containing Postgres!)
+        const networksMap = self.NetworkSettings?.Networks || {}
+        const networkEntries = Object.entries(networksMap)
+          .filter(([name]) => Boolean(name))
+          .map(([name, cfg]) => ({
+            name,
+            aliases: (cfg.Aliases || []).filter((a) => a && a !== shortSelfId && a !== self.Id),
+          }))
+
+        const primaryNet = networkEntries[0] || null
+        const extraNetworks = networkEntries.slice(1)
+
+        // Clean HostConfig copy preserving volumes, binds, port bindings, restart policy & limits
+        const rawHost = self.HostConfig || {}
+        const safeHostConfig: Record<string, unknown> = {}
+        const hostKeys = [
+          "Binds",
+          "Mounts",
+          "PortBindings",
+          "RestartPolicy",
+          "NetworkMode",
+          "ExtraHosts",
+          "Dns",
+          "DnsSearch",
+          "Links",
+          "Privileged",
+          "CapAdd",
+          "CapDrop",
+          "SecurityOpt",
+          "Devices",
+          "Memory",
+          "NanoCpus",
+          "LogConfig",
+          "ShmSize",
+        ]
+        for (const k of hostKeys) {
+          if (rawHost[k] !== undefined && rawHost[k] !== null) {
+            safeHostConfig[k] = rawHost[k]
+          }
+        }
+
+        const createBody: Record<string, unknown> = {
+          Image: targetImage,
+          Env: self.Config.Env || [],
+          ExposedPorts: self.Config.ExposedPorts,
+          Labels: self.Config.Labels,
+          WorkingDir: self.Config.WorkingDir,
+          User: self.Config.User,
+          Healthcheck: self.Config.Healthcheck,
+          HostConfig: safeHostConfig,
+          ...(primaryNet
+            ? {
+                NetworkingConfig: {
+                  EndpointsConfig: {
+                    [primaryNet.name]:
+                      primaryNet.aliases.length > 0 ? { Aliases: primaryNet.aliases } : {},
+                  },
+                },
+              }
+            : {}),
+        }
+
+        const swapPayload = {
+          socketPath: this.socketPath,
+          oldContainerId: self.Id,
+          containerName,
+          targetImage,
+          createBody,
+          extraNetworks,
+          port: this.serverPort,
+        }
+        const payloadB64 = Buffer.from(JSON.stringify(swapPayload), "utf8").toString("base64")
+        const helperName = `lessgravity-self-updater-${Date.now()}`
+
+        // Use the CURRENT image for the helper so `dist/updater/swap-self.js` is guaranteed
+        // to exist even when downgrading to an older release!
+        const helperImage = self.Image || self.Config.Image || targetImage
+        const helperCreate = await dockerSocketJson<{ Id?: string; message?: string }>({
+          socketPath: this.socketPath,
+          method: "POST",
+          path: `/containers/create?name=${encodeURIComponent(helperName)}`,
+          body: {
+            Image: helperImage,
+            Entrypoint: ["node"],
+            Cmd: ["/app/engine/dist/updater/swap-self.js"],
+            Env: [
+              `LG_SWAP_PAYLOAD_B64=${payloadB64}`,
+              `DOCKER_SOCKET_PATH=${this.socketPath}`,
+            ],
+            HostConfig: {
+              Binds: [`${this.socketPath}:${this.socketPath}`],
+              AutoRemove: true,
+              NetworkMode: "none",
+            },
+          },
+        })
+
+        if (helperCreate.statusCode < 200 || helperCreate.statusCode >= 300 || !helperCreate.data?.Id) {
+          const err = `Не удалось запустить процесс перезапуска сервера (${helperCreate.statusCode})`
+          this.setProgress({ status: "error", targetTag: cleanTag, image: targetImage, percent: 0, message: err, error: err })
+          return { ok: false, status: "error" as const, image: targetImage, message: err, error: err }
+        }
+
+        const startHelper = await dockerSocketJson({
+          socketPath: this.socketPath,
+          method: "POST",
+          path: `/containers/${helperCreate.data.Id}/start`,
+        })
+        if (startHelper.statusCode < 200 || startHelper.statusCode >= 300) {
+          const err = `Не удалось стартовать обновление сервера (${startHelper.statusCode})`
+          this.setProgress({ status: "error", targetTag: cleanTag, image: targetImage, percent: 0, message: err, error: err })
+          return { ok: false, status: "error" as const, image: targetImage, message: err, error: err }
+        }
+
+        const msg = `Перезапуск сервера на версию ${cleanTag === "latest" ? "последнюю" : `v${cleanTag}`}...`
+        this.setProgress({
+          status: "restarting",
+          targetTag: cleanTag,
+          image: targetImage,
+          percent: 100,
+          message: msg,
+        })
+        return { ok: true, status: "restarting" as const, image: targetImage, message: msg }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        this.setProgress({ status: "error", targetTag: cleanTag, image: targetImage, percent: 0, message: msg, error: msg })
+        return { ok: false, status: "error" as const, image: targetImage, message: msg, error: msg }
+      } finally {
+        this.activeUpdate = null
+      }
+    }
+
+    this.activeUpdate = run()
+    return await this.activeUpdate
+  }
+}

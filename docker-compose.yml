@@ -37,6 +37,7 @@ services:
     volumes:
       - lessgravity_data:/data
       - lessgravity_workspaces:/data/workspaces
+      - /var/run/docker.sock:/var/run/docker.sock
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:${PORT:-8787}/health"]
       interval: 15s

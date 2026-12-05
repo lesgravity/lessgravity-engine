@@ -35,6 +35,19 @@ export class CryptoVault {
     return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8")
   }
 
+  /**
+   * Like `decrypt`, but returns `fallback` instead of crashing the server if a stored row
+   * was encrypted under a different key or is corrupted.
+   */
+  decryptSafe(payload: string, fallback = ""): string {
+    if (!payload) return fallback
+    try {
+      return this.decrypt(payload)
+    } catch {
+      return fallback
+    }
+  }
+
   encryptJson<T>(value: T): string {
     return this.encrypt(JSON.stringify(value))
   }
