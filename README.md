@@ -29,10 +29,16 @@
 
 ---
 
-**Lessgravity Engine** — самостоятельный бэкенд и агентный сервер на Node.js 22+ (`Fastify` + встроенный `node:sqlite`). Он объединяет пулы подписок и API-ключей, раздаёт единый OpenAI / Anthropic / Gemini-совместимый API, обходит блокировки через `sing-box`, хранит сессии, песочницы и очереди сообщений на сервере — задачи продолжают выполняться, даже если клиент закрыт или компьютер выключен.
+**Lessgravity Engine** — самостоятельный бэкенд и агентный сервер на Node.js 22+ (`Fastify` + **PostgreSQL**: внешний сервер через `DATABASE_URL` или встроенный PostgreSQL `PGlite` с автоматической однократной миграцией из старого `lessgravity.sqlite`). Он объединяет пулы подписок и API-ключей, раздаёт единый OpenAI / Anthropic / Gemini-совместимый API, обходит блокировки через `sing-box`, хранит сессии, изолированные песочницы, плагины и очереди сообщений на сервере — задачи продолжают выполняться, даже если клиент закрыт или компьютер выключен.
 
 ## Возможности
 
+- **База данных PostgreSQL:** нативная работа с `PostgreSQL 17` (`pg.Pool` по `DATABASE_URL`) в Docker Compose и встроенным PostgreSQL (`@electric-sql/pglite`) в автономном режиме, плюс автоматическая миграция данных из legacy `lessgravity.sqlite`.
+- **Строгая изоляция песочницы сервера (Sandbox Jail):** агент на сервере имеет доступ исключительно к своей рабочей папке — блокируются выход через `../`, симлинки наружу, хост-пути (`/data`, `/app`, `/etc/shadow`, `/proc`, `/var/run/docker.sock`), секреты окружения сервера; в Linux Docker дополнительно используется `bubblewrap` (`bwrap`).
+- **Менеджер терминалов и экономия токенов CLI:** агент может запускать и удерживать несколько постоянных терминалов в рамках сессии (`sandbox` внутри песочницы или `pc` по нужному пути через PC Bridge), сохраняя `cwd`/окружение/venv между командами, сжимая ANSI/прогресс-бары/дубликаты и читая вывод инкрементальными дельтами.
+- **Плагины и скиллы (совместимость с Claude Code):** хранение в PostgreSQL, парсер `.claude-plugin/plugin.json`, `SKILL.md`, `commands/*.md`, `agents/*.md`, `.mcp.json`, `hooks/hooks.json` и `lessgravity-plugin.json` с декларативной схемой настроек `settingsSchema`, инструмент `skill_load`, импорт и поиск по GitHub.
+- **Автосборка веб-версии в Docker и 2-значные версии (`MAJOR.MINOR`):** при обновлении фронта в `lesgravity/Lessgravity` Docker-образ автоматически пересобирается со свежим Web UI; API `/api/updates/*` проверяет совместимость по первой цифре версии и синхронизирует клиент/сервер на последнюю общую версию.
+- **Импорт сессий и проектов:** `POST /api/import/sessions` переносит историю и проекты из сторонних ИИ-приложений на ПК с автопривязкой папок и дедупликацией.
 - **Единый AI-шлюз:** `/v1/models` (смежный каталог всех подключённых подписок, API и оркестраторов), `/v1/chat/completions` (OpenAI), `/v1/responses` (Codex), `/v1/messages` (Anthropic), `/v1beta/models/:action` (Gemini).
 - **Нативное агентное ядро:** автономный цикл выполнения с параллельными вызовами инструментов, трекером плана (`session_update_plan`), интерактивными уточняющими опросниками (`session_ask_user`), серверной очередью Pull Message (добавление, редактирование, удаление, DnD-сортировка, автозапуск), чекпоинтами и откатом файлов.
 - **Умное сжатие контекста:** скользящая суммаризация с объединением предыдущих сводок, безопасное сжатие внутри длинных шагов без разрыва пар `tool_call / tool_result`, аварийное авто-сжатие при `context_length` и откат сводок при редактировании/реверте.
@@ -88,9 +94,11 @@ curl -s -H "Authorization: Bearer $LESSGRAVITY_ADMIN_KEY" http://127.0.0.1:8787/
 | --- | --- | --- |
 | `LESSGRAVITY_ADMIN_KEY` | — | Мастер-ключ с полными правами (задаётся **только** в `.env` на хосте) |
 | `LESSGRAVITY_ENCRYPTION_SECRET` | авто | Секрет AES-256-GCM хранилища OAuth-токенов, API-ключей и прокси |
+| `DATABASE_URL` | пусто (`PGlite`) | Строка подключения к PostgreSQL (в `docker-compose.yml` поднимается `postgres:17-alpine`) |
+| `LESSGRAVITY_IMAGE_TAG` | `latest` | Тег Docker-образа (`latest`, `2.0`, `2.1`…) для управления версией |
 | `HOST` / `PORT` / `PUBLIC_URL` | `0.0.0.0` / `8787` / — | HTTP + WebSocket листенер и внешний адрес для OAuth-редиректов |
-| `DATA_DIR` | `./data` | База SQLite (`lessgravity.sqlite` + WAL) и зашифрованный vault |
-| `SANDBOX_ROOT` | `./data/workspaces` | Рабочие папки проектов, `temp/` и сессий агента |
+| `DATA_DIR` | `./data` | Каталог встроенного PostgreSQL (`pgdata/`) и зашифрованного vault |
+| `SANDBOX_ROOT` | `./data/workspaces` | Изолированные рабочие папки проектов, `temp/` и сессий агента |
 | `SINGBOX_BIN` / `SINGBOX_BASE_PORT` | `sing-box` / `20100` | Бинарь `sing-box` и базовый порт локальных туннелей |
 | `DEFAULT_DOH_SERVERS` / `FORCE_IPV4` | Cloudflare/Google/Quad9 / `true` | Антиблок-резолвинг DNS-over-HTTPS и IPv4 |
 | `MAX_BODY_MB` / `LOG_LEVEL` | `100` / `info` | Лимит тела (мультимодальные вложения) и уровень логирования |
@@ -104,8 +112,10 @@ curl -s -H "Authorization: Bearer $LESSGRAVITY_ADMIN_KEY" http://127.0.0.1:8787/
 | Шлюз | `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages`, `POST /v1beta/models/:action`, `GET /v1/models` |
 | Аккаунты, квоты и цены | `GET/POST /api/accounts`, `GET /api/accounts/stats`, `GET /api/pricing/fx`, `POST /api/accounts/refresh-all`, `GET/POST /api/accounts/{export,import}`, `/api/accounts/oauth/*` |
 | Прокси и обход | `/api/proxies`, `/api/proxies/:id/probe`, `/api/proxies/canary-sweep`, `/api/proxy-subscriptions`, `/api/bypass-rules`, `POST /api/singbox/reload`, `POST /api/doh/test` |
-| Проекты, сессии и очередь | `/api/projects`, `/api/sessions`, `/api/sessions/:id/messages`, `/api/sessions/:id/queue(+/:itemId,/reorder,/run-next)`, `/api/sessions/:id/questions/:qId/answer`, `/api/sessions/:id/{stop,continue}` |
-| Контекст и файлы | `GET /api/sessions/:id/context`, `POST /api/sessions/:id/context/compact`, `GET /api/sessions/:id/usage`, `/api/sessions/:id/files`, `/api/sessions/:id/followg(+/sync)`, `GET /api/sessions/:id/diff` |
+| Проекты, сессии и очередь | `/api/projects`, `/api/sessions`, `/api/import/sessions`, `/api/sessions/:id/messages`, `/api/sessions/:id/queue(+/:itemId,/reorder,/run-next)`, `/api/sessions/:id/questions/:qId/answer`, `/api/sessions/:id/{stop,continue}` |
+| Терминалы, контекст и файлы | `/api/sessions/:id/terminals(+/:tid/{exec,output,write})`, `GET /api/sessions/:id/context`, `POST /api/sessions/:id/context/compact`, `GET /api/sessions/:id/usage`, `/api/sessions/:id/files`, `/api/sessions/:id/followg(+/sync)`, `GET /api/sessions/:id/diff` |
+| Плагины и скиллы | `GET/POST /api/plugins`, `POST /api/plugins/import-github`, `GET /api/plugins/github-search`, `PATCH/DELETE /api/plugins/:id`, `POST /api/plugins/:id/skills` |
+| Версии и обновления | `GET /api/updates/status`, `PATCH /api/updates/config`, `POST /api/updates/plan-server` |
 | PC Bridge | `GET /api/pc-bridge/status`, `GET /api/pc-approvals`, `POST /api/pc-approvals/:id/decision`, `WS /ws/pc-bridge` |
 | Админ и аудит | `/api/users`, `/api/users/:id/api-keys`, `/api/admin/settings`, `/api/model-routes`, `/api/dashboard/overview`, `/api/stats/tokens`, `/api/logs/{requests,audit}`, `GET /api/auth/me` |
 | События | `GET /health`, `WS /ws/events` |
@@ -116,9 +126,10 @@ curl -s -H "Authorization: Bearer $LESSGRAVITY_ADMIN_KEY" http://127.0.0.1:8787/
 engine/
 ├── src/
 │   ├── index.ts                 # bootstrap Fastify: CORS, WS, статика, роуты
-│   ├── config/env.ts            # типизированное чтение .env
-│   ├── db/database.ts           # SQLite (node:sqlite, WAL), миграции
+│   ├── config/                  # типизированный .env и 2-значные версии (version.ts)
+│   ├── db/                      # PostgreSQL-драйвер (pg + PGlite) и миграции (database.ts)
 │   ├── security/                # RBAC-ключи (auth) и AES-256-GCM vault (crypto)
+│   ├── plugins/                 # парсер Claude Code / Lessgravity плагинов и PluginManager
 │   ├── gateway/routes.ts        # OpenAI / Anthropic / Gemini / Responses шлюз
 │   ├── providers/
 │   │   ├── catalog.ts           # каталог провайдеров и базовых моделей
@@ -132,25 +143,27 @@ engine/
 │   │   └── antigravity-client.ts# клиент Cloud Code Assist / Antigravity
 │   ├── network/                 # proxy-manager, sing-box, DoH
 │   ├── agent/
-│   │   ├── runner.ts            # агентный цикл, очередь Pull Message, опросники, сжатие
+│   │   ├── runner.ts            # агентный цикл, очередь Pull Message, опросники, импорт
 │   │   ├── sandbox.ts           # workspace проекта/сессии, temp, .followg / .ignoreg
-│   │   ├── tools.ts             # схемы инструментов агента
+│   │   ├── sandbox-jail.ts      # строгая изоляция (bwrap / restricted shell / symlink guard)
+│   │   ├── terminal-manager.ts  # мульти-терминалы сессии (sandbox + PC) и сжатие вывода
+│   │   ├── tools.ts             # схемы инструментов агента (включая terminal_* и skill_load)
 │   │   ├── context.ts           # оценка токенов, скользящая и mid-turn суммаризация
 │   │   └── pc-bridge.ts         # Local PC Bridge + ручные подтверждения
-│   ├── api/                     # admin-routes и session-routes
+│   ├── api/                     # admin-routes, session-routes, plugin-routes, update-routes
 │   └── events/bus.ts            # pub/sub для WebSocket-событий
-├── tests/                       # node:test + tsx (E2E и юнит-тесты)
-└── web-dist/                    # встроенная веб-консоль (собирается в Docker-образе)
+├── tests/                       # node:test + tsx (65 E2E и юнит-тестов)
+└── web-dist/                    # встроенный Web UI (автоматически собирается из lesgravity/Lessgravity)
 ```
 
-Данные внутри контейнера: `/data/lessgravity.sqlite` (+WAL) — сессии, аккаунты, логи, кэш курсов/тарифов и настройки; `/data/workspaces` — проекты, `temp/` и файлы сессий.
+Данные: PostgreSQL (`lessgravity_pgdata` в Docker Compose или `/data/pgdata` при встроенном PGlite) — сессии, аккаунты, плагины, логи, кэш курсов/тарифов и настройки; `/data/workspaces` — изолированные песочницы проектов и сессий.
 
 ## Разработка
 
 ```bash
 npm run dev        # tsx watch
 npm run typecheck  # tsc --noEmit
-npm test           # node:test (53 E2E и юнит-теста)
+npm test           # node:test (65 E2E и юнит-тестов на PostgreSQL)
 npm run build      # tsc -> engine/dist
 ```
 

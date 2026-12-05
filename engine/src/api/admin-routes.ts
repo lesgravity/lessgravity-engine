@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify"
 import type { PcBridgeHub } from "../agent/pc-bridge.js"
 import type { AgentSessionRunner } from "../agent/runner.js"
 import type { EngineEnv } from "../config/env.js"
+import { ENGINE_VERSION } from "../config/version.js"
 import { DEFAULT_USER_QUOTAS, type EngineDatabase, type ServerSettings, type UserQuotas } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
 import type { ProxyManager } from "../network/proxy-manager.js"
@@ -48,14 +49,15 @@ export function registerAdminAndManagementRoutes(
       },
       server: {
         name: settings.serverName,
-        version: "1.1.0",
+        version: ENGINE_VERSION,
+        database: database.getBackendInfo(),
         isLocalDeploy: env.isLocalDeploy,
         adminKeySource: auth.role === "admin" ? env.adminKeySource : undefined,
         singbox: {
           available: proxies.singbox.getStatus().available,
           running: proxies.singbox.getStatus().running,
         },
-        agentCore: sessions.getRuntimeTelemetry(),
+        agentCore: await sessions.getRuntimeTelemetry(),
         pcOnline: pcBridge.isPcOnlineForUser(auth.userId),
       },
     }
@@ -69,9 +71,9 @@ export function registerAdminAndManagementRoutes(
   // --- Dashboard Overview (Antigravity-Manager inspired!) ---
   app.get("/api/dashboard/overview", { preHandler: authService.requireAuth }, async (req) => {
     const auth = req.auth!
-    const visibleAccounts = accounts.listVisibleAccounts(auth)
-    const models = router.getUnifiedModelCatalog(auth)
-    const visibleProxies = proxies.listProxies(auth.role === "admin" ? undefined : auth.userId, true)
+    const visibleAccounts = await accounts.listVisibleAccounts(auth)
+    const models = await router.getUnifiedModelCatalog(auth)
+    const visibleProxies = await proxies.listProxies(auth.role === "admin" ? undefined : auth.userId, true)
     const bestAccount = accounts.recommendBestAccount(visibleAccounts)
 
     // Group average quotas / API billing stats by provider
@@ -98,7 +100,7 @@ export function registerAdminAndManagementRoutes(
     > = {}
 
     for (const acc of visibleAccounts) {
-      const sanitized = accounts.sanitize(acc)
+      const sanitized = await accounts.sanitize(acc)
       const isApi = acc.authType === "api_key" || acc.authType === "relay"
       const bucket = providerStats[acc.provider] || {
         total: 0,
@@ -187,35 +189,32 @@ export function registerAdminAndManagementRoutes(
     }
 
     const since24h = new Date(Date.now() - 24 * 3600 * 1000).toISOString()
-    const stats24h = (
+    const stats24h =
       auth.role === "admin"
-        ? database.db
-            .prepare(
-              `SELECT
-                COUNT(*) as requests,
-                SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as successes,
-                COALESCE(SUM(input_tokens), 0) as input_tokens,
-                COALESCE(SUM(output_tokens), 0) as output_tokens,
-                COALESCE(SUM(cached_tokens), 0) as cached_tokens,
-                COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
-                COALESCE(AVG(latency_ms), 0) as avg_latency_ms
-               FROM request_logs WHERE timestamp >= ?`
-            )
-            .get(since24h)
-        : database.db
-            .prepare(
-              `SELECT
-                COUNT(*) as requests,
-                SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as successes,
-                COALESCE(SUM(input_tokens), 0) as input_tokens,
-                COALESCE(SUM(output_tokens), 0) as output_tokens,
-                COALESCE(SUM(cached_tokens), 0) as cached_tokens,
-                COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
-                COALESCE(AVG(latency_ms), 0) as avg_latency_ms
-               FROM request_logs WHERE user_id = ? AND timestamp >= ?`
-            )
-            .get(auth.userId, since24h)
-    ) as Record<string, number>
+        ? await database.queryOne<Record<string, number>>(
+            `SELECT
+              COUNT(*) as requests,
+              SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as successes,
+              COALESCE(SUM(input_tokens), 0) as input_tokens,
+              COALESCE(SUM(output_tokens), 0) as output_tokens,
+              COALESCE(SUM(cached_tokens), 0) as cached_tokens,
+              COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+              COALESCE(AVG(latency_ms), 0) as avg_latency_ms
+             FROM request_logs WHERE timestamp >= ?`,
+            [since24h]
+          )
+        : await database.queryOne<Record<string, number>>(
+            `SELECT
+              COUNT(*) as requests,
+              SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END) as successes,
+              COALESCE(SUM(input_tokens), 0) as input_tokens,
+              COALESCE(SUM(output_tokens), 0) as output_tokens,
+              COALESCE(SUM(cached_tokens), 0) as cached_tokens,
+              COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+              COALESCE(AVG(latency_ms), 0) as avg_latency_ms
+             FROM request_logs WHERE user_id = ? AND timestamp >= ?`,
+            [auth.userId, since24h]
+          )
 
     return {
       summary: {
@@ -227,9 +226,9 @@ export function registerAdminAndManagementRoutes(
         totalProxies: visibleProxies.length,
         healthyProxies: visibleProxies.filter((p) => p.healthStatus === "healthy").length,
         pcOnline: pcBridge.isPcOnlineForUser(auth.userId),
-        pendingPcApprovals: pcBridge.listApprovals(auth.userId, auth.role === "admin", "pending").length,
+        pendingPcApprovals: (await pcBridge.listApprovals(auth.userId, auth.role === "admin", "pending")).length,
       },
-      bestRecommendedAccount: bestAccount ? accounts.sanitize(bestAccount) : null,
+      bestRecommendedAccount: bestAccount ? await accounts.sanitize(bestAccount) : null,
       providerStats: cleanProviderStats,
       stats24h: {
         requests: Number(stats24h?.requests || 0),
@@ -243,7 +242,7 @@ export function registerAdminAndManagementRoutes(
       },
       fxRates: pricingRegistry.getFxRates(),
       singbox: proxies.singbox.getStatus(),
-      agentCore: sessions.getRuntimeTelemetry(),
+      agentCore: await sessions.getRuntimeTelemetry(),
     }
   })
 
@@ -254,10 +253,10 @@ export function registerAdminAndManagementRoutes(
 
   // --- Accounts CRUD + OAuth + Quota Refresh + Batch Import/Export ---
   app.get("/api/accounts", { preHandler: authService.requireAuth }, async (req) => {
-    const visible = accounts.listVisibleAccounts(req.auth!)
+    const visible = await accounts.listVisibleAccounts(req.auth!)
     const best = accounts.recommendBestAccount(visible)
     return {
-      accounts: visible.map((a) => accounts.sanitize(a)),
+      accounts: await Promise.all(visible.map((a) => accounts.sanitize(a))),
       recommendedId: best?.id || null,
     }
   })
@@ -268,7 +267,7 @@ export function registerAdminAndManagementRoutes(
    */
   app.get("/api/accounts/stats", { preHandler: authService.requireAuth }, async (req) => {
     const auth = req.auth!
-    const visible = accounts.listVisibleAccounts(auth)
+    const visible = await accounts.listVisibleAccounts(auth)
     const now = Date.now()
     const since24h = new Date(now - 24 * 3600_000).toISOString()
     const since7d = new Date(now - 7 * 86400_000).toISOString()
@@ -304,32 +303,31 @@ export function registerAdminAndManagementRoutes(
       WHERE account_id IS NOT NULL AND timestamp >= ?${userFilter}
       GROUP BY account_id`
 
-    const agg24 = database.db.prepare(AGG_SQL).all(...withUser(since24h)) as unknown as AggRow[]
-    const agg7d = database.db.prepare(AGG_SQL).all(...withUser(since7d)) as unknown as AggRow[]
+    const agg24 = await database.query<AggRow>(AGG_SQL, withUser(since24h))
+    const agg7d = await database.query<AggRow>(AGG_SQL, withUser(since7d))
     const by24h = new Map(agg24.map((r) => [r.account_id, r]))
     const by7d = new Map(agg7d.map((r) => [r.account_id, r]))
 
-    const seriesRows = database.db
-      .prepare(
-        `SELECT account_id,
-            substr(timestamp, 1, 10) as day,
-            COUNT(*) as requests,
-            COALESCE(SUM(input_tokens + output_tokens), 0) as tokens,
-            COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
-            COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0) as errors
-         FROM request_logs
-         WHERE account_id IS NOT NULL AND timestamp >= ?${userFilter}
-         GROUP BY account_id, day
-         ORDER BY day ASC`
-      )
-      .all(...withUser(since7d)) as unknown as Array<{
+    const seriesRows = await database.query<{
       account_id: string
       day: string
       requests: number
       tokens: number
       cost_usd: number
       errors: number
-    }>
+    }>(
+      `SELECT account_id,
+          substr(timestamp, 1, 10) as day,
+          COUNT(*) as requests,
+          COALESCE(SUM(input_tokens + output_tokens), 0) as tokens,
+          COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+          COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0) as errors
+       FROM request_logs
+       WHERE account_id IS NOT NULL AND timestamp >= ?${userFilter}
+       GROUP BY account_id, day
+       ORDER BY day ASC`,
+      withUser(since7d)
+    )
 
     const seriesByAccount = new Map<
       string,
@@ -348,22 +346,7 @@ export function registerAdminAndManagementRoutes(
     }
 
     // 24h hourly series (zero-filled for continuous SVG charts)
-    const rawHourly = database.db
-      .prepare(
-        `SELECT substr(timestamp, 1, 13) as hour_key,
-            COUNT(*) as requests,
-            COALESCE(SUM(input_tokens), 0) as input_tokens,
-            COALESCE(SUM(output_tokens), 0) as output_tokens,
-            COALESCE(SUM(cached_tokens), 0) as cached_tokens,
-            COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
-            COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0) as errors,
-            COALESCE(AVG(latency_ms), 0) as avg_latency
-         FROM request_logs
-         WHERE timestamp >= ?${userFilter}
-         GROUP BY hour_key
-         ORDER BY hour_key ASC`
-      )
-      .all(...withUser(since24h)) as unknown as Array<{
+    const rawHourly = await database.query<{
       hour_key: string
       requests: number
       input_tokens: number
@@ -372,7 +355,21 @@ export function registerAdminAndManagementRoutes(
       cost_usd: number
       errors: number
       avg_latency: number
-    }>
+    }>(
+      `SELECT substr(timestamp, 1, 13) as hour_key,
+          COUNT(*) as requests,
+          COALESCE(SUM(input_tokens), 0) as input_tokens,
+          COALESCE(SUM(output_tokens), 0) as output_tokens,
+          COALESCE(SUM(cached_tokens), 0) as cached_tokens,
+          COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+          COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0) as errors,
+          COALESCE(AVG(latency_ms), 0) as avg_latency
+       FROM request_logs
+       WHERE timestamp >= ?${userFilter}
+       GROUP BY hour_key
+       ORDER BY hour_key ASC`,
+      withUser(since24h)
+    )
     const hourlyMap = new Map(rawHourly.map((r) => [r.hour_key, r]))
     const hourly24h: Array<{
       hour: string
@@ -408,22 +405,7 @@ export function registerAdminAndManagementRoutes(
     }
 
     // 14d daily series (zero-filled for continuous SVG charts)
-    const rawDaily = database.db
-      .prepare(
-        `SELECT substr(timestamp, 1, 10) as day_key,
-            COUNT(*) as requests,
-            COALESCE(SUM(input_tokens), 0) as input_tokens,
-            COALESCE(SUM(output_tokens), 0) as output_tokens,
-            COALESCE(SUM(cached_tokens), 0) as cached_tokens,
-            COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
-            COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0) as errors,
-            COALESCE(AVG(latency_ms), 0) as avg_latency
-         FROM request_logs
-         WHERE timestamp >= ?${userFilter}
-         GROUP BY day_key
-         ORDER BY day_key ASC`
-      )
-      .all(...withUser(since14d)) as unknown as Array<{
+    const rawDaily = await database.query<{
       day_key: string
       requests: number
       input_tokens: number
@@ -432,7 +414,21 @@ export function registerAdminAndManagementRoutes(
       cost_usd: number
       errors: number
       avg_latency: number
-    }>
+    }>(
+      `SELECT substr(timestamp, 1, 10) as day_key,
+          COUNT(*) as requests,
+          COALESCE(SUM(input_tokens), 0) as input_tokens,
+          COALESCE(SUM(output_tokens), 0) as output_tokens,
+          COALESCE(SUM(cached_tokens), 0) as cached_tokens,
+          COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+          COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0) as errors,
+          COALESCE(AVG(latency_ms), 0) as avg_latency
+       FROM request_logs
+       WHERE timestamp >= ?${userFilter}
+       GROUP BY day_key
+       ORDER BY day_key ASC`,
+      withUser(since14d)
+    )
     const dailyMap = new Map(rawDaily.map((r) => [r.day_key, r]))
     const daily14d: Array<{
       day: string
@@ -468,26 +464,7 @@ export function registerAdminAndManagementRoutes(
     }
 
     // Top models breakdown (last 14d + 24h)
-    const rawModels = database.db
-      .prepare(
-        `SELECT resolved_model as model,
-            provider,
-            COUNT(*) as requests,
-            COALESCE(SUM(input_tokens), 0) as input_tokens,
-            COALESCE(SUM(output_tokens), 0) as output_tokens,
-            COALESCE(SUM(cached_tokens), 0) as cached_tokens,
-            COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
-            COALESCE(AVG(latency_ms), 0) as avg_latency,
-            SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END) as requests_24h,
-            COALESCE(SUM(CASE WHEN timestamp >= ? THEN input_tokens + output_tokens ELSE 0 END), 0) as tokens_24h,
-            COALESCE(SUM(CASE WHEN timestamp >= ? THEN estimated_cost_usd ELSE 0 END), 0) as cost_usd_24h
-         FROM request_logs
-         WHERE timestamp >= ?${userFilter}
-         GROUP BY resolved_model, provider
-         ORDER BY (input_tokens + output_tokens) DESC
-         LIMIT 12`
-      )
-      .all(...(auth.role === "admin" ? [since24h, since24h, since24h, since14d] : [since24h, since24h, since24h, since14d, auth.userId])) as unknown as Array<{
+    const rawModels = await database.query<{
       model: string
       provider: string
       requests: number
@@ -499,7 +476,27 @@ export function registerAdminAndManagementRoutes(
       requests_24h: number
       tokens_24h: number
       cost_usd_24h: number
-    }>
+    }>(
+      `SELECT resolved_model as model,
+          provider,
+          COUNT(*) as requests,
+          COALESCE(SUM(input_tokens), 0) as input_tokens,
+          COALESCE(SUM(output_tokens), 0) as output_tokens,
+          COALESCE(SUM(cached_tokens), 0) as cached_tokens,
+          COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+          COALESCE(AVG(latency_ms), 0) as avg_latency,
+          SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END) as requests_24h,
+          COALESCE(SUM(CASE WHEN timestamp >= ? THEN input_tokens + output_tokens ELSE 0 END), 0) as tokens_24h,
+          COALESCE(SUM(CASE WHEN timestamp >= ? THEN estimated_cost_usd ELSE 0 END), 0) as cost_usd_24h
+       FROM request_logs
+       WHERE timestamp >= ?${userFilter}
+       GROUP BY resolved_model, provider
+       ORDER BY (COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(output_tokens), 0)) DESC
+       LIMIT 12`,
+      auth.role === "admin"
+        ? [since24h, since24h, since24h, since14d]
+        : [since24h, since24h, since24h, since14d, auth.userId]
+    )
     const byModel = rawModels.map((r) => ({
       model: r.model,
       provider: r.provider,
@@ -516,14 +513,13 @@ export function registerAdminAndManagementRoutes(
     }))
 
     // Cost source transparency breakdown (last 24h)
-    const rawCostSources = database.db
-      .prepare(
-        `SELECT COALESCE(NULLIF(cost_source, ''), 'estimated') as src, COUNT(*) as cnt
-         FROM request_logs
-         WHERE timestamp >= ?${userFilter}
-         GROUP BY src`
-      )
-      .all(...withUser(since24h)) as unknown as Array<{ src: string; cnt: number }>
+    const rawCostSources = await database.query<{ src: string; cnt: number }>(
+      `SELECT COALESCE(NULLIF(cost_source, ''), 'estimated') as src, COUNT(*) as cnt
+       FROM request_logs
+       WHERE timestamp >= ?${userFilter}
+       GROUP BY src`,
+      withUser(since24h)
+    )
     const costSourceBreakdown24h: Record<string, number> = {
       subscription: 0,
       api_response: 0,
@@ -534,8 +530,8 @@ export function registerAdminAndManagementRoutes(
       costSourceBreakdown24h[r.src] = (costSourceBreakdown24h[r.src] || 0) + (Number(r.cnt) || 0)
     }
 
-    const stats = visible.map((acc) => {
-      const sanitized = accounts.sanitize(acc)
+    const stats = await Promise.all(visible.map(async (acc) => {
+      const sanitized = await accounts.sanitize(acc)
       const d24 = by24h.get(acc.id)
       const d7 = by7d.get(acc.id)
       const windows: Array<{
@@ -631,7 +627,7 @@ export function registerAdminAndManagementRoutes(
           series: seriesByAccount.get(acc.id) || [],
         },
       }
-    })
+    }))
 
     // Provider aggregation for Donut / Matrix charts
     const providerMap = new Map<
@@ -867,7 +863,7 @@ export function registerAdminAndManagementRoutes(
     const isShared = auth.role === "admin" ? body.isShared !== false : false
     const ownerUserId = auth.role === "admin" && isShared ? null : auth.userId
 
-    const created = accounts.createAccount({
+    const created = await accounts.createAccount({
       ownerUserId,
       isShared,
       provider,
@@ -889,7 +885,7 @@ export function registerAdminAndManagementRoutes(
     })
 
     // Automatically discover live models immediately when adding an API-key/relay account without explicit models
-    let finalSanitized = accounts.sanitize(created)
+    let finalSanitized = await accounts.sanitize(created)
     if (!Array.isArray(body.models) || body.models.length === 0) {
       try {
         const refreshed = await accounts.refreshAccountQuotaAndModels(created.id)
@@ -899,7 +895,7 @@ export function registerAdminAndManagementRoutes(
       }
     }
 
-    database.addAuditLog({
+    await database.addAuditLog({
       actorUserId: auth.userId,
       action: "account.create",
       targetType: "account",
@@ -912,7 +908,7 @@ export function registerAdminAndManagementRoutes(
 
   app.patch("/api/accounts/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const existing = accounts.getById(id)
+    const existing = await accounts.getById(id)
     if (!existing) return reply.code(404).send({ error: { message: "Account not found" } })
     if (req.auth!.role !== "admin" && existing.ownerUserId !== req.auth!.userId) {
       return reply.code(403).send({ error: { message: "Cannot edit another user's account" } })
@@ -924,19 +920,19 @@ export function registerAdminAndManagementRoutes(
     } else if (typeof body.isShared === "boolean") {
       body.ownerUserId = body.isShared ? null : req.auth!.userId
     }
-    const updated = accounts.updateAccount(id, body as never)
-    return { account: updated ? accounts.sanitize(updated) : null }
+    const updated = await accounts.updateAccount(id, body as never)
+    return { account: updated ? await accounts.sanitize(updated) : null }
   })
 
   app.delete("/api/accounts/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const existing = accounts.getById(id)
+    const existing = await accounts.getById(id)
     if (!existing) return reply.code(404).send({ error: { message: "Account not found" } })
     if (req.auth!.role !== "admin" && existing.ownerUserId !== req.auth!.userId) {
       return reply.code(403).send({ error: { message: "Cannot delete another user's account" } })
     }
-    accounts.deleteAccount(id)
-    database.addAuditLog({
+    await accounts.deleteAccount(id)
+    await database.addAuditLog({
       actorUserId: req.auth!.userId,
       action: "account.delete",
       targetType: "account",
@@ -948,13 +944,13 @@ export function registerAdminAndManagementRoutes(
 
   app.post("/api/accounts/:id/refresh", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const existing = accounts.getById(id)
+    const existing = await accounts.getById(id)
     if (!existing) return reply.code(404).send({ error: { message: "Account not found" } })
     return await accounts.refreshAccountQuotaAndModels(id)
   })
 
   app.post("/api/accounts/refresh-all", { preHandler: authService.requireAuth }, async (req) => {
-    const visible = accounts.listVisibleAccounts(req.auth!).filter((a) => a.enabled)
+    const visible = (await accounts.listVisibleAccounts(req.auth!)).filter((a) => a.enabled)
     const results = []
     for (const acc of visible) {
       results.push(await accounts.refreshAccountQuotaAndModels(acc.id))
@@ -970,17 +966,17 @@ export function registerAdminAndManagementRoutes(
     const body = (req.body || {}) as { payload?: unknown; isShared?: boolean }
     const isShared = auth.role === "admin" ? body.isShared !== false : false
     const ownerUserId = auth.role === "admin" && isShared ? null : auth.userId
-    const res = accounts.importBatchJson(body.payload ?? body, ownerUserId, isShared)
+    const res = await accounts.importBatchJson(body.payload ?? body, ownerUserId, isShared)
     return res
   })
 
   app.get("/api/accounts/export", { preHandler: authService.requireAuth }, async (req) => {
-    const visible = accounts.listVisibleAccounts(req.auth!).filter(
+    const visible = (await accounts.listVisibleAccounts(req.auth!)).filter(
       (a) => req.auth!.role === "admin" || a.ownerUserId === req.auth!.userId
     )
     return {
       exportedAt: new Date().toISOString(),
-      accounts: visible.map((a) => accounts.sanitize(a)),
+      accounts: await Promise.all(visible.map((a) => accounts.sanitize(a))),
     }
   })
 
@@ -989,7 +985,7 @@ export function registerAdminAndManagementRoutes(
     const auth = req.auth!
     const body = (req.body || {}) as Record<string, unknown>
     try {
-      const result = oauth.startFlow({
+      const result = await oauth.startFlow({
         provider: String(body.provider || "antigravity") as ProviderId,
         userId: auth.userId,
         isShared: auth.role === "admin" ? body.isShared !== false : false,
@@ -1116,8 +1112,8 @@ export function registerAdminAndManagementRoutes(
   // --- Proxies, Subscriptions, sing-box, Bypass Rules & DoH ---
   app.get("/api/proxies", { preHandler: authService.requireAuth }, async (req) => {
     const auth = req.auth!
-    const list = proxies.listProxies(auth.role === "admin" ? undefined : auth.userId, true)
-    const rawSubs = proxies.listSubscriptions()
+    const list = await proxies.listProxies(auth.role === "admin" ? undefined : auth.userId, true)
+    const rawSubs = await proxies.listSubscriptions()
     const subscriptions =
       auth.role === "admin"
         ? rawSubs
@@ -1134,7 +1130,7 @@ export function registerAdminAndManagementRoutes(
     return {
       proxies: list.map((p) => proxies.sanitizeProxy(p)),
       subscriptions,
-      bypassRules: proxies.listBypassRules(),
+      bypassRules: await proxies.listBypassRules(),
       singbox: proxies.singbox.getStatus(),
     }
   })
@@ -1185,7 +1181,7 @@ export function registerAdminAndManagementRoutes(
 
   app.patch("/api/proxies/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const existing = proxies.getProxyById(id)
+    const existing = await proxies.getProxyById(id)
     if (!existing) return reply.code(404).send({ error: { message: "Proxy not found" } })
     if (req.auth!.role !== "admin" && existing.ownerUserId !== req.auth!.userId) {
       return reply.code(403).send({ error: { message: "Forbidden" } })
@@ -1196,7 +1192,7 @@ export function registerAdminAndManagementRoutes(
 
   app.delete("/api/proxies/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const existing = proxies.getProxyById(id)
+    const existing = await proxies.getProxyById(id)
     if (!existing) return reply.code(404).send({ error: { message: "Proxy not found" } })
     if (req.auth!.role !== "admin" && existing.ownerUserId !== req.auth!.userId) {
       return reply.code(403).send({ error: { message: "Forbidden" } })
@@ -1209,7 +1205,7 @@ export function registerAdminAndManagementRoutes(
     const { id } = req.params as { id: string }
     const body = (req.body || {}) as { canaryUrl?: string }
     const proxyId = id === "direct" ? null : id
-    const rules = proxies.listBypassRules().filter((r) => r.enabled && r.canaryUrl)
+    const rules = (await proxies.listBypassRules()).filter((r) => r.enabled && r.canaryUrl)
 
     if (body.canaryUrl) {
       const result = await proxies.probeProxyCanary(proxyId, body.canaryUrl)
@@ -1253,12 +1249,12 @@ export function registerAdminAndManagementRoutes(
     if (!body.domainPattern || !body.service) {
       return reply.code(400).send({ error: { message: "domainPattern and service are required" } })
     }
-    return { rule: proxies.upsertBypassRule(body as never) }
+    return { rule: await proxies.upsertBypassRule(body as never) }
   })
 
   app.delete("/api/bypass-rules/:id", { preHandler: authService.requireAdmin }, async (req) => {
     const { id } = req.params as { id: string }
-    return { ok: proxies.deleteBypassRule(id) }
+    return { ok: await proxies.deleteBypassRule(id) }
   })
 
   app.post("/api/singbox/reload", { preHandler: authService.requireAdmin }, async () => {
@@ -1277,7 +1273,7 @@ export function registerAdminAndManagementRoutes(
 
   // --- Model Router Center (Admins manage global/shared profiles; every user can manage personal profiles) ---
   app.get("/api/model-routes", { preHandler: authService.requireAuth }, async (req) => {
-    return { routes: router.listModelRoutes(req.auth!) }
+    return { routes: await router.listModelRoutes(req.auth!) }
   })
 
   app.post("/api/model-routes", { preHandler: authService.requireAuth }, async (req, reply) => {
@@ -1302,7 +1298,7 @@ export function registerAdminAndManagementRoutes(
             ? orch.roles.worker.fallbackModels
             : [],
       }
-      return { route: router.upsertModelRoute(payload as never, req.auth!) }
+      return { route: await router.upsertModelRoute(payload as never, req.auth!) }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       return reply.code(msg.includes("Forbidden") ? 403 : 400).send({ error: { message: msg } })
@@ -1311,7 +1307,7 @@ export function registerAdminAndManagementRoutes(
 
   app.delete("/api/model-routes/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const res = router.deleteModelRoute(id, req.auth!)
+    const res = await router.deleteModelRoute(id, req.auth!)
     if (res.forbidden) {
       return reply.code(403).send({ error: { message: "Cannot delete another user's model profile" } })
     }
@@ -1322,13 +1318,16 @@ export function registerAdminAndManagementRoutes(
   app.get("/api/logs/requests", { preHandler: authService.requireAuth }, async (req) => {
     const q = req.query as { limit?: string }
     const limit = Math.min(500, Math.max(1, Number(q.limit || 100)))
-    const rows = (
+    const rows =
       req.auth!.role === "admin"
-        ? database.db.prepare("SELECT * FROM request_logs ORDER BY timestamp DESC LIMIT ?").all(limit)
-        : database.db
-            .prepare("SELECT * FROM request_logs WHERE user_id = ? ORDER BY timestamp DESC LIMIT ?")
-            .all(req.auth!.userId, limit)
-    ) as Array<Record<string, unknown>>
+        ? await database.query<Record<string, unknown>>(
+            "SELECT * FROM request_logs ORDER BY timestamp DESC LIMIT ?",
+            [limit]
+          )
+        : await database.query<Record<string, unknown>>(
+            "SELECT * FROM request_logs WHERE user_id = ? ORDER BY timestamp DESC LIMIT ?",
+            [req.auth!.userId, limit]
+          )
     return {
       logs: rows.map((r) => {
         const parsed = parseEffortVariant(String(r.resolved_model || ""))
@@ -1349,7 +1348,7 @@ export function registerAdminAndManagementRoutes(
 
     // Lookup friendly display names from currently connected accounts
     const knownDisplayNames = new Map<string, string>()
-    for (const acc of accounts.listVisibleAccounts(auth)) {
+    for (const acc of await accounts.listVisibleAccounts(auth)) {
       const dm = acc.quota.modelDisplayNames || {}
       for (const [k, v] of Object.entries(dm)) {
         const base = canonicalModelKey(parseEffortVariant(k).baseId)
@@ -1359,17 +1358,7 @@ export function registerAdminAndManagementRoutes(
       }
     }
 
-    const rawByModel = database.db
-      .prepare(
-        `SELECT resolved_model as model, provider, COUNT(*) as requests,
-          COALESCE(SUM(input_tokens), 0) as input_tokens,
-          COALESCE(SUM(output_tokens), 0) as output_tokens,
-          COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
-          COALESCE(SUM(latency_ms), 0) as total_latency_ms
-         FROM request_logs ${whereClause}
-         GROUP BY resolved_model, provider`
-      )
-      .all(...params) as Array<{
+    const rawByModel = await database.query<{
       model: string
       provider: string
       requests: number
@@ -1377,7 +1366,16 @@ export function registerAdminAndManagementRoutes(
       output_tokens: number
       cost_usd: number
       total_latency_ms: number
-    }>
+    }>(
+      `SELECT resolved_model as model, provider, COUNT(*) as requests,
+        COALESCE(SUM(input_tokens), 0) as input_tokens,
+        COALESCE(SUM(output_tokens), 0) as output_tokens,
+        COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+        COALESCE(SUM(latency_ms), 0) as total_latency_ms
+       FROM request_logs ${whereClause}
+       GROUP BY resolved_model, provider`,
+      params
+    )
 
     // Collapse effort variants (e.g. gemini-4-neon-low + gemini-4-neon-medium -> gemini-4-neon)
     const collapsedMap = new Map<
@@ -1443,22 +1441,21 @@ export function registerAdminAndManagementRoutes(
       )
       .slice(0, 40)
 
-    const rawByProvider = database.db
-      .prepare(
-        `SELECT provider, COUNT(*) as requests,
-          COALESCE(SUM(input_tokens), 0) as input_tokens,
-          COALESCE(SUM(output_tokens), 0) as output_tokens,
-          COALESCE(SUM(estimated_cost_usd), 0) as cost_usd
-         FROM request_logs ${whereClause}
-         GROUP BY provider ORDER BY requests DESC`
-      )
-      .all(...params) as Array<{
+    const rawByProvider = await database.query<{
       provider: string
       requests: number
       input_tokens: number
       output_tokens: number
       cost_usd: number
-    }>
+    }>(
+      `SELECT provider, COUNT(*) as requests,
+        COALESCE(SUM(input_tokens), 0) as input_tokens,
+        COALESCE(SUM(output_tokens), 0) as output_tokens,
+        COALESCE(SUM(estimated_cost_usd), 0) as cost_usd
+       FROM request_logs ${whereClause}
+       GROUP BY provider ORDER BY requests DESC`,
+      params
+    )
 
     const byProvider = rawByProvider.map((r) => {
       const exact = Number(r.cost_usd || 0)
@@ -1476,16 +1473,16 @@ export function registerAdminAndManagementRoutes(
   })
 
   app.get("/api/logs/audit", { preHandler: authService.requireAdmin }, async () => {
-    const rows = database.db.prepare("SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT 200").all()
+    const rows = await database.query("SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT 200")
     return { logs: rows }
   })
 
   // --- Admin: Users & Scoped User API Keys ---
   app.get("/api/users", { preHandler: authService.requireAdmin }, async () => {
-    const users = database.db.prepare("SELECT * FROM users ORDER BY created_at ASC").all() as Record<string, unknown>[]
-    const keys = database.db
-      .prepare("SELECT id, user_id, name, key_prefix, scopes_json, revoked, expires_at, last_used_at, created_at FROM api_keys ORDER BY created_at DESC")
-      .all() as Record<string, unknown>[]
+    const users = await database.query<Record<string, unknown>>("SELECT * FROM users ORDER BY created_at ASC")
+    const keys = await database.query<Record<string, unknown>>(
+      "SELECT id, user_id, name, key_prefix, scopes_json, revoked, expires_at, last_used_at, created_at FROM api_keys ORDER BY created_at DESC"
+    )
 
     return {
       users: users.map((u) => ({
@@ -1530,12 +1527,10 @@ export function registerAdminAndManagementRoutes(
     const quotas: UserQuotas = { ...DEFAULT_USER_QUOTAS, ...(body.quotas || {}) }
 
     try {
-      database.db
-        .prepare(
-          `INSERT INTO users (id, username, display_name, role, enabled, quotas_json, notes, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)`
-        )
-        .run(
+      await database.execute(
+        `INSERT INTO users (id, username, display_name, role, enabled, quotas_json, notes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)`,
+        [
           id,
           body.username.trim(),
           body.displayName?.trim() || body.username.trim(),
@@ -1543,8 +1538,9 @@ export function registerAdminAndManagementRoutes(
           JSON.stringify(quotas),
           body.notes || "",
           now,
-          now
-        )
+          now,
+        ]
+      )
     } catch (err) {
       return reply.code(409).send({ error: { message: err instanceof Error ? err.message : "Username exists" } })
     }
@@ -1553,16 +1549,15 @@ export function registerAdminAndManagementRoutes(
     if (body.createInitialKey !== false) {
       const gen = generateUserApiKey()
       const keyId = generateId("key")
-      database.db
-        .prepare(
-          `INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, scopes_json, revoked, created_at)
-           VALUES (?, ?, 'Default Key', ?, ?, '["*"]', 0, ?)`
-        )
-        .run(keyId, id, gen.prefix, gen.hash, now)
+      await database.execute(
+        `INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, scopes_json, revoked, created_at)
+         VALUES (?, ?, 'Default Key', ?, ?, '["*"]', 0, ?)`,
+        [keyId, id, gen.prefix, gen.hash, now]
+      )
       initialApiKey = { id: keyId, key: gen.plaintext, prefix: gen.prefix }
     }
 
-    database.addAuditLog({
+    await database.addAuditLog({
       actorUserId: req.auth!.userId,
       action: "user.create",
       targetType: "user",
@@ -1579,9 +1574,7 @@ export function registerAdminAndManagementRoutes(
 
   app.patch("/api/users/:id", { preHandler: authService.requireAdmin }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const existing = database.db.prepare("SELECT * FROM users WHERE id = ?").get(id) as
-      | Record<string, unknown>
-      | undefined
+    const existing = await database.queryOne<Record<string, unknown>>("SELECT * FROM users WHERE id = ?", [id])
     if (!existing) return reply.code(404).send({ error: { message: "User not found" } })
     const body = (req.body || {}) as {
       displayName?: string
@@ -1595,44 +1588,41 @@ export function registerAdminAndManagementRoutes(
       ...JSON.parse(String(existing.quotas_json || "{}")),
       ...(body.quotas || {}),
     }
-    database.db
-      .prepare(
-        `UPDATE users SET display_name = ?, role = ?, enabled = ?, quotas_json = ?, notes = ?, updated_at = ? WHERE id = ?`
-      )
-      .run(
+    await database.execute(
+      `UPDATE users SET display_name = ?, role = ?, enabled = ?, quotas_json = ?, notes = ?, updated_at = ? WHERE id = ?`,
+      [
         String(body.displayName ?? existing.display_name ?? ""),
         id === "admin" ? "admin" : String(body.role ?? existing.role ?? "user"),
         id === "admin" ? 1 : body.enabled === undefined ? Number(existing.enabled ?? 1) : body.enabled ? 1 : 0,
         JSON.stringify(mergedQuotas),
         String(body.notes ?? existing.notes ?? ""),
         new Date().toISOString(),
-        id
-      )
+        id,
+      ]
+    )
     return { ok: true, quotas: mergedQuotas }
   })
 
   app.delete("/api/users/:id", { preHandler: authService.requireAdmin }, async (req, reply) => {
     const { id } = req.params as { id: string }
     if (id === "admin") return reply.code(400).send({ error: { message: "Cannot delete built-in root admin" } })
-    database.db.prepare("DELETE FROM users WHERE id = ?").run(id)
+    await database.execute("DELETE FROM users WHERE id = ?", [id])
     return { ok: true }
   })
 
   app.post("/api/users/:id/api-keys", { preHandler: authService.requireAdmin }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const user = database.db.prepare("SELECT id FROM users WHERE id = ?").get(id)
+    const user = await database.queryOne<{ id: string }>("SELECT id FROM users WHERE id = ?", [id])
     if (!user) return reply.code(404).send({ error: { message: "User not found" } })
     const body = (req.body || {}) as { name?: string; scopes?: string[]; expiresAt?: string | null }
     const gen = generateUserApiKey()
     const keyId = generateId("key")
     const now = new Date().toISOString()
 
-    database.db
-      .prepare(
-        `INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, scopes_json, revoked, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`
-      )
-      .run(
+    await database.execute(
+      `INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, scopes_json, revoked, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+      [
         keyId,
         id,
         body.name?.trim() || "API Key",
@@ -1640,10 +1630,11 @@ export function registerAdminAndManagementRoutes(
         gen.hash,
         JSON.stringify(body.scopes || ["*"]),
         body.expiresAt ?? null,
-        now
-      )
+        now,
+      ]
+    )
 
-    database.addAuditLog({
+    await database.addAuditLog({
       actorUserId: req.auth!.userId,
       action: "api_key.create",
       targetType: "api_key",
@@ -1658,7 +1649,7 @@ export function registerAdminAndManagementRoutes(
 
   app.delete("/api/api-keys/:keyId", { preHandler: authService.requireAdmin }, async (req) => {
     const { keyId } = req.params as { keyId: string }
-    database.db.prepare("UPDATE api_keys SET revoked = 1 WHERE id = ?").run(keyId)
+    await database.execute("UPDATE api_keys SET revoked = 1 WHERE id = ?", [keyId])
     return { ok: true }
   })
 
@@ -1668,18 +1659,19 @@ export function registerAdminAndManagementRoutes(
     return {
       settings,
       canEdit: req.auth!.role === "admin",
+      database: database.getBackendInfo(),
       singbox: proxies.singbox.getStatus(),
     }
   })
 
   app.patch("/api/settings", { preHandler: authService.requireAdmin }, async (req) => {
     const patch = (req.body || {}) as Partial<ServerSettings>
-    const updated = database.updateSettings(patch)
+    const updated = await database.updateSettings(patch)
     if (patch.dohServers) {
       proxies.doh.clearCache()
       await proxies.syncSingbox()
     }
-    database.addAuditLog({
+    await database.addAuditLog({
       actorUserId: req.auth!.userId,
       action: "settings.update",
       targetType: "server_settings",
@@ -1695,12 +1687,12 @@ export function registerAdminAndManagementRoutes(
   })
 
   app.post("/api/admin/clear-cooldowns", { preHandler: authService.requireAdmin }, async () => {
-    database.db
-      .prepare("UPDATE accounts SET cooldown_until = NULL, health_status = 'healthy', last_error = '' WHERE enabled = 1")
-      .run()
-    database.db
-      .prepare("UPDATE proxies SET cooldown_until = NULL, fail_count = 0, health_status = 'unchecked' WHERE enabled = 1")
-      .run()
+    await database.execute(
+      "UPDATE accounts SET cooldown_until = NULL, health_status = 'healthy', last_error = '' WHERE enabled = 1"
+    )
+    await database.execute(
+      "UPDATE proxies SET cooldown_until = NULL, fail_count = 0, health_status = 'unchecked' WHERE enabled = 1"
+    )
     proxies.doh.clearCache()
     return { ok: true }
   })

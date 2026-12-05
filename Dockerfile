@@ -1,9 +1,10 @@
 # ==============================================================================
 # Lessgravity Engine — Production Multi-Arch Docker Image
 # Bundles:
-#   1. Lessgravity Engine Core (Multi-Account AI Gateway, RBAC, Quotas, Sandbox, PC Bridge)
-#   2. sing-box & Xray (VLESS / Reality / VMess / Shadowsocks / Trojan / Hysteria2 tunnels)
-#   3. Embedded Lessgravity Web UI & Admin Console (when engine/web-dist is present)
+#   1. Lessgravity Engine Core (PostgreSQL, Multi-Account AI Gateway, RBAC,
+#      Quotas, Jailed Sandbox, Multi-Terminal Manager, Claude-Compatible Plugins)
+#   2. sing-box & Xray (VLESS / Reality / VMess / Shadowsocks / Trojan / Hysteria2)
+#   3. Embedded Lessgravity Web UI (auto-built from lesgravity/Lessgravity if absent)
 # ==============================================================================
 
 FROM node:22-bookworm-slim AS engine-builder
@@ -13,6 +14,21 @@ RUN npm install
 COPY engine/tsconfig.json ./
 COPY engine/src ./src
 RUN npm run build && npm prune --omit=dev
+
+FROM node:22-bookworm-slim AS web-builder
+ARG AUTO_FETCH_WEB_UI=true
+ARG WEB_REPO_URL=https://github.com/lesgravity/Lessgravity.git
+ARG WEB_REPO_REF=main
+WORKDIR /build
+COPY engine/web-dist /web-dist
+RUN set -eux; \
+    if [ ! -f /web-dist/index.html ] && [ "${AUTO_FETCH_WEB_UI}" = "true" ]; then \
+      apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*; \
+      git clone --depth 1 --branch "${WEB_REPO_REF}" "${WEB_REPO_URL}" /build/web-src; \
+      cd /build/web-src && npm ci && npm run build:web; \
+      rm -rf /web-dist && mkdir -p /web-dist && cp -R /build/web-src/dist/. /web-dist/; \
+      rm -rf /build/web-src; \
+    fi
 
 FROM debian:bookworm-slim AS singbox-fetcher
 ARG TARGETARCH
@@ -35,7 +51,7 @@ RUN set -eux; \
 
 FROM node:22-bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      bash ca-certificates curl git python3 ripgrep unzip \
+      bash bubblewrap ca-certificates curl git python3 ripgrep unzip \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=singbox-fetcher /usr/local/bin/sing-box /usr/local/bin/sing-box
@@ -45,8 +61,7 @@ WORKDIR /app
 COPY --from=engine-builder /build/engine/package.json ./engine/package.json
 COPY --from=engine-builder /build/engine/node_modules ./engine/node_modules
 COPY --from=engine-builder /build/engine/dist ./engine/dist
-RUN mkdir -p ./engine/web-dist
-COPY engine/web-dist ./engine/web-dist
+COPY --from=web-builder /web-dist ./engine/web-dist
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 

@@ -6,6 +6,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -13,6 +14,12 @@ import {
 import { dirname, relative, resolve, sep } from "node:path"
 import type { EngineEnv } from "../config/env.js"
 import type { EngineDatabase } from "../db/database.js"
+import {
+  buildSandboxCommandPlan,
+  compactTerminalOutput,
+  isEscapingSymlink,
+  resolveStrictSandboxPath,
+} from "./sandbox-jail.js"
 
 const PROJECT_SCOPE_PREFIX = "proj_"
 
@@ -122,6 +129,28 @@ export class SandboxManager {
     return key.replace(/[^a-zA-Z0-9_-]/g, "_")
   }
 
+  /** Hydrate session -> project scope cache on startup from PostgreSQL. */
+  async hydrateScopeCache(): Promise<void> {
+    try {
+      const rows = await this.database.query<{ id: string; project_id: string | null }>(
+        "SELECT id, project_id FROM sessions"
+      )
+      for (const r of rows) {
+        const safeSession = this.scopeDirName(r.id)
+        const pid = typeof r.project_id === "string" ? r.project_id.trim() : ""
+        this.scopeCache.set(safeSession, pid ? this.projectScopeKey(pid) : safeSession)
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  setSessionScope(sessionId: string, projectId: string | null | undefined): void {
+    const safeSession = this.scopeDirName(sessionId)
+    const pid = typeof projectId === "string" ? projectId.trim() : ""
+    this.scopeCache.set(safeSession, pid ? this.projectScopeKey(pid) : safeSession)
+  }
+
   /**
    * Stable workspace/temp scope for a session: sessions that live inside a Project share ONE
    * sandbox workspace and ONE temp folder (temp/ is common for the whole project), standalone
@@ -129,20 +158,7 @@ export class SandboxManager {
    */
   getSessionScopeKey(sessionId: string): string {
     const safeSession = this.scopeDirName(sessionId)
-    const cached = this.scopeCache.get(safeSession)
-    if (cached) return cached
-    let key = safeSession
-    try {
-      const row = this.database.db
-        .prepare("SELECT project_id FROM sessions WHERE id = ?")
-        .get(sessionId) as { project_id?: string | null } | undefined
-      const pid = typeof row?.project_id === "string" ? row.project_id.trim() : ""
-      if (pid) key = this.projectScopeKey(pid)
-    } catch {
-      // session row not created yet (createSession) — fall back to the session-scoped dir
-    }
-    this.scopeCache.set(safeSession, key)
-    return key
+    return this.scopeCache.get(safeSession) || safeSession
   }
 
   forgetScopeCache(sessionId: string): void {
@@ -206,14 +222,14 @@ export class SandboxManager {
    * Migrates legacy per-session workspaces/temp folders of project sessions into the shared
    * project scope. Safe to run on every boot (no-op once migrated).
    */
-  migrateToProjectScopes(): { sessionsMigrated: number; tempDirsMerged: number } {
+  async migrateToProjectScopes(): Promise<{ sessionsMigrated: number; tempDirsMerged: number }> {
     let sessionsMigrated = 0
     let tempDirsMerged = 0
     let rows: Array<{ id: string; project_id: string | null; sandbox_path: string }> = []
     try {
-      rows = this.database.db
-        .prepare("SELECT id, project_id, sandbox_path FROM sessions WHERE project_id IS NOT NULL AND project_id != ''")
-        .all() as Array<{ id: string; project_id: string | null; sandbox_path: string }>
+      rows = await this.database.query<{ id: string; project_id: string | null; sandbox_path: string }>(
+        "SELECT id, project_id, sandbox_path FROM sessions WHERE project_id IS NOT NULL AND project_id != ''"
+      )
     } catch {
       return { sessionsMigrated, tempDirsMerged }
     }
@@ -223,14 +239,17 @@ export class SandboxManager {
       if (!projectId) continue
       const desired = resolve(this.env.sandboxRoot, this.scopeDirName(this.projectScopeKey(projectId)))
       const current = String(row.sandbox_path || "")
-      if (current === desired) continue
+      if (current === desired) {
+        this.scopeCache.set(this.scopeDirName(row.id), this.projectScopeKey(projectId))
+        continue
+      }
       try {
         if (current && current !== desired && existsSync(current)) {
           this.mergeCopyDir(current, desired)
         } else {
           mkdirSync(desired, { recursive: true })
         }
-        this.database.db.prepare("UPDATE sessions SET sandbox_path = ? WHERE id = ?").run(desired, row.id)
+        await this.database.execute("UPDATE sessions SET sandbox_path = ? WHERE id = ?", [desired, row.id])
         sessionsMigrated++
       } catch {
         // keep the session on its old workspace rather than failing the boot
@@ -255,13 +274,13 @@ export class SandboxManager {
    * (temp/<sessionId>/) and seeds it with the project-level PLAN.md / MEMORY.md notes that used to
    * be shared, so parallel agents stop overwriting each other.
    */
-  migratePersonalTempFiles(): { sessionsSeeded: number } {
+  async migratePersonalTempFiles(): Promise<{ sessionsSeeded: number }> {
     let sessionsSeeded = 0
     let rows: Array<{ id: string; project_id: string | null }> = []
     try {
-      rows = this.database.db
-        .prepare("SELECT id, project_id FROM sessions WHERE project_id IS NOT NULL AND project_id != ''")
-        .all() as Array<{ id: string; project_id: string | null }>
+      rows = await this.database.query<{ id: string; project_id: string | null }>(
+        "SELECT id, project_id FROM sessions WHERE project_id IS NOT NULL AND project_id != ''"
+      )
     } catch {
       return { sessionsSeeded }
     }
@@ -375,19 +394,21 @@ export class SandboxManager {
   writeSessionTempBinary(sessionId: string, filename: string, data: Buffer): { path: string; fullPath: string; bytes: number } {
     const { dir, rel } = this.tempDirForPath(sessionId, filename)
     mkdirSync(dir, { recursive: true })
-    const full = this.resolveSafePath(dir, rel)
+    const root = this.canonicalRoot(dir)
+    const full = this.resolveSafePath(root, rel)
     mkdirSync(dirname(full), { recursive: true })
     writeFileSync(full, data)
-    return { path: relative(dir, full), fullPath: full, bytes: data.byteLength }
+    return { path: relative(root, full), fullPath: full, bytes: data.byteLength }
   }
 
   deleteSessionTempFile(sessionId: string, filename: string): { deleted: boolean; path: string } {
     const { dir, rel } = this.tempDirForPath(sessionId, filename)
     if (!existsSync(dir)) return { deleted: false, path: filename }
-    const full = this.resolveSafePath(dir, rel)
+    const root = this.canonicalRoot(dir)
+    const full = this.resolveSafePath(root, rel)
     if (!existsSync(full)) return { deleted: false, path: filename }
     rmSync(full, { recursive: true, force: true })
-    return { deleted: true, path: relative(dir, full) }
+    return { deleted: true, path: relative(root, full) }
   }
 
   cleanupSessionTemp(sessionId: string): void {
@@ -412,17 +433,21 @@ export class SandboxManager {
   }
 
   private resolveSafePath(workspaceDir: string, relPath: string): string {
-    const cleaned = (relPath || ".").replace(/^\/+/, "")
-    const full = resolve(workspaceDir, cleaned)
-    const rootPrefix = workspaceDir.endsWith(sep) ? workspaceDir : workspaceDir + sep
-    if (full !== workspaceDir && !full.startsWith(rootPrefix)) {
-      throw new Error(`Path traversal blocked outside sandbox: ${relPath}`)
+    return resolveStrictSandboxPath(workspaceDir, relPath)
+  }
+
+  private canonicalRoot(workspaceDir: string): string {
+    const abs = resolve(workspaceDir)
+    try {
+      return existsSync(abs) ? realpathSync(abs) : abs
+    } catch {
+      return abs
     }
-    return full
   }
 
   listFiles(workspaceDir: string, subDir = ".", maxDepth = 4): SandboxFileEntry[] {
-    const startDir = this.resolveSafePath(workspaceDir, subDir)
+    const root = this.canonicalRoot(workspaceDir)
+    const startDir = this.resolveSafePath(root, subDir)
     if (!existsSync(startDir)) return []
 
     const entries: SandboxFileEntry[] = []
@@ -439,12 +464,16 @@ export class SandboxManager {
           item.name === ".git" ||
           item.name === "node_modules" ||
           item.name === ".lessgravity-checkpoints" ||
-          item.name === ".lg_sandbox_marker"
+          item.name === ".lg_sandbox_marker" ||
+          item.name === ".lg_tmp"
         ) {
           continue
         }
         const full = resolve(current, item.name)
-        const rel = relative(workspaceDir, full)
+        if (item.isSymbolicLink() && isEscapingSymlink(root, full)) {
+          continue
+        }
+        const rel = relative(root, full)
         if (item.isDirectory()) {
           entries.push({ path: rel, type: "dir", size: 0 })
           walk(full, depth + 1)
@@ -465,13 +494,14 @@ export class SandboxManager {
   }
 
   readFile(workspaceDir: string, relPath: string): { path: string; content: string; size: number } {
-    const full = this.resolveSafePath(workspaceDir, relPath)
+    const root = this.canonicalRoot(workspaceDir)
+    const full = this.resolveSafePath(root, relPath)
     const st = statSync(full)
     if (st.size > 512 * 1024) {
       throw new Error(`File too large (${st.size} bytes, limit 512KB)`)
     }
     return {
-      path: relative(workspaceDir, full),
+      path: relative(root, full),
       content: readFileSync(full, "utf8"),
       size: st.size,
     }
@@ -482,7 +512,8 @@ export class SandboxManager {
     relPath: string,
     content: string
   ): { path: string; bytes: number; created: boolean; addedLines: number; removedLines: number } {
-    const full = this.resolveSafePath(workspaceDir, relPath)
+    const root = this.canonicalRoot(workspaceDir)
+    const full = this.resolveSafePath(root, relPath)
     const existed = existsSync(full)
     let before: string | null = null
     if (existed) {
@@ -496,7 +527,7 @@ export class SandboxManager {
     writeFileSync(full, content, "utf8")
     const diff = computeLineDiffStats(before, content)
     return {
-      path: relative(workspaceDir, full),
+      path: relative(root, full),
       bytes: Buffer.byteLength(content, "utf8"),
       created: !existed,
       ...diff,
@@ -509,7 +540,8 @@ export class SandboxManager {
     oldText: string,
     newText: string
   ): { path: string; replaced: number; created: false; addedLines: number; removedLines: number } {
-    const full = this.resolveSafePath(workspaceDir, relPath)
+    const root = this.canonicalRoot(workspaceDir)
+    const full = this.resolveSafePath(root, relPath)
     const original = readFileSync(full, "utf8")
     if (!original.includes(oldText)) {
       throw new Error(`Target snippet not found in ${relPath}`)
@@ -518,7 +550,7 @@ export class SandboxManager {
     const count = original.split(oldText).length - 1
     writeFileSync(full, updated, "utf8")
     const diff = computeLineDiffStats(original, updated)
-    return { path: relative(workspaceDir, full), replaced: count, created: false, ...diff }
+    return { path: relative(root, full), replaced: count, created: false, ...diff }
   }
 
   /**
@@ -532,17 +564,18 @@ export class SandboxManager {
     if (!clean || clean === "." || clean === "..") {
       throw new Error("Cannot delete the sandbox root directory")
     }
-    const full = this.resolveSafePath(workspaceDir, clean)
-    if (full === workspaceDir) {
+    const root = this.canonicalRoot(workspaceDir)
+    const full = this.resolveSafePath(root, clean)
+    if (full === root) {
       throw new Error("Cannot delete the sandbox root directory")
     }
     if (!existsSync(full)) {
-      return { deleted: false, path: relative(workspaceDir, full), removedLines: 0, wasDir: false }
+      return { deleted: false, path: relative(root, full), removedLines: 0, wasDir: false }
     }
     const st = statSync(full)
     if (st.isDirectory()) {
       rmSync(full, { recursive: true, force: true })
-      return { deleted: true, path: relative(workspaceDir, full), removedLines: 0, wasDir: true }
+      return { deleted: true, path: relative(root, full), removedLines: 0, wasDir: true }
     }
     let removedLines = 0
     try {
@@ -553,21 +586,22 @@ export class SandboxManager {
       // ignore
     }
     rmSync(full, { force: true })
-    return { deleted: true, path: relative(workspaceDir, full), removedLines, wasDir: false }
+    return { deleted: true, path: relative(root, full), removedLines, wasDir: false }
   }
 
   deleteFile(
     workspaceDir: string,
     relPath: string
   ): { deleted: boolean; path: string; removedLines: number } {
-    const full = this.resolveSafePath(workspaceDir, relPath)
+    const root = this.canonicalRoot(workspaceDir)
+    const full = this.resolveSafePath(root, relPath)
     if (!existsSync(full)) {
-      return { deleted: false, path: relative(workspaceDir, full), removedLines: 0 }
+      return { deleted: false, path: relative(root, full), removedLines: 0 }
     }
     const st = statSync(full)
     if (st.isDirectory()) {
       // Directories are deleted recursively — the explorer & agent tools allow deleting whole folders.
-      const res = this.deleteEntry(workspaceDir, relPath)
+      const res = this.deleteEntry(root, relPath)
       return { deleted: res.deleted, path: res.path, removedLines: 0 }
     }
     let removedLines = 0
@@ -579,7 +613,7 @@ export class SandboxManager {
       // ignore
     }
     rmSync(full, { force: true })
-    return { deleted: true, path: relative(workspaceDir, full), removedLines }
+    return { deleted: true, path: relative(root, full), removedLines }
   }
 
   statAndReadFile(
@@ -596,8 +630,9 @@ export class SandboxManager {
     content?: string
     tooLarge?: boolean
   } {
-    const full = this.resolveSafePath(workspaceDir, relPath)
-    const rel = relative(workspaceDir, full).replace(/\\/g, "/")
+    const root = this.canonicalRoot(workspaceDir)
+    const full = this.resolveSafePath(root, relPath)
+    const rel = relative(root, full).replace(/\\/g, "/")
     if (!existsSync(full)) {
       return { exists: false, isDir: false, path: rel, fullPath: full }
     }
@@ -675,8 +710,19 @@ export class SandboxManager {
     }
 
     const isWin = process.platform === "win32"
-    const shell = isWin ? process.env.ComSpec || "cmd.exe" : "/bin/bash"
-    const shellArgs = isWin ? ["/d", "/s", "/c", command] : ["-lc", command]
+    let plan
+    try {
+      plan = buildSandboxCommandPlan(workspaceDir, command, {
+        strictIsolation: settings.sandboxStrictIsolation !== false,
+      })
+    } catch (err) {
+      return {
+        exitCode: 126,
+        stdout: "",
+        stderr: err instanceof Error ? err.message : String(err),
+        timedOut: false,
+      }
+    }
 
     return await new Promise((resolvePromise) => {
       let settled = false
@@ -686,17 +732,12 @@ export class SandboxManager {
       let timeoutTimer: ReturnType<typeof setTimeout> | null = null
       let killTimer: ReturnType<typeof setTimeout> | null = null
 
-      const child = spawn(shell, shellArgs, {
-        cwd: workspaceDir,
+      const child = spawn(plan.command, plan.args, {
+        cwd: plan.cwd,
         // detached => own process group, so we can reliably kill grandchildren (dev servers, watchers...)
         detached: !isWin,
         stdio: ["ignore", "pipe", "pipe"],
-        env: {
-          PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
-          HOME: workspaceDir,
-          LANG: "C.UTF-8",
-          TERM: "dumb",
-        },
+        env: plan.env,
       })
 
       const appendChunk = (prev: string, chunk: Buffer, cap: number): string =>
@@ -743,10 +784,17 @@ export class SandboxManager {
             : stopReason === "timeout"
               ? `\n[command timed out after ${Math.round(timeoutMs / 1000)}s]`
               : ""
+        const compact = settings.terminalCompactOutput !== false
+        const finalStdout = compact
+          ? compactTerminalOutput(stdout, { maxChars: maxBytes })
+          : stdout.slice(0, maxBytes)
+        const finalStderr = compact
+          ? compactTerminalOutput(stderr + note, { maxChars: maxBytes })
+          : (stderr + note).slice(0, maxBytes)
         resolvePromise({
           exitCode: stopReason === "timeout" ? 124 : stopReason === "abort" ? 130 : exitCode,
-          stdout: stdout.slice(0, maxBytes),
-          stderr: (stderr + note).slice(0, maxBytes),
+          stdout: finalStdout,
+          stderr: finalStderr,
           timedOut: stopReason === "timeout",
           ...(stopReason === "abort" ? { aborted: true } : {}),
         })
@@ -855,10 +903,16 @@ export class SandboxManager {
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { files?: string[] }
     const savedFiles = Array.isArray(manifest.files) ? manifest.files : []
 
-    // Clear current user files (preserving .git, node_modules, and .lessgravity-checkpoints)
+    // Clear current user files (preserving .git, node_modules, .lessgravity-checkpoints, .lg_sandbox_marker, .lg_tmp)
     try {
       for (const entry of readdirSync(workspaceDir)) {
-        if (entry === ".git" || entry === "node_modules" || entry === ".lessgravity-checkpoints") {
+        if (
+          entry === ".git" ||
+          entry === "node_modules" ||
+          entry === ".lessgravity-checkpoints" ||
+          entry === ".lg_sandbox_marker" ||
+          entry === ".lg_tmp"
+        ) {
           continue
         }
         rmSync(resolve(workspaceDir, entry), { recursive: true, force: true })

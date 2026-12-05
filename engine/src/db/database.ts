@@ -1,9 +1,10 @@
-import { DatabaseSync } from "node:sqlite"
+import { existsSync, renameSync } from "node:fs"
 import { resolve } from "node:path"
 import type { EngineEnv } from "../config/env.js"
 import { estimateCostUsd, isSubscriptionBilling } from "../providers/catalog.js"
 import type { ProviderId } from "../providers/types.js"
 import { generateId } from "../security/crypto.js"
+import { createPgDriver, type PgDriver } from "./pg-driver.js"
 
 export interface ServerSettings {
   serverName: string
@@ -36,6 +37,16 @@ export interface ServerSettings {
   autoCompactAtPct: number
   /** Re-read LIVE quotas of all enabled accounts in the background every `quotaPollIntervalSec`. */
   autoQuotaRefreshEnabled: boolean
+  /** Automatically update Docker server image when a MAJOR version mismatch is detected. */
+  serverAutoUpdateEnabled: boolean
+  /** Optional pinned server version tag (e.g. "2.0"); empty = latest compatible. */
+  pinnedServerVersion: string
+  /** Enforce strict server-side sandbox jail (namespace/path isolation + stripped secrets). */
+  sandboxStrictIsolation: boolean
+  /** Maximum concurrent persistent terminals per session. */
+  maxTerminalsPerSession: number
+  /** Strip ANSI/progress spam and deduplicate terminal output to save tokens. */
+  terminalCompactOutput: boolean
 }
 
 export const DEFAULT_SERVER_SETTINGS: ServerSettings = {
@@ -70,6 +81,11 @@ export const DEFAULT_SERVER_SETTINGS: ServerSettings = {
   autoCompactEnabled: true,
   autoCompactAtPct: 0.75,
   autoQuotaRefreshEnabled: true,
+  serverAutoUpdateEnabled: true,
+  pinnedServerVersion: "",
+  sandboxStrictIsolation: true,
+  maxTerminalsPerSession: 6,
+  terminalCompactOutput: true,
 }
 
 export interface UserQuotas {
@@ -101,22 +117,62 @@ export const DEFAULT_USER_QUOTAS: UserQuotas = {
 }
 
 export class EngineDatabase {
-  public readonly db: DatabaseSync
-  private readonly env: EngineEnv
+  private settingsCache: ServerSettings
 
-  constructor(env: EngineEnv) {
-    this.env = env
-    const dbPath = resolve(env.dataDir, "lessgravity.sqlite")
-    this.db = new DatabaseSync(dbPath)
-    this.db.exec("PRAGMA journal_mode = WAL;")
-    this.db.exec("PRAGMA foreign_keys = ON;")
-    this.db.exec("PRAGMA busy_timeout = 5000;")
-    this.migrate()
-    this.seedDefaults()
+  private constructor(
+    private readonly driver: PgDriver,
+    private readonly env: EngineEnv
+  ) {
+    this.settingsCache = {
+      ...DEFAULT_SERVER_SETTINGS,
+      dohServers: env.defaultDohServers,
+      forceIpv4: env.forceIpv4,
+    }
   }
 
-  private migrate(): void {
-    this.db.exec(`
+  static async create(env: EngineEnv): Promise<EngineDatabase> {
+    const driver = await createPgDriver({
+      databaseUrl: env.databaseUrl,
+      dataDir: env.dataDir,
+    })
+    const instance = new EngineDatabase(driver, env)
+    await instance.migrate()
+    await instance.maybeImportLegacySqlite()
+    await instance.seedDefaults()
+    await instance.reloadSettingsCache()
+    return instance
+  }
+
+  getBackendInfo(): {
+    backend: "postgres" | "pglite"
+    version: string
+    target: string
+  } {
+    return {
+      backend: this.driver.backend,
+      version: this.driver.serverVersion,
+      target: this.driver.targetLabel,
+    }
+  }
+
+  query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]> {
+    return this.driver.query<T>(sql, params)
+  }
+
+  queryOne<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | null> {
+    return this.driver.queryOne<T>(sql, params)
+  }
+
+  execute(sql: string, params?: unknown[]): Promise<{ changes: number }> {
+    return this.driver.execute(sql, params)
+  }
+
+  exec(sql: string): Promise<void> {
+    return this.driver.exec(sql)
+  }
+
+  private async migrate(): Promise<void> {
+    await this.driver.exec(`
       CREATE TABLE IF NOT EXISTS server_settings (
         key TEXT PRIMARY KEY,
         value_json TEXT NOT NULL,
@@ -167,8 +223,8 @@ export class EngineDatabase {
         priority INTEGER NOT NULL DEFAULT 50,
         weight INTEGER NOT NULL DEFAULT 100,
         enabled INTEGER NOT NULL DEFAULT 1,
-        total_requests INTEGER NOT NULL DEFAULT 0,
-        total_tokens INTEGER NOT NULL DEFAULT 0,
+        total_requests BIGINT NOT NULL DEFAULT 0,
+        total_tokens BIGINT NOT NULL DEFAULT 0,
         last_used_at TEXT,
         last_error TEXT DEFAULT '',
         created_at TEXT NOT NULL,
@@ -227,6 +283,7 @@ export class EngineDatabase {
 
       CREATE TABLE IF NOT EXISTS model_routes (
         id TEXT PRIMARY KEY,
+        owner_user_id TEXT,
         name TEXT NOT NULL,
         pattern TEXT NOT NULL,
         match_type TEXT NOT NULL DEFAULT 'exact',
@@ -234,6 +291,7 @@ export class EngineDatabase {
         target_provider TEXT DEFAULT '',
         strategy TEXT NOT NULL DEFAULT 'highest_quota',
         fallback_models_json TEXT NOT NULL DEFAULT '[]',
+        orchestrator_json TEXT NOT NULL DEFAULT '{}',
         is_background_downgrade INTEGER NOT NULL DEFAULT 0,
         enabled INTEGER NOT NULL DEFAULT 1,
         priority INTEGER NOT NULL DEFAULT 50,
@@ -255,10 +313,13 @@ export class EngineDatabase {
         proxy_name TEXT DEFAULT '',
         status_code INTEGER NOT NULL,
         latency_ms INTEGER NOT NULL,
-        input_tokens INTEGER NOT NULL DEFAULT 0,
-        output_tokens INTEGER NOT NULL DEFAULT 0,
-        cached_tokens INTEGER NOT NULL DEFAULT 0,
-        estimated_cost_usd REAL NOT NULL DEFAULT 0,
+        input_tokens BIGINT NOT NULL DEFAULT 0,
+        output_tokens BIGINT NOT NULL DEFAULT 0,
+        cached_tokens BIGINT NOT NULL DEFAULT 0,
+        estimated_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
+        cost_currency TEXT NOT NULL DEFAULT 'USD',
+        cost_native DOUBLE PRECISION NOT NULL DEFAULT 0,
+        cost_source TEXT NOT NULL DEFAULT 'estimated',
         retries INTEGER NOT NULL DEFAULT 0,
         error_message TEXT DEFAULT ''
       );
@@ -313,6 +374,7 @@ export class EngineDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id, updated_at DESC);
 
       CREATE TABLE IF NOT EXISTS session_messages (
         id TEXT PRIMARY KEY,
@@ -327,6 +389,7 @@ export class EngineDatabase {
         model TEXT DEFAULT '',
         account_id TEXT DEFAULT '',
         usage_json TEXT DEFAULT '{}',
+        attachments_json TEXT NOT NULL DEFAULT '[]',
         created_at TEXT NOT NULL
       );
 
@@ -366,61 +429,141 @@ export class EngineDatabase {
         created_at TEXT NOT NULL,
         expires_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS installed_plugins (
+        id TEXT PRIMARY KEY,
+        owner_user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+        is_shared INTEGER NOT NULL DEFAULT 1,
+        slug TEXT NOT NULL,
+        name TEXT NOT NULL,
+        version TEXT NOT NULL DEFAULT '1.0',
+        description TEXT NOT NULL DEFAULT '',
+        author TEXT NOT NULL DEFAULT '',
+        format TEXT NOT NULL DEFAULT 'lessgravity',
+        source TEXT NOT NULL DEFAULT 'local',
+        source_url TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        manifest_json TEXT NOT NULL DEFAULT '{}',
+        skills_json TEXT NOT NULL DEFAULT '[]',
+        rules_json TEXT NOT NULL DEFAULT '[]',
+        agents_json TEXT NOT NULL DEFAULT '[]',
+        mcp_servers_json TEXT NOT NULL DEFAULT '[]',
+        hooks_json TEXT NOT NULL DEFAULT '[]',
+        settings_schema_json TEXT NOT NULL DEFAULT '[]',
+        settings_values_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_installed_plugins_owner ON installed_plugins(owner_user_id, enabled);
+      CREATE INDEX IF NOT EXISTS idx_installed_plugins_slug ON installed_plugins(slug);
     `)
 
-    // Safe forward migration: add sessions.project_id to existing databases
-    const sessCols = this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>
-    if (!sessCols.some((c) => c.name === "project_id")) {
-      this.db.exec("ALTER TABLE sessions ADD COLUMN project_id TEXT")
-    }
-    this.db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id, updated_at DESC)")
+    // Idempotent forward migrations for existing PostgreSQL deployments
+    await this.driver.exec(`
+      ALTER TABLE sessions ADD COLUMN IF NOT EXISTS project_id TEXT;
+      ALTER TABLE model_routes ADD COLUMN IF NOT EXISTS owner_user_id TEXT;
+      ALTER TABLE model_routes ADD COLUMN IF NOT EXISTS orchestrator_json TEXT NOT NULL DEFAULT '{}';
+      ALTER TABLE session_messages ADD COLUMN IF NOT EXISTS attachments_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS cost_currency TEXT NOT NULL DEFAULT 'USD';
+      ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS cost_native DOUBLE PRECISION NOT NULL DEFAULT 0;
+      ALTER TABLE request_logs ADD COLUMN IF NOT EXISTS cost_source TEXT NOT NULL DEFAULT 'estimated';
+      ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS is_shared INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS slug TEXT NOT NULL DEFAULT '';
+      ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'local';
+      ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS source_url TEXT NOT NULL DEFAULT '';
+    `)
+  }
 
-    // Safe forward migration: add model_routes.owner_user_id and orchestrator_json
-    const routeCols = this.db.prepare("PRAGMA table_info(model_routes)").all() as Array<{ name: string }>
-    if (!routeCols.some((c) => c.name === "owner_user_id")) {
-      this.db.exec("ALTER TABLE model_routes ADD COLUMN owner_user_id TEXT")
-    }
-    if (!routeCols.some((c) => c.name === "orchestrator_json")) {
-      this.db.exec("ALTER TABLE model_routes ADD COLUMN orchestrator_json TEXT NOT NULL DEFAULT '{}'")
-    }
+  /**
+   * Automatic zero-data-loss migration for users upgrading from legacy SQLite to PostgreSQL.
+   * Runs only once when PostgreSQL is empty and `lessgravity.sqlite` is found in DATA_DIR.
+   */
+  private async maybeImportLegacySqlite(): Promise<void> {
+    const legacyPath = resolve(this.env.dataDir, "lessgravity.sqlite")
+    if (!existsSync(legacyPath)) return
 
-    // Safe forward migration: add session_messages.attachments_json for multimodal files & images
-    const msgCols = this.db.prepare("PRAGMA table_info(session_messages)").all() as Array<{ name: string }>
-    if (!msgCols.some((c) => c.name === "attachments_json")) {
-      this.db.exec("ALTER TABLE session_messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'")
-    }
+    const existingUsers = await this.queryOne<{ c: number }>("SELECT COUNT(*) AS c FROM users")
+    if (Number(existingUsers?.c || 0) > 0) return
 
-    // Safe forward migration: native currency & cost provenance on request_logs
-    const reqCols = this.db.prepare("PRAGMA table_info(request_logs)").all() as Array<{ name: string }>
-    if (!reqCols.some((c) => c.name === "cost_currency")) {
-      this.db.exec("ALTER TABLE request_logs ADD COLUMN cost_currency TEXT NOT NULL DEFAULT 'USD'")
-    }
-    if (!reqCols.some((c) => c.name === "cost_native")) {
-      this.db.exec("ALTER TABLE request_logs ADD COLUMN cost_native REAL NOT NULL DEFAULT 0")
-    }
-    if (!reqCols.some((c) => c.name === "cost_source")) {
-      this.db.exec("ALTER TABLE request_logs ADD COLUMN cost_source TEXT NOT NULL DEFAULT 'estimated'")
+    try {
+      const { DatabaseSync } = await import("node:sqlite")
+      const sqlite = new DatabaseSync(legacyPath, { readOnly: true })
+      const tablesInOrder = [
+        "server_settings",
+        "users",
+        "api_keys",
+        "proxy_subscriptions",
+        "proxies",
+        "accounts",
+        "bypass_rules",
+        "model_routes",
+        "projects",
+        "sessions",
+        "session_messages",
+        "pc_approval_requests",
+        "request_logs",
+        "audit_logs",
+      ]
+
+      const pgColsByTable = new Map<string, Set<string>>()
+      for (const tbl of tablesInOrder) {
+        const cols = await this.query<{ column_name: string }>(
+          "SELECT column_name FROM information_schema.columns WHERE table_name = ?",
+          [tbl]
+        )
+        pgColsByTable.set(tbl, new Set(cols.map((c) => c.column_name)))
+      }
+
+      for (const tbl of tablesInOrder) {
+        try {
+          const rows = sqlite.prepare(`SELECT * FROM ${tbl}`).all() as Record<string, unknown>[]
+          if (rows.length === 0) continue
+          const allowed = pgColsByTable.get(tbl)
+          if (!allowed || allowed.size === 0) continue
+          for (const row of rows) {
+            const cols = Object.keys(row).filter((k) => allowed.has(k))
+            if (cols.length === 0) continue
+            const placeholders = cols.map(() => "?").join(", ")
+            const values = cols.map((k) => row[k])
+            await this.execute(
+              `INSERT INTO ${tbl} (${cols.join(", ")}) VALUES (${placeholders}) ON CONFLICT DO NOTHING`,
+              values
+            )
+          }
+        } catch {
+          // Table may not exist in older SQLite snapshots
+        }
+      }
+      sqlite.close()
+      try {
+        renameSync(legacyPath, `${legacyPath}.migrated`)
+      } catch {
+        // non-fatal
+      }
+    } catch {
+      // non-fatal: proceed cleanly with fresh PostgreSQL database
     }
   }
 
-  private seedDefaults(): void {
+  private async seedDefaults(): Promise<void> {
     const now = new Date().toISOString()
 
-    const existingSettings = this.db
-      .prepare("SELECT key FROM server_settings WHERE key = 'core'")
-      .get()
+    const existingSettings = await this.queryOne("SELECT key FROM server_settings WHERE key = 'core'")
     if (!existingSettings) {
       const initial: ServerSettings = {
         ...DEFAULT_SERVER_SETTINGS,
         dohServers: this.env.defaultDohServers,
         forceIpv4: this.env.forceIpv4,
       }
-      this.db
-        .prepare("INSERT INTO server_settings (key, value_json, updated_at) VALUES (?, ?, ?)")
-        .run("core", JSON.stringify(initial), now)
+      await this.execute("INSERT INTO server_settings (key, value_json, updated_at) VALUES (?, ?, ?)", [
+        "core",
+        JSON.stringify(initial),
+        now,
+      ])
     }
 
-    const rootUser = this.db.prepare("SELECT id FROM users WHERE id = 'admin'").get()
+    const rootUser = await this.queryOne("SELECT id FROM users WHERE id = 'admin'")
     if (!rootUser) {
       const adminQuotas: UserQuotas = {
         ...DEFAULT_USER_QUOTAS,
@@ -429,26 +572,24 @@ export class EngineDatabase {
         maxMonthlyTokens: 30_000_000_000,
         maxConcurrentSessions: 100,
       }
-      this.db
-        .prepare(
-          `INSERT INTO users (id, username, display_name, role, enabled, quotas_json, notes, created_at, updated_at)
-           VALUES (?, ?, ?, 'admin', 1, ?, ?, ?, ?)`
-        )
-        .run(
+      await this.execute(
+        `INSERT INTO users (id, username, display_name, role, enabled, quotas_json, notes, created_at, updated_at)
+         VALUES (?, ?, ?, 'admin', 1, ?, ?, ?, ?)
+         ON CONFLICT (id) DO NOTHING`,
+        [
           "admin",
           "admin",
           "Server Administrator",
           JSON.stringify(adminQuotas),
           "Master administrator authenticated via .env LESSGRAVITY_ADMIN_KEY",
           now,
-          now
-        )
+          now,
+        ]
+      )
     }
 
-    const ruleCount = (
-      this.db.prepare("SELECT COUNT(*) as c FROM bypass_rules").get() as { c: number }
-    ).c
-    if (ruleCount === 0) {
+    const ruleCountRow = await this.queryOne<{ c: number }>("SELECT COUNT(*) AS c FROM bypass_rules")
+    if (Number(ruleCountRow?.c || 0) === 0) {
       const defaultRules = [
         { domain_pattern: "cloudcode-pa.googleapis.com", service: "antigravity", canary_url: "https://cloudcode-pa.googleapis.com/", priority: 10 },
         { domain_pattern: "daily-cloudcode-pa.googleapis.com", service: "antigravity", canary_url: "https://daily-cloudcode-pa.googleapis.com/", priority: 11 },
@@ -463,105 +604,108 @@ export class EngineDatabase {
         { domain_pattern: "openrouter.ai", service: "openrouter", canary_url: "https://openrouter.ai/api/v1/models", priority: 40 },
       ]
 
-      const stmt = this.db.prepare(
-        `INSERT INTO bypass_rules (id, domain_pattern, service, strategy, proxy_id, force_ipv4, doh_enabled, canary_url, enabled, priority, created_at)
-         VALUES (?, ?, ?, 'auto_canary', NULL, 1, 1, ?, 1, ?, ?)`
-      )
       for (const r of defaultRules) {
-        stmt.run(generateId("rule"), r.domain_pattern, r.service, r.canary_url, r.priority, now)
+        await this.execute(
+          `INSERT INTO bypass_rules (id, domain_pattern, service, strategy, proxy_id, force_ipv4, doh_enabled, canary_url, enabled, priority, created_at)
+           VALUES (?, ?, ?, 'auto_canary', NULL, 1, 1, ?, 1, ?, ?)`,
+          [generateId("rule"), r.domain_pattern, r.service, r.canary_url, r.priority, now]
+        )
       }
     }
 
-    // Clean up legacy hardcoded stub routes and settings from earlier versions so no fake/outdated models appear
-    this.db
-      .prepare(
-        `DELETE FROM model_routes
-         WHERE (name = 'Auto Smart Flagship' AND target_model = 'claude-sonnet-4-5')
-            OR (name = 'Fast / Background Tasks' AND target_model = 'gemini-2.5-flash')`
-      )
-      .run()
+    await this.execute(
+      `DELETE FROM model_routes
+       WHERE (name = 'Auto Smart Flagship' AND target_model = 'claude-sonnet-4-5')
+          OR (name = 'Fast / Background Tasks' AND target_model = 'gemini-2.5-flash')`
+    )
 
-    const currentSettings = this.getSettings()
-    if (currentSettings.backgroundDowngradeModel === "gemini-2.5-flash") {
-      this.updateSettings({
+    await this.reloadSettingsCache()
+    if (this.settingsCache.backgroundDowngradeModel === "gemini-2.5-flash") {
+      await this.updateSettings({
         backgroundDowngradeEnabled: false,
         backgroundDowngradeModel: "",
       })
     }
 
     // Backfill historical request_logs rows that had estimated_cost_usd = 0 despite real token usage
-    const zeroCostRows = this.db
-      .prepare(
-        `SELECT id, resolved_model, provider, input_tokens, output_tokens, cached_tokens
-         FROM request_logs
-         WHERE estimated_cost_usd = 0 AND (input_tokens > 0 OR output_tokens > 0)`
-      )
-      .all() as Array<{
+    const zeroCostRows = await this.query<{
       id: string
       resolved_model: string
       provider: string
       input_tokens: number
       output_tokens: number
       cached_tokens: number
-    }>
-    if (zeroCostRows.length > 0) {
-      const upd = this.db.prepare("UPDATE request_logs SET estimated_cost_usd = ? WHERE id = ?")
-      for (const r of zeroCostRows) {
-        const cost = isSubscriptionBilling(r.provider as ProviderId)
-          ? 0
-          : estimateCostUsd(
-              r.resolved_model,
-              r.provider as ProviderId,
-              r.input_tokens,
-              r.output_tokens,
-              r.cached_tokens
-            )
-        if (cost > 0) upd.run(cost, r.id)
+    }>(
+      `SELECT id, resolved_model, provider, input_tokens, output_tokens, cached_tokens
+       FROM request_logs
+       WHERE estimated_cost_usd = 0 AND (input_tokens > 0 OR output_tokens > 0)`
+    )
+    for (const r of zeroCostRows) {
+      const cost = isSubscriptionBilling(r.provider as ProviderId)
+        ? 0
+        : estimateCostUsd(
+            r.resolved_model,
+            r.provider as ProviderId,
+            Number(r.input_tokens),
+            Number(r.output_tokens),
+            Number(r.cached_tokens)
+          )
+      if (cost > 0) {
+        await this.execute("UPDATE request_logs SET estimated_cost_usd = ? WHERE id = ?", [cost, r.id])
       }
     }
   }
 
-  getSettings(): ServerSettings {
-    const row = this.db
-      .prepare("SELECT value_json FROM server_settings WHERE key = 'core'")
-      .get() as { value_json: string } | undefined
-    if (!row) return { ...DEFAULT_SERVER_SETTINGS }
+  private async reloadSettingsCache(): Promise<void> {
+    const row = await this.queryOne<{ value_json: string }>(
+      "SELECT value_json FROM server_settings WHERE key = 'core'"
+    )
+    if (!row) {
+      this.settingsCache = {
+        ...DEFAULT_SERVER_SETTINGS,
+        dohServers: this.env.defaultDohServers,
+        forceIpv4: this.env.forceIpv4,
+      }
+      return
+    }
     try {
-      return { ...DEFAULT_SERVER_SETTINGS, ...JSON.parse(row.value_json) }
+      this.settingsCache = { ...DEFAULT_SERVER_SETTINGS, ...JSON.parse(row.value_json) }
     } catch {
-      return { ...DEFAULT_SERVER_SETTINGS }
+      this.settingsCache = { ...DEFAULT_SERVER_SETTINGS }
     }
   }
 
-  updateSettings(patch: Partial<ServerSettings>): ServerSettings {
+  getSettings(): ServerSettings {
+    return { ...this.settingsCache }
+  }
+
+  async updateSettings(patch: Partial<ServerSettings>): Promise<ServerSettings> {
     const merged: ServerSettings = {
-      ...this.getSettings(),
+      ...this.settingsCache,
       ...patch,
     }
     const now = new Date().toISOString()
-    this.db
-      .prepare(
-        `INSERT INTO server_settings (key, value_json, updated_at) VALUES ('core', ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
-      )
-      .run(JSON.stringify(merged), now)
-    return merged
+    await this.execute(
+      `INSERT INTO server_settings (key, value_json, updated_at) VALUES ('core', ?, ?)
+       ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      [JSON.stringify(merged), now]
+    )
+    this.settingsCache = merged
+    return { ...merged }
   }
 
-  addAuditLog(params: {
+  async addAuditLog(params: {
     actorUserId: string
     action: string
     targetType: string
     targetId?: string
     details?: Record<string, unknown>
     ipAddress?: string
-  }): void {
-    this.db
-      .prepare(
-        `INSERT INTO audit_logs (id, timestamp, actor_user_id, action, target_type, target_id, details_json, ip_address)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
+  }): Promise<void> {
+    await this.execute(
+      `INSERT INTO audit_logs (id, timestamp, actor_user_id, action, target_type, target_id, details_json, ip_address)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
         generateId("aud"),
         new Date().toISOString(),
         params.actorUserId,
@@ -569,11 +713,12 @@ export class EngineDatabase {
         params.targetType,
         params.targetId || "",
         JSON.stringify(params.details || {}),
-        params.ipAddress || ""
-      )
+        params.ipAddress || "",
+      ]
+    )
   }
 
-  close(): void {
-    this.db.close()
+  async close(): Promise<void> {
+    await this.driver.close()
   }
 }

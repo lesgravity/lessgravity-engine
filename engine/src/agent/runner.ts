@@ -2,6 +2,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { EngineDatabase } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
+import type { PluginManager } from "../plugins/manager.js"
 import { isSubscriptionBilling } from "../providers/catalog.js"
 import { looksLikeSimpleChat, type OrchestratorStage } from "../providers/orchestrator.js"
 import { pricingRegistry, resolveEffectiveContextWindow } from "../providers/pricing.js"
@@ -58,12 +59,14 @@ import {
 } from "./ignoreg.js"
 import type { PcBridgeHub, PcPermissionMode } from "./pc-bridge.js"
 import type { SandboxFileEntry, SandboxManager } from "./sandbox.js"
+import type { TerminalManager } from "./terminal-manager.js"
 import {
   describeToolStage,
   FOLLOWG_SYNC_TOOLS,
   PC_BRIDGE_TOOLS,
   SANDBOX_TOOLS,
   SESSION_TEMP_TOOLS,
+  TERMINAL_TOOLS,
 } from "./tools.js"
 
 export interface ProjectRecord {
@@ -158,7 +161,9 @@ export class AgentSessionRunner {
     private readonly router: GatewayRouter,
     private readonly sandbox: SandboxManager,
     private readonly pcBridge: PcBridgeHub,
-    private readonly bus: EventBus
+    private readonly bus: EventBus,
+    readonly terminals: TerminalManager,
+    private readonly plugins?: PluginManager
   ) {
     // Automatically sync tracked .followg files (and pending deletions) whenever a user's PC reconnects!
     this.bus.subscribe((event) => {
@@ -168,7 +173,9 @@ export class AgentSessionRunner {
     })
 
     // Orphan reaper: never let a session stay "running" while nothing is actually running here.
-    const reaper = setInterval(() => this.reapOrphanedRuns(), 60_000)
+    const reaper = setInterval(() => {
+      this.reapOrphanedRuns().catch(() => {})
+    }, 60_000)
     if (typeof reaper.unref === "function") reaper.unref()
   }
 
@@ -187,25 +194,26 @@ export class AgentSessionRunner {
     }
   }
 
-  listProjects(auth: AuthContext): ProjectRecord[] {
-    const rows = (
+  async listProjects(auth: AuthContext): Promise<ProjectRecord[]> {
+    const rows =
       auth.role === "admin"
-        ? this.database.db.prepare("SELECT * FROM projects ORDER BY updated_at DESC LIMIT 200").all()
-        : this.database.db
-            .prepare("SELECT * FROM projects WHERE user_id = ? ORDER BY updated_at DESC LIMIT 200")
-            .all(auth.userId)
-    ) as Record<string, unknown>[]
+        ? await this.database.query<Record<string, unknown>>("SELECT * FROM projects ORDER BY updated_at DESC LIMIT 200")
+        : await this.database.query<Record<string, unknown>>(
+            "SELECT * FROM projects WHERE user_id = ? ORDER BY updated_at DESC LIMIT 200",
+            [auth.userId]
+          )
     return rows.map((r) => this.mapProjectRow(r))
   }
 
-  getProject(id: string): ProjectRecord | null {
-    const row = this.database.db.prepare("SELECT * FROM projects WHERE id = ?").get(id) as
-      | Record<string, unknown>
-      | undefined
+  async getProject(id: string): Promise<ProjectRecord | null> {
+    const row = await this.database.queryOne<Record<string, unknown>>(
+      "SELECT * FROM projects WHERE id = ?",
+      [id]
+    )
     return row ? this.mapProjectRow(row) : null
   }
 
-  createProject(
+  async createProject(
     auth: AuthContext,
     params: {
       name: string
@@ -215,16 +223,14 @@ export class AgentSessionRunner {
       defaultSystemPrompt?: string
       defaultPermissionMode?: PcPermissionMode | ""
     }
-  ): ProjectRecord {
+  ): Promise<ProjectRecord> {
     const id = generateId("proj")
     const now = new Date().toISOString()
-    this.database.db
-      .prepare(
-        `INSERT INTO projects (
-          id, user_id, name, root_path, description, default_model, default_system_prompt, default_permission_mode, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
+    await this.database.execute(
+      `INSERT INTO projects (
+        id, user_id, name, root_path, description, default_model, default_system_prompt, default_permission_mode, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
         id,
         auth.userId,
         params.name.trim() || "Новый проект",
@@ -234,12 +240,13 @@ export class AgentSessionRunner {
         params.defaultSystemPrompt || "",
         params.defaultPermissionMode || "",
         now,
-        now
-      )
-    return this.getProject(id)!
+        now,
+      ]
+    )
+    return (await this.getProject(id))!
   }
 
-  updateProject(
+  async updateProject(
     id: string,
     patch: Partial<{
       name: string
@@ -249,18 +256,16 @@ export class AgentSessionRunner {
       defaultSystemPrompt: string
       defaultPermissionMode: PcPermissionMode | ""
     }>
-  ): ProjectRecord | null {
-    const existing = this.getProject(id)
+  ): Promise<ProjectRecord | null> {
+    const existing = await this.getProject(id)
     if (!existing) return null
     const now = new Date().toISOString()
-    this.database.db
-      .prepare(
-        `UPDATE projects SET
-          name = ?, root_path = ?, description = ?, default_model = ?,
-          default_system_prompt = ?, default_permission_mode = ?, updated_at = ?
-         WHERE id = ?`
-      )
-      .run(
+    await this.database.execute(
+      `UPDATE projects SET
+        name = ?, root_path = ?, description = ?, default_model = ?,
+        default_system_prompt = ?, default_permission_mode = ?, updated_at = ?
+       WHERE id = ?`,
+      [
         patch.name !== undefined ? patch.name.trim() || existing.name : existing.name,
         patch.rootPath !== undefined ? patch.rootPath.trim() : existing.rootPath,
         patch.description !== undefined ? patch.description.trim() : existing.description,
@@ -268,31 +273,32 @@ export class AgentSessionRunner {
         patch.defaultSystemPrompt !== undefined ? patch.defaultSystemPrompt : existing.defaultSystemPrompt,
         patch.defaultPermissionMode !== undefined ? patch.defaultPermissionMode : existing.defaultPermissionMode,
         now,
-        id
-      )
-    return this.getProject(id)!
+        id,
+      ]
+    )
+    return (await this.getProject(id))!
   }
 
-  deleteProject(id: string): boolean {
-    this.database.db.prepare("UPDATE sessions SET project_id = NULL WHERE project_id = ?").run(id)
-    const res = this.database.db.prepare("DELETE FROM projects WHERE id = ?").run(id)
+  async deleteProject(id: string): Promise<boolean> {
+    await this.database.execute("UPDATE sessions SET project_id = NULL WHERE project_id = ?", [id])
+    const res = await this.database.execute("DELETE FROM projects WHERE id = ?", [id])
     return Number(res.changes) > 0
   }
 
-  getRuntimeTelemetry(): {
+  async getRuntimeTelemetry(): Promise<{
     engine: string
     activeRuns: number
     pendingQuestions: number
     queuedMessages: number
     autoCompactEnabled: boolean
     autoCompactAtPct: number
-  } {
+  }> {
     const settings = this.database.getSettings()
     let queuedMessages = 0
     try {
-      const rows = this.database.db
-        .prepare("SELECT metadata_json FROM sessions WHERE metadata_json LIKE '%queuedMessages%'")
-        .all() as Array<{ metadata_json?: string }>
+      const rows = await this.database.query<{ metadata_json?: string }>(
+        "SELECT metadata_json FROM sessions WHERE metadata_json LIKE '%queuedMessages%'"
+      )
       for (const r of rows) {
         try {
           const m = JSON.parse(String(r.metadata_json || "{}")) as { queuedMessages?: unknown[] }
@@ -318,13 +324,13 @@ export class AgentSessionRunner {
     return this.pendingQuestions.get(sessionId)?.prompt || null
   }
 
-  answerUserQuestion(
+  async answerUserQuestion(
     auth: AuthContext,
     sessionId: string,
     questionId: string,
     answer: AgentQuestionAnswer
-  ): { ok: boolean; error?: string } {
-    const session = this.getSession(sessionId)
+  ): Promise<{ ok: boolean; error?: string }> {
+    const session = await this.getSession(sessionId)
     if (!session) return { ok: false, error: "Session not found" }
     if (session.userId !== auth.userId && auth.role !== "admin") {
       return { ok: false, error: "Forbidden" }
@@ -390,25 +396,26 @@ export class AgentSessionRunner {
     }
   }
 
-  listSessions(auth: AuthContext): SessionRecord[] {
-    const rows = (
+  async listSessions(auth: AuthContext): Promise<SessionRecord[]> {
+    const rows =
       auth.role === "admin"
-        ? this.database.db.prepare("SELECT * FROM sessions ORDER BY updated_at DESC LIMIT 200").all()
-        : this.database.db
-            .prepare("SELECT * FROM sessions WHERE user_id = ? ORDER BY updated_at DESC LIMIT 200")
-            .all(auth.userId)
-    ) as Record<string, unknown>[]
+        ? await this.database.query<Record<string, unknown>>("SELECT * FROM sessions ORDER BY updated_at DESC LIMIT 200")
+        : await this.database.query<Record<string, unknown>>(
+            "SELECT * FROM sessions WHERE user_id = ? ORDER BY updated_at DESC LIMIT 200",
+            [auth.userId]
+          )
     return rows.map((r) => this.mapSessionRow(r))
   }
 
-  getSession(id: string): SessionRecord | null {
-    const row = this.database.db.prepare("SELECT * FROM sessions WHERE id = ?").get(id) as
-      | Record<string, unknown>
-      | undefined
+  async getSession(id: string): Promise<SessionRecord | null> {
+    const row = await this.database.queryOne<Record<string, unknown>>(
+      "SELECT * FROM sessions WHERE id = ?",
+      [id]
+    )
     return row ? this.mapSessionRow(row) : null
   }
 
-  createSession(
+  async createSession(
     auth: AuthContext,
     params: {
       title?: string
@@ -421,12 +428,13 @@ export class AgentSessionRunner {
       gitRepoUrl?: string
       gitBranch?: string
     }
-  ): SessionRecord {
+  ): Promise<SessionRecord> {
     const id = generateId("sess")
     const now = new Date().toISOString()
 
-    const project = params.projectId ? this.getProject(params.projectId) : null
+    const project = params.projectId ? await this.getProject(params.projectId) : null
     const resolvedProjectId = project ? project.id : null
+    this.sandbox.setSessionScope(id, resolvedProjectId)
     // Sessions of the same project share ONE sandbox workspace (and one temp/ folder).
     const sandboxPath = project
       ? this.sandbox.ensureProjectWorkspace(project.id)
@@ -454,21 +462,19 @@ export class AgentSessionRunner {
       initialMeta.workingDir = project.rootPath
     }
 
-    const defaultTitle = `Сессия №${this.getNextSessionNumber(auth.userId)}`
+    const defaultTitle = `Сессия №${await this.getNextSessionNumber(auth.userId)}`
     const explicitTitle = params.title?.trim()
     const resolvedTitle =
       explicitTitle && explicitTitle !== "New Session" && explicitTitle !== "Новая сессия"
         ? explicitTitle
         : defaultTitle
 
-    this.database.db
-      .prepare(
-        `INSERT INTO sessions (
-          id, user_id, project_id, title, model, runtime, system_prompt, sandbox_path,
-          git_repo_url, git_branch, status, metadata_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'native', ?, ?, ?, ?, 'idle', ?, ?, ?)`
-      )
-      .run(
+    await this.database.execute(
+      `INSERT INTO sessions (
+        id, user_id, project_id, title, model, runtime, system_prompt, sandbox_path,
+        git_repo_url, git_branch, status, metadata_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'native', ?, ?, ?, ?, 'idle', ?, ?, ?)`,
+      [
         id,
         auth.userId,
         resolvedProjectId,
@@ -480,10 +486,11 @@ export class AgentSessionRunner {
         params.gitBranch || "",
         JSON.stringify(initialMeta),
         now,
-        now
-      )
+        now,
+      ]
+    )
 
-    const session = this.getSession(id)!
+    const session = (await this.getSession(id))!
     this.bus.publish({
       type: "session.updated",
       userId: auth.userId,
@@ -498,10 +505,11 @@ export class AgentSessionRunner {
     return session
   }
 
-  private getNextSessionNumber(userId: string): number {
-    const rows = this.database.db
-      .prepare("SELECT title FROM sessions WHERE user_id = ?")
-      .all(userId) as Array<{ title?: string }>
+  private async getNextSessionNumber(userId: string): Promise<number> {
+    const rows = await this.database.query<{ title?: string }>(
+      "SELECT title FROM sessions WHERE user_id = ?",
+      [userId]
+    )
     let maxNum = 0
     for (const r of rows) {
       const m = /^Сессия\s*№\s*(\d+)$/i.exec(String(r.title || "").trim())
@@ -510,7 +518,7 @@ export class AgentSessionRunner {
     return Math.max(maxNum, rows.length) + 1
   }
 
-  updateSession(
+  async updateSession(
     id: string,
     patch: Partial<{
       title: string
@@ -522,8 +530,8 @@ export class AgentSessionRunner {
       reasoningEffort: EffortLevel | ""
       workingDir: string
     }>
-  ): SessionRecord | null {
-    const existing = this.getSession(id)
+  ): Promise<SessionRecord | null> {
+    const existing = await this.getSession(id)
     if (!existing) return null
     const now = new Date().toISOString()
     const nextMeta: Record<string, unknown> = { ...existing.metadata }
@@ -540,7 +548,7 @@ export class AgentSessionRunner {
     let nextProjectId = existing.projectId
     if (patch.projectId !== undefined) {
       if (patch.projectId) {
-        const proj = this.getProject(patch.projectId)
+        const proj = await this.getProject(patch.projectId)
         nextProjectId = proj ? proj.id : null
         // When moving a session to a project without an explicit workingDir override, adopt project rootPath
         if (proj?.rootPath && patch.workingDir === undefined && !nextMeta.workingDir) {
@@ -550,11 +558,9 @@ export class AgentSessionRunner {
         nextProjectId = null
       }
     }
-    this.database.db
-      .prepare(
-        `UPDATE sessions SET project_id = ?, title = ?, model = ?, runtime = 'native', system_prompt = ?, status = ?, metadata_json = ?, updated_at = ? WHERE id = ?`
-      )
-      .run(
+    await this.database.execute(
+      `UPDATE sessions SET project_id = ?, title = ?, model = ?, runtime = 'native', system_prompt = ?, status = ?, metadata_json = ?, updated_at = ? WHERE id = ?`,
+      [
         nextProjectId,
         patch.title !== undefined ? patch.title.trim() || existing.title : existing.title,
         patch.model ?? existing.model,
@@ -562,17 +568,18 @@ export class AgentSessionRunner {
         patch.status ?? existing.status,
         JSON.stringify(nextMeta),
         now,
-        id
-      )
+        id,
+      ]
+    )
     // Sessions that join/leave a project switch to the shared project workspace (or back to their own).
     if (nextProjectId !== existing.projectId) {
-      this.sandbox.forgetScopeCache(id)
+      this.sandbox.setSessionScope(id, nextProjectId)
       const nextSandboxPath = nextProjectId
         ? this.sandbox.ensureProjectWorkspace(nextProjectId)
         : this.sandbox.ensureSessionWorkspace(id)
-      this.database.db.prepare("UPDATE sessions SET sandbox_path = ? WHERE id = ?").run(nextSandboxPath, id)
+      await this.database.execute("UPDATE sessions SET sandbox_path = ? WHERE id = ?", [nextSandboxPath, id])
     }
-    const updated = this.getSession(id)!
+    const updated = (await this.getSession(id))!
     this.bus.publish({
       type: "session.updated",
       userId: updated.userId,
@@ -582,10 +589,12 @@ export class AgentSessionRunner {
     return updated
   }
 
-  deleteSession(id: string): boolean {
-    this.stopRun(id)
+  async deleteSession(id: string): Promise<boolean> {
+    await this.stopRun(id)
+    await this.terminals.closeAllForSession(id)
     this.sandbox.cleanupSessionTemp(id)
-    const res = this.database.db.prepare("DELETE FROM sessions WHERE id = ?").run(id)
+    this.sandbox.forgetScopeCache(id)
+    const res = await this.database.execute("DELETE FROM sessions WHERE id = ?", [id])
     return Number(res.changes) > 0
   }
 
@@ -613,8 +622,8 @@ export class AgentSessionRunner {
     }
   }
 
-  getResolvedProjectRoot(session: SessionRecord): { project: ProjectRecord | null; rootPath: string } {
-    const project = session.projectId ? this.getProject(session.projectId) : null
+  async getResolvedProjectRoot(session: SessionRecord): Promise<{ project: ProjectRecord | null; rootPath: string }> {
+    const project = session.projectId ? await this.getProject(session.projectId) : null
     const customDir = typeof session.metadata?.workingDir === "string" ? session.metadata.workingDir.trim() : ""
     return {
       project,
@@ -653,14 +662,16 @@ export class AgentSessionRunner {
     })
   }
 
-  private saveFollowgState(sessionId: string, state: Record<string, FollowgTrackState>): void {
-    const sess = this.getSession(sessionId)
+  private async saveFollowgState(sessionId: string, state: Record<string, FollowgTrackState>): Promise<void> {
+    const sess = await this.getSession(sessionId)
     if (!sess) return
     const nextMeta = { ...sess.metadata, followgState: state }
     const now = new Date().toISOString()
-    this.database.db
-      .prepare("UPDATE sessions SET metadata_json = ?, updated_at = ? WHERE id = ?")
-      .run(JSON.stringify(nextMeta), now, sessionId)
+    await this.database.execute("UPDATE sessions SET metadata_json = ?, updated_at = ? WHERE id = ?", [
+      JSON.stringify(nextMeta),
+      now,
+      sessionId,
+    ])
   }
 
   private getFollowgState(session: SessionRecord): Record<string, FollowgTrackState> {
@@ -844,7 +855,7 @@ export class AgentSessionRunner {
     pcOnline: boolean
   }> {
     const raw = await this.readFollowgRaw(session)
-    const { rootPath } = this.getResolvedProjectRoot(session)
+    const { rootPath } = await this.getResolvedProjectRoot(session)
     const { entries } = parseFollowgContent(raw, rootPath)
     const state = this.getFollowgState(session)
     return {
@@ -877,21 +888,23 @@ export class AgentSessionRunner {
     return new IgnoregMatcher([tempRaw || DEFAULT_IGNOREG_CONTENT, extraRaw])
   }
 
-  private patchSessionMetadata(sessionId: string, patch: Record<string, unknown>): void {
-    const sess = this.getSession(sessionId)
+  private async patchSessionMetadata(sessionId: string, patch: Record<string, unknown>): Promise<void> {
+    const sess = await this.getSession(sessionId)
     if (!sess) return
     const nextMeta = { ...sess.metadata, ...patch }
     const now = new Date().toISOString()
-    this.database.db
-      .prepare("UPDATE sessions SET metadata_json = ?, updated_at = ? WHERE id = ?")
-      .run(JSON.stringify(nextMeta), now, sessionId)
+    await this.database.execute("UPDATE sessions SET metadata_json = ?, updated_at = ? WHERE id = ?", [
+      JSON.stringify(nextMeta),
+      now,
+      sessionId,
+    ])
   }
 
   /**
    * Verifies whether the session's sandbox directory is still the same intact workspace
    * (protecting against accidental mass deletion on PC if a container/volume was reset).
    */
-  private verifyOrStampSandboxMarker(session: SessionRecord): boolean {
+  private async verifyOrStampSandboxMarker(session: SessionRecord): Promise<boolean> {
     const markerFile = join(session.sandboxPath, ".lg_sandbox_marker")
     const expectedId =
       typeof session.metadata?.sandboxInstanceId === "string"
@@ -902,7 +915,7 @@ export class AgentSessionRunner {
         const diskId = readFileSync(markerFile, "utf8").trim()
         if (expectedId && diskId === expectedId) return true
         if (!expectedId && diskId) {
-          this.patchSessionMetadata(session.id, { sandboxInstanceId: diskId })
+          await this.patchSessionMetadata(session.id, { sandboxInstanceId: diskId })
           return true
         }
       } catch {
@@ -913,7 +926,7 @@ export class AgentSessionRunner {
     const nextId = expectedId || generateId("sbx")
     try {
       writeFileSync(markerFile, nextId, "utf8")
-      if (!expectedId) this.patchSessionMetadata(session.id, { sandboxInstanceId: nextId })
+      if (!expectedId) await this.patchSessionMetadata(session.id, { sandboxInstanceId: nextId })
     } catch {
       // non-fatal
     }
@@ -959,7 +972,7 @@ export class AgentSessionRunner {
           pcMtimeMs: state[sandboxPath]?.pcMtimeMs || 0,
           syncedAt: now,
         }
-        this.patchSessionMetadata(session.id, { followgState: state })
+        await this.patchSessionMetadata(session.id, { followgState: state })
         return
       }
       const wr = await this.callPcSyncTool(
@@ -979,7 +992,7 @@ export class AgentSessionRunner {
           pcMtimeMs: wrData.mtimeMs || Date.now(),
           syncedAt: now,
         }
-        this.patchSessionMetadata(session.id, { followgState: state })
+        await this.patchSessionMetadata(session.id, { followgState: state })
       }
       return
     }
@@ -996,7 +1009,7 @@ export class AgentSessionRunner {
         pcMtimeMs: Date.now(),
         syncedAt: now,
       }
-      this.patchSessionMetadata(session.id, { followgState: state })
+      await this.patchSessionMetadata(session.id, { followgState: state })
       return
     }
 
@@ -1021,7 +1034,7 @@ export class AgentSessionRunner {
       pcMtimeMs: pc.mtimeMs || Date.now(),
       syncedAt: now,
     }
-    this.patchSessionMetadata(session.id, { followgState: state })
+    await this.patchSessionMetadata(session.id, { followgState: state })
   }
 
   async trackFileInFollowg(
@@ -1050,7 +1063,7 @@ export class AgentSessionRunner {
       return false
     }
 
-    const { rootPath } = this.getResolvedProjectRoot(session)
+    const { rootPath } = await this.getResolvedProjectRoot(session)
     const existingRaw = await this.readTempFileLocalFirst(session, FOLLOWG_FILENAME)
     const { content, added } = addFileToFollowgText(existingRaw, normSb, pcPath, rootPath)
     if (added) {
@@ -1079,7 +1092,7 @@ export class AgentSessionRunner {
     truncated: boolean
     projectIgnoreg?: string
   }> {
-    const { rootPath } = this.getResolvedProjectRoot(session)
+    const { rootPath } = await this.getResolvedProjectRoot(session)
     if (!rootPath) {
       return {
         ok: false,
@@ -1164,7 +1177,7 @@ export class AgentSessionRunner {
     if (cleanPaths.length === 0) {
       return { ok: false, error: "Укажите хотя бы один путь к файлу или папке.", addedFiles: [], alreadyTracked: 0, ignoredCount: 0, truncated: false }
     }
-    const { rootPath } = this.getResolvedProjectRoot(session)
+    const { rootPath } = await this.getResolvedProjectRoot(session)
     if (!rootPath && cleanPaths.some((p) => !p.startsWith("/") && !/^[a-zA-Z]:[\\/]/.test(p))) {
       return {
         ok: false,
@@ -1260,7 +1273,7 @@ export class AgentSessionRunner {
     const prunedFromFollowg: string[] = []
     if (pruneFollowg) {
       const matcher = new IgnoregMatcher([content])
-      const { rootPath } = this.getResolvedProjectRoot(session)
+      const { rootPath } = await this.getResolvedProjectRoot(session)
       let rawFollowg = await this.readFollowgRaw(session)
       const { entries } = parseFollowgContent(rawFollowg, rootPath)
       let dirty = false
@@ -1296,10 +1309,10 @@ export class AgentSessionRunner {
    *   so the AI collaborates via `followg_ignore_add` + `followg_sync_paths` without pulling junk!
    */
   async maybeAutoSyncProjectSession(sessionId: string): Promise<void> {
-    const session = this.getSession(sessionId)
+    const session = await this.getSession(sessionId)
     if (!session || !session.projectId) return
     if (session.metadata?.projectAutoSynced) return
-    const { rootPath } = this.getResolvedProjectRoot(session)
+    const { rootPath } = await this.getResolvedProjectRoot(session)
     if (!rootPath) return
     if (!this.canUsePcCapability(session, "followg_scan_tree")) return
 
@@ -1348,7 +1361,7 @@ export class AgentSessionRunner {
       ...(dirSummaryLines.length > 0 ? ["Directories:", ...dirSummaryLines] : []),
     ].join("\n")
 
-    this.patchSessionMetadata(session.id, {
+    await this.patchSessionMetadata(session.id, {
       projectAutoSynced: true,
       projectTreeSummary,
     })
@@ -1359,9 +1372,10 @@ export class AgentSessionRunner {
   }
 
   async syncFollowgForUser(userId: string): Promise<void> {
-    const rows = this.database.db
-      .prepare("SELECT * FROM sessions WHERE user_id = ? ORDER BY updated_at DESC LIMIT 30")
-      .all(userId) as Record<string, unknown>[]
+    const rows = await this.database.query<Record<string, unknown>>(
+      "SELECT * FROM sessions WHERE user_id = ? ORDER BY updated_at DESC LIMIT 30",
+      [userId]
+    )
     for (const row of rows) {
       const sess = this.mapSessionRow(row)
       const state = this.getFollowgState(sess)
@@ -1394,17 +1408,17 @@ export class AgentSessionRunner {
       skipped: [],
     }
     if (this.syncingSessions.has(sessionId)) return emptySummary
-    const session = this.getSession(sessionId)
+    const session = await this.getSession(sessionId)
     if (!session) return emptySummary
 
     this.syncingSessions.add(sessionId)
     let emittedStart = false
     try {
       const pcOnline = this.canUsePcCapability(session, "followg_stat_read")
-      const { rootPath } = this.getResolvedProjectRoot(session)
+      const { rootPath } = await this.getResolvedProjectRoot(session)
       const state = this.getFollowgState(session)
       const ignoreg = await this.getIgnoregMatcher(session)
-      const sandboxIntact = this.verifyOrStampSandboxMarker(session)
+      const sandboxIntact = await this.verifyOrStampSandboxMarker(session)
       let rawFollowg = await this.readFollowgRaw(session)
       let followgDirty = false
 
@@ -1711,7 +1725,7 @@ export class AgentSessionRunner {
       if (followgDirty) {
         await this.writeTempFileMirrored(session, FOLLOWG_FILENAME, rawFollowg, { skipAutoSync: true })
       }
-      this.saveFollowgState(session.id, state)
+      await this.saveFollowgState(session.id, state)
 
       if (syncedToPc.length > 0 || syncedToSandbox.length > 0 || deletedEverywhere.length > 0) {
         this.bus.publish({
@@ -1798,7 +1812,7 @@ export class AgentSessionRunner {
       // missing path / root guard — nothing to delete in the sandbox
     }
 
-    const { rootPath } = this.getResolvedProjectRoot(session)
+    const { rootPath } = await this.getResolvedProjectRoot(session)
     const rawFollowg = await this.readFollowgRaw(session)
     const { entries } = parseFollowgContent(rawFollowg, rootPath)
     const state = this.getFollowgState(session)
@@ -1833,7 +1847,7 @@ export class AgentSessionRunner {
         if (rem.removed) raw = rem.content
       }
       if (children.length > 0) {
-        this.saveFollowgState(session.id, state)
+        await this.saveFollowgState(session.id, state)
         if (raw !== rawFollowg) {
           await this.writeTempFileMirrored(session, FOLLOWG_FILENAME, raw, { skipAutoSync: true })
         }
@@ -1882,7 +1896,7 @@ export class AgentSessionRunner {
         }
         pendingPcDelete = true
       }
-      this.saveFollowgState(session.id, state)
+      await this.saveFollowgState(session.id, state)
     }
 
     if (rawFollowg) {
@@ -2003,7 +2017,7 @@ export class AgentSessionRunner {
       return { ok: true, path: `temp/${res.path}`, bytes: res.bytes, ...(res.sync ? { sync: res.sync } : {}) }
     }
     const res = this.sandbox.writeFile(session.sandboxPath, clean, content)
-    const { rootPath } = this.getResolvedProjectRoot(session)
+    const { rootPath } = await this.getResolvedProjectRoot(session)
     let sync: FollowgSyncSummary | undefined
     if (rootPath) {
       await this.trackFileInFollowg(session, res.path, join(rootPath, res.path), { syncNow: false })
@@ -2012,10 +2026,11 @@ export class AgentSessionRunner {
     return { ok: true, path: res.path, bytes: res.bytes, ...(sync ? { sync } : {}) }
   }
 
-  listMessages(sessionId: string, afterSeq = 0): SessionMessageRecord[] {
-    const rows = this.database.db
-      .prepare("SELECT * FROM session_messages WHERE session_id = ? AND seq > ? ORDER BY seq ASC")
-      .all(sessionId, afterSeq) as Record<string, unknown>[]
+  async listMessages(sessionId: string, afterSeq = 0): Promise<SessionMessageRecord[]> {
+    const rows = await this.database.query<Record<string, unknown>>(
+      "SELECT * FROM session_messages WHERE session_id = ? AND seq > ? ORDER BY seq ASC",
+      [sessionId, afterSeq]
+    )
     return rows.map((r) => this.mapMessageRow(r))
   }
 
@@ -2023,7 +2038,7 @@ export class AgentSessionRunner {
    * Aggregated "spent resources" view for a session: tokens, estimated cost, models/providers,
    * tool activity, latency and timing. Built from the per-message usage stored in session_messages.
    */
-  getSessionUsageStats(sessionId: string): {
+  async getSessionUsageStats(sessionId: string): Promise<{
     sessionId: string
     title: string
     model: string
@@ -2053,21 +2068,20 @@ export class AgentSessionRunner {
       costUsd: number
       at: string
     } | null
-  } {
-    const session = this.getSession(sessionId)
+  }> {
+    const session = await this.getSession(sessionId)
     if (!session) throw new Error("Session not found")
-    const rows = this.database.db
-      .prepare(
-        "SELECT role, model, account_id, tool_name, usage_json, created_at FROM session_messages WHERE session_id = ? ORDER BY seq ASC"
-      )
-      .all(sessionId) as Array<{
+    const rows = await this.database.query<{
       role: string
       model: string | null
       account_id: string | null
       tool_name: string | null
       usage_json: string | null
       created_at: string
-    }>
+    }>(
+      "SELECT role, model, account_id, tool_name, usage_json, created_at FROM session_messages WHERE session_id = ? ORDER BY seq ASC",
+      [sessionId]
+    )
 
     let user = 0
     let assistant = 0
@@ -2086,7 +2100,7 @@ export class AgentSessionRunner {
     const modelAgg = new Map<string, { steps: number; inputTokens: number; outputTokens: number; costUsd: number }>()
     const providerAgg = new Map<string, { steps: number; costUsd: number }>()
     const accountAgg = new Map<string, { label: string; steps: number }>()
-    let lastStep: ReturnType<AgentSessionRunner["getSessionUsageStats"]>["lastStep"] = null
+    let lastStep: Awaited<ReturnType<AgentSessionRunner["getSessionUsageStats"]>>["lastStep"] = null
     let firstActivityAt: string | null = null
     let lastActivityAt: string | null = null
 
@@ -2209,7 +2223,7 @@ export class AgentSessionRunner {
     }
   }
 
-  private appendMessage(params: {
+  private async appendMessage(params: {
     sessionId: string
     userId: string
     role: SessionMessageRecord["role"]
@@ -2222,22 +2236,21 @@ export class AgentSessionRunner {
     accountId?: string
     usage?: Record<string, unknown>
     attachments?: ChatAttachment[]
-  }): SessionMessageRecord {
-    const seqRow = this.database.db
-      .prepare("SELECT COALESCE(MAX(seq), 0) as max_seq FROM session_messages WHERE session_id = ?")
-      .get(params.sessionId) as { max_seq: number }
-    const seq = Number(seqRow.max_seq || 0) + 1
+  }): Promise<SessionMessageRecord> {
+    const seqRow = await this.database.queryOne<{ max_seq: number }>(
+      "SELECT COALESCE(MAX(seq), 0) as max_seq FROM session_messages WHERE session_id = ?",
+      [params.sessionId]
+    )
+    const seq = Number(seqRow?.max_seq || 0) + 1
     const id = generateId("msg")
     const now = new Date().toISOString()
 
-    this.database.db
-      .prepare(
-        `INSERT INTO session_messages (
-          id, session_id, seq, role, content, thinking, tool_calls_json,
-          tool_call_id, tool_name, model, account_id, usage_json, attachments_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
+    await this.database.execute(
+      `INSERT INTO session_messages (
+        id, session_id, seq, role, content, thinking, tool_calls_json,
+        tool_call_id, tool_name, model, account_id, usage_json, attachments_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
         id,
         params.sessionId,
         seq,
@@ -2251,15 +2264,14 @@ export class AgentSessionRunner {
         params.accountId || "",
         JSON.stringify(params.usage || {}),
         JSON.stringify(params.attachments || []),
-        now
-      )
+        now,
+      ]
+    )
 
-    this.database.db
-      .prepare("UPDATE sessions SET updated_at = ? WHERE id = ?")
-      .run(now, params.sessionId)
+    await this.database.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", [now, params.sessionId])
 
     const msg = this.mapMessageRow(
-      this.database.db.prepare("SELECT * FROM session_messages WHERE id = ?").get(id) as Record<string, unknown>
+      (await this.database.queryOne<Record<string, unknown>>("SELECT * FROM session_messages WHERE id = ?", [id]))!
     )
     this.bus.publish({
       type: "session.message",
@@ -2270,17 +2282,18 @@ export class AgentSessionRunner {
     return msg
   }
 
-  private setSessionStatus(
+  private async setSessionStatus(
     sessionId: string,
     userId: string,
     status: SessionRecord["status"],
     activeRunId: string | null,
     extra?: Record<string, unknown>
-  ): void {
+  ): Promise<void> {
     const now = new Date().toISOString()
-    this.database.db
-      .prepare("UPDATE sessions SET status = ?, active_run_id = ?, updated_at = ? WHERE id = ?")
-      .run(status, activeRunId, now, sessionId)
+    await this.database.execute(
+      "UPDATE sessions SET status = ?, active_run_id = ?, updated_at = ? WHERE id = ?",
+      [status, activeRunId, now, sessionId]
+    )
     this.bus.publish({
       type: "session.status",
       userId,
@@ -2297,7 +2310,7 @@ export class AgentSessionRunner {
    * after a container restart), the session stayed "running" forever and the chat became unusable.
    * Now we also cancel pending PC approvals/RPCs and always reset the session status to idle.
    */
-  stopRun(sessionId: string, opts?: { markInterrupted?: boolean }): boolean {
+  async stopRun(sessionId: string, opts?: { markInterrupted?: boolean }): Promise<boolean> {
     const controller = this.activeAbortControllers.get(sessionId)
     const wasRunning = Boolean(controller)
     const stoppedRunId = this.activeRunIds.get(sessionId) || null
@@ -2313,7 +2326,7 @@ export class AgentSessionRunner {
 
     // Unblock any tool that is waiting on the local PC bridge (approval gate / RPC execution)
     try {
-      this.pcBridge.cancelPendingForSession(sessionId, "stopped")
+      await this.pcBridge.cancelPendingForSession(sessionId, "stopped")
     } catch {
       // non-fatal
     }
@@ -2327,7 +2340,7 @@ export class AgentSessionRunner {
       } catch {
         // ignore
       }
-      const sessForEvent = this.getSession(sessionId)
+      const sessForEvent = await this.getSession(sessionId)
       this.bus.publish({
         type: "session.question_resolved",
         userId: sessForEvent?.userId || null,
@@ -2336,7 +2349,7 @@ export class AgentSessionRunner {
       })
     }
 
-    const session = this.getSession(sessionId)
+    const session = await this.getSession(sessionId)
     if (!session) return wasRunning
 
     const statusWasActive =
@@ -2344,12 +2357,12 @@ export class AgentSessionRunner {
       session.status === "awaiting_pc_approval" ||
       session.status === "awaiting_user_input"
     if (opts?.markInterrupted) {
-      this.patchSessionMetadata(sessionId, {
+      await this.patchSessionMetadata(sessionId, {
         interrupted: { reason: "stopped", at: new Date().toISOString() },
       })
     }
     if (wasRunning || statusWasActive) {
-      this.setSessionStatus(sessionId, session.userId, "idle", null, {
+      await this.setSessionStatus(sessionId, session.userId, "idle", null, {
         reason: "stopped",
         sessionTitle: session.title,
       })
@@ -2359,18 +2372,20 @@ export class AgentSessionRunner {
     // the session must leave "running" state within a few seconds so the chat stays usable.
     if (stoppedRunId) {
       const forceTimer = setTimeout(() => {
-        const activeRun = this.activeRunIds.get(sessionId)
-        if (activeRun && activeRun !== stoppedRunId) return // a newer run took over — leave it alone
-        const cur = this.getSession(sessionId)
-        if (cur && (cur.status === "running" || cur.status === "awaiting_pc_approval")) {
-          this.activeAbortControllers.delete(sessionId)
-          this.activeRunIds.delete(sessionId)
-          this.setSessionStatus(sessionId, cur.userId, "idle", null, {
-            reason: "stopped",
-            forced: true,
-            sessionTitle: cur.title,
-          })
-        }
+        void (async () => {
+          const activeRun = this.activeRunIds.get(sessionId)
+          if (activeRun && activeRun !== stoppedRunId) return // a newer run took over — leave it alone
+          const cur = await this.getSession(sessionId)
+          if (cur && (cur.status === "running" || cur.status === "awaiting_pc_approval")) {
+            this.activeAbortControllers.delete(sessionId)
+            this.activeRunIds.delete(sessionId)
+            await this.setSessionStatus(sessionId, cur.userId, "idle", null, {
+              reason: "stopped",
+              forced: true,
+              sessionTitle: cur.title,
+            })
+          }
+        })().catch(() => {})
       }, 3000)
       if (typeof forceTimer.unref === "function") forceTimer.unref()
     }
@@ -2382,21 +2397,19 @@ export class AgentSessionRunner {
    * stale (hung tool, killed container mid-run, lost abort). Releasing it keeps the chat usable
    * instead of leaving the UI spinning forever with a dead Stop button.
    */
-  private reapOrphanedRuns(): void {
+  private async reapOrphanedRuns(): Promise<void> {
     let rows: Record<string, unknown>[] = []
     try {
-      rows = this.database.db
-        .prepare(
-          "SELECT id, user_id, title FROM sessions WHERE status IN ('running', 'awaiting_pc_approval', 'awaiting_user_input')"
-        )
-        .all() as Record<string, unknown>[]
+      rows = await this.database.query<Record<string, unknown>>(
+        "SELECT id, user_id, title FROM sessions WHERE status IN ('running', 'awaiting_pc_approval', 'awaiting_user_input')"
+      )
     } catch {
       return
     }
     for (const row of rows) {
       const id = String(row.id)
       if (this.activeRunIds.has(id)) continue
-      this.setSessionStatus(id, String(row.user_id), "idle", null, {
+      await this.setSessionStatus(id, String(row.user_id), "idle", null, {
         reason: "stopped",
         orphaned: true,
         sessionTitle: String(row.title || ""),
@@ -2410,14 +2423,12 @@ export class AgentSessionRunner {
    * Without this, those sessions stay "running" forever: the UI keeps spinning and the Stop button
    * silently does nothing (there is no AbortController to abort anymore).
    */
-  recoverInterruptedSessions(): number {
+  async recoverInterruptedSessions(): Promise<number> {
     let rows: Record<string, unknown>[] = []
     try {
-      rows = this.database.db
-        .prepare(
-          "SELECT * FROM sessions WHERE status IN ('running', 'awaiting_pc_approval', 'awaiting_user_input')"
-        )
-        .all() as Record<string, unknown>[]
+      rows = await this.database.query<Record<string, unknown>>(
+        "SELECT * FROM sessions WHERE status IN ('running', 'awaiting_pc_approval', 'awaiting_user_input')"
+      )
     } catch {
       return 0
     }
@@ -2430,18 +2441,17 @@ export class AgentSessionRunner {
       } catch {
         meta = {}
       }
-      this.database.db
-        .prepare(
-          "UPDATE sessions SET status = 'idle', active_run_id = NULL, metadata_json = ?, updated_at = ? WHERE id = ?"
-        )
-        .run(
+      await this.database.execute(
+        "UPDATE sessions SET status = 'idle', active_run_id = NULL, metadata_json = ?, updated_at = ? WHERE id = ?",
+        [
           JSON.stringify({
             ...meta,
             interrupted: { reason: "stopped", at: now, recoveredAfterRestart: true },
           }),
           now,
-          sessionId
-        )
+          sessionId,
+        ]
+      )
       this.bus.publish({
         type: "session.status",
         userId: String(row.user_id),
@@ -2582,8 +2592,8 @@ export class AgentSessionRunner {
 
   // --- Server-Backed Pull Message Queue (send follow-ups while the agent is busy) ---
 
-  getQueuedMessages(sessionId: string): QueuedSessionMessage[] {
-    const sess = this.getSession(sessionId)
+  async getQueuedMessages(sessionId: string): Promise<QueuedSessionMessage[]> {
+    const sess = await this.getSession(sessionId)
     if (!sess) return []
     const raw = sess.metadata?.queuedMessages
     if (!Array.isArray(raw)) return []
@@ -2593,11 +2603,11 @@ export class AgentSessionRunner {
     )
   }
 
-  private saveQueuedMessages(sessionId: string, queue: QueuedSessionMessage[]): QueuedSessionMessage[] {
-    const sess = this.getSession(sessionId)
+  private async saveQueuedMessages(sessionId: string, queue: QueuedSessionMessage[]): Promise<QueuedSessionMessage[]> {
+    const sess = await this.getSession(sessionId)
     if (!sess) return []
     const normalized = queue.slice(0, 50)
-    this.patchSessionMetadata(sessionId, { queuedMessages: normalized })
+    await this.patchSessionMetadata(sessionId, { queuedMessages: normalized })
     this.bus.publish({
       type: "session.queue",
       userId: sess.userId,
@@ -2607,7 +2617,7 @@ export class AgentSessionRunner {
     return normalized
   }
 
-  private dispatchPromptImmediately(
+  private async dispatchPromptImmediately(
     auth: AuthContext,
     session: SessionRecord,
     params: {
@@ -2617,19 +2627,19 @@ export class AgentSessionRunner {
       permissionMode?: PcPermissionMode
       reasoningEffort?: EffortLevel
     }
-  ): { runId: string; userMessage: SessionMessageRecord } {
+  ): Promise<{ runId: string; userMessage: SessionMessageRecord }> {
     const sessionId = session.id
     if (params.model && params.model !== session.model) {
-      this.updateSession(sessionId, { model: params.model })
+      await this.updateSession(sessionId, { model: params.model })
     }
     if (params.permissionMode) {
-      this.updateSession(sessionId, { permissionMode: params.permissionMode })
+      await this.updateSession(sessionId, { permissionMode: params.permissionMode })
     }
     if (params.reasoningEffort) {
-      this.updateSession(sessionId, { reasoningEffort: params.reasoningEffort })
+      await this.updateSession(sessionId, { reasoningEffort: params.reasoningEffort })
     }
 
-    const userMessage = this.appendMessage({
+    const userMessage = await this.appendMessage({
       sessionId,
       userId: session.userId,
       role: "user",
@@ -2644,20 +2654,20 @@ export class AgentSessionRunner {
       // non-fatal
     }
 
-    this.patchSessionMetadata(sessionId, { interrupted: null })
+    await this.patchSessionMetadata(sessionId, { interrupted: null })
 
     // Launch asynchronously on the server — survives client disconnect / PC power-off!
-    const runId = this.launchBackgroundRun(auth, this.getSession(sessionId) || session)
+    const runId = await this.launchBackgroundRun(auth, (await this.getSession(sessionId)) || session)
     return { runId, userMessage }
   }
 
   /**
-   * Starts a server-side autonomous run that persists in SQLite and keeps running
+   * Starts a server-side autonomous run that persists in PostgreSQL and keeps running
    * even if the user closes Lessgravity or shuts down their PC.
    * If a run is already active (or `params.queue === true`), appends the message to the
    * session's Pull Message queue instead of interrupting the active run!
    */
-  enqueueUserMessage(
+  async enqueueUserMessage(
     auth: AuthContext,
     sessionId: string,
     params: {
@@ -2668,14 +2678,14 @@ export class AgentSessionRunner {
       reasoningEffort?: EffortLevel
       queue?: boolean
     }
-  ): {
+  ): Promise<{
     queued: boolean
     runId?: string
     userMessage?: SessionMessageRecord
     queuedMessage?: QueuedSessionMessage
     queue: QueuedSessionMessage[]
-  } {
-    const session = this.getSession(sessionId)
+  }> {
+    const session = await this.getSession(sessionId)
     if (!session) throw new Error("Session not found")
     if (session.userId !== auth.userId && auth.role !== "admin") {
       throw new Error("Forbidden: session belongs to another user")
@@ -2696,11 +2706,14 @@ export class AgentSessionRunner {
         createdAt: now,
         updatedAt: now,
       }
-      const nextQueue = this.saveQueuedMessages(sessionId, [...this.getQueuedMessages(sessionId), queuedMessage])
+      const nextQueue = await this.saveQueuedMessages(sessionId, [
+        ...(await this.getQueuedMessages(sessionId)),
+        queuedMessage,
+      ])
       return { queued: true, queuedMessage, queue: nextQueue }
     }
 
-    const { runId, userMessage } = this.dispatchPromptImmediately(auth, session, {
+    const { runId, userMessage } = await this.dispatchPromptImmediately(auth, session, {
       content: params.content,
       storedAttachments,
       model: params.model,
@@ -2708,10 +2721,10 @@ export class AgentSessionRunner {
       reasoningEffort: params.reasoningEffort,
     })
 
-    return { queued: false, runId, userMessage, queue: this.getQueuedMessages(sessionId) }
+    return { queued: false, runId, userMessage, queue: await this.getQueuedMessages(sessionId) }
   }
 
-  editQueuedMessage(
+  async editQueuedMessage(
     auth: AuthContext,
     sessionId: string,
     itemId: string,
@@ -2721,13 +2734,13 @@ export class AgentSessionRunner {
       permissionMode?: PcPermissionMode
       reasoningEffort?: EffortLevel
     }
-  ): { item: QueuedSessionMessage; queue: QueuedSessionMessage[] } {
-    const session = this.getSession(sessionId)
+  ): Promise<{ item: QueuedSessionMessage; queue: QueuedSessionMessage[] }> {
+    const session = await this.getSession(sessionId)
     if (!session) throw new Error("Session not found")
     if (session.userId !== auth.userId && auth.role !== "admin") {
       throw new Error("Forbidden")
     }
-    const queue = this.getQueuedMessages(sessionId)
+    const queue = await this.getQueuedMessages(sessionId)
     const idx = queue.findIndex((q) => q.id === itemId)
     if (idx < 0) throw new Error("Queued message not found")
 
@@ -2746,40 +2759,40 @@ export class AgentSessionRunner {
     }
     const nextQueue = [...queue]
     nextQueue[idx] = updated
-    const saved = this.saveQueuedMessages(sessionId, nextQueue)
+    const saved = await this.saveQueuedMessages(sessionId, nextQueue)
     return { item: updated, queue: saved }
   }
 
-  deleteQueuedMessage(
+  async deleteQueuedMessage(
     auth: AuthContext,
     sessionId: string,
     itemId: string
-  ): { ok: true; queue: QueuedSessionMessage[] } {
-    const session = this.getSession(sessionId)
+  ): Promise<{ ok: true; queue: QueuedSessionMessage[] }> {
+    const session = await this.getSession(sessionId)
     if (!session) throw new Error("Session not found")
     if (session.userId !== auth.userId && auth.role !== "admin") {
       throw new Error("Forbidden")
     }
-    const queue = this.getQueuedMessages(sessionId)
+    const queue = await this.getQueuedMessages(sessionId)
     const nextQueue = queue.filter((q) => q.id !== itemId)
     if (nextQueue.length === queue.length) {
       throw new Error("Queued message not found")
     }
-    const saved = this.saveQueuedMessages(sessionId, nextQueue)
+    const saved = await this.saveQueuedMessages(sessionId, nextQueue)
     return { ok: true, queue: saved }
   }
 
-  reorderQueuedMessages(
+  async reorderQueuedMessages(
     auth: AuthContext,
     sessionId: string,
     orderedIds: string[]
-  ): { queue: QueuedSessionMessage[] } {
-    const session = this.getSession(sessionId)
+  ): Promise<{ queue: QueuedSessionMessage[] }> {
+    const session = await this.getSession(sessionId)
     if (!session) throw new Error("Session not found")
     if (session.userId !== auth.userId && auth.role !== "admin") {
       throw new Error("Forbidden")
     }
-    const queue = this.getQueuedMessages(sessionId)
+    const queue = await this.getQueuedMessages(sessionId)
     const byId = new Map(queue.map((q) => [q.id, q]))
     const nextQueue: QueuedSessionMessage[] = []
     const seen = new Set<string>()
@@ -2794,16 +2807,16 @@ export class AgentSessionRunner {
     for (const item of queue) {
       if (!seen.has(item.id)) nextQueue.push(item)
     }
-    const saved = this.saveQueuedMessages(sessionId, nextQueue)
+    const saved = await this.saveQueuedMessages(sessionId, nextQueue)
     return { queue: saved }
   }
 
-  runNextQueuedMessage(
+  async runNextQueuedMessage(
     auth: AuthContext,
     sessionId: string,
     opts?: { itemId?: string; interruptCurrent?: boolean }
-  ): { runId: string; userMessage: SessionMessageRecord; queue: QueuedSessionMessage[] } {
-    const session = this.getSession(sessionId)
+  ): Promise<{ runId: string; userMessage: SessionMessageRecord; queue: QueuedSessionMessage[] }> {
+    const session = await this.getSession(sessionId)
     if (!session) throw new Error("Session not found")
     if (session.userId !== auth.userId && auth.role !== "admin") {
       throw new Error("Forbidden")
@@ -2811,7 +2824,7 @@ export class AgentSessionRunner {
     if (this.activeRunIds.has(sessionId) && !opts?.interruptCurrent) {
       throw new Error("Агент ещё выполняет текущую задачу")
     }
-    const queue = this.getQueuedMessages(sessionId)
+    const queue = await this.getQueuedMessages(sessionId)
     if (queue.length === 0) {
       throw new Error("Очередь сообщений пуста")
     }
@@ -2819,9 +2832,9 @@ export class AgentSessionRunner {
     if (targetIdx < 0) throw new Error("Queued message not found")
     const target = queue[targetIdx]
     const rest = queue.filter((_, idx) => idx !== targetIdx)
-    const savedQueue = this.saveQueuedMessages(sessionId, rest)
+    const savedQueue = await this.saveQueuedMessages(sessionId, rest)
 
-    const { runId, userMessage } = this.dispatchPromptImmediately(auth, this.getSession(sessionId) || session, {
+    const { runId, userMessage } = await this.dispatchPromptImmediately(auth, (await this.getSession(sessionId)) || session, {
       content: target.content,
       storedAttachments: target.attachments,
       model: target.model,
@@ -2835,7 +2848,7 @@ export class AgentSessionRunner {
    * Resumes an interrupted session (after an error, manual stop, or step limit)
    * without losing prior tool calls or completed work.
    */
-  continueSession(
+  async continueSession(
     auth: AuthContext,
     sessionId: string,
     params?: {
@@ -2843,25 +2856,25 @@ export class AgentSessionRunner {
       permissionMode?: PcPermissionMode
       reasoningEffort?: EffortLevel
     }
-  ): { runId: string; removedErrorMessages: number } {
-    const session = this.getSession(sessionId)
+  ): Promise<{ runId: string; removedErrorMessages: number }> {
+    const session = await this.getSession(sessionId)
     if (!session) throw new Error("Session not found")
     if (session.userId !== auth.userId && auth.role !== "admin") {
       throw new Error("Forbidden: session belongs to another user")
     }
 
     if (params?.model && params.model !== session.model) {
-      this.updateSession(sessionId, { model: params.model })
+      await this.updateSession(sessionId, { model: params.model })
     }
     if (params?.permissionMode) {
-      this.updateSession(sessionId, { permissionMode: params.permissionMode })
+      await this.updateSession(sessionId, { permissionMode: params.permissionMode })
     }
     if (params?.reasoningEffort) {
-      this.updateSession(sessionId, { reasoningEffort: params.reasoningEffort })
+      await this.updateSession(sessionId, { reasoningEffort: params.reasoningEffort })
     }
 
     // 1. Remove trailing synthetic error bubbles so the model resumes from clean history
-    let msgs = this.listMessages(sessionId)
+    let msgs = await this.listMessages(sessionId)
     let removedErrorMessages = 0
     while (
       msgs.length > 0 &&
@@ -2869,7 +2882,7 @@ export class AgentSessionRunner {
       msgs[msgs.length - 1].content.startsWith("Error during agent execution:")
     ) {
       const errMsg = msgs.pop()!
-      this.database.db.prepare("DELETE FROM session_messages WHERE id = ?").run(errMsg.id)
+      await this.database.execute("DELETE FROM session_messages WHERE id = ?", [errMsg.id])
       removedErrorMessages++
     }
 
@@ -2898,7 +2911,7 @@ export class AgentSessionRunner {
       )
       for (const tc of assistantMsg.toolCalls || []) {
         if (!answeredIds.has(tc.id)) {
-          this.appendMessage({
+          await this.appendMessage({
             sessionId,
             userId: session.userId,
             role: "tool",
@@ -2912,13 +2925,13 @@ export class AgentSessionRunner {
           })
         }
       }
-      msgs = this.listMessages(sessionId)
+      msgs = await this.listMessages(sessionId)
     }
 
     // 3. If the last message is a plain assistant reply (no tool calls), add a concise continuation turn
     const tail = msgs[msgs.length - 1]
     if (tail && tail.role === "assistant" && (!tail.toolCalls || tail.toolCalls.length === 0)) {
-      this.appendMessage({
+      await this.appendMessage({
         sessionId,
         userId: session.userId,
         role: "user",
@@ -2926,7 +2939,7 @@ export class AgentSessionRunner {
       })
     }
 
-    this.patchSessionMetadata(sessionId, { interrupted: null })
+    await this.patchSessionMetadata(sessionId, { interrupted: null })
     this.bus.publish({
       type: "session.updated",
       userId: session.userId,
@@ -2934,7 +2947,7 @@ export class AgentSessionRunner {
       payload: { action: "edited" },
     })
 
-    const runId = this.launchBackgroundRun(auth, this.getSession(sessionId) || session)
+    const runId = await this.launchBackgroundRun(auth, (await this.getSession(sessionId)) || session)
     return { runId, removedErrorMessages }
   }
 
@@ -2952,40 +2965,40 @@ export class AgentSessionRunner {
     )
   }
 
-  private launchBackgroundRun(auth: AuthContext, session: SessionRecord): string {
+  private async launchBackgroundRun(auth: AuthContext, session: SessionRecord): Promise<string> {
     const runId = generateId("run")
-    this.stopRun(session.id)
+    await this.stopRun(session.id)
     const abortController = new AbortController()
     this.activeAbortControllers.set(session.id, abortController)
     this.activeRunIds.set(session.id, runId)
-    this.executeRun(auth, session.id, runId, abortController.signal).catch((err) => {
-      const latestSess = this.getSession(session.id) || session
+    this.executeRun(auth, session.id, runId, abortController.signal).catch(async (err) => {
+      const latestSess = (await this.getSession(session.id)) || session
       const isCurrentRun = this.isRunActive(session.id, runId)
       this.releaseRun(session.id, runId)
       // A run that was superseded/stopped must never touch the session state of the newer run!
       if (!isCurrentRun) return
       // Clean user-initiated stop -> NEVER append a scary error bubble!
       if (abortController.signal.aborted) {
-        this.patchSessionMetadata(session.id, {
+        await this.patchSessionMetadata(session.id, {
           interrupted: { reason: "stopped", at: new Date().toISOString() },
         })
-        this.setSessionStatus(session.id, session.userId, "idle", null, {
+        await this.setSessionStatus(session.id, session.userId, "idle", null, {
           reason: "stopped",
           sessionTitle: latestSess.title,
         })
         return
       }
       const msg = err instanceof Error ? err.message : String(err)
-      this.patchSessionMetadata(session.id, {
+      await this.patchSessionMetadata(session.id, {
         interrupted: { reason: "error", error: msg, at: new Date().toISOString() },
       })
-      this.appendMessage({
+      await this.appendMessage({
         sessionId: session.id,
         userId: session.userId,
         role: "assistant",
         content: `Error during agent execution: ${msg}`,
       })
-      this.setSessionStatus(session.id, session.userId, "error", null, {
+      await this.setSessionStatus(session.id, session.userId, "error", null, {
         reason: "error",
         sessionTitle: latestSess.title,
         error: msg,
@@ -2998,7 +3011,7 @@ export class AgentSessionRunner {
    * Edit a previous user message in-place, revert sandbox files to its pre-turn checkpoint,
    * truncate subsequent messages, and re-run the agent cleanly!
    */
-  editMessageAndRerun(
+  async editMessageAndRerun(
     auth: AuthContext,
     sessionId: string,
     messageId: string,
@@ -3009,22 +3022,22 @@ export class AgentSessionRunner {
       reasoningEffort?: EffortLevel
       revertFiles?: boolean
     }
-  ): { runId: string; restoredFiles: number } {
-    const session = this.getSession(sessionId)
+  ): Promise<{ runId: string; restoredFiles: number }> {
+    const session = await this.getSession(sessionId)
     if (!session) throw new Error("Session not found")
     if (session.userId !== auth.userId && auth.role !== "admin") {
       throw new Error("Forbidden")
     }
-    const msgs = this.listMessages(sessionId)
+    const msgs = await this.listMessages(sessionId)
     const target = msgs.find((m) => m.id === messageId)
     if (!target || target.role !== "user") {
       throw new Error("User message not found")
     }
 
-    this.stopRun(sessionId)
-    if (params.model) this.updateSession(sessionId, { model: params.model })
-    if (params.permissionMode) this.updateSession(sessionId, { permissionMode: params.permissionMode })
-    if (params.reasoningEffort) this.updateSession(sessionId, { reasoningEffort: params.reasoningEffort })
+    await this.stopRun(sessionId)
+    if (params.model) await this.updateSession(sessionId, { model: params.model })
+    if (params.permissionMode) await this.updateSession(sessionId, { permissionMode: params.permissionMode })
+    if (params.reasoningEffort) await this.updateSession(sessionId, { reasoningEffort: params.reasoningEffort })
 
     let restoredFiles = 0
     if (params.revertFiles !== false) {
@@ -3032,13 +3045,12 @@ export class AgentSessionRunner {
     }
 
     // Update user message content & remove all messages strictly after it
-    this.database.db
-      .prepare("UPDATE session_messages SET content = ? WHERE id = ?")
-      .run(params.content, target.id)
-    this.database.db
-      .prepare("DELETE FROM session_messages WHERE session_id = ? AND seq > ?")
-      .run(sessionId, target.seq)
-    this.rollbackCompactionsAfterSeq(sessionId, target.seq - 1)
+    await this.database.execute("UPDATE session_messages SET content = ? WHERE id = ?", [params.content, target.id])
+    await this.database.execute("DELETE FROM session_messages WHERE session_id = ? AND seq > ?", [
+      sessionId,
+      target.seq,
+    ])
+    await this.rollbackCompactionsAfterSeq(sessionId, target.seq - 1)
 
     // Re-capture checkpoint at the restored state for future edits
     try {
@@ -3054,29 +3066,29 @@ export class AgentSessionRunner {
       payload: { action: "edited", messageId: target.id },
     })
 
-    const runId = this.launchBackgroundRun(auth, this.getSession(sessionId)!)
+    const runId = await this.launchBackgroundRun(auth, (await this.getSession(sessionId))!)
     return { runId, restoredFiles }
   }
 
   /**
    * Revert sandbox files & conversation state back to a message (undoing agent edits & replies).
    */
-  revertToMessage(
+  async revertToMessage(
     auth: AuthContext,
     sessionId: string,
     messageId: string,
     options?: { removeTarget?: boolean; revertFiles?: boolean }
-  ): { ok: true; restoredPrompt: string | null; restoredFiles: number; removedMessages: number } {
-    const session = this.getSession(sessionId)
+  ): Promise<{ ok: true; restoredPrompt: string | null; restoredFiles: number; removedMessages: number }> {
+    const session = await this.getSession(sessionId)
     if (!session) throw new Error("Session not found")
     if (session.userId !== auth.userId && auth.role !== "admin") {
       throw new Error("Forbidden")
     }
-    const msgs = this.listMessages(sessionId)
+    const msgs = await this.listMessages(sessionId)
     const idx = msgs.findIndex((m) => m.id === messageId)
     if (idx < 0) throw new Error("Message not found")
 
-    this.stopRun(sessionId)
+    await this.stopRun(sessionId)
 
     // Find the user message that owns the checkpoint for this turn
     let checkpointMsg = msgs[idx]
@@ -3095,12 +3107,13 @@ export class AgentSessionRunner {
     }
 
     const cutoffSeq = options?.removeTarget ? msgs[idx].seq : msgs[idx].seq + 1
-    const del = this.database.db
-      .prepare("DELETE FROM session_messages WHERE session_id = ? AND seq >= ?")
-      .run(sessionId, cutoffSeq)
-    this.rollbackCompactionsAfterSeq(sessionId, cutoffSeq - 1)
+    const del = await this.database.execute("DELETE FROM session_messages WHERE session_id = ? AND seq >= ?", [
+      sessionId,
+      cutoffSeq,
+    ])
+    await this.rollbackCompactionsAfterSeq(sessionId, cutoffSeq - 1)
 
-    this.setSessionStatus(sessionId, session.userId, "idle", null)
+    await this.setSessionStatus(sessionId, session.userId, "idle", null)
     this.bus.publish({
       type: "session.updated",
       userId: session.userId,
@@ -3119,7 +3132,7 @@ export class AgentSessionRunner {
   /**
    * Regenerate an assistant response from its preceding user prompt (reverting sandbox edits first!).
    */
-  regenerateFromMessage(
+  async regenerateFromMessage(
     auth: AuthContext,
     sessionId: string,
     messageId: string,
@@ -3129,13 +3142,13 @@ export class AgentSessionRunner {
       reasoningEffort?: EffortLevel
       revertFiles?: boolean
     }
-  ): { runId: string; restoredFiles: number } {
-    const session = this.getSession(sessionId)
+  ): Promise<{ runId: string; restoredFiles: number }> {
+    const session = await this.getSession(sessionId)
     if (!session) throw new Error("Session not found")
     if (session.userId !== auth.userId && auth.role !== "admin") {
       throw new Error("Forbidden")
     }
-    const msgs = this.listMessages(sessionId)
+    const msgs = await this.listMessages(sessionId)
     const idx = msgs.findIndex((m) => m.id === messageId)
     if (idx < 0) throw new Error("Message not found")
 
@@ -3152,7 +3165,7 @@ export class AgentSessionRunner {
       throw new Error("No preceding user prompt found to regenerate")
     }
 
-    return this.editMessageAndRerun(auth, sessionId, userMsg.id, {
+    return await this.editMessageAndRerun(auth, sessionId, userMsg.id, {
       content: userMsg.content,
       model: params?.model,
       permissionMode: params?.permissionMode,
@@ -3222,15 +3235,15 @@ export class AgentSessionRunner {
     return lines.join("\n")
   }
 
-  private buildEnvironmentSystemPrompt(
+  private async buildEnvironmentSystemPrompt(
     auth: AuthContext,
     session: SessionRecord,
     orchestratorStage?: OrchestratorStage | null
-  ): string {
+  ): Promise<string> {
     const settings = this.database.getSettings()
     const clients = this.pcBridge.getClientsForUser(session.userId)
     const pcOnline = clients.length > 0 && settings.allowPcBridge && auth.quotas.canUsePcBridge
-    const { project, rootPath } = this.getResolvedProjectRoot(session)
+    const { project, rootPath } = await this.getResolvedProjectRoot(session)
     const tempInfo = this.getSessionTempInfo(session)
     const memoryContext = this.buildTempMemoryContext(session)
     const activePlan = this.extractSessionPlan(session)
@@ -3302,6 +3315,23 @@ export class AgentSessionRunner {
           "PC_ACCESS_POLICY: Local PC tools are UNAVAILABLE right now. Work autonomously inside your persistent server sandbox workspace (or session_temp_* for scratch files) so everything is ready when the user reconnects.",
         ].join("\n")
 
+    const activeTerminals = this.terminals.listForSession(session.id).filter((t) => t.status !== "closed")
+    const terminalSection = [
+      "STRICT SERVER SANDBOX ISOLATION: On the server, you can ONLY access files and run commands strictly inside YOUR session sandbox workspace. Host filesystem paths (/data, /app, /etc, /root, other sessions) and server secrets are completely inaccessible.",
+      "PERSISTENT MULTI-TERMINAL WORKFLOW (TOKEN OPTIMIZATION): Instead of repeating `cd ... && source venv && ...` in one-shot commands, open persistent named terminals with `terminal_open` (target='sandbox' strictly inside your sandbox, or target='pc' at any PC path via PC Bridge when PC is online) and reuse them with `terminal_exec` / `terminal_read` / `terminal_write` / `terminal_close`. Output is automatically ANSI-stripped, deduplicated, and read incrementally so you save tokens. You can run multiple terminals in parallel (e.g. a dev server in one terminal and tests/curl in another).",
+      activeTerminals.length > 0
+        ? `ACTIVE_SESSION_TERMINALS:\n${activeTerminals
+            .map((t) => `  - ${t.id} ("${t.name}", target=${t.target}, status=${t.status}, cwd=${t.cwd})`)
+            .join("\n")}`
+        : "",
+    ]
+      .filter(Boolean)
+      .join("\n")
+
+    const pluginCtx = this.plugins
+      ? await this.plugins.buildPromptContextForUser(auth).catch(() => ({ promptSection: "", skillCount: 0 }))
+      : { promptSection: "", skillCount: 0 }
+
     const parts = [
       settings.customSystemPromptPrefix,
       project?.defaultSystemPrompt && project.defaultSystemPrompt !== session.systemPrompt
@@ -3310,9 +3340,11 @@ export class AgentSessionRunner {
       session.systemPrompt,
       "You are an autonomous AI engineering agent running on Lessgravity Engine.",
       orchestratorSection,
+      pluginCtx.promptSection,
       planSection,
       projectSection,
       `SERVER_SANDBOX_WORKSPACE: ${session.sandboxPath}`,
+      terminalSection,
       tempSection,
       "Your session and files persist on the server even if the user shuts down their computer.",
       pcSection,
@@ -3357,8 +3389,8 @@ export class AgentSessionRunner {
   }
 
   /** Invalidate any stored compaction covering messages that were reverted or edited away. */
-  private rollbackCompactionsAfterSeq(sessionId: string, maxValidSeq: number): void {
-    const sess = this.getSession(sessionId)
+  private async rollbackCompactionsAfterSeq(sessionId: string, maxValidSeq: number): Promise<void> {
+    const sess = await this.getSession(sessionId)
     if (!sess) return
     const current = this.readCompaction(sess)
     if (!current || current.upToSeq <= maxValidSeq) return
@@ -3366,21 +3398,21 @@ export class AgentSessionRunner {
       ? (sess.metadata.contextCompactions as CompactionRecord[]).filter((c) => c.upToSeq <= maxValidSeq)
       : []
     const restored = history.length > 0 ? history[history.length - 1] : null
-    this.patchSessionMetadata(sessionId, {
+    await this.patchSessionMetadata(sessionId, {
       contextCompaction: restored,
       contextCompactions: history,
     })
   }
 
   /** Resolves the REAL model's context window (unwrapping orchestrators & 'auto' via live catalog). */
-  private resolveSessionContextWindow(
+  private async resolveSessionContextWindow(
     auth: AuthContext,
     session: SessionRecord,
     messages: SessionMessageRecord[]
-  ): number {
+  ): Promise<number> {
     let modelId = session.model
     // Unwrap orchestrator to its worker model so we don't fall back to 200k for a 1M Gemini worker or 131k DeepSeek worker
-    const orch = this.router.resolveOrchestratorStage(auth, modelId, {
+    const orch = await this.router.resolveOrchestratorStage(auth, modelId, {
       step: 1,
       toolStepsInRun: 1,
       isSimpleChat: false,
@@ -3444,21 +3476,21 @@ export class AgentSessionRunner {
   }
 
   /** How full is the model context right now (tokens, %, what exactly is included). */
-  getContextStatus(
+  async getContextStatus(
     auth: AuthContext,
     session: SessionRecord,
     preloaded?: SessionMessageRecord[]
-  ): SessionContextStatus {
+  ): Promise<SessionContextStatus> {
     const settings = this.database.getSettings()
-    const messages = preloaded || this.listMessages(session.id)
+    const messages = preloaded || (await this.listMessages(session.id))
     const compaction = this.readCompaction(session)
     const view = this.buildContextView(session, messages)
     const systemTokens =
-      estimateTokens(this.buildEnvironmentSystemPrompt(auth, session)) +
+      estimateTokens(await this.buildEnvironmentSystemPrompt(auth, session)) +
       CONTEXT_COMPACT_DEFAULTS.toolSchemaOverheadTokens
     const historyTokens = estimateMessagesTokens(view.messages, { applyPromptCaps: true })
     const summaryTokens = view.summaryText ? estimateTokens(view.summaryText) : 0
-    const limitTokens = this.resolveSessionContextWindow(auth, session, messages)
+    const limitTokens = await this.resolveSessionContextWindow(auth, session, messages)
     const usedTokens = systemTokens + historyTokens + summaryTokens
     const lastRequest = [...messages]
       .reverse()
@@ -3507,15 +3539,15 @@ export class AgentSessionRunner {
   }
 
   /** Throttled live context snapshot: keeps the UI meter honest while the run is still going. */
-  private maybePublishContextStatus(auth: AuthContext, sessionId: string, opts?: { force?: boolean }): void {
+  private async maybePublishContextStatus(auth: AuthContext, sessionId: string, opts?: { force?: boolean }): Promise<void> {
     const now = Date.now()
     const last = this.contextPublishAt.get(sessionId) || 0
     if (!opts?.force && now - last < 2_000) return
     this.contextPublishAt.set(sessionId, now)
     try {
-      const session = this.getSession(sessionId)
+      const session = await this.getSession(sessionId)
       if (!session) return
-      this.publishContextStatus(session.userId, sessionId, this.getContextStatus(auth, session))
+      this.publishContextStatus(session.userId, sessionId, await this.getContextStatus(auth, session))
     } catch {
       // non-fatal: the meter just stays on the previous numbers
     }
@@ -3572,14 +3604,14 @@ export class AgentSessionRunner {
     sessionId: string,
     opts?: { mode?: "manual" | "auto"; force?: boolean; signal?: AbortSignal }
   ): Promise<{ ok: boolean; status: SessionContextStatus; error?: string; compaction?: CompactionRecord }> {
-    const session = this.getSession(sessionId)
+    const session = await this.getSession(sessionId)
     if (!session) throw new Error("Session not found")
-    const allMessages = this.listMessages(sessionId)
+    const allMessages = await this.listMessages(sessionId)
     const prevCompaction = this.readCompaction(session)
     const viewBefore = this.buildContextView(session, allMessages)
     const activeMessages = viewBefore.messages
-    const limitTokens = this.resolveSessionContextWindow(auth, session, allMessages)
-    const statusBefore = this.getContextStatus(auth, session, allMessages)
+    const limitTokens = await this.resolveSessionContextWindow(auth, session, allMessages)
+    const statusBefore = await this.getContextStatus(auth, session, allMessages)
     const beforeTotal = statusBefore.usedTokens
 
     // Pick a boundary over UNCOMPACTED messages that guarantees a real reduction in prompt size.
@@ -3697,14 +3729,14 @@ export class AgentSessionRunner {
     const prevHistory = Array.isArray(session.metadata?.contextCompactions)
       ? (session.metadata?.contextCompactions as CompactionRecord[])
       : []
-    this.patchSessionMetadata(sessionId, {
+    await this.patchSessionMetadata(sessionId, {
       contextCompaction: record,
       contextCompactions: [...prevHistory, record].slice(-20),
       contextCompactFailedAt: null,
     })
 
-    const fresh = this.getSession(sessionId) || session
-    const status = this.getContextStatus(auth, fresh, this.listMessages(sessionId))
+    const fresh = (await this.getSession(sessionId)) || session
+    const status = await this.getContextStatus(auth, fresh, await this.listMessages(sessionId))
     this.publishContextStatus(fresh.userId, sessionId, status)
     this.bus.publish({
       type: "session.updated",
@@ -3721,19 +3753,19 @@ export class AgentSessionRunner {
     runId: string,
     signal: AbortSignal
   ): Promise<void> {
-    const session = this.getSession(sessionId)
+    const session = await this.getSession(sessionId)
     if (!session) return
 
-    this.setSessionStatus(sessionId, session.userId, "running", runId)
+    await this.setSessionStatus(sessionId, session.userId, "running", runId)
     this.publishStage(session.userId, sessionId, runId, "preparing", "Подготовка контекста...")
-    this.maybePublishContextStatus(auth, sessionId, { force: true })
+    await this.maybePublishContextStatus(auth, sessionId, { force: true })
     // Heartbeat: the context meter keeps moving even during one long model call / tool run.
     const ctxHeartbeat = setInterval(() => {
       if (!this.isRunActive(sessionId, runId)) {
         clearInterval(ctxHeartbeat)
         return
       }
-      this.maybePublishContextStatus(auth, sessionId)
+      this.maybePublishContextStatus(auth, sessionId).catch(() => {})
     }, 5_000)
     ;(ctxHeartbeat as unknown as { unref?: () => void }).unref?.()
 
@@ -3751,7 +3783,7 @@ export class AgentSessionRunner {
     let reviewedOnce = false
     let forceRole: OrchestratorRoleId | undefined = undefined
 
-    const initialMsgs = this.listMessages(sessionId)
+    const initialMsgs = await this.listMessages(sessionId)
     const latestUserMsg = [...initialMsgs].reverse().find((m) => m.role === "user")
     const isSimpleChat = looksLikeSimpleChat(
       latestUserMsg?.content || "",
@@ -3761,12 +3793,12 @@ export class AgentSessionRunner {
     let autoCompactAttempts = 0
     for (let step = 0; !signal.aborted; step++) {
       if (signal.aborted) break
-      let currentSession = this.getSession(sessionId)
+      let currentSession = await this.getSession(sessionId)
       if (!currentSession) break
 
       // Auto-compaction: keep every request inside the model window instead of re-sending ~1M tokens.
       if (settings.autoCompactEnabled && autoCompactAttempts < 3) {
-        const preStatus = this.getContextStatus(auth, currentSession)
+        const preStatus = await this.getContextStatus(auth, currentSession)
         if (preStatus.percent >= settings.autoCompactAtPct * 100 && preStatus.canCompact) {
           autoCompactAttempts++
           this.publishStage(
@@ -3778,7 +3810,7 @@ export class AgentSessionRunner {
             `${preStatus.usedTokens} / ${preStatus.limitTokens} токенов`
           )
           const compacted = await this.compactContext(auth, sessionId, { mode: "auto", signal }).catch(() => null)
-          if (compacted?.ok) currentSession = this.getSession(sessionId) || currentSession
+          if (compacted?.ok) currentSession = (await this.getSession(sessionId)) || currentSession
           else autoCompactAttempts = 3 // no gain / nothing to compact — don't hammer it every step
         }
       }
@@ -3790,14 +3822,15 @@ export class AgentSessionRunner {
         auth.quotas.canUsePcBridge
 
       const tools: CanonicalToolDefinition[] = [...SESSION_TEMP_TOOLS]
-      if (auth.quotas.canUseSandbox) tools.push(...SANDBOX_TOOLS)
+      if (auth.quotas.canUseSandbox) tools.push(...SANDBOX_TOOLS, ...TERMINAL_TOOLS)
+      else if (pcOnline) tools.push(...TERMINAL_TOOLS)
       if (pcOnline) tools.push(...FOLLOWG_SYNC_TOOLS, ...PC_BRIDGE_TOOLS)
 
       const hasPlan = Boolean(this.extractSessionPlan(currentSession)?.steps?.length)
       const activeForceRole = forceRole
       forceRole = undefined
 
-      const orchResolved = this.router.resolveOrchestratorStage(auth, currentSession.model, {
+      const orchResolved = await this.router.resolveOrchestratorStage(auth, currentSession.model, {
         step,
         toolStepsInRun,
         isSimpleChat,
@@ -3810,12 +3843,12 @@ export class AgentSessionRunner {
       const activeStage = isMultiRoleOrch ? orchResolved!.stage : null
       const rolePrefix = activeStage ? `[${activeStage.roleLabel}] ` : ""
 
-      const history = this.listMessages(sessionId)
+      const history = await this.listMessages(sessionId)
       const contextView = this.buildContextView(currentSession, history)
       const canonicalMessages: CanonicalMessage[] = [
         {
           role: "system",
-          content: this.buildEnvironmentSystemPrompt(auth, currentSession, activeStage),
+          content: await this.buildEnvironmentSystemPrompt(auth, currentSession, activeStage),
         },
         ...(contextView.summaryText ? [{ role: "system" as const, content: contextView.summaryText }] : []),
         ...this.toCanonicalHistory(contextView.messages),
@@ -4008,14 +4041,14 @@ export class AgentSessionRunner {
               signal,
             }).catch(() => null)
             if (emergency?.ok) {
-              const refreshedSess = this.getSession(sessionId) || currentSession
-              const refreshedView = this.buildContextView(refreshedSess, this.listMessages(sessionId))
+              const refreshedSess = (await this.getSession(sessionId)) || currentSession
+              const refreshedView = this.buildContextView(refreshedSess, await this.listMessages(sessionId))
               canonicalMessages.splice(
                 0,
                 canonicalMessages.length,
                 {
                   role: "system",
-                  content: this.buildEnvironmentSystemPrompt(auth, refreshedSess, activeStage),
+                  content: await this.buildEnvironmentSystemPrompt(auth, refreshedSess, activeStage),
                 },
                 ...(refreshedView.summaryText
                   ? [{ role: "system" as const, content: refreshedView.summaryText }]
@@ -4042,9 +4075,10 @@ export class AgentSessionRunner {
       const toolCalls = Array.from(toolCallsByIdx.values()).filter((t) => t.name)
       const stepLatencyMs = Date.now() - stepStartedAt
       const usedAccount = accountId
-        ? this.database.db.prepare("SELECT auth_type, quota_json FROM accounts WHERE id = ?").get(accountId) as
-            | { auth_type?: string; quota_json?: string }
-            | undefined
+        ? await this.database.queryOne<{ auth_type?: string; quota_json?: string }>(
+            "SELECT auth_type, quota_json FROM accounts WHERE id = ?",
+            [accountId]
+          )
         : undefined
       let accountCurrency = "USD"
       if (usedAccount?.quota_json) {
@@ -4084,7 +4118,7 @@ export class AgentSessionRunner {
       const isFinalStepOfRun =
         toolCalls.length === 0 && !shouldContinueToWorkerAfterPlanner && !shouldRunReviewerPass
 
-      this.appendMessage({
+      await this.appendMessage({
         sessionId,
         userId: currentSession.userId,
         role: "assistant",
@@ -4191,7 +4225,7 @@ export class AgentSessionRunner {
             })
           )
           for (const { tc, toolResult } of results) {
-            this.appendMessage({
+            await this.appendMessage({
               sessionId,
               userId: currentSession.userId,
               role: "tool",
@@ -4200,7 +4234,7 @@ export class AgentSessionRunner {
               toolName: tc.name,
             })
           }
-          this.maybePublishContextStatus(auth, sessionId)
+          await this.maybePublishContextStatus(auth, sessionId)
           this.publishStage(
             currentSession.userId,
             sessionId,
@@ -4250,7 +4284,7 @@ export class AgentSessionRunner {
             "Обработка результата..."
           )
 
-          this.appendMessage({
+          await this.appendMessage({
             sessionId,
             userId: currentSession.userId,
             role: "tool",
@@ -4258,7 +4292,7 @@ export class AgentSessionRunner {
             toolCallId: tc.id,
             toolName: tc.name,
           })
-          this.maybePublishContextStatus(auth, sessionId)
+          await this.maybePublishContextStatus(auth, sessionId)
         }
       }
     }
@@ -4270,21 +4304,21 @@ export class AgentSessionRunner {
 
     if (stillActiveOwner) {
       if (signal.aborted) {
-        this.patchSessionMetadata(sessionId, {
+        await this.patchSessionMetadata(sessionId, {
           interrupted: { reason: "stopped", at: new Date().toISOString() },
         })
       } else if (finishedNaturally) {
-        this.patchSessionMetadata(sessionId, { interrupted: null })
-        const pendingQueue = this.getQueuedMessages(sessionId)
+        await this.patchSessionMetadata(sessionId, { interrupted: null })
+        const pendingQueue = await this.getQueuedMessages(sessionId)
         if (pendingQueue.length > 0) {
           nextQueuedItem = pendingQueue[0]
-          this.saveQueuedMessages(sessionId, pendingQueue.slice(1))
+          await this.saveQueuedMessages(sessionId, pendingQueue.slice(1))
         }
       }
 
       if (!nextQueuedItem) {
-        const latestSess = this.getSession(sessionId) || session
-        this.setSessionStatus(sessionId, session.userId, "idle", null, {
+        const latestSess = (await this.getSession(sessionId)) || session
+        await this.setSessionStatus(sessionId, session.userId, "idle", null, {
           reason: signal.aborted ? "stopped" : "completed",
           sessionTitle: latestSess.title,
           durationMs: Date.now() - runStartedAt,
@@ -4292,8 +4326,8 @@ export class AgentSessionRunner {
       }
     }
     try {
-      const latest = this.getSession(sessionId) || session
-      this.publishContextStatus(session.userId, sessionId, this.getContextStatus(auth, latest))
+      const latest = (await this.getSession(sessionId)) || session
+      this.publishContextStatus(session.userId, sessionId, await this.getContextStatus(auth, latest))
     } catch {
       // non-fatal
     }
@@ -4301,8 +4335,8 @@ export class AgentSessionRunner {
 
     // Seamlessly start the next queued Pull Message turn if the previous run finished cleanly!
     if (nextQueuedItem) {
-      const latest = this.getSession(sessionId) || session
-      this.dispatchPromptImmediately(auth, latest, {
+      const latest = (await this.getSession(sessionId)) || session
+      await this.dispatchPromptImmediately(auth, latest, {
         content: nextQueuedItem.content,
         storedAttachments: nextQueuedItem.attachments,
         model: nextQueuedItem.model,
@@ -4325,7 +4359,7 @@ export class AgentSessionRunner {
     if (name === "session_set_title") {
       const nextTitle = String(args.title || "").replace(/\s+/g, " ").trim().slice(0, 64)
       if (!nextTitle) return { ok: false, error: "title is required" }
-      const updated = this.updateSession(session.id, { title: nextTitle })
+      const updated = await this.updateSession(session.id, { title: nextTitle })
       return { ok: Boolean(updated), title: updated?.title || nextTitle }
     }
 
@@ -4372,7 +4406,7 @@ export class AgentSessionRunner {
         updatedAt: new Date().toISOString(),
       }
 
-      this.patchSessionMetadata(session.id, { plan })
+      await this.patchSessionMetadata(session.id, { plan })
       try {
         await this.writeTempFileMirrored(session, "PLAN.md", this.formatPlanMarkdown(plan))
       } catch {
@@ -4456,7 +4490,7 @@ export class AgentSessionRunner {
         }
       }
 
-      this.setSessionStatus(session.id, session.userId, "awaiting_user_input", runId)
+      await this.setSessionStatus(session.id, session.userId, "awaiting_user_input", runId)
       this.publishStage(
         session.userId,
         session.id,
@@ -4505,7 +4539,7 @@ export class AgentSessionRunner {
         }
       } finally {
         if (this.isRunActive(session.id, runId) && !signal?.aborted) {
-          this.setSessionStatus(session.id, session.userId, "running", runId)
+          await this.setSessionStatus(session.id, session.userId, "running", runId)
         }
       }
     }
@@ -4538,6 +4572,128 @@ export class AgentSessionRunner {
       return await this.addIgnorePatterns(session, patterns, prune)
     }
 
+    // 0b2. Plugin Skill On-Demand Loader (Claude Code / Lessgravity skills)
+    if (name === "skill_load") {
+      if (!this.plugins) return { ok: false, error: "Plugin manager not initialized" }
+      const skillName = String(args.skill || "").trim()
+      return await this.plugins.loadSkillContent(auth, skillName)
+    }
+
+    // 0c. Persistent Multi-Terminal Tools (jailed server sandbox terminals OR local PC terminals via PC Bridge)
+    if (name.startsWith("terminal_")) {
+      const permMode = (session.metadata?.permissionMode as PcPermissionMode | undefined) || "ask_always"
+      switch (name) {
+        case "terminal_list":
+          return { ok: true, terminals: this.terminals.listForSession(session.id) }
+        case "terminal_open": {
+          const target = args.target === "pc" ? "pc" : "sandbox"
+          if (target === "sandbox" && !auth.quotas.canUseSandbox) {
+            return { ok: false, error: "Sandbox execution is disabled for your user API key." }
+          }
+          if (target === "pc" && !auth.quotas.canUsePcBridge) {
+            return { ok: false, error: "PC Bridge access is disabled for your user API key." }
+          }
+          let resolvedCwd = typeof args.cwd === "string" ? args.cwd.trim() : ""
+          if (target === "pc") {
+            const { rootPath } = await this.getResolvedProjectRoot(session)
+            if (!resolvedCwd || resolvedCwd === ".") resolvedCwd = rootPath
+            else if (rootPath && !resolvedCwd.startsWith("/") && !/^[a-zA-Z]:[\\/]/.test(resolvedCwd) && !resolvedCwd.startsWith("~")) {
+              resolvedCwd = join(rootPath, resolvedCwd)
+            }
+          }
+          if (target === "pc" && permMode !== "full_access") {
+            await this.setSessionStatus(session.id, session.userId, "awaiting_pc_approval", runId)
+          }
+          try {
+            const terminal = await this.terminals.openTerminal({
+              sessionId: session.id,
+              userId: session.userId,
+              sandboxPath: session.sandboxPath,
+              target,
+              name: typeof args.name === "string" ? args.name : undefined,
+              cwd: resolvedCwd || undefined,
+              runId,
+              toolCallId,
+              permissionMode: permMode,
+              reason: typeof args.reason === "string" ? args.reason : undefined,
+              signal,
+            })
+            return { ok: true, terminal }
+          } finally {
+            if (target === "pc") {
+              await this.setSessionStatus(session.id, session.userId, "running", runId)
+            }
+          }
+        }
+        case "terminal_exec": {
+          const terminalId = String(args.terminal_id || "").trim()
+          const command = String(args.command || "")
+          if (!terminalId || !command.trim()) {
+            return { ok: false, error: "terminal_id and command are required" }
+          }
+          const info = this.terminals.getInfo(session.id, terminalId)
+          if (info?.target === "pc" && permMode !== "full_access") {
+            await this.setSessionStatus(session.id, session.userId, "awaiting_pc_approval", runId)
+          }
+          try {
+            return await this.terminals.execInTerminal({
+              sessionId: session.id,
+              userId: session.userId,
+              terminalId,
+              command,
+              waitMs: typeof args.wait_ms === "number" ? args.wait_ms : undefined,
+              runId,
+              toolCallId,
+              permissionMode: permMode,
+              reason: typeof args.reason === "string" ? args.reason : undefined,
+              signal,
+            })
+          } finally {
+            if (info?.target === "pc") {
+              await this.setSessionStatus(session.id, session.userId, "running", runId)
+            }
+          }
+        }
+        case "terminal_read": {
+          const terminalId = String(args.terminal_id || "").trim()
+          if (!terminalId) return { ok: false, error: "terminal_id is required" }
+          return await this.terminals.readTerminal({
+            sessionId: session.id,
+            userId: session.userId,
+            terminalId,
+            fromOffset: typeof args.from_offset === "number" ? args.from_offset : undefined,
+            maxLines: typeof args.max_lines === "number" ? args.max_lines : undefined,
+            permissionMode: permMode,
+            signal,
+          })
+        }
+        case "terminal_write": {
+          const terminalId = String(args.terminal_id || "").trim()
+          if (!terminalId) return { ok: false, error: "terminal_id is required" }
+          return await this.terminals.writeTerminal({
+            sessionId: session.id,
+            userId: session.userId,
+            terminalId,
+            input: typeof args.input === "string" ? args.input : undefined,
+            interrupt: Boolean(args.interrupt),
+            permissionMode: permMode,
+            signal,
+          })
+        }
+        case "terminal_close": {
+          const terminalId = String(args.terminal_id || "").trim()
+          if (!terminalId) return { ok: false, error: "terminal_id is required" }
+          return await this.terminals.closeTerminal({
+            sessionId: session.id,
+            userId: session.userId,
+            terminalId,
+          })
+        }
+        default:
+          return { ok: false, error: `Unknown terminal tool: ${name}` }
+      }
+    }
+
     // 0. Per-Session Temp Folder Tools (mirrored between Server AppData & PC AppData; visible as temp/ in Sandbox!)
     if (name.startsWith("session_temp_")) {
       switch (name) {
@@ -4559,7 +4715,7 @@ export class AgentSessionRunner {
       if (!auth.quotas.canUseSandbox) {
         return { ok: false, error: "Sandbox execution is disabled for your user API key." }
       }
-      const { rootPath } = this.getResolvedProjectRoot(session)
+      const { rootPath } = await this.getResolvedProjectRoot(session)
       switch (name) {
         case "sandbox_list_files":
           return { ok: true, files: this.sandbox.listFiles(session.sandboxPath, String(args.path || ".")) }
@@ -4610,7 +4766,7 @@ export class AgentSessionRunner {
         return { ok: false, error: "PC Bridge access is disabled for your user API key." }
       }
       // Resolve relative paths / empty cwd cleanly against the session's Project Root folder!
-      const { rootPath } = this.getResolvedProjectRoot(session)
+      const { rootPath } = await this.getResolvedProjectRoot(session)
       const effectiveArgs: Record<string, unknown> = { ...args }
       if (rootPath) {
         if (name === "pc_run_command" && !effectiveArgs.cwd) {
@@ -4638,7 +4794,7 @@ export class AgentSessionRunner {
 
       const permMode = (session.metadata?.permissionMode as PcPermissionMode | undefined) || "ask_always"
       if (permMode !== "full_access") {
-        this.setSessionStatus(session.id, session.userId, "awaiting_pc_approval", runId)
+        await this.setSessionStatus(session.id, session.userId, "awaiting_pc_approval", runId)
       }
       try {
         const res = await this.pcBridge.requestAndExecutePcTool({
@@ -4685,7 +4841,7 @@ export class AgentSessionRunner {
         }
         return res
       } finally {
-        this.setSessionStatus(session.id, session.userId, "running", runId)
+        await this.setSessionStatus(session.id, session.userId, "running", runId)
       }
     }
 
@@ -4711,7 +4867,7 @@ export class AgentSessionRunner {
     }
 
     const requestedModel = String(params.model || "auto").trim() || "auto"
-    const matchedRoute = this.router.findMatchingRoute(auth, requestedModel)
+    const matchedRoute = await this.router.findMatchingRoute(auth, requestedModel)
 
     let dispatchModel = requestedModel
     let overrideFallbackModels: string[] | undefined
@@ -4735,9 +4891,9 @@ export class AgentSessionRunner {
 
     let sessionContextHint = ""
     if (params.sessionId) {
-      const sess = this.getSession(params.sessionId)
+      const sess = await this.getSession(params.sessionId)
       if (sess && (sess.userId === auth.userId || auth.role === "admin")) {
-        const { project } = this.getResolvedProjectRoot(sess)
+        const { project } = await this.getResolvedProjectRoot(sess)
         if (project) {
           sessionContextHint = `Active project context: ${project.name}${project.description ? ` (${project.description})` : ""}.`
         }
@@ -4802,5 +4958,164 @@ export class AgentSessionRunner {
       model: response.resolvedModel || dispatchModel,
       usage: response.usage,
     }
+  }
+
+  /**
+   * Batch-imports external sessions & projects discovered on the user's PC
+   * (Claude Code, Codex CLI, Antigravity IDE, Gemini CLI, VS Code Copilot Chat, ZCode)
+   * into PostgreSQL, auto-matching projects by `rootPath` and deduplicating by `externalKey`.
+   */
+  async importExternalSessions(
+    auth: AuthContext,
+    items: Array<{
+      externalKey: string
+      sourceApp: string
+      title: string
+      projectName?: string
+      projectRootPath?: string
+      model?: string
+      createdAt?: string
+      updatedAt?: string
+      messages: Array<{
+        role: "user" | "assistant" | "system" | "tool"
+        content: string
+        thinking?: string
+        model?: string
+        toolName?: string
+        createdAt?: string
+      }>
+    }>
+  ): Promise<{
+    importedSessions: number
+    skippedDuplicates: number
+    createdProjects: number
+    importedMessages: number
+    sessionIds: string[]
+  }> {
+    const existingProjects = await this.listProjects(auth)
+    const projectByRoot = new Map<string, ProjectRecord>()
+    for (const p of existingProjects) {
+      if (p.rootPath) projectByRoot.set(p.rootPath.replace(/[/\\]+$/, "").toLowerCase(), p)
+    }
+
+    const existingSessions = await this.listSessions(auth)
+    const existingKeys = new Set<string>()
+    for (const s of existingSessions) {
+      const imp = s.metadata?.importedFrom as { externalKey?: string } | undefined
+      if (imp?.externalKey) existingKeys.add(String(imp.externalKey))
+    }
+
+    let importedSessions = 0
+    let skippedDuplicates = 0
+    let createdProjects = 0
+    let importedMessages = 0
+    const sessionIds: string[] = []
+
+    for (const item of items.slice(0, 200)) {
+      const extKey = String(item.externalKey || "").trim()
+      if (!extKey || !Array.isArray(item.messages) || item.messages.length === 0) continue
+      if (existingKeys.has(extKey)) {
+        skippedDuplicates++
+        continue
+      }
+
+      let projectId: string | null = null
+      const normRoot = (item.projectRootPath || "").trim().replace(/[/\\]+$/, "")
+      if (normRoot) {
+        const lookupKey = normRoot.toLowerCase()
+        let proj = projectByRoot.get(lookupKey)
+        if (!proj) {
+          const derivedName =
+            (item.projectName || "").trim() ||
+            normRoot.split(/[/\\]/).filter(Boolean).pop() ||
+            "Импортированный проект"
+          proj = await this.createProject(auth, {
+            name: derivedName,
+            rootPath: normRoot,
+            description: `Импортировано из ${item.sourceApp}`,
+          })
+          projectByRoot.set(lookupKey, proj)
+          createdProjects++
+        }
+        projectId = proj.id
+      }
+
+      const id = generateId("sess")
+      const createdAt = item.createdAt || new Date().toISOString()
+      const updatedAt = item.updatedAt || createdAt
+      this.sandbox.setSessionScope(id, projectId)
+      const sandboxPath = projectId
+        ? this.sandbox.ensureProjectWorkspace(projectId)
+        : this.sandbox.ensureSessionWorkspace(id)
+      const title = (item.title || "").trim().slice(0, 96) || `${item.sourceApp} (${createdAt.slice(0, 10)})`
+      const metadata: Record<string, unknown> = {
+        importedFrom: {
+          sourceApp: item.sourceApp,
+          externalKey: extKey,
+          importedAt: new Date().toISOString(),
+        },
+        ...(normRoot ? { workingDir: normRoot } : {}),
+      }
+
+      await this.database.execute(
+        `INSERT INTO sessions (
+          id, user_id, project_id, title, model, runtime, system_prompt, sandbox_path,
+          git_repo_url, git_branch, status, metadata_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'native', '', ?, '', '', 'idle', ?, ?, ?)`,
+        [
+          id,
+          auth.userId,
+          projectId,
+          title,
+          item.model?.trim() || "auto",
+          sandboxPath,
+          JSON.stringify(metadata),
+          createdAt,
+          updatedAt,
+        ]
+      )
+
+      let seq = 0
+      for (const m of item.messages.slice(0, 400)) {
+        const text = String(m.content || "")
+        const think = String(m.thinking || "")
+        if (!text.trim() && !think.trim()) continue
+        seq++
+        const msgId = generateId("msg")
+        const role = m.role === "assistant" || m.role === "system" || m.role === "tool" ? m.role : "user"
+        await this.database.execute(
+          `INSERT INTO session_messages (
+            id, session_id, seq, role, content, thinking, tool_calls_json,
+            tool_call_id, tool_name, model, account_id, usage_json, attachments_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, '', '{}', '[]', ?)`,
+          [
+            msgId,
+            id,
+            seq,
+            role,
+            text,
+            think,
+            m.toolName || null,
+            m.model || "",
+            m.createdAt || createdAt,
+          ]
+        )
+        importedMessages++
+      }
+
+      existingKeys.add(extKey)
+      importedSessions++
+      sessionIds.push(id)
+    }
+
+    if (importedSessions > 0) {
+      this.bus.publish({
+        type: "session.updated",
+        userId: auth.userId,
+        payload: { action: "imported", importedSessions, createdProjects },
+      })
+    }
+
+    return { importedSessions, skippedDuplicates, createdProjects, importedMessages, sessionIds }
   }
 }

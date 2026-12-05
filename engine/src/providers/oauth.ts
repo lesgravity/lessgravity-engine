@@ -155,7 +155,7 @@ export class OAuthManager {
     private readonly accounts: AccountManager
   ) {}
 
-  startFlow(params: {
+  async startFlow(params: {
     provider: ProviderId
     userId: string
     isShared: boolean
@@ -166,14 +166,14 @@ export class OAuthManager {
     redirectUri?: string
     clientIdOverride?: string
     clientSecretOverride?: string
-  }): {
+  }): Promise<{
     state: string
     authUrl: string
     redirectUri: string
     callbackPort: number
     callbackPath: string
     expiresAt: string
-  } {
+  }> {
     const cfg = getOAuthConfig(params.provider)
     if (!cfg) {
       throw new Error(`Provider '${params.provider}' does not use browser OAuth; use Device Flow or API key.`)
@@ -190,12 +190,10 @@ export class OAuthManager {
     const cleanCountry = params.proxyCountry ? params.proxyCountry.trim().toUpperCase() : ""
     const effectiveProxyMode = params.proxyMode || (params.proxyId ? "specific" : "auto")
 
-    this.database.db
-      .prepare(
-        `INSERT INTO oauth_states (state, provider, user_id, is_shared, label, proxy_id, code_verifier, redirect_uri, extra_json, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
+    await this.database.execute(
+      `INSERT INTO oauth_states (state, provider, user_id, is_shared, label, proxy_id, code_verifier, redirect_uri, extra_json, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
         state,
         params.provider,
         params.userId,
@@ -211,8 +209,9 @@ export class OAuthManager {
           proxyCountry: cleanCountry,
         }),
         now.toISOString(),
-        expiresAt
-      )
+        expiresAt,
+      ]
+    )
 
     const url = new URL(cfg.authUrl)
     url.searchParams.set("response_type", "code")
@@ -241,13 +240,14 @@ export class OAuthManager {
   async completeFlow(params: {
     state: string
     code: string
-  }): Promise<{ account: ReturnType<AccountManager["sanitize"]>; discoveredModels: string[] }> {
-    const row = this.database.db
-      .prepare("SELECT * FROM oauth_states WHERE state = ?")
-      .get(params.state) as Record<string, unknown> | undefined
+  }): Promise<{ account: Awaited<ReturnType<AccountManager["sanitize"]>>; discoveredModels: string[] }> {
+    const row = await this.database.queryOne<Record<string, unknown>>(
+      "SELECT * FROM oauth_states WHERE state = ?",
+      [params.state]
+    )
     if (!row) throw new Error("OAuth state not found or already used")
     if (new Date(String(row.expires_at)).getTime() < Date.now()) {
-      this.database.db.prepare("DELETE FROM oauth_states WHERE state = ?").run(params.state)
+      await this.database.execute("DELETE FROM oauth_states WHERE state = ?", [params.state])
       throw new Error("OAuth state expired; please sign in again")
     }
 
@@ -423,7 +423,7 @@ export class OAuthManager {
     const ownerUserId =
       String(row.user_id) === "admin" && Boolean(row.is_shared) ? null : String(row.user_id)
 
-    const created = this.accounts.createAccount({
+    const created = await this.accounts.createAccount({
       ownerUserId,
       isShared: Boolean(row.is_shared),
       provider,
@@ -448,12 +448,12 @@ export class OAuthManager {
       },
     })
 
-    this.database.db.prepare("DELETE FROM oauth_states WHERE state = ?").run(params.state)
+    await this.database.execute("DELETE FROM oauth_states WHERE state = ?", [params.state])
 
     // Immediately discover LIVE models & REAL quotas from the newly connected account!
     const refreshed = await this.accounts.refreshAccountQuotaAndModels(created.id)
     return {
-      account: refreshed.account || this.accounts.sanitize(created),
+      account: refreshed.account || (await this.accounts.sanitize(created)),
       discoveredModels: refreshed.discoveredModels,
     }
   }
@@ -505,12 +505,18 @@ export class OAuthManager {
 
     const now = new Date()
     const expiresAt = new Date(now.getTime() + (data.expires_in || 900) * 1000).toISOString()
-    this.database.db
-      .prepare(
-        `INSERT OR REPLACE INTO oauth_states (state, provider, user_id, is_shared, label, proxy_id, code_verifier, redirect_uri, extra_json, created_at, expires_at)
-         VALUES (?, 'copilot', ?, ?, 'GitHub Copilot', ?, ?, '', ?, ?, ?)`
-      )
-      .run(
+    await this.database.execute(
+      `INSERT INTO oauth_states (state, provider, user_id, is_shared, label, proxy_id, code_verifier, redirect_uri, extra_json, created_at, expires_at)
+       VALUES (?, 'copilot', ?, ?, 'GitHub Copilot', ?, ?, '', ?, ?, ?)
+       ON CONFLICT (state) DO UPDATE SET
+         user_id = excluded.user_id,
+         is_shared = excluded.is_shared,
+         proxy_id = excluded.proxy_id,
+         code_verifier = excluded.code_verifier,
+         extra_json = excluded.extra_json,
+         created_at = excluded.created_at,
+         expires_at = excluded.expires_at`,
+      [
         data.device_code,
         params.userId,
         params.isShared ? 1 : 0,
@@ -518,8 +524,9 @@ export class OAuthManager {
         data.user_code,
         JSON.stringify({ proxyMode: effectiveProxyMode, proxyCountry: cleanCountry }),
         now.toISOString(),
-        expiresAt
-      )
+        expiresAt,
+      ]
+    )
 
     return {
       deviceCode: data.device_code,
@@ -535,12 +542,13 @@ export class OAuthManager {
     status: "pending" | "slow_down" | "completed" | "expired" | "error"
     interval?: number
     error?: string
-    account?: ReturnType<AccountManager["sanitize"]>
+    account?: Awaited<ReturnType<AccountManager["sanitize"]>>
     discoveredModels?: string[]
   }> {
-    const row = this.database.db
-      .prepare("SELECT * FROM oauth_states WHERE state = ? AND provider = 'copilot'")
-      .get(deviceCode) as Record<string, unknown> | undefined
+    const row = await this.database.queryOne<Record<string, unknown>>(
+      "SELECT * FROM oauth_states WHERE state = ? AND provider = 'copilot'",
+      [deviceCode]
+    )
     if (!row) return { status: "expired" }
 
     const proxyId = row.proxy_id ? String(row.proxy_id) : null
@@ -596,7 +604,7 @@ export class OAuthManager {
       }
     }
     if (data.error === "expired_token" || data.error === "access_denied") {
-      this.database.db.prepare("DELETE FROM oauth_states WHERE state = ?").run(deviceCode)
+      await this.database.execute("DELETE FROM oauth_states WHERE state = ?", [deviceCode])
       return { status: "expired" }
     }
     if (data.error) {
@@ -665,7 +673,7 @@ export class OAuthManager {
 
     const ownerUserId =
       String(row.user_id) === "admin" && Boolean(row.is_shared) ? null : String(row.user_id)
-    const created = this.accounts.createAccount({
+    const created = await this.accounts.createAccount({
       ownerUserId,
       isShared: Boolean(row.is_shared),
       provider: "copilot",
@@ -685,11 +693,11 @@ export class OAuthManager {
       },
     })
 
-    this.database.db.prepare("DELETE FROM oauth_states WHERE state = ?").run(deviceCode)
+    await this.database.execute("DELETE FROM oauth_states WHERE state = ?", [deviceCode])
     const refreshed = await this.accounts.refreshAccountQuotaAndModels(created.id)
     return {
       status: "completed",
-      account: refreshed.account || this.accounts.sanitize(created),
+      account: refreshed.account || (await this.accounts.sanitize(created)),
       discoveredModels: refreshed.discoveredModels,
     }
   }
@@ -759,12 +767,18 @@ export class OAuthManager {
     const now = new Date()
     const expiresAt = new Date(now.getTime() + expiresInSec * 1000).toISOString()
 
-    this.database.db
-      .prepare(
-        `INSERT OR REPLACE INTO oauth_states (state, provider, user_id, is_shared, label, proxy_id, code_verifier, redirect_uri, extra_json, created_at, expires_at)
-         VALUES (?, 'zcode', ?, ?, 'ZCode (Z.ai)', ?, ?, '', ?, ?, ?)`
-      )
-      .run(
+    await this.database.execute(
+      `INSERT INTO oauth_states (state, provider, user_id, is_shared, label, proxy_id, code_verifier, redirect_uri, extra_json, created_at, expires_at)
+       VALUES (?, 'zcode', ?, ?, 'ZCode (Z.ai)', ?, ?, '', ?, ?, ?)
+       ON CONFLICT (state) DO UPDATE SET
+         user_id = excluded.user_id,
+         is_shared = excluded.is_shared,
+         proxy_id = excluded.proxy_id,
+         code_verifier = excluded.code_verifier,
+         extra_json = excluded.extra_json,
+         created_at = excluded.created_at,
+         expires_at = excluded.expires_at`,
+      [
         d.flow_id,
         params.userId,
         params.isShared ? 1 : 0,
@@ -776,8 +790,9 @@ export class OAuthManager {
           proxyCountry: cleanCountry,
         }),
         now.toISOString(),
-        expiresAt
-      )
+        expiresAt,
+      ]
+    )
 
     return {
       flowId: d.flow_id,
@@ -790,15 +805,16 @@ export class OAuthManager {
   async pollZCodeOAuthFlow(flowId: string): Promise<{
     status: "pending" | "completed" | "expired" | "error"
     error?: string
-    account?: ReturnType<AccountManager["sanitize"]>
+    account?: Awaited<ReturnType<AccountManager["sanitize"]>>
     discoveredModels?: string[]
   }> {
-    const row = this.database.db
-      .prepare("SELECT * FROM oauth_states WHERE state = ? AND provider = 'zcode'")
-      .get(flowId) as Record<string, unknown> | undefined
+    const row = await this.database.queryOne<Record<string, unknown>>(
+      "SELECT * FROM oauth_states WHERE state = ? AND provider = 'zcode'",
+      [flowId]
+    )
     if (!row) return { status: "expired" }
     if (new Date(String(row.expires_at)).getTime() < Date.now()) {
-      this.database.db.prepare("DELETE FROM oauth_states WHERE state = ?").run(flowId)
+      await this.database.execute("DELETE FROM oauth_states WHERE state = ?", [flowId])
       return { status: "expired" }
     }
 
@@ -833,7 +849,7 @@ export class OAuthManager {
     )
 
     if (response.status === 404 || response.status === 410) {
-      this.database.db.prepare("DELETE FROM oauth_states WHERE state = ?").run(flowId)
+      await this.database.execute("DELETE FROM oauth_states WHERE state = ?", [flowId])
       return { status: "expired" }
     }
 
@@ -860,11 +876,11 @@ export class OAuthManager {
       return { status: "pending" }
     }
     if (d?.status === "expired") {
-      this.database.db.prepare("DELETE FROM oauth_states WHERE state = ?").run(flowId)
+      await this.database.execute("DELETE FROM oauth_states WHERE state = ?", [flowId])
       return { status: "expired" }
     }
     if (d?.status === "failed" || (json.code !== 0 && !d?.token)) {
-      this.database.db.prepare("DELETE FROM oauth_states WHERE state = ?").run(flowId)
+      await this.database.execute("DELETE FROM oauth_states WHERE state = ?", [flowId])
       return { status: "error", error: json.msg || "Авторизация ZCode отклонена" }
     }
     if (d?.status !== "ready" || !d.token) {
@@ -879,7 +895,7 @@ export class OAuthManager {
 
     const ownerUserId =
       String(row.user_id) === "admin" && Boolean(row.is_shared) ? null : String(row.user_id)
-    const created = this.accounts.createAccount({
+    const created = await this.accounts.createAccount({
       ownerUserId,
       isShared: Boolean(row.is_shared),
       provider: "zcode",
@@ -902,11 +918,11 @@ export class OAuthManager {
       },
     })
 
-    this.database.db.prepare("DELETE FROM oauth_states WHERE state = ?").run(flowId)
+    await this.database.execute("DELETE FROM oauth_states WHERE state = ?", [flowId])
     const refreshed = await this.accounts.refreshAccountQuotaAndModels(created.id)
     return {
       status: "completed",
-      account: refreshed.account || this.accounts.sanitize(created),
+      account: refreshed.account || (await this.accounts.sanitize(created)),
       discoveredModels: refreshed.discoveredModels,
     }
   }

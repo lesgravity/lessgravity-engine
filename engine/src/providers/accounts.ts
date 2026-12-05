@@ -218,9 +218,9 @@ export class AccountManager {
     const failedIds: string[] = []
     let skipped = 0
     try {
-      const rows = this.database.db
-        .prepare("SELECT id, quota_json FROM accounts WHERE enabled = 1")
-        .all() as Array<{ id: string; quota_json: string }>
+      const rows = await this.database.query<{ id: string; quota_json: string }>(
+        "SELECT id, quota_json FROM accounts WHERE enabled = 1"
+      )
       const threshold = Date.now() - Math.max(30_000, staleMs * 0.8)
       const stale = rows.filter((row) => {
         if (this.refreshingQuotaIds.has(row.id)) {
@@ -293,7 +293,7 @@ export class AccountManager {
 
     for (const id of ids) {
       if (this.refreshingQuotaIds.has(id)) continue
-      const acc = this.getById(id)
+      const acc = await this.getById(id)
       if (!acc || !acc.enabled) continue
       this.refreshingQuotaIds.add(id)
       try {
@@ -363,42 +363,46 @@ export class AccountManager {
     }
   }
 
-  private getAccountSpendStats(
+  private async getAccountSpendStats(
     accountId: string,
     balanceCurrency = "USD"
-  ): {
+  ): Promise<{
     spentUsd: number
     spent24hUsd: number
     spentNative: number
     spent24hNative: number
     requests24h: number
     tokens24h: number
-  } {
+  }> {
     const cur = (balanceCurrency || "USD").toUpperCase() === "RMB" ? "CNY" : (balanceCurrency || "USD").toUpperCase()
     const since24h = new Date(Date.now() - 24 * 3600 * 1000).toISOString()
-    const totalRow = this.database.db
-      .prepare(
-        `SELECT
-          COALESCE(SUM(estimated_cost_usd), 0) as spent_usd,
-          COALESCE(SUM(CASE WHEN cost_currency = ? AND cost_native > 0 THEN cost_native ELSE 0 END), 0) as native_exact,
-          COALESCE(SUM(CASE WHEN cost_currency != ? OR cost_native <= 0 THEN estimated_cost_usd ELSE 0 END), 0) as usd_to_conv
-         FROM request_logs WHERE account_id = ?`
-      )
-      .get(cur, cur, accountId) as
-      | { spent_usd?: number; native_exact?: number; usd_to_conv?: number }
-      | undefined
-    const dayRow = this.database.db
-      .prepare(
-        `SELECT COUNT(*) as reqs,
-          COALESCE(SUM(input_tokens + output_tokens), 0) as toks,
-          COALESCE(SUM(estimated_cost_usd), 0) as spent_usd,
-          COALESCE(SUM(CASE WHEN cost_currency = ? AND cost_native > 0 THEN cost_native ELSE 0 END), 0) as native_exact,
-          COALESCE(SUM(CASE WHEN cost_currency != ? OR cost_native <= 0 THEN estimated_cost_usd ELSE 0 END), 0) as usd_to_conv
-         FROM request_logs WHERE account_id = ? AND timestamp >= ?`
-      )
-      .get(cur, cur, accountId, since24h) as
-      | { reqs?: number; toks?: number; spent_usd?: number; native_exact?: number; usd_to_conv?: number }
-      | undefined
+    const totalRow = await this.database.queryOne<{
+      spent_usd?: number
+      native_exact?: number
+      usd_to_conv?: number
+    }>(
+      `SELECT
+        COALESCE(SUM(estimated_cost_usd), 0) as spent_usd,
+        COALESCE(SUM(CASE WHEN cost_currency = ? AND cost_native > 0 THEN cost_native ELSE 0 END), 0) as native_exact,
+        COALESCE(SUM(CASE WHEN cost_currency != ? OR cost_native <= 0 THEN estimated_cost_usd ELSE 0 END), 0) as usd_to_conv
+       FROM request_logs WHERE account_id = ?`,
+      [cur, cur, accountId]
+    )
+    const dayRow = await this.database.queryOne<{
+      reqs?: number
+      toks?: number
+      spent_usd?: number
+      native_exact?: number
+      usd_to_conv?: number
+    }>(
+      `SELECT COUNT(*) as reqs,
+        COALESCE(SUM(input_tokens + output_tokens), 0) as toks,
+        COALESCE(SUM(estimated_cost_usd), 0) as spent_usd,
+        COALESCE(SUM(CASE WHEN cost_currency = ? AND cost_native > 0 THEN cost_native ELSE 0 END), 0) as native_exact,
+        COALESCE(SUM(CASE WHEN cost_currency != ? OR cost_native <= 0 THEN estimated_cost_usd ELSE 0 END), 0) as usd_to_conv
+       FROM request_logs WHERE account_id = ? AND timestamp >= ?`,
+      [cur, cur, accountId, since24h]
+    )
 
     const spentNative =
       Number(totalRow?.native_exact || 0) +
@@ -417,7 +421,7 @@ export class AccountManager {
     }
   }
 
-  sanitize(acc: AccountRecord) {
+  async sanitize(acc: AccountRecord) {
     const { credentials, ...rest } = acc
     const secretHint = credentials.apiKey
       ? `${credentials.apiKey.slice(0, 6)}...${credentials.apiKey.slice(-4)}`
@@ -427,7 +431,7 @@ export class AccountManager {
 
     const isPayg = acc.authType === "api_key" || acc.authType === "relay"
     const balanceCurrency = acc.quota.billing?.balanceCurrency || "USD"
-    const spend = this.getAccountSpendStats(acc.id, balanceCurrency)
+    const spend = await this.getAccountSpendStats(acc.id, balanceCurrency)
     const billing: AccountBillingState | undefined = isPayg
       ? {
           ...(acc.quota.billing || { mode: "payg" }),
@@ -465,34 +469,35 @@ export class AccountManager {
     }
   }
 
-  listVisibleAccounts(auth: AuthContext): AccountRecord[] {
+  async listVisibleAccounts(auth: AuthContext): Promise<AccountRecord[]> {
     let rows: Record<string, unknown>[]
     if (auth.role === "admin") {
-      rows = this.database.db
-        .prepare("SELECT * FROM accounts ORDER BY priority DESC, created_at DESC")
-        .all() as Record<string, unknown>[]
+      rows = await this.database.query<Record<string, unknown>>(
+        "SELECT * FROM accounts ORDER BY priority DESC, created_at DESC"
+      )
     } else if (auth.quotas.canUseSharedAccounts) {
-      rows = this.database.db
-        .prepare(
-          "SELECT * FROM accounts WHERE (owner_user_id IS NULL AND is_shared = 1) OR owner_user_id = ? ORDER BY priority DESC, created_at DESC"
-        )
-        .all(auth.userId) as Record<string, unknown>[]
+      rows = await this.database.query<Record<string, unknown>>(
+        "SELECT * FROM accounts WHERE (owner_user_id IS NULL AND is_shared = 1) OR owner_user_id = ? ORDER BY priority DESC, created_at DESC",
+        [auth.userId]
+      )
     } else {
-      rows = this.database.db
-        .prepare("SELECT * FROM accounts WHERE owner_user_id = ? ORDER BY priority DESC, created_at DESC")
-        .all(auth.userId) as Record<string, unknown>[]
+      rows = await this.database.query<Record<string, unknown>>(
+        "SELECT * FROM accounts WHERE owner_user_id = ? ORDER BY priority DESC, created_at DESC",
+        [auth.userId]
+      )
     }
     return rows.map((r) => this.mapRow(r))
   }
 
-  getById(id: string): AccountRecord | null {
-    const row = this.database.db.prepare("SELECT * FROM accounts WHERE id = ?").get(id) as
-      | Record<string, unknown>
-      | undefined
+  async getById(id: string): Promise<AccountRecord | null> {
+    const row = await this.database.queryOne<Record<string, unknown>>(
+      "SELECT * FROM accounts WHERE id = ?",
+      [id]
+    )
     return row ? this.mapRow(row) : null
   }
 
-  createAccount(params: {
+  async createAccount(params: {
     ownerUserId: string | null
     isShared: boolean
     provider: ProviderId
@@ -508,7 +513,7 @@ export class AccountManager {
     priority?: number
     weight?: number
     enabled?: boolean
-  }): AccountRecord {
+  }): Promise<AccountRecord> {
     const id = generateId("acc")
     const now = new Date().toISOString()
     const meta = PROVIDER_META[params.provider]
@@ -538,15 +543,13 @@ export class AccountManager {
     const isApiKey = authType === "api_key" || authType === "relay"
     const defaultPriority = isApiKey ? 20 : 50
 
-    this.database.db
-      .prepare(
-        `INSERT INTO accounts (
-          id, owner_user_id, is_shared, provider, auth_type, label, email, tier,
-          credentials_enc, proxy_mode, proxy_id, models_json, quota_json, health_status,
-          priority, weight, enabled, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'healthy', ?, ?, ?, ?, ?)`
-      )
-      .run(
+    await this.database.execute(
+      `INSERT INTO accounts (
+        id, owner_user_id, is_shared, provider, auth_type, label, email, tier,
+        credentials_enc, proxy_mode, proxy_id, models_json, quota_json, health_status,
+        priority, weight, enabled, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'healthy', ?, ?, ?, ?, ?)`,
+      [
         id,
         params.ownerUserId,
         params.isShared ? 1 : 0,
@@ -564,19 +567,20 @@ export class AccountManager {
         params.weight ?? 100,
         params.enabled === false ? 0 : 1,
         now,
-        now
-      )
+        now,
+      ]
+    )
 
-    const created = this.getById(id)!
+    const created = (await this.getById(id))!
     this.bus.publish({
       type: "account.updated",
       userId: created.ownerUserId,
-      payload: { action: "created", account: this.sanitize(created) },
+      payload: { action: "created", account: await this.sanitize(created) },
     })
     return created
   }
 
-  updateAccount(
+  async updateAccount(
     id: string,
     patch: Partial<{
       label: string
@@ -598,8 +602,8 @@ export class AccountManager {
       enabled: boolean
       lastError: string
     }>
-  ): AccountRecord | null {
-    const existing = this.getById(id)
+  ): Promise<AccountRecord | null> {
+    const existing = await this.getById(id)
     if (!existing) return null
 
     const cleanCredPatch: Partial<AccountCredentials> = {}
@@ -650,16 +654,14 @@ export class AccountManager {
       patch.ownerUserId !== undefined ? patch.ownerUserId : existing.ownerUserId
     const now = new Date().toISOString()
 
-    this.database.db
-      .prepare(
-        `UPDATE accounts SET
-          label = ?, email = ?, tier = ?, is_shared = ?, owner_user_id = ?, credentials_enc = ?,
-          proxy_mode = ?, proxy_id = ?, models_json = ?, quota_json = ?,
-          health_status = ?, cooldown_until = ?, priority = ?, weight = ?,
-          enabled = ?, last_error = ?, updated_at = ?
-         WHERE id = ?`
-      )
-      .run(
+    await this.database.execute(
+      `UPDATE accounts SET
+        label = ?, email = ?, tier = ?, is_shared = ?, owner_user_id = ?, credentials_enc = ?,
+        proxy_mode = ?, proxy_id = ?, models_json = ?, quota_json = ?,
+        health_status = ?, cooldown_until = ?, priority = ?, weight = ?,
+        enabled = ?, last_error = ?, updated_at = ?
+       WHERE id = ?`,
+      [
         patch.label ?? existing.label,
         patch.email ?? existing.email,
         patch.tier ?? existing.tier,
@@ -677,22 +679,23 @@ export class AccountManager {
         patch.enabled === undefined ? (existing.enabled ? 1 : 0) : patch.enabled ? 1 : 0,
         patch.lastError ?? existing.lastError,
         now,
-        id
-      )
+        id,
+      ]
+    )
 
-    const updated = this.getById(id)!
+    const updated = (await this.getById(id))!
     this.bus.publish({
       type: "account.updated",
       userId: updated.ownerUserId,
-      payload: { action: "updated", account: this.sanitize(updated) },
+      payload: { action: "updated", account: await this.sanitize(updated) },
     })
     return updated
   }
 
-  deleteAccount(id: string): boolean {
-    const existing = this.getById(id)
+  async deleteAccount(id: string): Promise<boolean> {
+    const existing = await this.getById(id)
     if (!existing) return false
-    this.database.db.prepare("DELETE FROM accounts WHERE id = ?").run(id)
+    await this.database.execute("DELETE FROM accounts WHERE id = ?", [id])
     this.bus.publish({
       type: "account.updated",
       userId: existing.ownerUserId,
@@ -701,7 +704,7 @@ export class AccountManager {
     return true
   }
 
-  recordUsage(
+  async recordUsage(
     accountId: string,
     tokensUsed: number,
     modelId: string,
@@ -709,8 +712,8 @@ export class AccountManager {
     rateLimit?: AccountRateLimitSnapshot,
     costNative?: number,
     costCurrency?: string
-  ): void {
-    const acc = this.getById(accountId)
+  ): Promise<void> {
+    const acc = await this.getById(accountId)
     if (!acc) return
     this.dirtyQuotaAccountIds.add(accountId)
     const now = new Date().toISOString()
@@ -756,27 +759,26 @@ export class AccountManager {
       }
     }
 
-    this.database.db
-      .prepare(
-        `UPDATE accounts SET
-          total_requests = total_requests + 1,
-          total_tokens = total_tokens + ?,
-          last_used_at = ?,
-          health_status = 'healthy',
-          last_error = '',
-          quota_json = ?,
-          updated_at = ?
-         WHERE id = ?`
-      )
-      .run(tokensUsed, now, JSON.stringify(quota), now, accountId)
+    await this.database.execute(
+      `UPDATE accounts SET
+        total_requests = total_requests + 1,
+        total_tokens = total_tokens + ?,
+        last_used_at = ?,
+        health_status = 'healthy',
+        last_error = '',
+        quota_json = ?,
+        updated_at = ?
+       WHERE id = ?`,
+      [tokensUsed, now, JSON.stringify(quota), now, accountId]
+    )
   }
 
-  markAccountIssue(
+  async markAccountIssue(
     accountId: string,
     status: AccountHealthStatus,
     errorMessage: string,
     cooldownSec?: number
-  ): void {
+  ): Promise<void> {
     if (status === "rate_limited") {
       this.dirtyQuotaAccountIds.add(accountId)
     }
@@ -784,18 +786,17 @@ export class AccountManager {
     const cooldownUntil = cooldownSec
       ? new Date(now.getTime() + cooldownSec * 1000).toISOString()
       : null
-    this.database.db
-      .prepare(
-        `UPDATE accounts SET health_status = ?, cooldown_until = ?, last_error = ?, updated_at = ? WHERE id = ?`
-      )
-      .run(status, cooldownUntil, errorMessage.slice(0, 500), now.toISOString(), accountId)
+    await this.database.execute(
+      `UPDATE accounts SET health_status = ?, cooldown_until = ?, last_error = ?, updated_at = ? WHERE id = ?`,
+      [status, cooldownUntil, errorMessage.slice(0, 500), now.toISOString(), accountId]
+    )
 
-    const updated = this.getById(accountId)
+    const updated = await this.getById(accountId)
     if (updated) {
       this.bus.publish({
         type: "account.updated",
         userId: updated.ownerUserId,
-        payload: { action: "health_changed", account: this.sanitize(updated) },
+        payload: { action: "health_changed", account: await this.sanitize(updated) },
       })
     }
   }
@@ -805,7 +806,7 @@ export class AccountManager {
    * siblings) so the router & UI instantly see 0% quota + reset time and rotate to another account.
    * Only marks the entire account rate-limited when the limit is account-wide or all models are exhausted.
    */
-  markModelRateLimited(
+  async markModelRateLimited(
     accountId: string,
     modelId: string,
     opts: {
@@ -814,8 +815,8 @@ export class AccountManager {
       resetAt?: string | null
       isAccountWide?: boolean
     }
-  ): void {
-    const acc = this.getById(accountId)
+  ): Promise<void> {
+    const acc = await this.getById(accountId)
     if (!acc) return
     this.dirtyQuotaAccountIds.add(accountId)
 
@@ -892,31 +893,30 @@ export class AccountManager {
       quota.resetAt = resetAt
     }
 
-    this.database.db
-      .prepare(
-        `UPDATE accounts SET
-          health_status = ?,
-          cooldown_until = ?,
-          last_error = ?,
-          quota_json = ?,
-          updated_at = ?
-         WHERE id = ?`
-      )
-      .run(
+    await this.database.execute(
+      `UPDATE accounts SET
+        health_status = ?,
+        cooldown_until = ?,
+        last_error = ?,
+        quota_json = ?,
+        updated_at = ?
+       WHERE id = ?`,
+      [
         markWholeAccount ? "rate_limited" : acc.healthStatus,
         markWholeAccount ? cooldownUntil : acc.cooldownUntil,
         opts.errorMessage.slice(0, 500),
         JSON.stringify(quota),
         now.toISOString(),
-        accountId
-      )
+        accountId,
+      ]
+    )
 
-    const updated = this.getById(accountId)
+    const updated = await this.getById(accountId)
     if (updated) {
       this.bus.publish({
         type: "account.updated",
         userId: updated.ownerUserId,
-        payload: { action: "model_rate_limited", modelId, account: this.sanitize(updated) },
+        payload: { action: "model_rate_limited", modelId, account: await this.sanitize(updated) },
       })
     }
   }
@@ -925,8 +925,8 @@ export class AccountManager {
    * Marks a single model unavailable on an account (e.g. HTTP 404 / model_not_supported / policy disabled)
    * without breaking other working models on the same account, and triggers an async model list refresh.
    */
-  markModelUnavailable(accountId: string, modelId: string, errorMessage: string): void {
-    const acc = this.getById(accountId)
+  async markModelUnavailable(accountId: string, modelId: string, errorMessage: string): Promise<void> {
+    const acc = await this.getById(accountId)
     if (!acc) return
     const now = new Date()
     const cooldownUntil = new Date(now.getTime() + 10 * 60 * 1000).toISOString()
@@ -941,16 +941,18 @@ export class AccountManager {
       },
     }
 
-    this.database.db
-      .prepare(`UPDATE accounts SET quota_json = ?, updated_at = ? WHERE id = ?`)
-      .run(JSON.stringify(quota), now.toISOString(), accountId)
+    await this.database.execute(`UPDATE accounts SET quota_json = ?, updated_at = ? WHERE id = ?`, [
+      JSON.stringify(quota),
+      now.toISOString(),
+      accountId,
+    ])
 
-    const updated = this.getById(accountId)
+    const updated = await this.getById(accountId)
     if (updated) {
       this.bus.publish({
         type: "account.updated",
         userId: updated.ownerUserId,
-        payload: { action: "model_unavailable", modelId, account: this.sanitize(updated) },
+        payload: { action: "model_unavailable", modelId, account: await this.sanitize(updated) },
       })
     }
     this.dirtyQuotaAccountIds.add(accountId)
@@ -982,22 +984,22 @@ export class AccountManager {
     return true
   }
 
-  pinStickyProxy(
+  async pinStickyProxy(
     accountId: string,
     proxy: { id: string; name: string; country?: string } | null | undefined
-  ): void {
+  ): Promise<void> {
     if (!proxy?.id) return
-    const acc = this.getById(accountId)
+    const acc = await this.getById(accountId)
     if (!acc) return
     // Hard stickiness: never migrate the account to another proxy while the pinned node is alive.
     // Otherwise every quota refresh / probe would re-pin to whatever node the pool picked,
     // silently rotating the account's IP and country (a classic ToS/anti-abuse trigger).
     if (acc.quota.stickyProxyId && acc.quota.stickyProxyId !== proxy.id) {
-      const row = this.database.db
-        .prepare("SELECT enabled, health_status, cooldown_until FROM proxies WHERE id = ?")
-        .get(acc.quota.stickyProxyId) as
-        | { enabled: number; health_status: string; cooldown_until: string | null }
-        | undefined
+      const row = await this.database.queryOne<{
+        enabled: number
+        health_status: string
+        cooldown_until: string | null
+      }>("SELECT enabled, health_status, cooldown_until FROM proxies WHERE id = ?", [acc.quota.stickyProxyId])
       const pinnedAlive =
         !!row &&
         row.enabled === 1 &&
@@ -1013,7 +1015,7 @@ export class AccountManager {
     ) {
       return
     }
-    this.updateAccount(accountId, {
+    await this.updateAccount(accountId, {
       quota: {
         stickyProxyId: proxy.id,
         stickyProxyName: proxy.name,
@@ -1026,16 +1028,15 @@ export class AccountManager {
    * Returns proxy IDs currently pinned/bound to OTHER enabled accounts of the EXACT SAME provider.
    * Different services/providers are intentionally allowed to share the same proxy!
    */
-  getSameServiceUsedProxyIds(provider: ProviderId, excludeAccountId: string): string[] {
-    const rows = this.database.db
-      .prepare(
-        "SELECT id, proxy_id, quota_json FROM accounts WHERE provider = ? AND enabled = 1 AND id != ?"
-      )
-      .all(provider, excludeAccountId) as Array<{
+  async getSameServiceUsedProxyIds(provider: ProviderId, excludeAccountId: string): Promise<string[]> {
+    const rows = await this.database.query<{
       id: string
       proxy_id: string | null
       quota_json: string
-    }>
+    }>(
+      "SELECT id, proxy_id, quota_json FROM accounts WHERE provider = ? AND enabled = 1 AND id != ?",
+      [provider, excludeAccountId]
+    )
     const used = new Set<string>()
     for (const r of rows) {
       if (r.proxy_id) used.add(String(r.proxy_id))
@@ -1095,13 +1096,13 @@ export class AccountManager {
    */
   async refreshAccountQuotaAndModels(accountId: string): Promise<{
     ok: boolean
-    account: ReturnType<AccountManager["sanitize"]> | null
+    account: Awaited<ReturnType<AccountManager["sanitize"]>> | null
     discoveredModels: string[]
     statusCode: number
     latencyMs: number
     error?: string
   }> {
-    let acc = this.getById(accountId)
+    let acc = await this.getById(accountId)
     if (!acc) {
       return {
         ok: false,
@@ -1132,7 +1133,7 @@ export class AccountManager {
     const meta = PROVIDER_META[acc.provider]
     const baseUrl = (acc.credentials.baseUrl || meta.defaultBaseUrl).replace(/\/+$/, "")
     const started = Date.now()
-    const avoidProxyIds = this.getSameServiceUsedProxyIds(acc.provider, acc.id)
+    const avoidProxyIds = await this.getSameServiceUsedProxyIds(acc.provider, acc.id)
     const proxyRouteOpts = {
       preferredProxyMode: acc.proxyMode,
       preferredProxyId: acc.proxyId,
@@ -1184,7 +1185,7 @@ export class AccountManager {
 
         if (loadRes.response.ok) {
           if (loadRes.route.proxy) {
-            this.pinStickyProxy(acc.id, loadRes.route.proxy)
+            await this.pinStickyProxy(acc.id, loadRes.route.proxy)
             proxyRouteOpts.stickyProxyId = loadRes.route.proxy.id
             proxyRouteOpts.stickyCountry = loadRes.route.proxy.country || proxyRouteOpts.stickyCountry
           }
@@ -1222,7 +1223,7 @@ export class AccountManager {
           }
         }
         if (fetchRes.response.ok && fetchRes.route.proxy) {
-          this.pinStickyProxy(acc.id, fetchRes.route.proxy)
+          await this.pinStickyProxy(acc.id, fetchRes.route.proxy)
           proxyRouteOpts.stickyProxyId = fetchRes.route.proxy.id
           proxyRouteOpts.stickyCountry = fetchRes.route.proxy.country || proxyRouteOpts.stickyCountry
         }
@@ -1234,19 +1235,19 @@ export class AccountManager {
           if (tosBody) {
             const appeal = /https:\/\/forms\.gle\/[A-Za-z0-9_-]+/.exec(bodyText)?.[0]
             const msg = `Аккаунт заблокирован Google за нарушение условий (TOS_VIOLATION)${appeal ? ` | Апелляция: ${appeal}` : ""}`
-            this.markAccountIssue(acc.id, "forbidden_403", msg, 24 * 60 * 60)
-            return { ok: false, account: this.sanitize(this.getById(acc.id)!), discoveredModels: acc.models, statusCode: 403, latencyMs: fetchRes.latencyMs, error: msg }
+            await this.markAccountIssue(acc.id, "forbidden_403", msg, 24 * 60 * 60)
+            return { ok: false, account: await this.sanitize((await this.getById(acc.id))!), discoveredModels: acc.models, statusCode: 403, latencyMs: fetchRes.latencyMs, error: msg }
           }
-          this.markAccountIssue(acc.id, "forbidden_403", `HTTP 403 Forbidden: ${bodyText.slice(0, 180)}`, 1800)
-          return { ok: false, account: this.sanitize(this.getById(acc.id)!), discoveredModels: acc.models, statusCode: 403, latencyMs: fetchRes.latencyMs, error: "HTTP 403 Forbidden" }
+          await this.markAccountIssue(acc.id, "forbidden_403", `HTTP 403 Forbidden: ${bodyText.slice(0, 180)}`, 1800)
+          return { ok: false, account: await this.sanitize((await this.getById(acc.id))!), discoveredModels: acc.models, statusCode: 403, latencyMs: fetchRes.latencyMs, error: "HTTP 403 Forbidden" }
         }
         if (status === 401) {
-          this.markAccountIssue(acc.id, "expired_401", "HTTP 401 Unauthorized / Token expired")
-          return { ok: false, account: this.sanitize(this.getById(acc.id)!), discoveredModels: acc.models, statusCode: 401, latencyMs: fetchRes.latencyMs, error: "HTTP 401 Unauthorized" }
+          await this.markAccountIssue(acc.id, "expired_401", "HTTP 401 Unauthorized / Token expired")
+          return { ok: false, account: await this.sanitize((await this.getById(acc.id))!), discoveredModels: acc.models, statusCode: 401, latencyMs: fetchRes.latencyMs, error: "HTTP 401 Unauthorized" }
         }
         if (status === 429) {
-          this.markAccountIssue(acc.id, "rate_limited", "HTTP 429 Rate Limited", 120)
-          return { ok: false, account: this.sanitize(this.getById(acc.id)!), discoveredModels: acc.models, statusCode: 429, latencyMs: fetchRes.latencyMs, error: "HTTP 429 Rate Limited" }
+          await this.markAccountIssue(acc.id, "rate_limited", "HTTP 429 Rate Limited", 120)
+          return { ok: false, account: await this.sanitize((await this.getById(acc.id))!), discoveredModels: acc.models, statusCode: 429, latencyMs: fetchRes.latencyMs, error: "HTTP 429 Rate Limited" }
         }
 
         let discovered: string[] = [...acc.models]
@@ -1465,9 +1466,9 @@ export class AccountManager {
           Boolean(acc.cooldownUntil && Date.parse(acc.cooldownUntil) > nowMs) &&
           overallPct <= 0
 
-        const freshAgAcc = this.getById(acc.id) || acc
+        const freshAgAcc = (await this.getById(acc.id)) || acc
         const tosBanned = this.isTosBanned(freshAgAcc)
-        const updated = this.updateAccount(acc.id, {
+        const updated = (await this.updateAccount(acc.id, {
           tier,
           credentials: projectId ? { projectId } : undefined,
           models: discovered,
@@ -1507,11 +1508,11 @@ export class AccountManager {
             lastCheckedAt: new Date().toISOString(),
             source: quotaGroups.length > 0 || quotaCount > 0 ? "live_api" : freshAgAcc.quota.source,
           },
-        })!
+        }))!
 
         return {
           ok: fetchRes.response.ok,
-          account: this.sanitize(updated),
+          account: await this.sanitize(updated),
           discoveredModels: discovered,
           statusCode: status,
           latencyMs: Date.now() - started,
@@ -1519,8 +1520,8 @@ export class AccountManager {
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
-        this.markAccountIssue(acc.id, "error", msg)
-        return { ok: false, account: this.sanitize(this.getById(acc.id)!), discoveredModels: acc.models, statusCode: 0, latencyMs: Date.now() - started, error: msg }
+        await this.markAccountIssue(acc.id, "error", msg)
+        return { ok: false, account: await this.sanitize((await this.getById(acc.id))!), discoveredModels: acc.models, statusCode: 0, latencyMs: Date.now() - started, error: msg }
       }
     }
 
@@ -1544,15 +1545,15 @@ export class AccountManager {
         const bodyText = await balRes.response.text()
         const status = balRes.response.status
         if (status === 401) {
-          this.markAccountIssue(acc.id, "expired_401", "HTTP 401 Unauthorized (ZCode JWT expired)")
-          return { ok: false, account: this.sanitize(this.getById(acc.id)!), discoveredModels: acc.models, statusCode: 401, latencyMs: balRes.latencyMs, error: "HTTP 401 Unauthorized" }
+          await this.markAccountIssue(acc.id, "expired_401", "HTTP 401 Unauthorized (ZCode JWT expired)")
+          return { ok: false, account: await this.sanitize((await this.getById(acc.id))!), discoveredModels: acc.models, statusCode: 401, latencyMs: balRes.latencyMs, error: "HTTP 401 Unauthorized" }
         }
         if (status === 403) {
-          this.markAccountIssue(acc.id, "forbidden_403", `HTTP 403 Forbidden: ${bodyText.slice(0, 160)}`, 1800)
-          return { ok: false, account: this.sanitize(this.getById(acc.id)!), discoveredModels: acc.models, statusCode: 403, latencyMs: balRes.latencyMs, error: "HTTP 403 Forbidden" }
+          await this.markAccountIssue(acc.id, "forbidden_403", `HTTP 403 Forbidden: ${bodyText.slice(0, 160)}`, 1800)
+          return { ok: false, account: await this.sanitize((await this.getById(acc.id))!), discoveredModels: acc.models, statusCode: 403, latencyMs: balRes.latencyMs, error: "HTTP 403 Forbidden" }
         }
         if (balRes.response.ok && balRes.route.proxy) {
-          this.pinStickyProxy(acc.id, balRes.route.proxy)
+          await this.pinStickyProxy(acc.id, balRes.route.proxy)
         }
 
         let discovered: string[] = [...acc.models]
@@ -1744,9 +1745,9 @@ export class AccountManager {
             ? Math.round(windows.reduce((s, w) => s + w.remainingPct, 0) / windows.length)
             : 100
 
-        const freshZAcc = this.getById(acc.id) || acc
+        const freshZAcc = (await this.getById(acc.id)) || acc
         const zBanned = this.isTosBanned(freshZAcc)
-        const updated = this.updateAccount(acc.id, {
+        const updated = (await this.updateAccount(acc.id, {
           models: discovered,
           healthStatus: zBanned ? "forbidden_403" : balRes.response.ok ? "healthy" : "error",
           cooldownUntil: zBanned ? freshZAcc.cooldownUntil : balRes.response.ok ? null : acc.cooldownUntil,
@@ -1762,11 +1763,11 @@ export class AccountManager {
             lastCheckedAt: new Date().toISOString(),
             source: windows.length > 0 ? "live_api" : freshZAcc.quota.source,
           },
-        })!
+        }))!
 
         return {
           ok: balRes.response.ok,
-          account: this.sanitize(updated),
+          account: await this.sanitize(updated),
           discoveredModels: discovered,
           statusCode: status,
           latencyMs: Date.now() - started,
@@ -1774,8 +1775,8 @@ export class AccountManager {
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
-        this.markAccountIssue(acc.id, "error", msg)
-        return { ok: false, account: this.sanitize(this.getById(acc.id)!), discoveredModels: acc.models, statusCode: 0, latencyMs: Date.now() - started, error: msg }
+        await this.markAccountIssue(acc.id, "error", msg)
+        return { ok: false, account: await this.sanitize((await this.getById(acc.id))!), discoveredModels: acc.models, statusCode: 0, latencyMs: Date.now() - started, error: msg }
       }
     }
 
@@ -1845,15 +1846,15 @@ export class AccountManager {
 
       const { response, latencyMs } = probeRes
       if (response.ok && probeRes.route.proxy) {
-        this.pinStickyProxy(acc.id, probeRes.route.proxy)
+        await this.pinStickyProxy(acc.id, probeRes.route.proxy)
       }
 
       const bodyText = await response.text()
       if (response.status === 403) {
-        this.markAccountIssue(acc.id, "forbidden_403", `HTTP 403 Forbidden: ${bodyText.slice(0, 180)}`, 1800)
+        await this.markAccountIssue(acc.id, "forbidden_403", `HTTP 403 Forbidden: ${bodyText.slice(0, 180)}`, 1800)
         return {
           ok: false,
-          account: this.sanitize(this.getById(acc.id)!),
+          account: await this.sanitize((await this.getById(acc.id))!),
           discoveredModels: acc.models,
           statusCode: 403,
           latencyMs,
@@ -1861,10 +1862,10 @@ export class AccountManager {
         }
       }
       if (response.status === 401) {
-        this.markAccountIssue(acc.id, "expired_401", "HTTP 401 Unauthorized / Token expired")
+        await this.markAccountIssue(acc.id, "expired_401", "HTTP 401 Unauthorized / Token expired")
         return {
           ok: false,
-          account: this.sanitize(this.getById(acc.id)!),
+          account: await this.sanitize((await this.getById(acc.id))!),
           discoveredModels: acc.models,
           statusCode: 401,
           latencyMs,
@@ -1872,10 +1873,10 @@ export class AccountManager {
         }
       }
       if (response.status === 429) {
-        this.markAccountIssue(acc.id, "rate_limited", "HTTP 429 Rate Limited", 120)
+        await this.markAccountIssue(acc.id, "rate_limited", "HTTP 429 Rate Limited", 120)
         return {
           ok: false,
-          account: this.sanitize(this.getById(acc.id)!),
+          account: await this.sanitize((await this.getById(acc.id))!),
           discoveredModels: acc.models,
           statusCode: 429,
           latencyMs,
@@ -2449,12 +2450,12 @@ export class AccountManager {
       }
 
       // Preserve active 429 cooldown AND freshly pinned sticky proxy (never overwrite with stale acc.quota!)
-      const freshAcc = this.getById(acc.id) || acc
+      const freshAcc = (await this.getById(acc.id)) || acc
       const stillRateLimited =
         freshAcc.healthStatus === "rate_limited" &&
         Boolean(freshAcc.cooldownUntil && Date.parse(freshAcc.cooldownUntil) > Date.now())
 
-      const updated = this.updateAccount(acc.id, {
+      const updated = (await this.updateAccount(acc.id, {
         tier: nextTier,
         models: discovered,
         healthStatus: this.isTosBanned(freshAcc)
@@ -2482,11 +2483,11 @@ export class AccountManager {
           ...freshAcc.quota,
           ...extraQuotaPatch,
         },
-      })!
+      }))!
 
       return {
         ok: response.ok,
-        account: this.sanitize(updated),
+        account: await this.sanitize(updated),
         discoveredModels: discovered,
         statusCode: response.status,
         latencyMs,
@@ -2494,10 +2495,10 @@ export class AccountManager {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      this.markAccountIssue(acc.id, "error", msg)
+      await this.markAccountIssue(acc.id, "error", msg)
       return {
         ok: false,
-        account: this.sanitize(this.getById(acc.id)!),
+        account: await this.sanitize((await this.getById(acc.id))!),
         discoveredModels: acc.models,
         statusCode: 0,
         latencyMs: Date.now() - started,
@@ -2513,11 +2514,11 @@ export class AccountManager {
    * - Claude Code credentials JSON (claudeAiOauth: { accessToken, refreshToken, expiresAt })
    * - Codex auth.json ({ tokens: { access_token, refresh_token, id_token, account_id } })
    */
-  importBatchJson(
+  async importBatchJson(
     rawPayload: unknown,
     ownerUserId: string | null,
     isShared: boolean
-  ): { imported: number; errors: string[] } {
+  ): Promise<{ imported: number; errors: string[] }> {
     const errors: string[] = []
     let imported = 0
 
@@ -2534,7 +2535,7 @@ export class AccountManager {
         // Detect Claude Code ~/.claude/.credentials.json format
         if (obj.claudeAiOauth && typeof obj.claudeAiOauth === "object") {
           const c = obj.claudeAiOauth as Record<string, unknown>
-          this.createAccount({
+          await this.createAccount({
             ownerUserId,
             isShared,
             provider: "claude",
@@ -2555,7 +2556,7 @@ export class AccountManager {
         // Detect Codex auth.json format
         if (obj.tokens && typeof obj.tokens === "object") {
           const t = obj.tokens as Record<string, unknown>
-          this.createAccount({
+          await this.createAccount({
             ownerUserId,
             isShared,
             provider: "codex",
@@ -2584,7 +2585,7 @@ export class AccountManager {
           projectId: obj.projectId ? String(obj.projectId) : obj.project_id ? String(obj.project_id) : undefined,
         }
 
-        this.createAccount({
+        await this.createAccount({
           ownerUserId,
           isShared,
           provider,

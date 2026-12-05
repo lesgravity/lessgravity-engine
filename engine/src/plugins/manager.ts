@@ -1,0 +1,625 @@
+import type { EngineDatabase } from "../db/database.js"
+import type { EventBus } from "../events/bus.js"
+import type { AuthContext } from "../security/auth.js"
+import { generateId } from "../security/crypto.js"
+import { buildDefaultSettingsValues, normalizePluginImportBundle, slugifyPluginName } from "./parser.js"
+import type {
+  InstalledPlugin,
+  PluginAgentDef,
+  PluginFormat,
+  PluginHookDef,
+  PluginImportBundle,
+  PluginManifest,
+  PluginMcpServer,
+  PluginRule,
+  PluginSettingField,
+  PluginSkill,
+  PluginSource,
+} from "./types.js"
+
+const BUILTIN_STARTER_PLUGINS: Array<PluginImportBundle & { slug: string; source: PluginSource }> = [
+  {
+    slug: "code-quality-guard",
+    name: "Code Quality Guard",
+    version: "2.0",
+    description: "Универсальные инженерные правила: чистая архитектура, строгие проверки типов и ревью перед завершением задачи.",
+    author: "Lessgravity",
+    format: "lessgravity",
+    source: "builtin",
+    enabled: true,
+    isShared: true,
+    settingsSchema: [
+      {
+        key: "strictTypecheck",
+        label: "Требовать проверку типов перед завершением",
+        type: "boolean",
+        default: true,
+        description: "Напоминать агенту запускать typecheck/linter после правок кода.",
+        section: "Проверки",
+      },
+      {
+        key: "reviewDepth",
+        label: "Глубина самопроверки",
+        type: "select",
+        default: "standard",
+        options: [
+          { value: "light", label: "Лёгкая (быстро)" },
+          { value: "standard", label: "Стандартная" },
+          { value: "strict", label: "Строгая (ревью edge-кейсов и тестов)" },
+        ],
+        section: "Проверки",
+      },
+      {
+        key: "extraInstructions",
+        label: "Дополнительные правила команды",
+        type: "textarea",
+        default: "",
+        placeholder: "Например: всегда писать JSDoc для публичных API...",
+        section: "Инструкции",
+      },
+    ],
+    rules: [
+      {
+        id: "clean-architecture",
+        title: "Clean Architecture & Verification",
+        content:
+          "Write modular, maintainable code without hardcoding or dead code. Before finishing code changes, verify typechecks and tests in a persistent terminal.",
+        alwaysApply: true,
+      },
+    ],
+    skills: [
+      {
+        id: "deep-code-review",
+        name: "deep-code-review",
+        command: "/review",
+        description: "Провести глубокое код-ревью изменений (безопасность, edge-кейсы, производительность, тесты).",
+        content: [
+          "# Deep Code Review Skill",
+          "1. Inspect git diff or recently modified files in the workspace.",
+          "2. Check for security risks (injection, path traversal, leaked secrets), race conditions, error handling, and unused code.",
+          "3. Verify edge cases and ensure unit/E2E tests cover modified behavior.",
+          "4. Output concise, actionable findings ordered by severity with exact file paths and fixes.",
+        ].join("\n"),
+        tags: ["review", "quality"],
+        enabled: true,
+      },
+    ],
+  },
+  {
+    slug: "session-memory-notes",
+    name: "Persistent Memory Notes",
+    version: "2.0",
+    description: "Скилл ведения структурированных заметок MEMORY.md в temp/ для экономии входных токенов на длинных сессиях (стиль Claude Code).",
+    author: "Lessgravity",
+    format: "claude-code",
+    source: "builtin",
+    enabled: true,
+    isShared: true,
+    settingsSchema: [
+      {
+        key: "autoSummarizeEveryTurns",
+        label: "Частота обновления MEMORY.md (ходов)",
+        type: "number",
+        default: 5,
+        min: 1,
+        max: 30,
+        description: "Рекомендуемое число шагов между обновлениями файла памяти.",
+        section: "Память",
+      },
+      {
+        key: "noteLanguage",
+        label: "Язык заметок",
+        type: "select",
+        default: "auto",
+        options: [
+          { value: "auto", label: "Как язык пользователя" },
+          { value: "ru", label: "Русский" },
+          { value: "en", label: "English" },
+        ],
+        section: "Память",
+      },
+    ],
+    skills: [
+      {
+        id: "memory-curator",
+        name: "memory-curator",
+        command: "/memory",
+        description: "Систематизировать ключевые факты, пути файлов и решения проекта в temp/MEMORY.md.",
+        content: [
+          "# Memory Curator Skill",
+          "Maintain a crisp `MEMORY.md` inside `session_temp_write` with sections:",
+          "- Architecture & Entrypoints",
+          "- Verified Commands (build, test, lint)",
+          "- Key Decisions & Gotchas",
+          "Keep it under 120 lines so future turns save input tokens.",
+        ].join("\n"),
+        tags: ["memory", "tokens"],
+        enabled: true,
+      },
+    ],
+  },
+]
+
+export class PluginManager {
+  constructor(
+    private readonly database: EngineDatabase,
+    private readonly bus: EventBus
+  ) {}
+
+  async seedBuiltins(): Promise<void> {
+    const existing = await this.database.query<{ slug: string }>(
+      "SELECT slug FROM installed_plugins WHERE source = 'builtin'"
+    )
+    const existingSlugs = new Set(existing.map((r) => r.slug))
+    for (const starter of BUILTIN_STARTER_PLUGINS) {
+      if (existingSlugs.has(starter.slug)) continue
+      await this.installPlugin(starter, { userId: null, isShared: true, source: "builtin" })
+    }
+  }
+
+  private mapRow(row: Record<string, unknown>): InstalledPlugin {
+    const parseJson = <T>(raw: unknown, fallback: T): T => {
+      try {
+        return raw ? (JSON.parse(String(raw)) as T) : fallback
+      } catch {
+        return fallback
+      }
+    }
+    const manifest = parseJson<PluginManifest>(row.manifest_json, {
+      name: String(row.name || ""),
+      version: String(row.version || "1.0"),
+      description: String(row.description || ""),
+    })
+    const settingsSchema = parseJson<PluginSettingField[]>(row.settings_schema_json, manifest.settingsSchema || [])
+    const settingsValues = buildDefaultSettingsValues(
+      settingsSchema,
+      parseJson<Record<string, unknown>>(row.settings_values_json, {})
+    )
+    return {
+      id: String(row.id),
+      ownerUserId: row.owner_user_id ? String(row.owner_user_id) : null,
+      isShared: Boolean(row.is_shared),
+      slug: String(row.slug),
+      name: String(row.name),
+      version: String(row.version || "1.0"),
+      description: String(row.description || ""),
+      author: String(row.author || ""),
+      format: (String(row.format || "lessgravity") as PluginFormat),
+      source: (String(row.source || "local") as PluginSource),
+      sourceUrl: String(row.source_url || ""),
+      enabled: Boolean(row.enabled),
+      manifest,
+      skills: parseJson<PluginSkill[]>(row.skills_json, []),
+      rules: parseJson<PluginRule[]>(row.rules_json, []),
+      agents: parseJson<PluginAgentDef[]>(row.agents_json, []),
+      mcpServers: parseJson<PluginMcpServer[]>(row.mcp_servers_json, []),
+      hooks: parseJson<PluginHookDef[]>(row.hooks_json, []),
+      settingsSchema,
+      settingsValues,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    }
+  }
+
+  async listVisiblePlugins(auth: AuthContext): Promise<InstalledPlugin[]> {
+    const rows =
+      auth.role === "admin"
+        ? await this.database.query<Record<string, unknown>>(
+            "SELECT * FROM installed_plugins ORDER BY CASE WHEN source = 'builtin' THEN 0 ELSE 1 END, created_at ASC"
+          )
+        : await this.database.query<Record<string, unknown>>(
+            `SELECT * FROM installed_plugins
+             WHERE (owner_user_id IS NULL AND is_shared = 1) OR owner_user_id = ?
+             ORDER BY CASE WHEN source = 'builtin' THEN 0 ELSE 1 END, created_at ASC`,
+            [auth.userId]
+          )
+    return rows.map((r) => this.mapRow(r))
+  }
+
+  async getById(id: string): Promise<InstalledPlugin | null> {
+    const row = await this.database.queryOne<Record<string, unknown>>(
+      "SELECT * FROM installed_plugins WHERE id = ?",
+      [id]
+    )
+    return row ? this.mapRow(row) : null
+  }
+
+  async installPlugin(
+    bundle: PluginImportBundle,
+    opts: { userId: string | null; isShared: boolean; source?: PluginSource; sourceUrl?: string }
+  ): Promise<InstalledPlugin> {
+    const norm = normalizePluginImportBundle(bundle)
+    const now = new Date().toISOString()
+
+    // Upsert if the same owner already installed a plugin with the same slug
+    const existing = opts.userId
+      ? await this.database.queryOne<Record<string, unknown>>(
+          "SELECT * FROM installed_plugins WHERE slug = ? AND owner_user_id = ?",
+          [norm.slug, opts.userId]
+        )
+      : await this.database.queryOne<Record<string, unknown>>(
+          "SELECT * FROM installed_plugins WHERE slug = ? AND owner_user_id IS NULL",
+          [norm.slug]
+        )
+
+    const id = existing ? String(existing.id) : generateId("plg")
+    const prevSettings = existing
+      ? (() => {
+          try {
+            return JSON.parse(String(existing.settings_values_json || "{}")) as Record<string, unknown>
+          } catch {
+            return {}
+          }
+        })()
+      : {}
+    const mergedSettings = buildDefaultSettingsValues(norm.settingsSchema, {
+      ...prevSettings,
+      ...norm.settingsValues,
+    })
+
+    if (existing) {
+      await this.database.execute(
+        `UPDATE installed_plugins SET
+          name = ?, version = ?, description = ?, author = ?, format = ?,
+          source = ?, source_url = ?, enabled = ?, manifest_json = ?,
+          skills_json = ?, rules_json = ?, agents_json = ?, mcp_servers_json = ?,
+          hooks_json = ?, settings_schema_json = ?, settings_values_json = ?, updated_at = ?
+         WHERE id = ?`,
+        [
+          norm.name,
+          norm.version,
+          norm.description,
+          norm.author,
+          norm.format,
+          opts.source || bundle.source || String(existing.source || "local"),
+          opts.sourceUrl ?? bundle.sourceUrl ?? String(existing.source_url || ""),
+          bundle.enabled === false ? 0 : 1,
+          JSON.stringify(norm.manifest),
+          JSON.stringify(norm.skills),
+          JSON.stringify(norm.rules),
+          JSON.stringify(norm.agents),
+          JSON.stringify(norm.mcpServers),
+          JSON.stringify(norm.hooks),
+          JSON.stringify(norm.settingsSchema),
+          JSON.stringify(mergedSettings),
+          now,
+          id,
+        ]
+      )
+    } else {
+      await this.database.execute(
+        `INSERT INTO installed_plugins (
+          id, owner_user_id, is_shared, slug, name, version, description, author, format,
+          source, source_url, enabled, manifest_json, skills_json, rules_json, agents_json,
+          mcp_servers_json, hooks_json, settings_schema_json, settings_values_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          opts.userId,
+          opts.isShared ? 1 : 0,
+          norm.slug,
+          norm.name,
+          norm.version,
+          norm.description,
+          norm.author,
+          norm.format,
+          opts.source || bundle.source || "local",
+          opts.sourceUrl || bundle.sourceUrl || "",
+          bundle.enabled === false ? 0 : 1,
+          JSON.stringify(norm.manifest),
+          JSON.stringify(norm.skills),
+          JSON.stringify(norm.rules),
+          JSON.stringify(norm.agents),
+          JSON.stringify(norm.mcpServers),
+          JSON.stringify(norm.hooks),
+          JSON.stringify(norm.settingsSchema),
+          JSON.stringify(mergedSettings),
+          now,
+          now,
+        ]
+      )
+    }
+
+    const saved = (await this.getById(id))!
+    this.bus.publish({
+      type: "plugins.updated",
+      userId: saved.ownerUserId,
+      payload: { action: existing ? "updated" : "installed", pluginId: id },
+    })
+    return saved
+  }
+
+  async updatePlugin(
+    id: string,
+    patch: Partial<{
+      name: string
+      description: string
+      enabled: boolean
+      skills: PluginSkill[]
+      rules: PluginRule[]
+      agents: PluginAgentDef[]
+      mcpServers: PluginMcpServer[]
+      hooks: PluginHookDef[]
+      settingsSchema: PluginSettingField[]
+      settingsValues: Record<string, unknown>
+    }>
+  ): Promise<InstalledPlugin | null> {
+    const existing = await this.getById(id)
+    if (!existing) return null
+
+    const nextSchema = patch.settingsSchema ?? existing.settingsSchema
+    const nextValues =
+      patch.settingsValues !== undefined
+        ? buildDefaultSettingsValues(nextSchema, { ...existing.settingsValues, ...patch.settingsValues })
+        : existing.settingsValues
+    const now = new Date().toISOString()
+
+    await this.database.execute(
+      `UPDATE installed_plugins SET
+        name = ?, description = ?, enabled = ?, skills_json = ?, rules_json = ?,
+        agents_json = ?, mcp_servers_json = ?, hooks_json = ?,
+        settings_schema_json = ?, settings_values_json = ?, updated_at = ?
+       WHERE id = ?`,
+      [
+        patch.name !== undefined ? patch.name.trim() || existing.name : existing.name,
+        patch.description !== undefined ? patch.description : existing.description,
+        patch.enabled === undefined ? (existing.enabled ? 1 : 0) : patch.enabled ? 1 : 0,
+        JSON.stringify(patch.skills ?? existing.skills),
+        JSON.stringify(patch.rules ?? existing.rules),
+        JSON.stringify(patch.agents ?? existing.agents),
+        JSON.stringify(patch.mcpServers ?? existing.mcpServers),
+        JSON.stringify(patch.hooks ?? existing.hooks),
+        JSON.stringify(nextSchema),
+        JSON.stringify(nextValues),
+        now,
+        id,
+      ]
+    )
+
+    const updated = (await this.getById(id))!
+    this.bus.publish({
+      type: "plugins.updated",
+      userId: updated.ownerUserId,
+      payload: { action: "updated", pluginId: id },
+    })
+    return updated
+  }
+
+  async deletePlugin(id: string): Promise<boolean> {
+    const existing = await this.getById(id)
+    if (!existing) return false
+    const res = await this.database.execute("DELETE FROM installed_plugins WHERE id = ?", [id])
+    const ok = Number(res.changes) > 0
+    if (ok) {
+      this.bus.publish({
+        type: "plugins.updated",
+        userId: existing.ownerUserId,
+        payload: { action: "deleted", pluginId: id },
+      })
+    }
+    return ok
+  }
+
+  /**
+   * Builds a compact prompt section describing active plugin rules, active settings,
+   * and available skills (full skill instructions are loaded lazily via `skill_load` to save tokens!).
+   */
+  async buildPromptContextForUser(auth: AuthContext): Promise<{
+    promptSection: string
+    skillCount: number
+  }> {
+    const activePlugins = (await this.listVisiblePlugins(auth)).filter((p) => p.enabled)
+    if (activePlugins.length === 0) return { promptSection: "", skillCount: 0 }
+
+    const ruleLines: string[] = []
+    const skillLines: string[] = []
+
+    for (const p of activePlugins) {
+      const cfg = p.settingsValues || {}
+      for (const r of p.rules) {
+        if (r.alwaysApply === false) continue
+        if (r.content.trim()) {
+          ruleLines.push(`- [${p.name} / ${r.title}]: ${r.content.trim()}`)
+        }
+      }
+      // Inject plugin-configured extra instructions or notable non-secret settings
+      if (typeof cfg.extraInstructions === "string" && cfg.extraInstructions.trim()) {
+        ruleLines.push(`- [${p.name} — User Settings]: ${cfg.extraInstructions.trim()}`)
+      }
+      if (p.slug === "code-quality-guard" && cfg.reviewDepth) {
+        ruleLines.push(
+          `- [${p.name}]: reviewDepth=${String(cfg.reviewDepth)}, strictTypecheck=${Boolean(cfg.strictTypecheck)}`
+        )
+      }
+
+      for (const s of p.skills) {
+        if (!s.enabled) continue
+        const ref = `${p.slug}:${s.id}`
+        const cmd = s.command ? ` (${s.command})` : ""
+        skillLines.push(`- ${ref}${cmd}: ${s.description || s.name}`)
+      }
+    }
+
+    const blocks: string[] = []
+    if (ruleLines.length > 0) {
+      blocks.push(`ACTIVE_PLUGIN_RULES:\n${ruleLines.join("\n")}`)
+    }
+    if (skillLines.length > 0) {
+      blocks.push(
+        `AVAILABLE_PLUGIN_SKILLS (call \`skill_load\` with skill="<plugin>:<skill>" when relevant):\n${skillLines.join("\n")}`
+      )
+    }
+
+    return { promptSection: blocks.join("\n\n"), skillCount: skillLines.length }
+  }
+
+  async loadSkillContent(
+    auth: AuthContext,
+    skillQuery: string
+  ): Promise<{ ok: boolean; plugin?: string; skill?: PluginSkill; settings?: Record<string, unknown>; error?: string }> {
+    const q = String(skillQuery || "").trim().toLowerCase()
+    if (!q) return { ok: false, error: "skill identifier is required" }
+
+    const active = (await this.listVisiblePlugins(auth)).filter((p) => p.enabled)
+    for (const p of active) {
+      for (const s of p.skills) {
+        if (!s.enabled) continue
+        const fullRef = `${p.slug}:${s.id}`.toLowerCase()
+        const cmdRef = (s.command || "").toLowerCase()
+        if (q === fullRef || q === s.id.toLowerCase() || q === s.name.toLowerCase() || (cmdRef && q === cmdRef)) {
+          // Strip secret-typed setting values before handing to LLM
+          const safeSettings: Record<string, unknown> = {}
+          const secretKeys = new Set(p.settingsSchema.filter((f) => f.type === "secret").map((f) => f.key))
+          for (const [k, v] of Object.entries(p.settingsValues || {})) {
+            if (!secretKeys.has(k)) safeSettings[k] = v
+          }
+          return { ok: true, plugin: p.name, skill: s, settings: safeSettings }
+        }
+      }
+    }
+    return { ok: false, error: `Skill '${skillQuery}' not found among enabled plugins.` }
+  }
+
+  /**
+   * Imports a Lessgravity or Claude Code plugin directly from a GitHub repository URL
+   * (e.g. `https://github.com/owner/repo` or `owner/repo`).
+   */
+  async importFromGitHub(
+    repoInput: string,
+    opts: { userId: string | null; isShared: boolean; ref?: string }
+  ): Promise<InstalledPlugin> {
+    const m = /(?:github\.com\/)?([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+?)(?:\.git)?(?:\/|$)/i.exec(repoInput.trim())
+    if (!m) {
+      throw new Error("Укажите корректный GitHub URL или формат owner/repo")
+    }
+    const owner = m[1]
+    const repo = m[2]
+    const ref = (opts.ref || "").trim() || "HEAD"
+
+    const treeUrl = `https://api.github.com/repos/${owner}/${repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`
+    const treeRes = await fetch(treeUrl, {
+      headers: {
+        Accept: "application/vnd.github+json",
+        "User-Agent": "Lessgravity-Engine/2.0",
+      },
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (!treeRes.ok) {
+      throw new Error(`Не удалось загрузить репозиторий ${owner}/${repo} с GitHub (HTTP ${treeRes.status})`)
+    }
+    const treeJson = (await treeRes.json()) as {
+      sha?: string
+      tree?: Array<{ path: string; type: string; size?: number }>
+    }
+    const entries = (treeJson.tree || []).filter((e) => e.type === "blob" && (e.size || 0) <= 256 * 1024)
+    const wantedPaths = entries
+      .map((e) => e.path)
+      .filter(
+        (p) =>
+          p === "lessgravity-plugin.json" ||
+          p === ".claude-plugin/plugin.json" ||
+          p === "plugin.json" ||
+          p === ".mcp.json" ||
+          p === "hooks/hooks.json" ||
+          p === "CLAUDE.md" ||
+          p === "AGENTS.md" ||
+          /(^|\/)SKILL\.md$/i.test(p) ||
+          /^commands\/[^/]+\.md$/i.test(p) ||
+          /^agents\/[^/]+\.md$/i.test(p) ||
+          /^rules\/[^/]+\.md$/i.test(p)
+      )
+      .slice(0, 40)
+
+    if (wantedPaths.length === 0) {
+      throw new Error(
+        `В репозитории ${owner}/${repo} не найдено манифестов Lessgravity (lessgravity-plugin.json) или Claude Code (.claude-plugin/plugin.json, SKILL.md)`
+      )
+    }
+
+    const branch = ref === "HEAD" ? treeJson.sha || "main" : ref
+    const files: Record<string, string> = {}
+    await Promise.all(
+      wantedPaths.map(async (relPath) => {
+        const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${encodeURIComponent(branch)}/${relPath}`
+        const r = await fetch(rawUrl, {
+          headers: { "User-Agent": "Lessgravity-Engine/2.0" },
+          signal: AbortSignal.timeout(12_000),
+        })
+        if (r.ok) {
+          files[relPath] = await r.text()
+        }
+      })
+    )
+
+    return await this.installPlugin(
+      {
+        files,
+        slug: slugifyPluginName(`${owner}-${repo}`),
+        name: repo,
+        source: "github",
+        sourceUrl: `https://github.com/${owner}/${repo}`,
+      },
+      {
+        userId: opts.userId,
+        isShared: opts.isShared,
+        source: "github",
+        sourceUrl: `https://github.com/${owner}/${repo}`,
+      }
+    )
+  }
+
+  /**
+   * Foundation for GitHub marketplace discovery: searches public GitHub repositories
+   * tagged with `lessgravity-plugin` or `claude-code-plugin` / `agent-skill`.
+   */
+  async searchGitHubPlugins(query: string): Promise<
+    Array<{
+      fullName: string
+      name: string
+      description: string
+      stars: number
+      url: string
+      topics: string[]
+      updatedAt: string
+      author: string
+    }>
+  > {
+    const q = String(query || "").trim()
+    const searchQuery = q
+      ? `${q} (topic:lessgravity-plugin OR topic:claude-code-plugin OR topic:claude-skill)`
+      : "topic:lessgravity-plugin OR topic:claude-code-plugin"
+    const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(searchQuery)}&sort=stars&order=desc&per_page=15`
+    const res = await fetch(url, {
+      headers: {
+        Accept: "application/vnd.github+json",
+        "User-Agent": "Lessgravity-Engine/2.0",
+      },
+      signal: AbortSignal.timeout(10_000),
+    })
+    if (!res.ok) {
+      return []
+    }
+    const json = (await res.json()) as {
+      items?: Array<{
+        full_name: string
+        name: string
+        description: string | null
+        stargazers_count: number
+        html_url: string
+        topics?: string[]
+        updated_at: string
+        owner?: { login?: string }
+      }>
+    }
+    return (json.items || []).map((item) => ({
+      fullName: item.full_name,
+      name: item.name,
+      description: item.description || "",
+      stars: item.stargazers_count || 0,
+      url: item.html_url,
+      topics: item.topics || [],
+      updatedAt: item.updated_at,
+      author: item.owner?.login || "",
+    }))
+  }
+}

@@ -6,10 +6,17 @@ on:
     tags: ["v*"]
   pull_request:
     branches: ["main"]
+  repository_dispatch:
+    types: [web-updated]
   workflow_dispatch:
+    inputs:
+      web_ref:
+        description: "Git ref of lesgravity/Lessgravity for Web UI"
+        default: "main"
+        type: string
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 jobs:
@@ -32,11 +39,49 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout engine repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Ensure engine/web-dist exists
-        run: mkdir -p engine/web-dist
+      - name: Compute 2-digit Engine version (MAJOR.MINOR)
+        id: ver
+        run: |
+          set -euo pipefail
+          BASE=$(node -e "const fs=require('fs');const s=fs.readFileSync('engine/src/config/version.ts','utf8');const m=s.match(/ENGINE_VERSION\s*=\s*\"([0-9]+\.[0-9]+)\"/);console.log(m?m[1]:'2.0')")
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            RAW="${GITHUB_REF_NAME#v}"
+            TWO=$(node -e "const p='${RAW}'.split('.');console.log((p[0]||'2')+'.'+(p[1]||'0').replace(/[^0-9].*$/,''))")
+          else
+            TWO="$BASE"
+          fi
+          MAJ="${TWO%%.*}"
+          echo "version=$TWO" >> "$GITHUB_OUTPUT"
+          echo "major=$MAJ" >> "$GITHUB_OUTPUT"
+          echo "tag=v$TWO" >> "$GITHUB_OUTPUT"
+          echo "Engine version: $TWO (major=$MAJ)"
+
+      - name: Checkout Lessgravity frontend (latest Web UI)
+        uses: actions/checkout@v4
+        with:
+          repository: lesgravity/Lessgravity
+          ref: ${{ github.event.inputs.web_ref || github.event.client_payload.ref || 'main' }}
+          path: _web_src
+
+      - name: Set up Node 22 for Web UI build
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build latest Web UI into engine/web-dist
+        run: |
+          set -euo pipefail
+          npm --prefix _web_src ci
+          npm --prefix _web_src run build:web
+          rm -rf engine/web-dist/*
+          cp -R _web_src/dist/. engine/web-dist/
+          rm -rf _web_src
+          test -f engine/web-dist/index.html
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -58,7 +103,8 @@ jobs:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
-            type=semver,pattern={{version}}
+            type=raw,value=${{ steps.ver.outputs.version }}
+            type=raw,value=${{ steps.ver.outputs.major }}
             type=sha,prefix=sha-
 
       - name: Build and push multi-arch image
@@ -70,5 +116,23 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            AUTO_FETCH_WEB_UI=false
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Publish Engine Release metadata (for 2-digit version discovery)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: Lessgravity Engine v${{ steps.ver.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          make_latest: true
+          body: |
+            Multi-arch Docker image (`linux/amd64`, `linux/arm64`) with embedded latest Web UI and PostgreSQL backend:
+
+            ```bash
+            docker pull ghcr.io/lesgravity/lessgravity-engine:${{ steps.ver.outputs.version }}
+            docker pull ghcr.io/lesgravity/lessgravity-engine:latest
+            ```

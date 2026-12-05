@@ -96,9 +96,9 @@ class PricingRegistry {
   private catalogRefreshing = false
   private fxRefreshing = false
 
-  attachDatabase(database: EngineDatabase): void {
+  async attachDatabase(database: EngineDatabase): Promise<void> {
     this.database = database
-    this.loadCachesFromDb()
+    await this.loadCachesFromDb()
   }
 
   startBackgroundRefresh(): void {
@@ -128,12 +128,13 @@ class PricingRegistry {
     }
   }
 
-  private loadCachesFromDb(): void {
+  private async loadCachesFromDb(): Promise<void> {
     if (!this.database) return
     try {
-      const catRow = this.database.db
-        .prepare("SELECT value_json, updated_at FROM server_settings WHERE key = ?")
-        .get(PRICING_SETTINGS_KEY) as { value_json?: string; updated_at?: string } | undefined
+      const catRow = await this.database.queryOne<{ value_json?: string; updated_at?: string }>(
+        "SELECT value_json, updated_at FROM server_settings WHERE key = ?",
+        [PRICING_SETTINGS_KEY]
+      )
       if (catRow?.value_json) {
         const parsed = JSON.parse(catRow.value_json) as {
           updatedAt?: number
@@ -152,9 +153,10 @@ class PricingRegistry {
       // ignore corrupt cache
     }
     try {
-      const fxRow = this.database.db
-        .prepare("SELECT value_json FROM server_settings WHERE key = ?")
-        .get(FX_SETTINGS_KEY) as { value_json?: string } | undefined
+      const fxRow = await this.database.queryOne<{ value_json?: string }>(
+        "SELECT value_json FROM server_settings WHERE key = ?",
+        [FX_SETTINGS_KEY]
+      )
       if (fxRow?.value_json) {
         const parsed = JSON.parse(fxRow.value_json) as FxRatesSnapshot
         if (parsed?.rates && typeof parsed.rates === "object") {
@@ -174,18 +176,15 @@ class PricingRegistry {
 
   private saveSetting(key: string, payload: unknown): void {
     if (!this.database) return
-    try {
-      const now = new Date().toISOString()
-      this.database.db
-        .prepare(
-          `INSERT INTO server_settings (key, value_json, updated_at)
-           VALUES (?, ?, ?)
-           ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
-        )
-        .run(key, JSON.stringify(payload), now)
-    } catch {
-      // non-fatal
-    }
+    const now = new Date().toISOString()
+    this.database
+      .execute(
+        `INSERT INTO server_settings (key, value_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+        [key, JSON.stringify(payload), now]
+      )
+      .catch(() => {})
   }
 
   /** Register per-model pricing discovered directly from an account's `/models` API response. */

@@ -10,6 +10,7 @@ export interface EngineEnv {
   host: string
   port: number
   publicUrl: string
+  databaseUrl: string
   dataDir: string
   sandboxRoot: string
   webDistDir: string
@@ -82,6 +83,7 @@ export function loadEnv(overrides?: Partial<EngineEnv>): EngineEnv {
     host,
     port: Number.isFinite(port) && port > 0 ? port : 8787,
     publicUrl: (process.env.PUBLIC_URL || `http://localhost:${port}`).replace(/\/+$/, ""),
+    databaseUrl: (overrides?.databaseUrl ?? process.env.DATABASE_URL ?? "").trim(),
     dataDir,
     sandboxRoot,
     webDistDir,

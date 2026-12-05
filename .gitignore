@@ -13,5 +13,6 @@ tsconfig.tsbuildinfo
 .idea/
 .vscode/
 tmp/
-# Built admin/harness console is produced at build time and copied into the image
-engine/web-dist/
+# Built web UI is generated at Docker/CI build time (keep .gitkeep so Docker COPY never fails)
+engine/web-dist/*
+!engine/web-dist/.gitkeep

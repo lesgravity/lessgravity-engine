@@ -340,6 +340,110 @@ export const SESSION_TEMP_TOOLS: CanonicalToolDefinition[] = [
   },
 ]
 
+export const TERMINAL_TOOLS: CanonicalToolDefinition[] = [
+  {
+    name: "terminal_open",
+    description:
+      "Open a persistent interactive terminal for this session (saves tokens: working directory, env vars, venvs & background servers stay alive across calls!). Use target='sandbox' (default) for a jailed shell strictly inside the server sandbox, or target='pc' to open a regular terminal at any path on the user's PC via PC Bridge.",
+    parameters: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Short label (e.g. 'dev-server', 'tests', 'build')" },
+        target: {
+          type: "string",
+          enum: ["sandbox", "pc"],
+          description: "Where to spawn the terminal: 'sandbox' (strictly jailed on server) or 'pc' (user's local PC via PC Bridge)",
+        },
+        cwd: {
+          type: "string",
+          description: "Initial working directory (relative subdirectory inside sandbox, or absolute/project-relative path on PC)",
+        },
+        reason: { type: "string", description: "Short reason shown to user when target='pc'" },
+      },
+    },
+  },
+  {
+    name: "terminal_exec",
+    description:
+      "Execute a command in an already-open persistent terminal (keeps cwd/env/venv between calls and returns compact ANSI-stripped output!). For long-running servers/watchers, set wait_ms (e.g. 3000) so it returns while the process keeps running in the background.",
+    parameters: {
+      type: "object",
+      properties: {
+        terminal_id: { type: "string", description: "Terminal ID returned by terminal_open or terminal_list" },
+        command: { type: "string", description: "Shell command to run in this terminal" },
+        wait_ms: {
+          type: "number",
+          description: "Milliseconds to wait before returning running status (default 15000, max 180000)",
+        },
+        reason: { type: "string", description: "Short reason shown to user when running in a PC terminal" },
+      },
+      required: ["terminal_id", "command"],
+    },
+  },
+  {
+    name: "terminal_read",
+    description:
+      "Read ONLY new incremental output from a persistent terminal since the last read (compact & ANSI-stripped — saves tokens!). Ideal for checking background servers, builds, or long tests.",
+    parameters: {
+      type: "object",
+      properties: {
+        terminal_id: { type: "string", description: "Terminal ID" },
+        from_offset: {
+          type: "number",
+          description: "Optional byte/char offset to read from (omit to read only new output since last read)",
+        },
+        max_lines: { type: "number", description: "Max output lines to return (default 160)" },
+      },
+      required: ["terminal_id"],
+    },
+  },
+  {
+    name: "terminal_write",
+    description:
+      "Send raw stdin text or Ctrl+C (interrupt=true) to a running persistent terminal.",
+    parameters: {
+      type: "object",
+      properties: {
+        terminal_id: { type: "string", description: "Terminal ID" },
+        input: { type: "string", description: "Text to send to stdin (include '\\n' for Enter)" },
+        interrupt: { type: "boolean", description: "Set true to send SIGINT (Ctrl+C) to stop the active foreground command" },
+      },
+      required: ["terminal_id"],
+    },
+  },
+  {
+    name: "terminal_list",
+    description: "List all active persistent terminals in the current session with their target, cwd, and status.",
+    parameters: { type: "object", properties: {} },
+  },
+  {
+    name: "terminal_close",
+    description: "Close a persistent terminal and terminate its background processes.",
+    parameters: {
+      type: "object",
+      properties: {
+        terminal_id: { type: "string", description: "Terminal ID to close" },
+      },
+      required: ["terminal_id"],
+    },
+  },
+  {
+    name: "skill_load",
+    description:
+      "Load the full instructions and settings of an enabled plugin skill (from AVAILABLE_PLUGIN_SKILLS) on demand. Pass skill='<pluginSlug>:<skillId>' or slash command (e.g. '/review').",
+    parameters: {
+      type: "object",
+      properties: {
+        skill: {
+          type: "string",
+          description: "Skill identifier (e.g. 'code-quality-guard:deep-code-review' or '/review')",
+        },
+      },
+      required: ["skill"],
+    },
+  },
+]
+
 export const FOLLOWG_SYNC_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "followg_project_inspect",
@@ -424,6 +528,13 @@ const TOOL_STAGE_LABELS: Record<string, { label: string; detailKey?: string }> =
   sandbox_search_files: { label: "Поиск по файлам...", detailKey: "query" },
   pc_http_probe: { label: "Проверка локального сервиса...", detailKey: "url" },
   pc_copy_to_sandbox: { label: "Копирование файла в песочницу...", detailKey: "path" },
+  terminal_open: { label: "Открытие терминала...", detailKey: "name" },
+  terminal_exec: { label: "Команда в терминале...", detailKey: "command" },
+  terminal_read: { label: "Чтение вывода терминала...", detailKey: "terminal_id" },
+  terminal_write: { label: "Ввод в терминал...", detailKey: "terminal_id" },
+  terminal_list: { label: "Список терминалов сессии..." },
+  terminal_close: { label: "Закрытие терминала...", detailKey: "terminal_id" },
+  skill_load: { label: "Загрузка скилла плагина...", detailKey: "skill" },
 }
 
 export function describeToolStage(

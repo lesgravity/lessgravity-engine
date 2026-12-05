@@ -218,41 +218,39 @@ export class GatewayRouter {
     }
   }
 
-  listModelRoutes(auth?: AuthContext): ModelRouteRule[] {
+  async listModelRoutes(auth?: AuthContext): Promise<ModelRouteRule[]> {
     if (!auth) {
-      const rows = this.database.db
-        .prepare("SELECT * FROM model_routes ORDER BY priority ASC, created_at ASC")
-        .all() as Record<string, unknown>[]
+      const rows = await this.database.query<Record<string, unknown>>(
+        "SELECT * FROM model_routes ORDER BY priority ASC, created_at ASC"
+      )
       return rows.map((r) => this.mapRouteRow(r))
     }
     if (auth.role === "admin") {
-      const rows = this.database.db
-        .prepare(
-          `SELECT * FROM model_routes
-           ORDER BY CASE WHEN owner_user_id IS NULL THEN 0 WHEN owner_user_id = ? THEN 1 ELSE 2 END, priority ASC, created_at ASC`
-        )
-        .all(auth.userId) as Record<string, unknown>[]
+      const rows = await this.database.query<Record<string, unknown>>(
+        `SELECT * FROM model_routes
+         ORDER BY CASE WHEN owner_user_id IS NULL THEN 0 WHEN owner_user_id = ? THEN 1 ELSE 2 END, priority ASC, created_at ASC`,
+        [auth.userId]
+      )
       return rows.map((r) => this.mapRouteRow(r))
     }
-    const rows = this.database.db
-      .prepare(
-        `SELECT * FROM model_routes
-         WHERE owner_user_id IS NULL OR owner_user_id = ?
-         ORDER BY CASE WHEN owner_user_id = ? THEN 0 ELSE 1 END, priority ASC, created_at ASC`
-      )
-      .all(auth.userId, auth.userId) as Record<string, unknown>[]
+    const rows = await this.database.query<Record<string, unknown>>(
+      `SELECT * FROM model_routes
+       WHERE owner_user_id IS NULL OR owner_user_id = ?
+       ORDER BY CASE WHEN owner_user_id = ? THEN 0 ELSE 1 END, priority ASC, created_at ASC`,
+      [auth.userId, auth.userId]
+    )
     return rows.map((r) => this.mapRouteRow(r))
   }
 
-  upsertModelRoute(
+  async upsertModelRoute(
     rule: Partial<ModelRouteRule> & { name: string; pattern: string; targetModel: string; isShared?: boolean },
     auth?: AuthContext
-  ): ModelRouteRule {
+  ): Promise<ModelRouteRule> {
     const id = rule.id || generateId("route")
     const now = new Date().toISOString()
 
     const existingRow = rule.id
-      ? (this.database.db.prepare("SELECT * FROM model_routes WHERE id = ?").get(rule.id) as Record<string, unknown> | undefined)
+      ? await this.database.queryOne<Record<string, unknown>>("SELECT * FROM model_routes WHERE id = ?", [rule.id])
       : undefined
 
     let ownerUserId: string | null = null
@@ -278,25 +276,23 @@ export class GatewayRouter {
     const effectiveTargetModel = orchestrator.roles.worker.model || rule.targetModel
     const effectiveFallbackModels = orchestrator.roles.worker.fallbackModels || rule.fallbackModels || []
 
-    this.database.db
-      .prepare(
-        `INSERT INTO model_routes (id, owner_user_id, name, pattern, match_type, target_model, target_provider, strategy, fallback_models_json, orchestrator_json, is_background_downgrade, enabled, priority, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           owner_user_id = excluded.owner_user_id,
-           name = excluded.name,
-           pattern = excluded.pattern,
-           match_type = excluded.match_type,
-           target_model = excluded.target_model,
-           target_provider = excluded.target_provider,
-           strategy = excluded.strategy,
-           fallback_models_json = excluded.fallback_models_json,
-           orchestrator_json = excluded.orchestrator_json,
-           is_background_downgrade = excluded.is_background_downgrade,
-           enabled = excluded.enabled,
-           priority = excluded.priority`
-      )
-      .run(
+    await this.database.execute(
+      `INSERT INTO model_routes (id, owner_user_id, name, pattern, match_type, target_model, target_provider, strategy, fallback_models_json, orchestrator_json, is_background_downgrade, enabled, priority, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         owner_user_id = excluded.owner_user_id,
+         name = excluded.name,
+         pattern = excluded.pattern,
+         match_type = excluded.match_type,
+         target_model = excluded.target_model,
+         target_provider = excluded.target_provider,
+         strategy = excluded.strategy,
+         fallback_models_json = excluded.fallback_models_json,
+         orchestrator_json = excluded.orchestrator_json,
+         is_background_downgrade = excluded.is_background_downgrade,
+         enabled = excluded.enabled,
+         priority = excluded.priority`,
+      [
         id,
         ownerUserId,
         rule.name,
@@ -310,26 +306,29 @@ export class GatewayRouter {
         rule.isBackgroundDowngrade ? 1 : 0,
         rule.enabled === false ? 0 : 1,
         rule.priority ?? 50,
-        now
-      )
+        now,
+      ]
+    )
     this.bus.publish({
       type: "routes.updated",
       userId: ownerUserId,
       payload: { action: "upsert", routeId: id },
     })
-    return this.listModelRoutes(auth).find((r) => r.id === id)!
+    const routes = await this.listModelRoutes(auth)
+    return routes.find((r) => r.id === id)!
   }
 
-  deleteModelRoute(id: string, auth?: AuthContext): { ok: boolean; forbidden?: boolean } {
-    const existingRow = this.database.db
-      .prepare("SELECT owner_user_id FROM model_routes WHERE id = ?")
-      .get(id) as { owner_user_id?: string | null } | undefined
+  async deleteModelRoute(id: string, auth?: AuthContext): Promise<{ ok: boolean; forbidden?: boolean }> {
+    const existingRow = await this.database.queryOne<{ owner_user_id?: string | null }>(
+      "SELECT owner_user_id FROM model_routes WHERE id = ?",
+      [id]
+    )
     if (!existingRow) return { ok: false }
     const existingOwner = existingRow.owner_user_id ? String(existingRow.owner_user_id) : null
     if (auth && auth.role !== "admin" && existingOwner !== auth.userId) {
       return { ok: false, forbidden: true }
     }
-    const res = this.database.db.prepare("DELETE FROM model_routes WHERE id = ?").run(id)
+    const res = await this.database.execute("DELETE FROM model_routes WHERE id = ?", [id])
     const ok = Number(res.changes) > 0
     if (ok) {
       this.bus.publish({
@@ -346,8 +345,8 @@ export class GatewayRouter {
    * Effort-suffixed variants (e.g. model-low, model-medium, model-high, model-xhigh) are
    * collapsed into a single model entry with `availableEfforts` and `effortVariants`.
    */
-  getUnifiedModelCatalog(auth: AuthContext): UnifiedModelEntry[] {
-    const visibleAccounts = this.accounts.listVisibleAccounts(auth).filter((a) => a.enabled)
+  async getUnifiedModelCatalog(auth: AuthContext): Promise<UnifiedModelEntry[]> {
+    const visibleAccounts = (await this.accounts.listVisibleAccounts(auth)).filter((a) => a.enabled)
     const now = Date.now()
     const byBaseModel = new Map<
       string,
@@ -485,7 +484,7 @@ export class GatewayRouter {
 
     // Include dynamic "auto" virtual alias ONLY when at least one real live model exists
     if (byBaseModel.size > 0) {
-      const visibleRoutes = this.listModelRoutes(auth).filter((r) => r.enabled)
+      const visibleRoutes = (await this.listModelRoutes(auth)).filter((r) => r.enabled)
 
       const computeProfileMetrics = (rt: ModelRouteRule) => {
         const roles = activeRoles(rt.orchestrator)
@@ -742,8 +741,8 @@ export class GatewayRouter {
     })
   }
 
-  findMatchingRoute(auth: AuthContext, requestedModel: string): ModelRouteRule | null {
-    const routes = this.listModelRoutes(auth).filter((r) => r.enabled)
+  async findMatchingRoute(auth: AuthContext, requestedModel: string): Promise<ModelRouteRule | null> {
+    const routes = (await this.listModelRoutes(auth)).filter((r) => r.enabled)
     let probe = requestedModel
     if (probe.includes(":")) {
       const [, rest] = probe.split(":", 2)
@@ -763,16 +762,16 @@ export class GatewayRouter {
     return null
   }
 
-  resolveOrchestratorStage(
+  async resolveOrchestratorStage(
     auth: AuthContext,
     requestedModel: string,
     ctx: OrchestratorStageContext
-  ): {
+  ): Promise<{
     route: ModelRouteRule
     stage: OrchestratorStage
     strategy: ModelRouteRule["strategy"]
-  } | null {
-    const route = this.findMatchingRoute(auth, requestedModel)
+  } | null> {
+    const route = await this.findMatchingRoute(auth, requestedModel)
     if (!route) return null
     const stage = pickOrchestratorStage(route.orchestrator, ctx)
     return { route, stage, strategy: route.strategy }
@@ -791,12 +790,12 @@ export class GatewayRouter {
     )
   }
 
-  private resolveCandidates(
+  private async resolveCandidates(
     auth: AuthContext,
     req: CanonicalChatRequest
-  ): Array<{ account: AccountRecord; resolvedModel: string }> {
+  ): Promise<Array<{ account: AccountRecord; resolvedModel: string }>> {
     const settings = this.database.getSettings()
-    const routes = this.listModelRoutes(auth).filter((r) => r.enabled)
+    const routes = (await this.listModelRoutes(auth)).filter((r) => r.enabled)
 
     let primaryModel = req.model
     let targetProvider = ""
@@ -848,7 +847,7 @@ export class GatewayRouter {
       }
     }
 
-    const visibleAccounts = this.accounts.listVisibleAccounts(auth)
+    const visibleAccounts = await this.accounts.listVisibleAccounts(auth)
     const now = Date.now()
     const modelSequence = Array.from(new Set([primaryModel, ...fallbackModels]))
     const result: Array<{ account: AccountRecord; resolvedModel: string }> = []
@@ -1031,7 +1030,7 @@ export class GatewayRouter {
     return result
   }
 
-  private logRequest(entry: {
+  private async logRequest(entry: {
     userId: string
     apiKeyId: string | null
     protocol: string
@@ -1047,10 +1046,10 @@ export class GatewayRouter {
     usage: CanonicalUsage
     retries: number
     errorMessage?: string
-  }): void {
+  }): Promise<void> {
     const id = generateId("req")
     const timestamp = new Date().toISOString()
-    const billingAccount = entry.accountId ? this.accounts.getById(entry.accountId) : null
+    const billingAccount = entry.accountId ? await this.accounts.getById(entry.accountId) : null
     const resolvedCost = pricingRegistry.resolveRequestCost({
       modelId: entry.resolvedModel,
       provider: entry.provider as ProviderId,
@@ -1059,17 +1058,15 @@ export class GatewayRouter {
       accountCurrency: billingAccount?.quota.billing?.balanceCurrency,
     })
 
-    this.database.db
-      .prepare(
-        `INSERT INTO request_logs (
-          id, timestamp, user_id, api_key_id, protocol, requested_model, resolved_model,
-          provider, account_id, account_label, proxy_id, proxy_name, status_code,
-          latency_ms, input_tokens, output_tokens, cached_tokens, estimated_cost_usd,
-          cost_currency, cost_native, cost_source,
-          retries, error_message
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
+    await this.database.execute(
+      `INSERT INTO request_logs (
+        id, timestamp, user_id, api_key_id, protocol, requested_model, resolved_model,
+        provider, account_id, account_label, proxy_id, proxy_name, status_code,
+        latency_ms, input_tokens, output_tokens, cached_tokens, estimated_cost_usd,
+        cost_currency, cost_native, cost_source,
+        retries, error_message
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
         id,
         timestamp,
         entry.userId,
@@ -1092,8 +1089,9 @@ export class GatewayRouter {
         resolvedCost.costNative,
         resolvedCost.costSource,
         entry.retries,
-        (entry.errorMessage || "").slice(0, 500)
-      )
+        (entry.errorMessage || "").slice(0, 500),
+      ]
+    )
 
     this.bus.publish({
       type: "request.logged",
@@ -1147,19 +1145,19 @@ export class GatewayRouter {
         if (refreshed) {
           return { retrySameAccount: true, refreshedAccount: refreshed, parsed }
         }
-        this.accounts.markAccountIssue(account.id, "expired_401", parsed.shortReason)
+        await this.accounts.markAccountIssue(account.id, "expired_401", parsed.shortReason)
         return { retrySameAccount: false, parsed }
       }
 
       if (parsed.kind === "auth_401") {
-        this.accounts.markAccountIssue(account.id, "expired_401", parsed.shortReason)
+        await this.accounts.markAccountIssue(account.id, "expired_401", parsed.shortReason)
         return { retrySameAccount: false, parsed }
       }
 
       // 2. Rate limit (429) or quota exhausted -> immediately mark model quota = 0% + resetAt and rotate!
       if (parsed.kind === "rate_limit_429" || parsed.kind === "quota_exhausted") {
         const cooldownSec = parsed.retryAfterSec || settings.rateLimitCooldownSec
-        this.accounts.markModelRateLimited(account.id, resolvedModel, {
+        await this.accounts.markModelRateLimited(account.id, resolvedModel, {
           errorMessage: parsed.shortReason,
           cooldownSec,
           resetAt: parsed.resetAt,
@@ -1174,7 +1172,7 @@ export class GatewayRouter {
 
       // 3. Model unavailable / policy disabled / not supported on this account -> skip this account for this model and rotate!
       if (parsed.kind === "model_unavailable") {
-        this.accounts.markModelUnavailable(account.id, resolvedModel, parsed.shortReason)
+        await this.accounts.markModelUnavailable(account.id, resolvedModel, parsed.shortReason)
         return { retrySameAccount: false, parsed }
       }
 
@@ -1182,7 +1180,7 @@ export class GatewayRouter {
       if (parsed.kind === "geo_block") {
         if (err.route.proxy) {
           excludeProxyIds.push(err.route.proxy.id)
-          this.proxies.recordProxyOutcome(err.route.proxy.id, "upstream", {
+          await this.proxies.recordProxyOutcome(err.route.proxy.id, "upstream", {
             ok: false,
             statusCode: err.statusCode,
             latencyMs: 0,
@@ -1205,14 +1203,14 @@ export class GatewayRouter {
         const reason = parsed.appealUrl
           ? `${parsed.shortReason} | Апелляция: ${parsed.appealUrl}`
           : parsed.shortReason
-        this.accounts.markAccountIssue(account.id, "forbidden_403", reason, 24 * 60 * 60)
+        await this.accounts.markAccountIssue(account.id, "forbidden_403", reason, 24 * 60 * 60)
         return { retrySameAccount: false, stopRotating: true, parsed }
       }
 
       // 6. Non-geo 403 Forbidden -> mark account issue and rotate to next account
       if (parsed.kind === "forbidden_403") {
         if (settings.autoSkipOn403) {
-          this.accounts.markAccountIssue(account.id, "forbidden_403", parsed.shortReason, settings.forbiddenCooldownSec)
+          await this.accounts.markAccountIssue(account.id, "forbidden_403", parsed.shortReason, settings.forbiddenCooldownSec)
         }
         return { retrySameAccount: false, parsed }
       }
@@ -1234,7 +1232,7 @@ export class GatewayRouter {
     signal?: AbortSignal
   ): Promise<CanonicalChatResponse> {
     const started = Date.now()
-    const candidates = this.resolveCandidates(auth, req)
+    const candidates = await this.resolveCandidates(auth, req)
     if (candidates.length === 0) {
       throw new Error(formatFriendlyFailureMessage(req.model, []))
     }
@@ -1255,7 +1253,7 @@ export class GatewayRouter {
 
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          const avoidProxyIds = this.accounts.getSameServiceUsedProxyIds(account.provider, account.id)
+          const avoidProxyIds = await this.accounts.getSameServiceUsedProxyIds(account.provider, account.id)
           const { response, route, rateLimit } = await invokeUpstreamChat({
             account,
             request: req,
@@ -1266,7 +1264,7 @@ export class GatewayRouter {
             signal,
           })
           if (route.proxy) {
-            this.accounts.pinStickyProxy(account.id, route.proxy)
+            await this.accounts.pinStickyProxy(account.id, route.proxy)
           }
           response.retries = retries
           const totalTokens = response.usage.inputTokens + response.usage.outputTokens
@@ -1277,7 +1275,7 @@ export class GatewayRouter {
             usage: response.usage,
             accountCurrency: account.quota.billing?.balanceCurrency,
           })
-          this.accounts.recordUsage(
+          await this.accounts.recordUsage(
             account.id,
             totalTokens,
             resolvedModel,
@@ -1286,7 +1284,7 @@ export class GatewayRouter {
             reqCost.costNative,
             reqCost.costCurrency
           )
-          this.logRequest({
+          await this.logRequest({
             userId: auth.userId,
             apiKeyId: auth.apiKeyId,
             protocol,
@@ -1325,7 +1323,7 @@ export class GatewayRouter {
     }
 
     const friendlyMessage = formatFriendlyFailureMessage(req.model, failedAttempts)
-    this.logRequest({
+    await this.logRequest({
       userId: auth.userId,
       apiKeyId: auth.apiKeyId,
       protocol,
@@ -1353,7 +1351,7 @@ export class GatewayRouter {
     onStage?: (stage: { phase: string; label: string; detail?: string }) => void
   ): AsyncGenerator<CanonicalStreamChunk, void, void> {
     const started = Date.now()
-    const candidates = this.resolveCandidates(auth, req)
+    const candidates = await this.resolveCandidates(auth, req)
     if (candidates.length === 0) {
       throw new Error(formatFriendlyFailureMessage(req.model, []))
     }
@@ -1386,7 +1384,7 @@ export class GatewayRouter {
                   : "Переключение маршрута и повторный запрос к API...",
             detail: `${resolvedModel} · ${account.label}`,
           })
-          const avoidProxyIds = this.accounts.getSameServiceUsedProxyIds(account.provider, account.id)
+          const avoidProxyIds = await this.accounts.getSameServiceUsedProxyIds(account.provider, account.id)
           const gen = streamUpstreamChat({
             account,
             request: req,
@@ -1410,7 +1408,7 @@ export class GatewayRouter {
               proxyName = next.value.route.proxy?.name || "direct"
               rateLimit = next.value.rateLimit
               if (next.value.route.proxy) {
-                this.accounts.pinStickyProxy(account.id, next.value.route.proxy)
+                await this.accounts.pinStickyProxy(account.id, next.value.route.proxy)
               }
               break
             }
@@ -1435,7 +1433,7 @@ export class GatewayRouter {
             usage,
             accountCurrency: account.quota.billing?.balanceCurrency,
           })
-          this.accounts.recordUsage(
+          await this.accounts.recordUsage(
             account.id,
             usage.inputTokens + usage.outputTokens,
             resolvedModel,
@@ -1444,7 +1442,7 @@ export class GatewayRouter {
             streamCost.costNative,
             streamCost.costCurrency
           )
-          this.logRequest({
+          await this.logRequest({
             userId: auth.userId,
             apiKeyId: auth.apiKeyId,
             protocol,
@@ -1498,7 +1496,7 @@ export class GatewayRouter {
     }
 
     const friendlyMessage = formatFriendlyFailureMessage(req.model, failedAttempts)
-    this.logRequest({
+    await this.logRequest({
       userId: auth.userId,
       apiKeyId: auth.apiKeyId,
       protocol,

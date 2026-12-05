@@ -147,7 +147,7 @@ describe("Lessgravity New Features — Deduplication, Orchestrators, Plan Tracke
     assert.equal(canonicalModelKey("gpt-4.1-2025-04-14"), "gpt-4.1-2025-04-14")
 
     // Add two accounts with dash vs dot variants of Claude Opus 5.5 & Sonnet 5.5
-    bundle.accounts.createAccount({
+    await bundle.accounts.createAccount({
       ownerUserId: null,
       isShared: true,
       provider: "antigravity",
@@ -164,7 +164,7 @@ describe("Lessgravity New Features — Deduplication, Orchestrators, Plan Tracke
       enabled: true,
     })
 
-    bundle.accounts.createAccount({
+    await bundle.accounts.createAccount({
       ownerUserId: null,
       isShared: true,
       provider: "copilot",
@@ -265,7 +265,7 @@ describe("Lessgravity New Features — Deduplication, Orchestrators, Plan Tracke
   })
 
   it("3. Enhances draft prompt via POST /api/prompt/enhance using selected model & strips code fences", async () => {
-    bundle.accounts.createAccount({
+    await bundle.accounts.createAccount({
       ownerUserId: null,
       isShared: true,
       provider: "custom_openai",
@@ -410,7 +410,7 @@ describe("Lessgravity New Features — Deduplication, Orchestrators, Plan Tracke
 
     try {
       // Test Copilot strict real-API filtering (zero hardcoded data)
-      const cpAcc = bundle.accounts.createAccount({
+      const cpAcc = await bundle.accounts.createAccount({
         ownerUserId: null,
         isShared: true,
         provider: "copilot",
@@ -425,10 +425,10 @@ describe("Lessgravity New Features — Deduplication, Orchestrators, Plan Tracke
       const refRes = await bundle.accounts.refreshAccountQuotaAndModels(cpAcc.id)
       assert.equal(refRes.ok, true)
       assert.deepEqual(refRes.discoveredModels.sort(), ["gpt-4.1", "kimi-k3"])
-      bundle.accounts.deleteAccount(cpAcc.id)
+      await bundle.accounts.deleteAccount(cpAcc.id)
 
       // Test automatic 429 rotation + instant per-model quota update + skipping cooled-down account on next call
-      const acc1 = bundle.accounts.createAccount({
+      const acc1 = await bundle.accounts.createAccount({
         ownerUserId: null,
         isShared: true,
         provider: "custom_openai",
@@ -441,7 +441,7 @@ describe("Lessgravity New Features — Deduplication, Orchestrators, Plan Tracke
         models: ["rot-test-model", "other-healthy-model"],
         enabled: true,
       })
-      const acc2 = bundle.accounts.createAccount({
+      const acc2 = await bundle.accounts.createAccount({
         ownerUserId: null,
         isShared: true,
         provider: "custom_openai",
@@ -467,7 +467,7 @@ describe("Lessgravity New Features — Deduplication, Orchestrators, Plan Tracke
       assert.equal(acc2Hits, 1)
 
       // Verify per-model quota immediately set to 0% with cooldownUntil
-      const refreshedAcc1 = bundle.accounts.getById(acc1.id)!
+      const refreshedAcc1 = (await bundle.accounts.getById(acc1.id))!
       assert.equal(refreshedAcc1.quota.perModel?.["rot-test-model"]?.remainingPct, 0)
       assert.ok(refreshedAcc1.quota.perModel?.["rot-test-model"]?.cooldownUntil)
 
@@ -483,7 +483,7 @@ describe("Lessgravity New Features — Deduplication, Orchestrators, Plan Tracke
       assert.equal(acc2Hits, 2)
 
       // Test friendly Russian 429 error when ALL accounts fail
-      const accOnly429 = bundle.accounts.createAccount({
+      const accOnly429 = await bundle.accounts.createAccount({
         ownerUserId: null,
         isShared: true,
         provider: "custom_openai",
@@ -507,9 +507,9 @@ describe("Lessgravity New Features — Deduplication, Orchestrators, Plan Tracke
       assert.ok(errMsg.includes("Always 429 Account"), `Expected account summary, got: ${errMsg}`)
       assert.ok(errMsg.includes("мин") || errMsg.includes("сек"), `Expected wait hint, got: ${errMsg}`)
 
-      bundle.accounts.deleteAccount(acc1.id)
-      bundle.accounts.deleteAccount(acc2.id)
-      bundle.accounts.deleteAccount(accOnly429.id)
+      await bundle.accounts.deleteAccount(acc1.id)
+      await bundle.accounts.deleteAccount(acc2.id)
+      await bundle.accounts.deleteAccount(accOnly429.id)
     } finally {
       await new Promise<void>((resolve) => rotServer.close(() => resolve()))
     }
@@ -524,7 +524,7 @@ describe("Lessgravity New Features — Deduplication, Orchestrators, Plan Tracke
     })
     assert.equal(createSess.statusCode, 200)
     const sessionId = createSess.json().session.id as string
-    const sess = bundle.sessions.getSession(sessionId)!
+    const sess = (await bundle.sessions.getSession(sessionId))!
 
     const wr1 = (bundle.sessions as unknown as { sandbox: { writeFile: (dir: string, rel: string, c: string) => { created: boolean; addedLines: number; removedLines: number } } }).sandbox.writeFile(
       sess.sandboxPath,
@@ -558,7 +558,7 @@ describe("Lessgravity New Features — Deduplication, Orchestrators, Plan Tracke
     })
     assert.equal(oauthRes.statusCode, 200)
     const st = oauthRes.json().state as string
-    const row = bundle.database.db.prepare("SELECT extra_json FROM oauth_states WHERE state = ?").get(st) as { extra_json: string }
+    const row = (await bundle.database.queryOne<{ extra_json: string }>("SELECT extra_json FROM oauth_states WHERE state = ?", [st]))!
     const extra = JSON.parse(row.extra_json)
     assert.equal(extra.proxyMode, "auto")
     assert.equal(extra.proxyCountry, "DE")
@@ -575,7 +575,7 @@ describe("Lessgravity New Features — Deduplication, Orchestrators, Plan Tracke
     })
     assert.equal(directRes.statusCode, 200)
     const stDirect = directRes.json().state as string
-    const rowDirect = bundle.database.db.prepare("SELECT extra_json FROM oauth_states WHERE state = ?").get(stDirect) as { extra_json: string }
+    const rowDirect = (await bundle.database.queryOne<{ extra_json: string }>("SELECT extra_json FROM oauth_states WHERE state = ?", [stDirect]))!
     assert.equal(JSON.parse(rowDirect.extra_json).proxyMode, "direct")
   })
 
@@ -588,7 +588,7 @@ describe("Lessgravity New Features — Deduplication, Orchestrators, Plan Tracke
     assert.equal(metaRes.statusCode, 200)
     assert.ok(metaRes.json().providers.zcode, "zcode provider metadata must be registered")
 
-    const dupAcc = bundle.accounts.createAccount({
+    const dupAcc = await bundle.accounts.createAccount({
       ownerUserId: null,
       isShared: true,
       provider: "antigravity",
@@ -620,10 +620,10 @@ describe("Lessgravity New Features — Deduplication, Orchestrators, Plan Tracke
       !list.some((m) => m.id.includes("disabled")),
       "Disabled models must never appear in unified catalog"
     )
-    bundle.accounts.deleteAccount(dupAcc.id)
+    await bundle.accounts.deleteAccount(dupAcc.id)
 
     // Verify enhancePrompt always picks lowest effort variant (low instead of high) even if caller passes high
-    const effAcc = bundle.accounts.createAccount({
+    const effAcc = await bundle.accounts.createAccount({
       ownerUserId: null,
       isShared: true,
       provider: "custom_openai",
@@ -648,6 +648,6 @@ describe("Lessgravity New Features — Deduplication, Orchestrators, Plan Tracke
     })
     assert.equal(enhRes.statusCode, 200)
     assert.equal(enhRes.json().model, "fast-enh-low", "Prompt enhancer must pick lowest available effort")
-    bundle.accounts.deleteAccount(effAcc.id)
+    await bundle.accounts.deleteAccount(effAcc.id)
   })
 })

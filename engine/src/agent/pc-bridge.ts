@@ -19,7 +19,7 @@ export interface ConnectedPcClient {
 
 export type PcPermissionMode = "ask_always" | "ask_smart" | "full_access"
 
-const READONLY_PC_TOOLS = new Set(["pc_list_dir", "pc_read_file", "pc_http_probe"])
+const READONLY_PC_TOOLS = new Set(["pc_list_dir", "pc_read_file", "pc_http_probe", "pc_terminal_read", "pc_terminal_close"])
 const ISOLATED_TEMP_TOOLS = new Set([
   "session_temp_list",
   "session_temp_read",
@@ -207,7 +207,7 @@ export class PcBridgeHub {
     }
   }
 
-  listApprovals(userId: string, isAdmin: boolean, status?: string): PcApprovalRecord[] {
+  async listApprovals(userId: string, isAdmin: boolean, status?: string): Promise<PcApprovalRecord[]> {
     let sql = "SELECT * FROM pc_approval_requests WHERE 1=1"
     const args: unknown[] = []
     if (!isAdmin) {
@@ -219,14 +219,15 @@ export class PcBridgeHub {
       args.push(status)
     }
     sql += " ORDER BY created_at DESC LIMIT 100"
-    const rows = this.database.db.prepare(sql).all(...(args as [])) as Record<string, unknown>[]
+    const rows = await this.database.query<Record<string, unknown>>(sql, args)
     return rows.map((r) => this.mapApprovalRow(r))
   }
 
-  getApproval(id: string): PcApprovalRecord | null {
-    const row = this.database.db
-      .prepare("SELECT * FROM pc_approval_requests WHERE id = ?")
-      .get(id) as Record<string, unknown> | undefined
+  async getApproval(id: string): Promise<PcApprovalRecord | null> {
+    const row = await this.database.queryOne<Record<string, unknown>>(
+      "SELECT * FROM pc_approval_requests WHERE id = ?",
+      [id]
+    )
     return row ? this.mapApprovalRow(row) : null
   }
 
@@ -292,14 +293,12 @@ export class PcBridgeHub {
       (mode === "ask_smart" && READONLY_PC_TOOLS.has(params.toolName) && riskLevel !== "high")
 
     if (autoApproveByPolicy) {
-      this.database.db
-        .prepare(
-          `INSERT INTO pc_approval_requests (
-            id, session_id, run_id, tool_call_id, user_id, client_id, tool_name,
-            args_json, reason, risk_level, status, decision_by, created_at, resolved_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?)`
-        )
-        .run(
+      await this.database.execute(
+        `INSERT INTO pc_approval_requests (
+          id, session_id, run_id, tool_call_id, user_id, client_id, tool_name,
+          args_json, reason, risk_level, status, decision_by, created_at, resolved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?)`,
+        [
           approvalId,
           params.sessionId,
           params.runId,
@@ -312,17 +311,16 @@ export class PcBridgeHub {
           riskLevel,
           `policy:${mode}`,
           now,
-          now
-        )
+          now,
+        ]
+      )
     } else {
-      this.database.db
-        .prepare(
-          `INSERT INTO pc_approval_requests (
-            id, session_id, run_id, tool_call_id, user_id, client_id, tool_name,
-            args_json, reason, risk_level, status, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
-        )
-        .run(
+      await this.database.execute(
+        `INSERT INTO pc_approval_requests (
+          id, session_id, run_id, tool_call_id, user_id, client_id, tool_name,
+          args_json, reason, risk_level, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+        [
           approvalId,
           params.sessionId,
           params.runId,
@@ -333,10 +331,11 @@ export class PcBridgeHub {
           JSON.stringify(params.args),
           params.reason,
           riskLevel,
-          now
-        )
+          now,
+        ]
+      )
 
-      const approvalRecord = this.getApproval(approvalId)!
+      const approvalRecord = (await this.getApproval(approvalId))!
       this.bus.publish({
         type: "pc_approval.requested",
         userId: params.userId,
@@ -375,14 +374,17 @@ export class PcBridgeHub {
             approved: false,
             actorUserId: params.userId,
             reason: "Cancelled by user (stop).",
-          })
+          }).catch(() => {})
           settle({ approved: false, reason: "Cancelled by user (stop)." })
         }
         const timer = setTimeout(() => {
           this.decisionWaiters.delete(approvalId)
-          this.database.db
-            .prepare("UPDATE pc_approval_requests SET status = 'expired', resolved_at = ? WHERE id = ?")
-            .run(new Date().toISOString(), approvalId)
+          this.database
+            .execute("UPDATE pc_approval_requests SET status = 'expired', resolved_at = ? WHERE id = ?", [
+              new Date().toISOString(),
+              approvalId,
+            ])
+            .catch(() => {})
           this.bus.publish({
             type: "pc_approval.resolved",
             userId: params.userId,
@@ -418,9 +420,10 @@ export class PcBridgeHub {
 
     const activeClient = this.getActiveClientForUser(params.userId)
     if (!activeClient) {
-      this.database.db
-        .prepare("UPDATE pc_approval_requests SET status = 'offline', resolved_at = ? WHERE id = ?")
-        .run(new Date().toISOString(), approvalId)
+      await this.database.execute("UPDATE pc_approval_requests SET status = 'offline', resolved_at = ? WHERE id = ?", [
+        new Date().toISOString(),
+        approvalId,
+      ])
       return {
         ok: false,
         status: "pc_offline",
@@ -428,7 +431,7 @@ export class PcBridgeHub {
       }
     }
 
-    const resolvedRecord = this.getApproval(approvalId)
+    const resolvedRecord = await this.getApproval(approvalId)
     const finalArgs = resolvedRecord?.editedArgs || params.args
     const requestId = generateId("pcrpc")
 
@@ -470,9 +473,10 @@ export class PcBridgeHub {
       )
     })
 
-    this.database.db
-      .prepare("UPDATE pc_approval_requests SET result_json = ? WHERE id = ?")
-      .run(JSON.stringify(rpcResult), approvalId)
+    await this.database.execute("UPDATE pc_approval_requests SET result_json = ? WHERE id = ?", [
+      JSON.stringify(rpcResult),
+      approvalId,
+    ])
 
     return {
       ok: rpcResult.ok,
@@ -491,15 +495,19 @@ export class PcBridgeHub {
     for (const [approvalId, waiter] of Array.from(this.decisionWaiters.entries())) {
       if (waiter.sessionId !== sessionId) continue
       clearTimeout(waiter.timer)
-      const rec = this.getApproval(approvalId)
-      if (rec && rec.status === "pending") {
-        this.resolveApprovalDecision({
-          approvalId,
-          approved: false,
-          actorUserId: rec.userId,
-          reason: `Cancelled: ${reason}`,
+      this.getApproval(approvalId)
+        .then((rec) => {
+          if (rec && rec.status === "pending") {
+            return this.resolveApprovalDecision({
+              approvalId,
+              approved: false,
+              actorUserId: rec.userId,
+              reason: `Cancelled: ${reason}`,
+            })
+          }
+          return null
         })
-      }
+        .catch(() => {})
       this.decisionWaiters.delete(approvalId)
       try {
         waiter.resolve({ approved: false, reason: `Cancelled: ${reason}` })
@@ -527,32 +535,31 @@ export class PcBridgeHub {
     return cancelled
   }
 
-  resolveApprovalDecision(params: {
+  async resolveApprovalDecision(params: {
     approvalId: string
     approved: boolean
     actorUserId: string
     editedArgs?: Record<string, unknown>
     reason?: string
-  }): PcApprovalRecord | null {
-    const existing = this.getApproval(params.approvalId)
+  }): Promise<PcApprovalRecord | null> {
+    const existing = await this.getApproval(params.approvalId)
     if (!existing || existing.status !== "pending") return null
 
     const newStatus = params.approved ? "approved" : "denied"
     const now = new Date().toISOString()
 
-    this.database.db
-      .prepare(
-        `UPDATE pc_approval_requests
-         SET status = ?, decision_by = ?, edited_args_json = ?, resolved_at = ?
-         WHERE id = ?`
-      )
-      .run(
+    await this.database.execute(
+      `UPDATE pc_approval_requests
+       SET status = ?, decision_by = ?, edited_args_json = ?, resolved_at = ?
+       WHERE id = ?`,
+      [
         newStatus,
         params.actorUserId,
         params.editedArgs ? JSON.stringify(params.editedArgs) : null,
         now,
-        params.approvalId
-      )
+        params.approvalId,
+      ]
+    )
 
     const waiter = this.decisionWaiters.get(params.approvalId)
     if (waiter) {
@@ -565,7 +572,7 @@ export class PcBridgeHub {
       })
     }
 
-    const updated = this.getApproval(params.approvalId)!
+    const updated = (await this.getApproval(params.approvalId))!
     this.bus.publish({
       type: "pc_approval.resolved",
       userId: updated.userId,

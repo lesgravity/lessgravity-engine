@@ -1656,16 +1656,14 @@ describe("Lessgravity Engine — Full E2E Integration Suite", () => {
     const subA = "sub_pool_alpha"
     const subB = "sub_pool_beta"
     const nowIso = new Date().toISOString()
-    engine.database.db
-      .prepare(
-        "INSERT INTO proxy_subscriptions (id, name, url_enc, auto_update_minutes, enabled, created_at) VALUES (?, ?, ?, 60, 1, ?)"
-      )
-      .run(subA, "Alpha Pool", "enc_alpha", nowIso)
-    engine.database.db
-      .prepare(
-        "INSERT INTO proxy_subscriptions (id, name, url_enc, auto_update_minutes, enabled, created_at) VALUES (?, ?, ?, 60, 1, ?)"
-      )
-      .run(subB, "Beta Pool", "enc_beta", nowIso)
+    await engine.database.execute(
+      "INSERT INTO proxy_subscriptions (id, name, url_enc, auto_update_minutes, enabled, created_at) VALUES (?, ?, ?, 60, 1, ?)",
+      [subA, "Alpha Pool", "enc_alpha", nowIso]
+    )
+    await engine.database.execute(
+      "INSERT INTO proxy_subscriptions (id, name, url_enc, auto_update_minutes, enabled, created_at) VALUES (?, ?, ?, 60, 1, ?)",
+      [subB, "Beta Pool", "enc_beta", nowIso]
+    )
     const pAlphaDe = await engine.proxies.addProxy({
       uri: "http://10.10.1.1:8080#Alpha-DE",
       country: "DE",
@@ -1683,7 +1681,7 @@ describe("Lessgravity Engine — Full E2E Integration Suite", () => {
     })
 
     // While Alpha pool is healthy -> MUST pick Alpha-DE
-    const routeLocked = engine.proxies.resolveRoute("https://api.openai.com/v1/chat/completions", {
+    const routeLocked = await engine.proxies.resolveRoute("https://api.openai.com/v1/chat/completions", {
       preferredProxyMode: "pool",
       preferredProxyId: subA,
     })
@@ -1691,7 +1689,7 @@ describe("Lessgravity Engine — Full E2E Integration Suite", () => {
     assert.equal(routeLocked.proxy?.id, pAlphaDe.id)
 
     // When Alpha-DE is unavailable -> MUST fall back to Beta-DE (same country!), NOT Beta-US!
-    const routeFallback = engine.proxies.resolveRoute("https://api.openai.com/v1/chat/completions", {
+    const routeFallback = await engine.proxies.resolveRoute("https://api.openai.com/v1/chat/completions", {
       preferredProxyMode: "pool",
       preferredProxyId: subA,
       excludeProxyIds: [pAlphaDe.id],
@@ -1702,7 +1700,7 @@ describe("Lessgravity Engine — Full E2E Integration Suite", () => {
     await engine.proxies.deleteProxy(pAlphaDe.id)
     await engine.proxies.deleteProxy(pBetaDe.id)
     await engine.proxies.deleteProxy(pBetaUs.id)
-    engine.database.db.prepare("DELETE FROM proxy_subscriptions WHERE id IN (?, ?)").run(subA, subB)
+    await engine.database.execute("DELETE FROM proxy_subscriptions WHERE id IN (?, ?)", [subA, subB])
 
     // 2. Router Profile exposes availableEfforts + defaultEffort in /v1/models
     const profRes = await fetch(`${engineUrl}/api/model-routes`, {
@@ -1776,18 +1774,16 @@ describe("Lessgravity Engine — Full E2E Integration Suite", () => {
 
     // 5. Continue an errored session cleanly (strips error bubble and resumes run)
     const nowC = new Date().toISOString()
-    engine.database.db
-      .prepare(
-        `INSERT INTO session_messages (id, session_id, seq, role, content, thinking, tool_calls_json, tool_call_id, tool_name, model, account_id, usage_json, attachments_json, created_at)
-         VALUES (?, ?, 1, 'user', 'Finish task', '', NULL, NULL, NULL, '', '', '{}', '[]', ?)`
-      )
-      .run("msg_cont_u1", s1.id, nowC)
-    engine.database.db
-      .prepare(
-        `INSERT INTO session_messages (id, session_id, seq, role, content, thinking, tool_calls_json, tool_call_id, tool_name, model, account_id, usage_json, attachments_json, created_at)
-         VALUES (?, ?, 2, 'assistant', 'Error during agent execution: aborted', '', NULL, NULL, NULL, '', '', '{}', '[]', ?)`
-      )
-      .run("msg_cont_err1", s1.id, nowC)
+    await engine.database.execute(
+      `INSERT INTO session_messages (id, session_id, seq, role, content, thinking, tool_calls_json, tool_call_id, tool_name, model, account_id, usage_json, attachments_json, created_at)
+       VALUES (?, ?, 1, 'user', 'Finish task', '', NULL, NULL, NULL, '', '', '{}', '[]', ?)`,
+      ["msg_cont_u1", s1.id, nowC]
+    )
+    await engine.database.execute(
+      `INSERT INTO session_messages (id, session_id, seq, role, content, thinking, tool_calls_json, tool_call_id, tool_name, model, account_id, usage_json, attachments_json, created_at)
+       VALUES (?, ?, 2, 'assistant', 'Error during agent execution: aborted', '', NULL, NULL, NULL, '', '', '{}', '[]', ?)`,
+      ["msg_cont_err1", s1.id, nowC]
+    )
 
     const contRes = await fetch(`${engineUrl}/api/sessions/${s1.id}/continue`, {
       method: "POST",
@@ -1802,10 +1798,10 @@ describe("Lessgravity Engine — Full E2E Integration Suite", () => {
     // Wait briefly for resumed run to complete cleanly
     for (let i = 0; i < 40; i++) {
       await new Promise((r) => setTimeout(r, 50))
-      const cur = engine.sessions.getSession(s1.id)
+      const cur = await engine.sessions.getSession(s1.id)
       if (cur && cur.status === "idle") break
     }
-    const afterContMsgs = engine.sessions.listMessages(s1.id)
+    const afterContMsgs = await engine.sessions.listMessages(s1.id)
     assert.ok(!afterContMsgs.some((m) => m.content.startsWith("Error during agent execution:")))
     assert.ok(afterContMsgs.some((m) => m.role === "assistant" && m.content.length > 0))
   })

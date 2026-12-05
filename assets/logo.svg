@@ -1,31 +1,31 @@
 <svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
   <defs>
-    <linearGradient id="bg-grad" x1="32" y1="24" x2="480" y2="488" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#17192d"/>
-      <stop offset="50%" stop-color="#0f1120"/>
-      <stop offset="100%" stop-color="#090a12"/>
+    <linearGradient id="lg-bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#191b31"/>
+      <stop offset="52%" stop-color="#101222"/>
+      <stop offset="100%" stop-color="#090a13"/>
     </linearGradient>
-    <radialGradient id="ambient-glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(335 162) rotate(135) scale(280)">
-      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.28"/>
-      <stop offset="48%" stop-color="#8b5cf6" stop-opacity="0.16"/>
-      <stop offset="100%" stop-color="#090a12" stop-opacity="0"/>
+    <radialGradient id="lg-glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(342 158) rotate(135) scale(310)">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.30"/>
+      <stop offset="48%" stop-color="#8b5cf6" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#090a13" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="border-grad" x1="36" y1="36" x2="476" y2="476" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.72"/>
-      <stop offset="55%" stop-color="#6366f1" stop-opacity="0.5"/>
-      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0.72"/>
+    <linearGradient id="lg-border" x1="12" y1="12" x2="500" y2="500" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.78"/>
+      <stop offset="55%" stop-color="#6366f1" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0.78"/>
     </linearGradient>
-    <linearGradient id="arc-grad" x1="145" y1="348" x2="352" y2="164" gradientUnits="userSpaceOnUse">
+    <linearGradient id="lg-arc" x1="138" y1="354" x2="358" y2="154" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#8b5cf6"/>
       <stop offset="55%" stop-color="#6366f1"/>
       <stop offset="100%" stop-color="#22d3ee"/>
     </linearGradient>
-    <linearGradient id="base-grad" x1="168" y1="358" x2="364" y2="358" gradientUnits="userSpaceOnUse">
+    <linearGradient id="lg-base" x1="164" y1="364" x2="372" y2="364" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#f4f4f5"/>
       <stop offset="100%" stop-color="#c4b5fd"/>
     </linearGradient>
-    <filter id="cyan-glow" x="260" y="90" width="168" height="168" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
-      <feGaussianBlur stdDeviation="16" result="blur"/>
+    <filter id="lg-cyan-glow" x="258" y="82" width="180" height="180" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="18" result="blur"/>
       <feMerge>
         <feMergeNode in="blur"/>
         <feMergeNode in="SourceGraphic"/>
@@ -33,14 +33,17 @@
     </filter>
   </defs>
 
-  <rect x="24" y="24" width="464" height="464" rx="116" fill="url(#bg-grad)"/>
-  <rect x="24" y="24" width="464" height="464" rx="116" fill="url(#ambient-glow)"/>
-  <rect x="28" y="28" width="456" height="456" rx="112" stroke="url(#border-grad)" stroke-width="8"/>
-  <circle cx="256" cy="256" r="158" stroke="#ffffff" stroke-opacity="0.06" stroke-width="2" stroke-dasharray="6 10"/>
-  <path d="M150 338 C150 232 224 162 344 162" stroke="url(#arc-grad)" stroke-width="34" stroke-linecap="round"/>
-  <path d="M170 356 H356" stroke="url(#base-grad)" stroke-width="30" stroke-linecap="round"/>
-  <circle cx="344" cy="162" r="42" fill="#22d3ee" filter="url(#cyan-glow)"/>
-  <circle cx="332" cy="150" r="13" fill="#cffafe" fill-opacity="0.75"/>
-  <circle cx="178" cy="196" r="22" fill="#a78bfa"/>
-  <circle cx="172" cy="190" r="7" fill="#ede9fe" fill-opacity="0.8"/>
+  <rect x="0" y="0" width="512" height="512" rx="116" fill="url(#lg-bg)"/>
+  <rect x="0" y="0" width="512" height="512" rx="116" fill="url(#lg-glow)"/>
+  <rect x="6" y="6" width="500" height="500" rx="110" stroke="url(#lg-border)" stroke-width="10"/>
+
+  <circle cx="256" cy="256" r="168" stroke="#ffffff" stroke-opacity="0.07" stroke-width="2.5" stroke-dasharray="7 11"/>
+  <path d="M142 344 C142 230 222 154 350 154" stroke="url(#lg-arc)" stroke-width="36" stroke-linecap="round"/>
+  <path d="M164 364 H364" stroke="url(#lg-base)" stroke-width="32" stroke-linecap="round"/>
+
+  <circle cx="350" cy="154" r="44" fill="#22d3ee" filter="url(#lg-cyan-glow)"/>
+  <circle cx="337" cy="141" r="14" fill="#cffafe" fill-opacity="0.78"/>
+
+  <circle cx="172" cy="192" r="24" fill="#a78bfa"/>
+  <circle cx="165" cy="185" r="7.5" fill="#ede9fe" fill-opacity="0.82"/>
 </svg>

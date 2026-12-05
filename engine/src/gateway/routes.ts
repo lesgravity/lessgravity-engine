@@ -86,7 +86,7 @@ export function registerGatewayRoutes(
 ): void {
   // 1. Unified Mixed Models List (OpenAI compatible + Lessgravity rich metadata)
   app.get("/v1/models", { preHandler: authService.requireAuth }, async (req) => {
-    const models = router.getUnifiedModelCatalog(req.auth!)
+    const models = await router.getUnifiedModelCatalog(req.auth!)
     return { object: "list", data: models }
   })
 
@@ -94,7 +94,7 @@ export function registerGatewayRoutes(
   app.post("/v1/chat/completions", { preHandler: authService.requireAuth }, async (req, reply) => {
     const body = (req.body || {}) as Record<string, unknown>
     const model = String(body.model || "auto")
-    const quotaCheck = authService.checkRateAndQuota(req.auth!, model)
+    const quotaCheck = await authService.checkRateAndQuota(req.auth!, model)
     if (!quotaCheck.allowed) {
       return reply.code(quotaCheck.statusCode || 429).send({
         error: { message: quotaCheck.reason, type: "rate_limit_or_permission_error" },
@@ -272,7 +272,7 @@ export function registerGatewayRoutes(
   app.post("/v1/responses", { preHandler: authService.requireAuth }, async (req, reply) => {
     const body = (req.body || {}) as Record<string, unknown>
     const model = String(body.model || "auto")
-    const quotaCheck = authService.checkRateAndQuota(req.auth!, model)
+    const quotaCheck = await authService.checkRateAndQuota(req.auth!, model)
     if (!quotaCheck.allowed) {
       return reply.code(quotaCheck.statusCode || 429).send({ error: { message: quotaCheck.reason } })
     }
@@ -328,7 +328,7 @@ export function registerGatewayRoutes(
   app.post("/v1/messages", { preHandler: authService.requireAuth }, async (req, reply) => {
     const body = (req.body || {}) as Record<string, unknown>
     const model = String(body.model || "auto")
-    const quotaCheck = authService.checkRateAndQuota(req.auth!, model)
+    const quotaCheck = await authService.checkRateAndQuota(req.auth!, model)
     if (!quotaCheck.allowed) {
       return reply.code(quotaCheck.statusCode || 429).send({
         type: "error",

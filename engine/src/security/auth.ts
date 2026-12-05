@@ -49,16 +49,17 @@ export class AuthService {
     return null
   }
 
-  authenticateToken(token: string | null): AuthContext | null {
+  async authenticateToken(token: string | null): Promise<AuthContext | null> {
     if (!token) return null
 
     // 1. .env Master Admin Key (allows everything by default, ONLY obtainable from server .env)
     if (constantTimeEquals(token, this.env.adminApiKey)) {
-      const row = this.database.db
-        .prepare("SELECT id, username, display_name, quotas_json FROM users WHERE id = 'admin'")
-        .get() as
-        | { id: string; username: string; display_name: string; quotas_json: string }
-        | undefined
+      const row = await this.database.queryOne<{
+        id: string
+        username: string
+        display_name: string
+        quotas_json: string
+      }>("SELECT id, username, display_name, quotas_json FROM users WHERE id = 'admin'")
       const quotas = row ? { ...DEFAULT_USER_QUOTAS, ...JSON.parse(row.quotas_json) } : DEFAULT_USER_QUOTAS
       return {
         userId: "admin",
@@ -80,46 +81,44 @@ export class AuthService {
       }
     }
 
-    // 2. Scoped User API Keys stored as SHA-256 hash in SQLite
+    // 2. Scoped User API Keys stored as SHA-256 hash in PostgreSQL
     const hash = sha256Hex(token)
-    const row = this.database.db
-      .prepare(
-        `SELECT
-          k.id as key_id,
-          k.scopes_json,
-          k.revoked,
-          k.expires_at,
-          u.id as user_id,
-          u.username,
-          u.display_name,
-          u.role,
-          u.enabled,
-          u.quotas_json
-         FROM api_keys k
-         JOIN users u ON u.id = k.user_id
-         WHERE k.key_hash = ?`
-      )
-      .get(hash) as
-      | {
-          key_id: string
-          scopes_json: string
-          revoked: number
-          expires_at: string | null
-          user_id: string
-          username: string
-          display_name: string
-          role: string
-          enabled: number
-          quotas_json: string
-        }
-      | undefined
+    const row = await this.database.queryOne<{
+      key_id: string
+      scopes_json: string
+      revoked: number
+      expires_at: string | null
+      user_id: string
+      username: string
+      display_name: string
+      role: string
+      enabled: number
+      quotas_json: string
+    }>(
+      `SELECT
+        k.id as key_id,
+        k.scopes_json,
+        k.revoked,
+        k.expires_at,
+        u.id as user_id,
+        u.username,
+        u.display_name,
+        u.role,
+        u.enabled,
+        u.quotas_json
+       FROM api_keys k
+       JOIN users u ON u.id = k.user_id
+       WHERE k.key_hash = ?`,
+      [hash]
+    )
 
     if (!row || row.revoked || !row.enabled) return null
     if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) return null
 
-    this.database.db
-      .prepare("UPDATE api_keys SET last_used_at = ? WHERE id = ?")
-      .run(new Date().toISOString(), row.key_id)
+    await this.database.execute("UPDATE api_keys SET last_used_at = ? WHERE id = ?", [
+      new Date().toISOString(),
+      row.key_id,
+    ])
 
     let quotas: UserQuotas = { ...DEFAULT_USER_QUOTAS }
     try {
@@ -149,7 +148,7 @@ export class AuthService {
 
   requireAuth = async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
     const token = this.extractToken(req)
-    const auth = this.authenticateToken(token)
+    const auth = await this.authenticateToken(token)
     if (!auth) {
       reply.code(401).send({
         error: {
@@ -176,11 +175,11 @@ export class AuthService {
     }
   }
 
-  checkRateAndQuota(
+  async checkRateAndQuota(
     auth: AuthContext,
     model?: string,
     provider?: string
-  ): { allowed: boolean; reason?: string; statusCode?: number } {
+  ): Promise<{ allowed: boolean; reason?: string; statusCode?: number }> {
     if (auth.isMasterAdmin) return { allowed: true }
 
     const now = Date.now()
@@ -231,38 +230,36 @@ export class AuthService {
 
     const startOfDay = new Date()
     startOfDay.setUTCHours(0, 0, 0, 0)
-    const dailyUsage = this.database.db
-      .prepare(
-        `SELECT COALESCE(SUM(input_tokens + output_tokens), 0) as total
-         FROM request_logs
-         WHERE user_id = ? AND timestamp >= ?`
-      )
-      .get(auth.userId, startOfDay.toISOString()) as { total: number }
+    const dailyUsage = await this.database.queryOne<{ total: number }>(
+      `SELECT COALESCE(SUM(input_tokens + output_tokens), 0) as total
+       FROM request_logs
+       WHERE user_id = ? AND timestamp >= ?`,
+      [auth.userId, startOfDay.toISOString()]
+    )
 
-    if (dailyUsage.total >= auth.quotas.maxDailyTokens) {
+    if (Number(dailyUsage?.total || 0) >= auth.quotas.maxDailyTokens) {
       return {
         allowed: false,
         statusCode: 429,
-        reason: `Daily token quota reached (${dailyUsage.total}/${auth.quotas.maxDailyTokens})`,
+        reason: `Daily token quota reached (${Number(dailyUsage?.total || 0)}/${auth.quotas.maxDailyTokens})`,
       }
     }
 
     const startOfMonth = new Date()
     startOfMonth.setUTCDate(1)
     startOfMonth.setUTCHours(0, 0, 0, 0)
-    const monthlyUsage = this.database.db
-      .prepare(
-        `SELECT COALESCE(SUM(input_tokens + output_tokens), 0) as total
-         FROM request_logs
-         WHERE user_id = ? AND timestamp >= ?`
-      )
-      .get(auth.userId, startOfMonth.toISOString()) as { total: number }
+    const monthlyUsage = await this.database.queryOne<{ total: number }>(
+      `SELECT COALESCE(SUM(input_tokens + output_tokens), 0) as total
+       FROM request_logs
+       WHERE user_id = ? AND timestamp >= ?`,
+      [auth.userId, startOfMonth.toISOString()]
+    )
 
-    if (monthlyUsage.total >= auth.quotas.maxMonthlyTokens) {
+    if (Number(monthlyUsage?.total || 0) >= auth.quotas.maxMonthlyTokens) {
       return {
         allowed: false,
         statusCode: 429,
-        reason: `Monthly token quota reached (${monthlyUsage.total}/${auth.quotas.maxMonthlyTokens})`,
+        reason: `Monthly token quota reached (${Number(monthlyUsage?.total || 0)}/${auth.quotas.maxMonthlyTokens})`,
       }
     }
 

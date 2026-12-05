@@ -15,6 +15,7 @@ export interface EngineEvent {
     | "session.question_resolved"
     | "session.status"
     | "session.context"
+    | "session.terminal"
     | "followg.sync_start"
     | "followg.synced"
     | "pc_bridge.status"
@@ -23,6 +24,7 @@ export interface EngineEvent {
     | "account.updated"
     | "routes.updated"
     | "proxy.updated"
+    | "plugins.updated"
     | "request.logged"
     | "settings.updated"
   userId?: string | null

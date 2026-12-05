@@ -7,13 +7,18 @@ import { join } from "node:path"
 import { PcBridgeHub } from "./agent/pc-bridge.js"
 import { AgentSessionRunner } from "./agent/runner.js"
 import { SandboxManager } from "./agent/sandbox.js"
+import { TerminalManager } from "./agent/terminal-manager.js"
 import { registerAdminAndManagementRoutes } from "./api/admin-routes.js"
+import { registerPluginRoutes } from "./api/plugin-routes.js"
 import { registerSessionAndBridgeRoutes } from "./api/session-routes.js"
+import { registerUpdateRoutes } from "./api/update-routes.js"
 import { loadEnv, type EngineEnv } from "./config/env.js"
+import { ENGINE_VERSION } from "./config/version.js"
 import { EngineDatabase } from "./db/database.js"
 import { EventBus } from "./events/bus.js"
 import { registerGatewayRoutes } from "./gateway/routes.js"
 import { ProxyManager } from "./network/proxy-manager.js"
+import { PluginManager } from "./plugins/manager.js"
 import { AccountManager } from "./providers/accounts.js"
 import { OAuthManager } from "./providers/oauth.js"
 import { pricingRegistry } from "./providers/pricing.js"
@@ -29,6 +34,8 @@ export interface EngineServerBundle {
   accounts: AccountManager
   router: GatewayRouter
   pcBridge: PcBridgeHub
+  terminals: TerminalManager
+  plugins: PluginManager
   sessions: AgentSessionRunner
   close: () => Promise<void>
 }
@@ -36,8 +43,8 @@ export interface EngineServerBundle {
 export async function createEngineServer(envOverride?: Partial<EngineEnv>): Promise<EngineServerBundle> {
   const env: EngineEnv = { ...loadEnv(envOverride), ...(envOverride || {}) }
   const vault = new CryptoVault(env.encryptionSecret)
-  const database = new EngineDatabase(env)
-  pricingRegistry.attachDatabase(database)
+  const database = await EngineDatabase.create(env)
+  await pricingRegistry.attachDatabase(database)
   if (env.logLevel !== "silent") {
     pricingRegistry.startBackgroundRefresh()
   }
@@ -49,12 +56,16 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
   accounts.setTokenRefresher((acc) => oauth.refreshAccountToken(acc))
   const router = new GatewayRouter(database, accounts, oauth, proxies, bus)
   const sandbox = new SandboxManager(env, database)
+  await sandbox.hydrateScopeCache()
   const pcBridge = new PcBridgeHub(database, bus)
-  const sessions = new AgentSessionRunner(database, router, sandbox, pcBridge, bus)
+  const terminals = new TerminalManager(database, pcBridge, bus)
+  const plugins = new PluginManager(database, bus)
+  await plugins.seedBuiltins()
+  const sessions = new AgentSessionRunner(database, router, sandbox, pcBridge, bus, terminals, plugins)
 
   // Any run that was in flight died with the previous process -> never leave sessions stuck in "running".
   try {
-    sessions.recoverInterruptedSessions()
+    await sessions.recoverInterruptedSessions()
   } catch (err) {
     console.log(`[sessions] stale run recovery failed: ${err instanceof Error ? err.message : String(err)}`)
   }
@@ -62,7 +73,7 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
   await proxies.initialize()
   // Sessions of one project share a single sandbox workspace + temp folder: migrate legacy per-session dirs.
   try {
-    const migrated = sandbox.migrateToProjectScopes()
+    const migrated = await sandbox.migrateToProjectScopes()
     if (migrated.sessionsMigrated > 0 || migrated.tempDirsMerged > 0) {
       console.log(
         `[sandbox] project scopes: ${migrated.sessionsMigrated} session(s) migrated, ${migrated.tempDirsMerged} temp dir(s) merged`
@@ -73,7 +84,7 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
   }
   // Personal agent files (PLAN.md / MEMORY.md) are per-session: seed them from the shared notes once.
   try {
-    const seeded = sandbox.migratePersonalTempFiles()
+    const seeded = await sandbox.migratePersonalTempFiles()
     if (seeded.sessionsSeeded > 0) {
       console.log(`[sandbox] personal temp folders seeded: ${seeded.sessionsSeeded} session(s)`)
     }
@@ -105,7 +116,8 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     status: "ok",
     service: "lessgravity-engine",
     serverName: database.getSettings().serverName,
-    version: "1.1.0",
+    version: ENGINE_VERSION,
+    database: database.getBackendInfo(),
     uptimeSec: Math.round(process.uptime()),
     isLocalDeploy: env.isLocalDeploy,
     singboxRunning: proxies.singbox.getStatus().running,
@@ -129,6 +141,17 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     sessions,
     sandbox,
     pcBridge,
+    bus,
+  })
+  registerPluginRoutes(app, {
+    authService,
+    plugins,
+    database,
+  })
+  registerUpdateRoutes(app, {
+    env,
+    database,
+    authService,
     bus,
   })
 
@@ -155,14 +178,17 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     accounts,
     router,
     pcBridge,
+    terminals,
+    plugins,
     sessions,
     close: async () => {
       pricingRegistry.stopBackgroundRefresh()
       accounts.stopActiveQuotaRefresher()
+      terminals.shutdownAll()
       proxies.shutdown()
       app.server.closeAllConnections?.()
       await app.close()
-      database.close()
+      await database.close()
     },
   }
 }

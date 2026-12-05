@@ -159,26 +159,22 @@ export class ProxyManager {
 
   async initialize(): Promise<void> {
     // Backfill ISO-2 country codes from proxy names/flags for all existing proxies
-    const existing = this.listProxies()
+    const existing = await this.listProxies()
     for (const p of existing) {
       if (!p.country) {
         const detected = detectCountryFromName(p.name)
         if (detected) {
-          this.database.db
-            .prepare("UPDATE proxies SET country = ? WHERE id = ?")
-            .run(detected, p.id)
+          await this.database.execute("UPDATE proxies SET country = ? WHERE id = ?", [detected, p.id])
         }
       }
     }
     // When Xray-core v26+ is available, clear legacy sing-box Reality/ECONNRESET errors on VLESS proxies on startup
     if (this.singbox.hasXray()) {
-      this.database.db
-        .prepare(
-          `UPDATE proxies
-           SET health_status = 'unchecked', fail_count = 0, cooldown_until = NULL, last_error = '', verified_domains_json = '{}'
-           WHERE protocol = 'vless' AND health_status IN ('degraded', 'blocked')`
-        )
-        .run()
+      await this.database.execute(
+        `UPDATE proxies
+         SET health_status = 'unchecked', fail_count = 0, cooldown_until = NULL, last_error = '', verified_domains_json = '{}'
+         WHERE protocol = 'vless' AND health_status IN ('degraded', 'blocked')`
+      )
     }
     await this.syncSingbox()
     const settings = this.database.getSettings()
@@ -234,28 +230,31 @@ export class ProxyManager {
     return { ...rest, maskedUri }
   }
 
-  listProxies(ownerUserId?: string | null, includeGlobal = true): ProxyRecord[] {
+  async listProxies(ownerUserId?: string | null, includeGlobal = true): Promise<ProxyRecord[]> {
     let rows: Record<string, unknown>[]
     if (!ownerUserId) {
-      rows = this.database.db
-        .prepare("SELECT * FROM proxies ORDER BY created_at DESC")
-        .all() as Record<string, unknown>[]
+      rows = await this.database.query<Record<string, unknown>>(
+        "SELECT * FROM proxies ORDER BY created_at DESC"
+      )
     } else if (includeGlobal) {
-      rows = this.database.db
-        .prepare("SELECT * FROM proxies WHERE owner_user_id IS NULL OR owner_user_id = ? ORDER BY created_at DESC")
-        .all(ownerUserId) as Record<string, unknown>[]
+      rows = await this.database.query<Record<string, unknown>>(
+        "SELECT * FROM proxies WHERE owner_user_id IS NULL OR owner_user_id = ? ORDER BY created_at DESC",
+        [ownerUserId]
+      )
     } else {
-      rows = this.database.db
-        .prepare("SELECT * FROM proxies WHERE owner_user_id = ? ORDER BY created_at DESC")
-        .all(ownerUserId) as Record<string, unknown>[]
+      rows = await this.database.query<Record<string, unknown>>(
+        "SELECT * FROM proxies WHERE owner_user_id = ? ORDER BY created_at DESC",
+        [ownerUserId]
+      )
     }
     return rows.map((r) => this.mapProxyRow(r))
   }
 
-  getProxyById(id: string): ProxyRecord | null {
-    const row = this.database.db.prepare("SELECT * FROM proxies WHERE id = ?").get(id) as
-      | Record<string, unknown>
-      | undefined
+  async getProxyById(id: string): Promise<ProxyRecord | null> {
+    const row = await this.database.queryOne<Record<string, unknown>>(
+      "SELECT * FROM proxies WHERE id = ?",
+      [id]
+    )
     return row ? this.mapProxyRow(row) : null
   }
 
@@ -272,15 +271,13 @@ export class ProxyManager {
     const id = generateId("prx")
     const now = new Date().toISOString()
 
-    this.database.db
-      .prepare(
-        `INSERT INTO proxies (
-          id, owner_user_id, name, protocol, raw_uri_enc, host, port, country, tags_json,
-          subscription_id, local_port, enabled, health_status, verified_domains_json,
-          fail_count, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'unchecked', '{}', 0, ?, ?)`
-      )
-      .run(
+    await this.database.execute(
+      `INSERT INTO proxies (
+        id, owner_user_id, name, protocol, raw_uri_enc, host, port, country, tags_json,
+        subscription_id, local_port, enabled, health_status, verified_domains_json,
+        fail_count, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'unchecked', '{}', 0, ?, ?)`,
+      [
         id,
         params.ownerUserId ?? null,
         parsed.name,
@@ -293,11 +290,12 @@ export class ProxyManager {
         params.subscriptionId ?? null,
         params.enabled === false ? 0 : 1,
         now,
-        now
-      )
+        now,
+      ]
+    )
 
     if (isSingboxProtocol(parsed.protocol)) await this.syncSingbox()
-    const created = this.getProxyById(id)!
+    const created = (await this.getProxyById(id))!
     this.bus.publish({
       type: "proxy.updated",
       userId: created.ownerUserId,
@@ -317,7 +315,7 @@ export class ProxyManager {
       resetCooldown?: boolean
     }
   ): Promise<ProxyRecord | null> {
-    const existing = this.getProxyById(id)
+    const existing = await this.getProxyById(id)
     if (!existing) return null
 
     let protocol = existing.protocol
@@ -336,14 +334,12 @@ export class ProxyManager {
     }
 
     const now = new Date().toISOString()
-    this.database.db
-      .prepare(
-        `UPDATE proxies SET
-          name = ?, protocol = ?, raw_uri_enc = ?, host = ?, port = ?, country = ?,
-          tags_json = ?, enabled = ?, fail_count = ?, cooldown_until = ?, updated_at = ?
-         WHERE id = ?`
-      )
-      .run(
+    await this.database.execute(
+      `UPDATE proxies SET
+        name = ?, protocol = ?, raw_uri_enc = ?, host = ?, port = ?, country = ?,
+        tags_json = ?, enabled = ?, fail_count = ?, cooldown_until = ?, updated_at = ?
+       WHERE id = ?`,
+      [
         name,
         protocol,
         this.vault.encrypt(rawUri),
@@ -355,13 +351,14 @@ export class ProxyManager {
         patch.resetCooldown ? 0 : existing.failCount,
         patch.resetCooldown ? null : existing.cooldownUntil,
         now,
-        id
-      )
+        id,
+      ]
+    )
 
     if (isSingboxProtocol(protocol) || isSingboxProtocol(existing.protocol)) {
       await this.syncSingbox()
     }
-    const updated = this.getProxyById(id)!
+    const updated = (await this.getProxyById(id))!
     this.bus.publish({
       type: "proxy.updated",
       userId: updated.ownerUserId,
@@ -371,9 +368,9 @@ export class ProxyManager {
   }
 
   async deleteProxy(id: string): Promise<boolean> {
-    const existing = this.getProxyById(id)
+    const existing = await this.getProxyById(id)
     if (!existing) return false
-    this.database.db.prepare("DELETE FROM proxies WHERE id = ?").run(id)
+    await this.database.execute("DELETE FROM proxies WHERE id = ?", [id])
     if (isSingboxProtocol(existing.protocol)) await this.syncSingbox()
     this.bus.publish({
       type: "proxy.updated",
@@ -390,20 +387,19 @@ export class ProxyManager {
   }): Promise<{ subscriptionId: string; importedCount: number; error?: string }> {
     const id = generateId("sub")
     const now = new Date().toISOString()
-    this.database.db
-      .prepare(
-        `INSERT INTO proxy_subscriptions (id, name, url_enc, auto_update_minutes, enabled, created_at)
-         VALUES (?, ?, ?, ?, 1, ?)`
-      )
-      .run(id, params.name, this.vault.encrypt(params.url), params.autoUpdateMinutes ?? 60, now)
+    await this.database.execute(
+      `INSERT INTO proxy_subscriptions (id, name, url_enc, auto_update_minutes, enabled, created_at)
+       VALUES (?, ?, ?, ?, 1, ?)`,
+      [id, params.name, this.vault.encrypt(params.url), params.autoUpdateMinutes ?? 60, now]
+    )
     const syncResult = await this.syncSubscription(id)
     return { subscriptionId: id, importedCount: syncResult.importedCount, error: syncResult.error }
   }
 
-  listSubscriptions() {
-    const rows = this.database.db
-      .prepare("SELECT * FROM proxy_subscriptions ORDER BY created_at DESC")
-      .all() as Record<string, unknown>[]
+  async listSubscriptions() {
+    const rows = await this.database.query<Record<string, unknown>>(
+      "SELECT * FROM proxy_subscriptions ORDER BY created_at DESC"
+    )
     return rows.map((r) => ({
       id: String(r.id),
       name: String(r.name),
@@ -417,15 +413,16 @@ export class ProxyManager {
   }
 
   async deleteSubscription(id: string): Promise<boolean> {
-    const res = this.database.db.prepare("DELETE FROM proxy_subscriptions WHERE id = ?").run(id)
+    const res = await this.database.execute("DELETE FROM proxy_subscriptions WHERE id = ?", [id])
     await this.syncSingbox()
     return Number(res.changes) > 0
   }
 
   async syncSubscription(id: string): Promise<{ importedCount: number; error?: string }> {
-    const row = this.database.db
-      .prepare("SELECT * FROM proxy_subscriptions WHERE id = ?")
-      .get(id) as Record<string, unknown> | undefined
+    const row = await this.database.queryOne<Record<string, unknown>>(
+      "SELECT * FROM proxy_subscriptions WHERE id = ?",
+      [id]
+    )
     if (!row) return { importedCount: 0, error: "Subscription not found" }
 
     const url = this.vault.decrypt(String(row.url_enc))
@@ -435,7 +432,7 @@ export class ProxyManager {
       let payload = ""
       try {
         const res = await fetch(url, {
-          headers: { "User-Agent": "Lessgravity-Engine/1.0" },
+          headers: { "User-Agent": "Lessgravity-Engine/2.0" },
           signal: controller.signal,
         })
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -445,19 +442,17 @@ export class ProxyManager {
       }
 
       const nodes = parseSubscriptionPayload(payload)
-      this.database.db.prepare("DELETE FROM proxies WHERE subscription_id = ?").run(id)
+      await this.database.execute("DELETE FROM proxies WHERE subscription_id = ?", [id])
 
       const now = new Date().toISOString()
       for (const node of nodes) {
-        this.database.db
-          .prepare(
-            `INSERT INTO proxies (
-              id, owner_user_id, name, protocol, raw_uri_enc, host, port, country, tags_json,
-              subscription_id, local_port, enabled, health_status, verified_domains_json,
-              fail_count, created_at, updated_at
-            ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, '["subscription"]', ?, NULL, 1, 'unchecked', '{}', 0, ?, ?)`
-          )
-          .run(
+        await this.database.execute(
+          `INSERT INTO proxies (
+            id, owner_user_id, name, protocol, raw_uri_enc, host, port, country, tags_json,
+            subscription_id, local_port, enabled, health_status, verified_domains_json,
+            fail_count, created_at, updated_at
+          ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, '["subscription"]', ?, NULL, 1, 'unchecked', '{}', 0, ?, ?)`,
+          [
             generateId("prx"),
             node.name,
             node.protocol,
@@ -467,32 +462,34 @@ export class ProxyManager {
             node.country || detectCountryFromName(node.name) || "",
             id,
             now,
-            now
-          )
+            now,
+          ]
+        )
       }
 
-      this.database.db
-        .prepare("UPDATE proxy_subscriptions SET last_synced_at = ?, node_count = ?, last_error = '' WHERE id = ?")
-        .run(now, nodes.length, id)
+      await this.database.execute(
+        "UPDATE proxy_subscriptions SET last_synced_at = ?, node_count = ?, last_error = '' WHERE id = ?",
+        [now, nodes.length, id]
+      )
 
       await this.syncSingbox()
       return { importedCount: nodes.length }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      this.database.db.prepare("UPDATE proxy_subscriptions SET last_error = ? WHERE id = ?").run(msg, id)
+      await this.database.execute("UPDATE proxy_subscriptions SET last_error = ? WHERE id = ?", [msg, id])
       return { importedCount: 0, error: msg }
     }
   }
 
   async syncSingbox(): Promise<void> {
-    const all = this.listProxies(undefined, true)
+    const all = await this.listProxies(undefined, true)
     const singboxNodes: SingboxNodeBinding[] = []
     let portOffset = 0
 
     for (const proxy of all) {
       if (!proxy.enabled || !isSingboxProtocol(proxy.protocol)) {
         if (proxy.localPort !== null) {
-          this.database.db.prepare("UPDATE proxies SET local_port = NULL WHERE id = ?").run(proxy.id)
+          await this.database.execute("UPDATE proxies SET local_port = NULL WHERE id = ?", [proxy.id])
         }
         continue
       }
@@ -500,7 +497,7 @@ export class ProxyManager {
         const parsed = parseProxyUri(proxy.rawUri, proxy.name)
         if (!parsed.singboxOutbound && !parsed.xrayOutbound) continue
         const localPort = this.env.singboxBasePort + portOffset++
-        this.database.db.prepare("UPDATE proxies SET local_port = ? WHERE id = ?").run(localPort, proxy.id)
+        await this.database.execute("UPDATE proxies SET local_port = ? WHERE id = ?", [localPort, proxy.id])
         singboxNodes.push({
           proxyId: proxy.id,
           name: proxy.name,
@@ -526,10 +523,10 @@ export class ProxyManager {
     return proxy.rawUri
   }
 
-  listBypassRules(): BypassRuleRecord[] {
-    const rows = this.database.db
-      .prepare("SELECT * FROM bypass_rules ORDER BY priority ASC, created_at ASC")
-      .all() as Record<string, unknown>[]
+  async listBypassRules(): Promise<BypassRuleRecord[]> {
+    const rows = await this.database.query<Record<string, unknown>>(
+      "SELECT * FROM bypass_rules ORDER BY priority ASC, created_at ASC"
+    )
     return rows.map((r) => ({
       id: String(r.id),
       domainPattern: String(r.domain_pattern),
@@ -545,25 +542,23 @@ export class ProxyManager {
     }))
   }
 
-  upsertBypassRule(rule: Partial<BypassRuleRecord> & { domainPattern: string; service: string }): BypassRuleRecord {
+  async upsertBypassRule(rule: Partial<BypassRuleRecord> & { domainPattern: string; service: string }): Promise<BypassRuleRecord> {
     const id = rule.id || generateId("rule")
     const now = new Date().toISOString()
-    this.database.db
-      .prepare(
-        `INSERT INTO bypass_rules (id, domain_pattern, service, strategy, proxy_id, force_ipv4, doh_enabled, canary_url, enabled, priority, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           domain_pattern = excluded.domain_pattern,
-           service = excluded.service,
-           strategy = excluded.strategy,
-           proxy_id = excluded.proxy_id,
-           force_ipv4 = excluded.force_ipv4,
-           doh_enabled = excluded.doh_enabled,
-           canary_url = excluded.canary_url,
-           enabled = excluded.enabled,
-           priority = excluded.priority`
-      )
-      .run(
+    await this.database.execute(
+      `INSERT INTO bypass_rules (id, domain_pattern, service, strategy, proxy_id, force_ipv4, doh_enabled, canary_url, enabled, priority, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET
+         domain_pattern = excluded.domain_pattern,
+         service = excluded.service,
+         strategy = excluded.strategy,
+         proxy_id = excluded.proxy_id,
+         force_ipv4 = excluded.force_ipv4,
+         doh_enabled = excluded.doh_enabled,
+         canary_url = excluded.canary_url,
+         enabled = excluded.enabled,
+         priority = excluded.priority`,
+      [
         id,
         rule.domainPattern,
         rule.service,
@@ -574,18 +569,20 @@ export class ProxyManager {
         rule.canaryUrl || `https://${rule.domainPattern}/`,
         rule.enabled === false ? 0 : 1,
         rule.priority ?? 50,
-        now
-      )
-    return this.listBypassRules().find((r) => r.id === id)!
+        now,
+      ]
+    )
+    const rules = await this.listBypassRules()
+    return rules.find((r) => r.id === id)!
   }
 
-  deleteBypassRule(id: string): boolean {
-    const res = this.database.db.prepare("DELETE FROM bypass_rules WHERE id = ?").run(id)
+  async deleteBypassRule(id: string): Promise<boolean> {
+    const res = await this.database.execute("DELETE FROM bypass_rules WHERE id = ?", [id])
     return Number(res.changes) > 0
   }
 
-  matchBypassRule(hostname: string): BypassRuleRecord | null {
-    const rules = this.listBypassRules().filter((r) => r.enabled)
+  async matchBypassRule(hostname: string): Promise<BypassRuleRecord | null> {
+    const rules = (await this.listBypassRules()).filter((r) => r.enabled)
     const lower = hostname.toLowerCase()
     for (const rule of rules) {
       const pattern = rule.domainPattern.toLowerCase()
@@ -596,7 +593,7 @@ export class ProxyManager {
     return null
   }
 
-  resolveRoute(
+  async resolveRoute(
     targetUrl: string,
     options?: {
       preferredProxyMode?: "auto" | "direct" | "specific" | "pool"
@@ -607,11 +604,11 @@ export class ProxyManager {
       ownerUserId?: string | null
       excludeProxyIds?: string[]
     }
-  ): ResolvedRoute {
+  ): Promise<ResolvedRoute> {
     const settings = this.database.getSettings()
     const parsed = new URL(targetUrl)
     const hostname = parsed.hostname
-    const matchedRule = this.matchBypassRule(hostname)
+    const matchedRule = await this.matchBypassRule(hostname)
     const forceIpv4 = matchedRule ? matchedRule.forceIpv4 : settings.forceIpv4
     const dohEnabled = matchedRule ? matchedRule.dohEnabled : settings.dohEnabled
     const excluded = new Set(options?.excludeProxyIds || [])
@@ -624,18 +621,15 @@ export class ProxyManager {
     }
 
     if (options?.preferredProxyMode === "specific" && options.preferredProxyId) {
-      const bound = this.getProxyById(options.preferredProxyId)
+      const bound = await this.getProxyById(options.preferredProxyId)
       if (bound && bound.enabled && !excluded.has(bound.id)) {
         const url = this.getEffectiveProxyUrl(bound)
         if (url) return { mode: "proxy", proxy: bound, effectiveProxyUrl: url, forceIpv4, dohEnabled, matchedRule }
       }
     }
 
-    // HARD STICKY LOCK (default 'auto' mode): as long as the account's pinned proxy is alive,
-    // always reuse exactly that node. Scoring, latency and geo heuristics must never migrate an
-    // account to another IP/country on their own — IP churn is what gets accounts flagged.
     if (options?.preferredProxyMode === "auto" && options.stickyProxyId && !excluded.has(options.stickyProxyId)) {
-      const pinned = this.getProxyById(options.stickyProxyId)
+      const pinned = await this.getProxyById(options.stickyProxyId)
       const pinnedAlive =
         pinned &&
         pinned.enabled &&
@@ -654,7 +648,7 @@ export class ProxyManager {
       return { mode: "direct", proxy: null, effectiveProxyUrl: null, forceIpv4, dohEnabled, matchedRule }
     }
     if (matchedRule?.strategy === "specific_proxy" && matchedRule.proxyId) {
-      const bound = this.getProxyById(matchedRule.proxyId)
+      const bound = await this.getProxyById(matchedRule.proxyId)
       if (bound && bound.enabled && !excluded.has(bound.id)) {
         const url = this.getEffectiveProxyUrl(bound)
         if (url) return { mode: "proxy", proxy: bound, effectiveProxyUrl: url, forceIpv4, dohEnabled, matchedRule }
@@ -669,7 +663,7 @@ export class ProxyManager {
 
     if (shouldUsePool) {
       const now = Date.now()
-      const allProxies = this.listProxies(options?.ownerUserId, true)
+      const allProxies = await this.listProxies(options?.ownerUserId, true)
       const lockedPoolId =
         options?.preferredProxyMode === "pool" && options.preferredProxyId
           ? options.preferredProxyId
@@ -780,12 +774,12 @@ export class ProxyManager {
     return { mode: "direct", proxy: null, effectiveProxyUrl: null, forceIpv4, dohEnabled, matchedRule }
   }
 
-  recordProxyOutcome(
+  async recordProxyOutcome(
     proxyId: string,
     hostname: string,
     outcome: { ok: boolean; statusCode: number; latencyMs: number; error?: string; blocked?: boolean }
-  ): void {
-    const proxy = this.getProxyById(proxyId)
+  ): Promise<void> {
+    const proxy = await this.getProxyById(proxyId)
     if (!proxy) return
 
     const settings = this.database.getSettings()
@@ -821,14 +815,12 @@ export class ProxyManager {
           ? "degraded"
           : proxy.healthStatus
 
-    this.database.db
-      .prepare(
-        `UPDATE proxies SET
-          health_status = ?, latency_ms = ?, verified_domains_json = ?,
-          fail_count = ?, cooldown_until = ?, last_checked_at = ?, last_error = ?, updated_at = ?
-         WHERE id = ?`
-      )
-      .run(
+    await this.database.execute(
+      `UPDATE proxies SET
+        health_status = ?, latency_ms = ?, verified_domains_json = ?,
+        fail_count = ?, cooldown_until = ?, last_checked_at = ?, last_error = ?, updated_at = ?
+       WHERE id = ?`,
+      [
         healthStatus,
         outcome.latencyMs,
         JSON.stringify(verified),
@@ -837,14 +829,15 @@ export class ProxyManager {
         nowIso,
         outcome.error || "",
         nowIso,
-        proxyId
-      )
+        proxyId,
+      ]
+    )
   }
 
   async routedFetch(url: string, options: RoutedFetchOptions = {}): Promise<RoutedFetchResult> {
     const mode = options.preferredProxyMode || "auto"
     if (mode === "specific" || mode === "direct") {
-      const route = this.resolveRoute(url, {
+      const route = await this.resolveRoute(url, {
         preferredProxyMode: mode,
         preferredProxyId: options.preferredProxyId,
         stickyProxyId: options.stickyProxyId,
@@ -861,11 +854,11 @@ export class ProxyManager {
     const triedProxyIds = new Set<string>(options.excludeProxyIds || [])
     let lastError: unknown = null
     let lastGeoBlockedResult: RoutedFetchResult | null = null
-    const enabledProxyCount = this.listProxies(options.ownerUserId, true).filter((p) => p.enabled).length
+    const enabledProxyCount = (await this.listProxies(options.ownerUserId, true)).filter((p) => p.enabled).length
     const maxProxyAttempts = Math.min(Math.max(6, enabledProxyCount), 30)
 
     for (let attempt = 0; attempt < maxProxyAttempts; attempt++) {
-      const route = this.resolveRoute(url, {
+      const route = await this.resolveRoute(url, {
         preferredProxyMode: mode,
         preferredProxyId: options.preferredProxyId,
         stickyProxyId: options.stickyProxyId,
@@ -907,7 +900,7 @@ export class ProxyManager {
             headers: res.response.headers,
           })
           if (isGeo && route.proxy) {
-            this.recordProxyOutcome(route.proxy.id, hostname, {
+            await this.recordProxyOutcome(route.proxy.id, hostname, {
               ok: false,
               statusCode: st,
               latencyMs: res.latencyMs,
@@ -936,7 +929,7 @@ export class ProxyManager {
 
     // Final fallback to direct connection when in 'auto' mode and proxies failed with transport errors
     if (mode === "auto") {
-      const directRoute = this.resolveRoute(url, {
+      const directRoute = await this.resolveRoute(url, {
         preferredProxyMode: "direct",
         ownerUserId: options.ownerUserId,
       })
@@ -1037,7 +1030,7 @@ export class ProxyManager {
               ok: true,
               statusCode: status,
               latencyMs,
-            })
+            }).catch(() => {})
           }
           resolvePromise({ response, route, latencyMs })
         }
@@ -1060,7 +1053,7 @@ export class ProxyManager {
             statusCode: 0,
             latencyMs: Date.now() - started,
             error: err.message,
-          })
+          }).catch(() => {})
         }
         reject(err)
       })
@@ -1102,7 +1095,7 @@ export class ProxyManager {
       }
 
       if (proxyId) {
-        this.recordProxyOutcome(proxyId, parsed.hostname, {
+        await this.recordProxyOutcome(proxyId, parsed.hostname, {
           ok,
           statusCode: response.status,
           latencyMs,
@@ -1122,7 +1115,7 @@ export class ProxyManager {
         blockedReason: message,
       }
       if (proxyId) {
-        this.recordProxyOutcome(proxyId, parsed.hostname, {
+        await this.recordProxyOutcome(proxyId, parsed.hostname, {
           ok: false,
           statusCode: 0,
           latencyMs,
@@ -1134,8 +1127,8 @@ export class ProxyManager {
   }
 
   async runCanarySweep(): Promise<Array<{ proxyId: string; domain: string; result: DomainVerification }>> {
-    const proxies = this.listProxies().filter((p) => p.enabled)
-    const rules = this.listBypassRules().filter((r) => r.enabled && r.canaryUrl)
+    const proxies = (await this.listProxies()).filter((p) => p.enabled)
+    const rules = (await this.listBypassRules()).filter((r) => r.enabled && r.canaryUrl)
     const results: Array<{ proxyId: string; domain: string; result: DomainVerification }> = []
 
     for (const proxy of proxies.slice(0, 12)) {
