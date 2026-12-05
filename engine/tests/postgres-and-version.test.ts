@@ -188,4 +188,35 @@ describe("PostgreSQL Driver, Persistence, Legacy SQLite Migration & 2-Digit Vers
     // No shared major returns null
     assert.equal(findLatestCommonRelease(["3.0"], ["2.0"]), null)
   })
+
+  it("zeroes legacy non-zero request_logs costs for subscription providers on startup migration", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lg-pg-subcost-"))
+    dirsToClean.push(dir)
+    const env = makeTestEnv(dir)
+    const db1 = await EngineDatabase.create(env)
+    const now = new Date().toISOString()
+    await db1.execute(
+      `INSERT INTO request_logs
+       (id, timestamp, user_id, protocol, requested_model, resolved_model, provider, status_code, latency_ms, input_tokens, output_tokens, cached_tokens, estimated_cost_usd, cost_currency, cost_native, cost_source)
+       VALUES
+       ('log_sub_1', ?, 'admin', 'agent_session', 'gemini-3-pro', 'gemini-3-pro', 'antigravity', 200, 500, 10000, 500, 0, 12.34, 'USD', 12.34, 'estimated'),
+       ('log_api_1', ?, 'admin', 'agent_session', 'deepseek-chat', 'deepseek-chat', 'deepseek', 200, 400, 10000, 500, 8000, 0.05, 'USD', 0.05, 'estimated')`,
+      [now, now]
+    )
+    await db1.close()
+
+    // Re-open database so startup migration runs
+    const db2 = await EngineDatabase.create(env)
+    const subRow = await db2.queryOne<{ estimated_cost_usd: number; cost_source: string }>(
+      "SELECT estimated_cost_usd, cost_source FROM request_logs WHERE id = 'log_sub_1'"
+    )
+    const apiRow = await db2.queryOne<{ estimated_cost_usd: number; cached_tokens: number }>(
+      "SELECT estimated_cost_usd, cached_tokens FROM request_logs WHERE id = 'log_api_1'"
+    )
+    assert.equal(Number(subRow?.estimated_cost_usd), 0)
+    assert.equal(subRow?.cost_source, "subscription")
+    assert.equal(Number(apiRow?.estimated_cost_usd), 0.05)
+    assert.equal(Number(apiRow?.cached_tokens), 8000)
+    await db2.close()
+  })
 })

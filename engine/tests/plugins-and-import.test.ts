@@ -361,4 +361,59 @@ describe("Claude-Compatible Plugins & Skills, PC AI App Session Import & Update 
     assert.equal(cfgBody.serverAutoUpdateEnabled, false)
     assert.equal(cfgBody.pinnedServerVersion, "2.0")
   })
+
+  it("exposes cached_tokens in /api/stats/tokens and supports admin-only DELETE /api/logs/requests", async () => {
+    const authHeaders = { authorization: `Bearer ${adminKey}` }
+    const now = new Date().toISOString()
+    await bundle.database.execute(
+      `INSERT INTO request_logs
+       (id, timestamp, user_id, protocol, requested_model, resolved_model, provider, status_code, latency_ms, input_tokens, output_tokens, cached_tokens, estimated_cost_usd, cost_currency, cost_native, cost_source)
+       VALUES
+       ('log_cache_1', ?, 'admin', 'agent_session', 'deepseek-flash', 'deepseek-flash', 'deepseek', 200, 350, 100000, 1200, 95000, 0.012, 'USD', 0.012, 'estimated'),
+       ('log_cache_2', ?, 'admin', 'agent_session', 'claude-sonnet-4-6', 'claude-sonnet-4-6', 'anthropic', 200, 500, 20000, 800, 10000, 0.045, 'USD', 0.045, 'estimated')`,
+      [now, now]
+    )
+
+    const statsRes = await bundle.app.inject({
+      method: "GET",
+      url: "/api/stats/tokens",
+      headers: authHeaders,
+    })
+    assert.equal(statsRes.statusCode, 200)
+    const stats = statsRes.json() as {
+      byModel: Array<{ model: string; provider: string; input_tokens: number; cached_tokens: number }>
+      byProvider: Array<{ provider: string; input_tokens: number; cached_tokens: number }>
+    }
+    const dsProvider = stats.byProvider.find((p) => p.provider === "deepseek")
+    assert.ok(dsProvider)
+    assert.equal(dsProvider!.cached_tokens, 95_000)
+    const dsModel = stats.byModel.find((m) => m.model === "deepseek-flash")
+    assert.ok(dsModel)
+    assert.equal(dsModel!.cached_tokens, 95_000)
+
+    // Delete only deepseek logs first
+    const delOne = await bundle.app.inject({
+      method: "DELETE",
+      url: "/api/logs/requests?provider=deepseek",
+      headers: authHeaders,
+    })
+    assert.equal(delOne.statusCode, 200)
+    assert.equal((delOne.json() as { ok: boolean; deleted: number }).deleted, 1)
+
+    // Delete remaining logs
+    const delAll = await bundle.app.inject({
+      method: "DELETE",
+      url: "/api/logs/requests",
+      headers: authHeaders,
+    })
+    assert.equal(delAll.statusCode, 200)
+    assert.ok((delAll.json() as { ok: boolean; deleted: number }).deleted >= 1)
+
+    const afterStats = await bundle.app.inject({
+      method: "GET",
+      url: "/api/stats/tokens",
+      headers: authHeaders,
+    })
+    assert.equal((afterStats.json() as { byProvider: unknown[] }).byProvider.length, 0)
+  })
 })

@@ -19,6 +19,13 @@ import type { CanonicalMessage, CanonicalToolCall, ChatAttachment } from "../pro
 export const CONTEXT_COMPACT_DEFAULTS = {
   /** Compact automatically once the estimated prompt fills this share of the model window. */
   autoCompactAtPct: 0.75,
+  /**
+   * Practical token ceiling for auto-compaction on ultra-long context models (e.g. 1M windows).
+   * Prevents routine agent sessions from re-sending 500K–900K tokens on every tool step.
+   */
+  autoCompactMaxTokens: 200_000,
+  /** Apply `autoCompactMaxTokens` ceiling only when the model window is at least this large. */
+  autoCompactCeilingMinWindow: 400_000,
   /** How much of the window (share) to keep verbatim after a compaction. */
   keepRecentShare: 0.25,
   keepRecentMinTokens: 8_000,
@@ -75,6 +82,22 @@ export interface CompactionRecord {
   summaryPath: string
   transcriptPath: string
   createdAt: string
+}
+
+/**
+ * Computes the effective auto-compaction trigger threshold (in tokens) for a model window.
+ * For standard windows (< 400K), uses `limitTokens * autoCompactAtPct`.
+ * For ultra-long windows (e.g. 1M), caps auto-compaction at `autoCompactMaxTokens` (200K)
+ * so routine agent loops stay fast and cost-effective.
+ */
+export function computeAutoCompactThresholdTokens(limitTokens: number, autoCompactAtPct: number): number {
+  const safeLimit = Math.max(1, Number(limitTokens) || 0)
+  const safePct = Math.max(0.1, Math.min(0.98, Number(autoCompactAtPct) || CONTEXT_COMPACT_DEFAULTS.autoCompactAtPct))
+  const raw = Math.round(safeLimit * safePct)
+  if (safeLimit >= CONTEXT_COMPACT_DEFAULTS.autoCompactCeilingMinWindow) {
+    return Math.min(raw, CONTEXT_COMPACT_DEFAULTS.autoCompactMaxTokens)
+  }
+  return raw
 }
 
 /**

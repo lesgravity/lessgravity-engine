@@ -457,13 +457,13 @@ class PricingRegistry {
     // 2. Live API model pricing catalog (account /models pricing or OpenRouter live catalog)
     const live = this.lookupLiveModelPrice(params.modelId, params.provider)
     if (live) {
-      const defaultCacheRead =
-        params.provider === "deepseek"
-          ? live.inputPer1M * 0.1
-          : params.provider === "anthropic" || params.provider === "claude"
-            ? live.inputPer1M * 0.1
-            : live.inputPer1M * 0.25
-      const cacheReadRate = live.cacheReadPer1M ?? defaultCacheRead
+      const fallbackRate = resolveModelPricingPer1M(params.modelId, params.provider)
+      const defaultCacheRatio =
+        fallbackRate.cachedRatio ??
+        (params.provider === "deepseek" || params.provider === "anthropic" || params.provider === "claude"
+          ? 0.1
+          : 0.25)
+      const cacheReadRate = live.cacheReadPer1M ?? live.inputPer1M * defaultCacheRatio
       const cacheWriteRate = live.cacheWritePer1M ?? live.inputPer1M * 1.25
 
       let usd =

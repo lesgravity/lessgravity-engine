@@ -3,6 +3,7 @@ import { describe, it } from "node:test"
 import {
   buildSummarizerMessages,
   buildTranscript,
+  computeAutoCompactThresholdTokens,
   CONTEXT_COMPACT_DEFAULTS,
   estimateMessageTokens,
   estimateMessagesTokens,
@@ -226,5 +227,14 @@ describe("context compaction helpers", () => {
       ],
     })
     assert.ok(withAttachments >= plain + 1_500, `expected attachment tokens to be counted (${plain} vs ${withAttachments})`)
+  })
+
+  it("caps auto-compaction threshold at 200K for 1M-context models while keeping percentage for standard windows", () => {
+    assert.equal(computeAutoCompactThresholdTokens(128_000, 0.75), 96_000)
+    assert.equal(computeAutoCompactThresholdTokens(200_000, 0.75), 150_000)
+    // 1M context models cap practical auto-compaction at 200K instead of 750K
+    assert.equal(computeAutoCompactThresholdTokens(1_000_000, 0.75), CONTEXT_COMPACT_DEFAULTS.autoCompactMaxTokens)
+    // Explicit lower percentage on 1M (e.g. 15% = 150K) is respected when below the 200K ceiling
+    assert.equal(computeAutoCompactThresholdTokens(1_000_000, 0.15), 150_000)
   })
 })

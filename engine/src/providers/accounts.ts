@@ -773,6 +773,47 @@ export class AccountManager {
     )
   }
 
+  /**
+   * Re-syncs cached `quota.billing.spentUsd` / `spentNative` on PAYG accounts from `request_logs`
+   * (called after an admin clears request logs so budget guards & cards reflect the reset immediately).
+   */
+  async reconcileBillingSpend(provider?: string): Promise<number> {
+    const rows = provider
+      ? await this.database.query<Record<string, unknown>>(
+          "SELECT * FROM accounts WHERE provider = ?",
+          [provider]
+        )
+      : await this.database.query<Record<string, unknown>>("SELECT * FROM accounts")
+    const now = new Date().toISOString()
+    let updated = 0
+    for (const row of rows) {
+      const acc = this.mapRow(row)
+      if (acc.authType !== "api_key" && acc.authType !== "relay") continue
+      const cur = acc.quota.billing?.balanceCurrency || "USD"
+      const spend = await this.getAccountSpendStats(acc.id, cur)
+      const nextQuota: AccountQuotaState = {
+        ...acc.quota,
+        billing: {
+          ...(acc.quota.billing || { mode: "payg" }),
+          mode: "payg",
+          balanceCurrency: cur,
+          spentUsd: spend.spentUsd,
+          spent24hUsd: spend.spent24hUsd,
+          spentNative: spend.spentNative,
+          spent24hNative: spend.spent24hNative,
+          requests24h: spend.requests24h,
+          tokens24h: spend.tokens24h,
+        },
+      }
+      await this.database.execute(
+        "UPDATE accounts SET quota_json = ?, updated_at = ? WHERE id = ?",
+        [JSON.stringify(nextQuota), now, acc.id]
+      )
+      updated++
+    }
+    return updated
+  }
+
   async markAccountIssue(
     accountId: string,
     status: AccountHealthStatus,

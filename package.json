@@ -1,10 +1,10 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "lessgravity-engine",
-  "version": "1.0.0",
+  "version": "2.3.0",
   "private": true,
   "type": "module",
-  "description": "Lessgravity Engine — self-hosted multi-account AI gateway, anti-block router and persistent agent sandbox in a single Docker container",
+  "description": "Lessgravity Engine — self-hosted PostgreSQL AI gateway, anti-block router, Claude-compatible plugins and isolated agent sandbox in Docker",
   "license": "MIT",
   "engines": {
     "node": ">=22.13.0"

@@ -1225,6 +1225,19 @@ function buildUpstreamRequest(
   }
 }
 
+/**
+ * Extracts total prompt/input tokens from an OpenAI-compatible `usage` payload.
+ * Falls back to `prompt_cache_hit_tokens + prompt_cache_miss_tokens` for relays/endpoints
+ * that report cache hit/miss counters without populating `prompt_tokens`.
+ */
+function extractOpenAiInputTokens(u: Record<string, unknown>, fallback = 0): number {
+  const direct = Number(u.prompt_tokens || 0)
+  if (direct > 0) return direct
+  const hitMiss = Number(u.prompt_cache_hit_tokens || 0) + Number(u.prompt_cache_miss_tokens || 0)
+  if (hitMiss > 0) return hitMiss
+  return fallback
+}
+
 export async function invokeUpstreamChat(params: {
   account: AccountRecord
   request: CanonicalChatRequest
@@ -1293,7 +1306,7 @@ export async function invokeUpstreamChat(params: {
     const fr = String(choice?.finish_reason || "stop")
     finishReason = fr === "tool_calls" || toolCalls.length > 0 ? "tool_calls" : fr === "length" ? "length" : "stop"
     const u = (json.usage as Record<string, unknown>) || {}
-    usage.inputTokens = Number(u.prompt_tokens || 0)
+    usage.inputTokens = extractOpenAiInputTokens(u, 0)
     usage.outputTokens = Number(u.completion_tokens || 0)
     usage.cachedTokens = Number(
       ((u.prompt_tokens_details as Record<string, unknown> | undefined)?.cached_tokens) ||
@@ -1499,7 +1512,7 @@ export async function* streamUpstreamChat(params: {
         if (choice?.finish_reason === "length") finishReason = "length"
         if (parsed.usage && typeof parsed.usage === "object") {
           const u = parsed.usage as Record<string, unknown>
-          usage.inputTokens = Number(u.prompt_tokens || usage.inputTokens)
+          usage.inputTokens = extractOpenAiInputTokens(u, usage.inputTokens)
           usage.outputTokens = Number(u.completion_tokens || usage.outputTokens)
           const cached = Number(
             ((u.prompt_tokens_details as Record<string, unknown> | undefined)?.cached_tokens) ||

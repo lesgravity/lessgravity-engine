@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
+import { estimateCostUsd } from "../src/providers/catalog.js"
 import { parseCopilotUserQuota } from "../src/providers/copilot-quota.js"
 import { pricingRegistry, resolveEffectiveContextWindow } from "../src/providers/pricing.js"
 
@@ -228,5 +229,28 @@ describe("API-first multi-currency pricing engine", () => {
     })
     assert.equal(catCost.costSource, "api_catalog")
     assert.ok(Math.abs(catCost.costUsd - 10) < 0.001, `Expected $10, got $${catCost.costUsd}`)
+  })
+
+  it("preserves provider-specific cachedRatio in estimateCostUsd even when model exists in static catalog", () => {
+    // deepseek-chat is in MODEL_CATALOG (input $0.27/1M) with cachedRatio 0.1 (NOT default 0.25!)
+    const dsChatCached = estimateCostUsd("deepseek-chat", "deepseek", 1_000_000, 0, 1_000_000)
+    assert.ok(
+      Math.abs(dsChatCached - 0.027) < 0.001,
+      `Expected 1M cached deepseek-chat input ≈ $0.027 (0.1x), got $${dsChatCached}`
+    )
+
+    // deepseek-flash has cachedRatio 0.02 (2% of $0.30/1M = $0.006/1M cached)
+    const dsFlashCached = estimateCostUsd("deepseek-flash", "deepseek", 1_000_000, 0, 1_000_000)
+    assert.ok(
+      Math.abs(dsFlashCached - 0.006) < 0.0005,
+      `Expected 1M cached deepseek-flash input ≈ $0.006 (0.02x), got $${dsFlashCached}`
+    )
+
+    // claude-sonnet-4-6 has cachedRatio 0.1 (10% of $3.00/1M = $0.30/1M cached)
+    const claudeCached = estimateCostUsd("claude-sonnet-4-6", "anthropic", 1_000_000, 0, 1_000_000)
+    assert.ok(
+      Math.abs(claudeCached - 0.3) < 0.005,
+      `Expected 1M cached claude-sonnet-4-6 input ≈ $0.30 (0.1x), got $${claudeCached}`
+    )
   })
 })

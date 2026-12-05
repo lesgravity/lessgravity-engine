@@ -401,11 +401,18 @@ export function estimateCostUsd(
   if (safeIn === 0 && safeOut === 0) return 0
 
   const def = findModelDef(modelId, provider)
+  const fallbackRate = resolveModelPricingPer1M(modelId, provider)
   const rate: ModelRatePer1M = def
-    ? { input: def.inputCostPer1M, output: def.outputCostPer1M }
-    : resolveModelPricingPer1M(modelId, provider)
+    ? {
+        input: def.inputCostPer1M,
+        output: def.outputCostPer1M,
+        cachedRatio: fallbackRate.cachedRatio,
+      }
+    : fallbackRate
 
-  const cachedRatio = rate.cachedRatio ?? 0.25
+  const cachedRatio =
+    rate.cachedRatio ??
+    (provider === "deepseek" || provider === "anthropic" || provider === "claude" ? 0.1 : 0.25)
   const uncachedIn = safeIn - safeCached
   const raw =
     (uncachedIn / 1_000_000) * rate.input +

@@ -472,6 +472,9 @@ export class EngineDatabase {
       ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS slug TEXT NOT NULL DEFAULT '';
       ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'local';
       ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS source_url TEXT NOT NULL DEFAULT '';
+      UPDATE request_logs
+        SET estimated_cost_usd = 0, cost_native = 0, cost_source = 'subscription'
+        WHERE estimated_cost_usd > 0 AND provider IN ('antigravity', 'copilot', 'zcode');
     `)
   }
 

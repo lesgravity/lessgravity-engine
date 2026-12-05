@@ -29,6 +29,7 @@ import { generateId } from "../security/crypto.js"
 import {
   buildSummarizerMessages,
   buildTranscript,
+  computeAutoCompactThresholdTokens,
   CONTEXT_COMPACT_DEFAULTS,
   estimateMessagesTokens,
   estimateTokens,
@@ -3265,11 +3266,6 @@ export class AgentSessionRunner {
       typeof session.metadata?.projectTreeSummary === "string"
         ? session.metadata.projectTreeSummary
         : ""
-    const isDefaultTitle =
-      !session.title ||
-      /^Сессия\s*№\s*\d+$/i.test(session.title.trim()) ||
-      session.title === "Новая сессия" ||
-      session.title === "New Session"
 
     const permMode = (session.metadata?.permissionMode as PcPermissionMode | undefined) || "ask_always"
     const permDesc =
@@ -3312,9 +3308,7 @@ export class AgentSessionRunner {
       "- `temp/.followg` lists tracked FILE paths (one file per line; directories ignored) synced bidirectionally between server sandbox and PC.",
       "- Use `followg_project_inspect` to preview folder counts/sizes without pulling contents, and `followg_sync_paths` to index & sync specific directories or files into `.followg` + sandbox (respecting `.ignoreg`). Never pull unnecessary junk.",
       "- Deleting a tracked file deletes it everywhere (sandbox + PC).",
-      isDefaultTitle
-        ? `SESSION TITLE: Current title is '${session.title}'. Once you understand the user's task, call session_set_title once with a crisp 2–5 word title in the user's language.`
-        : "",
+      "SESSION TITLE: If this session still has a generic placeholder title (such as 'Новая сессия', 'New Session', or 'Сессия №N'), call `session_set_title` once with a crisp 2–5 word title in the user's language.",
     ]
       .filter(Boolean)
       .join("\n")
@@ -3518,7 +3512,7 @@ export class AgentSessionRunner {
     const canCompact = Boolean(
       selectCompactionBoundary(view.messages, {
         limitTokens,
-        keepRecentTokens: Math.max(2_000, Math.round(limitTokens * 0.05)),
+        keepRecentTokens: Math.max(2_000, Math.min(20_000, Math.round(limitTokens * 0.05))),
         minKeepMessages: 2,
         applyPromptCaps: true,
       })
@@ -3638,11 +3632,18 @@ export class AgentSessionRunner {
     const shares = opts?.force
       ? [0.12, 0.05, 0.02, 0.01]
       : [CONTEXT_COMPACT_DEFAULTS.keepRecentShare, 0.12, 0.05, 0.02]
+    const effectiveCompactWindow =
+      limitTokens >= CONTEXT_COMPACT_DEFAULTS.autoCompactCeilingMinWindow
+        ? Math.min(limitTokens, CONTEXT_COMPACT_DEFAULTS.autoCompactMaxTokens)
+        : limitTokens
     let boundary: ReturnType<typeof selectCompactionBoundary> = null
     for (const share of shares) {
       const candidate = selectCompactionBoundary(activeMessages, {
         limitTokens,
-        keepRecentTokens: Math.max(1_500, Math.round(limitTokens * share)),
+        keepRecentTokens: Math.max(
+          1_500,
+          Math.min(CONTEXT_COMPACT_DEFAULTS.keepRecentMaxTokens, Math.round(effectiveCompactWindow * share))
+        ),
         minKeepMessages: opts?.force ? 1 : share <= 0.05 ? 2 : CONTEXT_COMPACT_DEFAULTS.minKeepMessages,
         minCoveredMessages: 2,
         applyPromptCaps: true,
@@ -3808,27 +3809,41 @@ export class AgentSessionRunner {
     )
 
     let autoCompactAttempts = 0
+    // Prefix-cache stability: pin `messages[0]` per (orchestratorRole, pcOnline) within a run so
+    // intermediate `session_update_plan` / `terminal_open` / `session_temp_write` mutations never
+    // invalidate DeepSeek / Anthropic / OpenAI KV prompt caches across tool-calling steps.
+    // Cleared automatically whenever compaction rebuilds history.
+    const pinnedSystemPrompts = new Map<string, string>()
+
     for (let step = 0; !signal.aborted; step++) {
       if (signal.aborted) break
       let currentSession = await this.getSession(sessionId)
       if (!currentSession) break
 
-      // Auto-compaction: keep every request inside the model window instead of re-sending ~1M tokens.
+      // Auto-compaction: keep every request inside the practical context budget instead of re-sending ~800K tokens.
       if (settings.autoCompactEnabled && autoCompactAttempts < 3) {
         const preStatus = await this.getContextStatus(auth, currentSession)
-        if (preStatus.percent >= settings.autoCompactAtPct * 100 && preStatus.canCompact) {
+        const autoThresholdTokens = computeAutoCompactThresholdTokens(
+          preStatus.limitTokens,
+          settings.autoCompactAtPct
+        )
+        if (preStatus.usedTokens >= autoThresholdTokens && preStatus.canCompact) {
           autoCompactAttempts++
           this.publishStage(
             currentSession.userId,
             sessionId,
             runId,
             "compacting",
-            `Контекст заполнен на ${Math.round(preStatus.percent)}% — сжимаю историю...`,
+            `Контекст достиг ${preStatus.usedTokens.toLocaleString("ru-RU")} токенов — сжимаю историю...`,
             `${preStatus.usedTokens} / ${preStatus.limitTokens} токенов`
           )
           const compacted = await this.compactContext(auth, sessionId, { mode: "auto", signal }).catch(() => null)
-          if (compacted?.ok) currentSession = (await this.getSession(sessionId)) || currentSession
-          else autoCompactAttempts = 3 // no gain / nothing to compact — don't hammer it every step
+          if (compacted?.ok) {
+            currentSession = (await this.getSession(sessionId)) || currentSession
+            pinnedSystemPrompts.clear()
+          } else {
+            autoCompactAttempts = 3 // no gain / nothing to compact — don't hammer it every step
+          }
         }
       }
 
@@ -3862,10 +3877,16 @@ export class AgentSessionRunner {
 
       const history = await this.listMessages(sessionId)
       const contextView = this.buildContextView(currentSession, history)
+      const promptCacheKey = `${activeStage?.role || "default"}:${pcOnline ? 1 : 0}`
+      let systemPromptContent = pinnedSystemPrompts.get(promptCacheKey)
+      if (!systemPromptContent) {
+        systemPromptContent = await this.buildEnvironmentSystemPrompt(auth, currentSession, activeStage)
+        pinnedSystemPrompts.set(promptCacheKey, systemPromptContent)
+      }
       const canonicalMessages: CanonicalMessage[] = [
         {
           role: "system",
-          content: await this.buildEnvironmentSystemPrompt(auth, currentSession, activeStage),
+          content: systemPromptContent,
         },
         ...(contextView.summaryText ? [{ role: "system" as const, content: contextView.summaryText }] : []),
         ...this.toCanonicalHistory(contextView.messages),
@@ -4058,14 +4079,17 @@ export class AgentSessionRunner {
               signal,
             }).catch(() => null)
             if (emergency?.ok) {
+              pinnedSystemPrompts.clear()
               const refreshedSess = (await this.getSession(sessionId)) || currentSession
               const refreshedView = this.buildContextView(refreshedSess, await this.listMessages(sessionId))
+              const refreshedSysPrompt = await this.buildEnvironmentSystemPrompt(auth, refreshedSess, activeStage)
+              pinnedSystemPrompts.set(promptCacheKey, refreshedSysPrompt)
               canonicalMessages.splice(
                 0,
                 canonicalMessages.length,
                 {
                   role: "system",
-                  content: await this.buildEnvironmentSystemPrompt(auth, refreshedSess, activeStage),
+                  content: refreshedSysPrompt,
                 },
                 ...(refreshedView.summaryText
                   ? [{ role: "system" as const, content: refreshedView.summaryText }]

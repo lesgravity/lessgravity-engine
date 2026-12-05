@@ -1364,12 +1364,14 @@ export function registerAdminAndManagementRoutes(
       requests: number
       input_tokens: number
       output_tokens: number
+      cached_tokens: number
       cost_usd: number
       total_latency_ms: number
     }>(
       `SELECT resolved_model as model, provider, COUNT(*) as requests,
         COALESCE(SUM(input_tokens), 0) as input_tokens,
         COALESCE(SUM(output_tokens), 0) as output_tokens,
+        COALESCE(SUM(cached_tokens), 0) as cached_tokens,
         COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
         COALESCE(SUM(latency_ms), 0) as total_latency_ms
        FROM request_logs ${whereClause}
@@ -1387,6 +1389,7 @@ export function registerAdminAndManagementRoutes(
         requests: number
         input_tokens: number
         output_tokens: number
+        cached_tokens: number
         cost_usd_exact: number
         total_latency_ms: number
         efforts: Set<string>
@@ -1406,6 +1409,7 @@ export function registerAdminAndManagementRoutes(
           requests: 0,
           input_tokens: 0,
           output_tokens: 0,
+          cached_tokens: 0,
           cost_usd_exact: 0,
           total_latency_ms: 0,
           efforts: new Set<string>(),
@@ -1415,6 +1419,7 @@ export function registerAdminAndManagementRoutes(
       agg.requests += Number(r.requests || 0)
       agg.input_tokens += Number(r.input_tokens || 0)
       agg.output_tokens += Number(r.output_tokens || 0)
+      agg.cached_tokens += Number(r.cached_tokens || 0)
       agg.cost_usd_exact += Number(r.cost_usd || 0)
       agg.total_latency_ms += Number(r.total_latency_ms || 0)
       if (parsed.effort) agg.efforts.add(parsed.effort)
@@ -1428,6 +1433,7 @@ export function registerAdminAndManagementRoutes(
         requests: a.requests,
         input_tokens: a.input_tokens,
         output_tokens: a.output_tokens,
+        cached_tokens: a.cached_tokens,
         cost_usd: Number(a.cost_usd_exact.toFixed(3)),
         cost_usd_exact: Number(a.cost_usd_exact.toFixed(6)),
         avg_latency_ms: Math.round(a.total_latency_ms / Math.max(1, a.requests)),
@@ -1446,11 +1452,13 @@ export function registerAdminAndManagementRoutes(
       requests: number
       input_tokens: number
       output_tokens: number
+      cached_tokens: number
       cost_usd: number
     }>(
       `SELECT provider, COUNT(*) as requests,
         COALESCE(SUM(input_tokens), 0) as input_tokens,
         COALESCE(SUM(output_tokens), 0) as output_tokens,
+        COALESCE(SUM(cached_tokens), 0) as cached_tokens,
         COALESCE(SUM(estimated_cost_usd), 0) as cost_usd
        FROM request_logs ${whereClause}
        GROUP BY provider ORDER BY requests DESC`,
@@ -1464,12 +1472,32 @@ export function registerAdminAndManagementRoutes(
         requests: Number(r.requests || 0),
         input_tokens: Number(r.input_tokens || 0),
         output_tokens: Number(r.output_tokens || 0),
+        cached_tokens: Number(r.cached_tokens || 0),
         cost_usd: Number(exact.toFixed(3)),
         cost_usd_exact: Number(exact.toFixed(6)),
       }
     })
 
     return { byModel, byProvider }
+  })
+
+  app.delete("/api/logs/requests", { preHandler: authService.requireAdmin }, async (req) => {
+    const q = (req.query || {}) as { provider?: string }
+    const provider = q.provider?.trim() || ""
+    const res = provider
+      ? await database.execute("DELETE FROM request_logs WHERE provider = ?", [provider])
+      : await database.execute("DELETE FROM request_logs")
+    const deleted = Number(res.changes || 0)
+    await accounts.reconcileBillingSpend(provider || undefined).catch(() => {})
+    await database.addAuditLog({
+      actorUserId: req.auth!.userId,
+      action: "request_logs.clear",
+      targetType: "request_logs",
+      targetId: provider || "all",
+      details: { deleted, provider: provider || null },
+      ipAddress: req.ip,
+    })
+    return { ok: true, deleted }
   })
 
   app.get("/api/logs/audit", { preHandler: authService.requireAdmin }, async () => {
