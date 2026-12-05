@@ -400,15 +400,48 @@ export class PluginManager {
     return ok
   }
 
+  private mergeWithClientPlugins(
+    serverPlugins: InstalledPlugin[],
+    extraLocalPlugins?: InstalledPlugin[]
+  ): InstalledPlugin[] {
+    const activeServer = serverPlugins.filter((p) => p.enabled)
+    if (!Array.isArray(extraLocalPlugins) || extraLocalPlugins.length === 0) {
+      return activeServer
+    }
+    const bySlug = new Map<string, InstalledPlugin>()
+    for (const p of activeServer) bySlug.set(p.slug, p)
+    for (const lp of extraLocalPlugins) {
+      if (!lp || !lp.enabled || !lp.slug) continue
+      bySlug.set(lp.slug, {
+        ...lp,
+        skills: Array.isArray(lp.skills) ? lp.skills : [],
+        rules: Array.isArray(lp.rules) ? lp.rules : [],
+        agents: Array.isArray(lp.agents) ? lp.agents : [],
+        mcpServers: Array.isArray(lp.mcpServers) ? lp.mcpServers : [],
+        hooks: Array.isArray(lp.hooks) ? lp.hooks : [],
+        settingsSchema: Array.isArray(lp.settingsSchema) ? lp.settingsSchema : [],
+        settingsValues: lp.settingsValues && typeof lp.settingsValues === "object" ? lp.settingsValues : {},
+      })
+    }
+    return Array.from(bySlug.values())
+  }
+
   /**
    * Builds a compact prompt section describing active plugin rules, active settings,
    * and available skills (full skill instructions are loaded lazily via `skill_load` to save tokens!).
+   * Supports merging per-session client-local PC plugins alongside server-installed plugins.
    */
-  async buildPromptContextForUser(auth: AuthContext): Promise<{
+  async buildPromptContextForUser(
+    auth: AuthContext,
+    extraLocalPlugins?: InstalledPlugin[]
+  ): Promise<{
     promptSection: string
     skillCount: number
   }> {
-    const activePlugins = (await this.listVisiblePlugins(auth)).filter((p) => p.enabled)
+    const activePlugins = this.mergeWithClientPlugins(
+      await this.listVisiblePlugins(auth),
+      extraLocalPlugins
+    )
     if (activePlugins.length === 0) return { promptSection: "", skillCount: 0 }
 
     const ruleLines: string[] = []
@@ -455,12 +488,13 @@ export class PluginManager {
 
   async loadSkillContent(
     auth: AuthContext,
-    skillQuery: string
+    skillQuery: string,
+    extraLocalPlugins?: InstalledPlugin[]
   ): Promise<{ ok: boolean; plugin?: string; skill?: PluginSkill; settings?: Record<string, unknown>; error?: string }> {
     const q = String(skillQuery || "").trim().toLowerCase()
     if (!q) return { ok: false, error: "skill identifier is required" }
 
-    const active = (await this.listVisiblePlugins(auth)).filter((p) => p.enabled)
+    const active = this.mergeWithClientPlugins(await this.listVisiblePlugins(auth), extraLocalPlugins)
     for (const p of active) {
       for (const s of p.skills) {
         if (!s.enabled) continue
@@ -568,11 +602,7 @@ export class PluginManager {
     )
   }
 
-  /**
-   * Foundation for GitHub marketplace discovery: searches public GitHub repositories
-   * tagged with `lessgravity-plugin` or `claude-code-plugin` / `agent-skill`.
-   */
-  async searchGitHubPlugins(query: string): Promise<
+  private async runGitHubSearch(searchQuery: string): Promise<
     Array<{
       fullName: string
       name: string
@@ -584,11 +614,7 @@ export class PluginManager {
       author: string
     }>
   > {
-    const q = String(query || "").trim()
-    const searchQuery = q
-      ? `${q} (topic:lessgravity-plugin OR topic:claude-code-plugin OR topic:claude-skill)`
-      : "topic:lessgravity-plugin OR topic:claude-code-plugin"
-    const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(searchQuery)}&sort=stars&order=desc&per_page=15`
+    const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(searchQuery)}&sort=stars&order=desc&per_page=20`
     const res = await fetch(url, {
       headers: {
         Accept: "application/vnd.github+json",
@@ -596,9 +622,7 @@ export class PluginManager {
       },
       signal: AbortSignal.timeout(10_000),
     })
-    if (!res.ok) {
-      return []
-    }
+    if (!res.ok) return []
     const json = (await res.json()) as {
       items?: Array<{
         full_name: string
@@ -621,5 +645,33 @@ export class PluginManager {
       updatedAt: item.updated_at,
       author: item.owner?.login || "",
     }))
+  }
+
+  /**
+   * GitHub marketplace discovery: searches public GitHub repositories compatible with
+   * Lessgravity and Claude Code (`lessgravity-plugin`, `claude-code-plugin`, `claude-skills`, `agent-skills`).
+   */
+  async searchGitHubPlugins(query: string): Promise<
+    Array<{
+      fullName: string
+      name: string
+      description: string
+      stars: number
+      url: string
+      topics: string[]
+      updatedAt: string
+      author: string
+    }>
+  > {
+    const q = String(query || "").trim()
+    const primary = q
+      ? `${q} (topic:lessgravity-plugin OR topic:claude-code-plugin OR topic:claude-skills OR topic:agent-skills OR topic:claude-code)`
+      : "topic:lessgravity-plugin OR topic:claude-code-plugin OR topic:claude-skills OR topic:agent-skills"
+    const hits = await this.runGitHubSearch(primary)
+    if (hits.length > 0) return hits
+    const fallback = q
+      ? `${q} ("claude code" OR "SKILL.md" OR "claude skill" OR "lessgravity") in:name,description,readme`
+      : '"claude-code" skills in:name,description'
+    return await this.runGitHubSearch(fallback)
   }
 }

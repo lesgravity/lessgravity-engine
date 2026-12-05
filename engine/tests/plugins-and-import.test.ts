@@ -182,6 +182,71 @@ describe("Claude-Compatible Plugins & Skills, PC AI App Session Import & Update 
       headers: { authorization: `Bearer ${adminKey}` },
     })
     assert.equal(delRes.statusCode, 200)
+
+    // Ephemeral client-side PC-local plugin merges into prompt & skill_load without persisting on server
+    const fakeAuth = {
+      userId: "user_regular_1",
+      username: "alice",
+      role: "user" as const,
+      isMasterAdmin: false,
+      scopes: ["*"],
+      quotas: {
+        maxRequestsPerMinute: 60,
+        maxDailyTokens: 1_000_000,
+        maxMonthlyTokens: 10_000_000,
+        allowedProviders: ["*"],
+        allowedModels: ["*"],
+        canUseSharedAccounts: true,
+        canAddOwnAccounts: true,
+        canUseSandbox: true,
+        canUsePcBridge: true,
+        canManageOwnProxies: true,
+        maxConcurrentSessions: 5,
+      },
+    }
+    const now = new Date().toISOString()
+    const pcOnlyPlugin = {
+      id: "local_pc-only-helper",
+      ownerUserId: null,
+      isShared: false,
+      slug: "pc-only-helper",
+      name: "PC Only Helper",
+      version: "1.0",
+      description: "Runs only on user PC",
+      author: "alice",
+      format: "claude-code" as const,
+      source: "local" as const,
+      sourceUrl: "",
+      enabled: true,
+      manifest: { name: "PC Only Helper", version: "1.0", description: "Runs only on user PC" },
+      skills: [
+        {
+          id: "local-audit",
+          name: "local-audit",
+          command: "/local-audit",
+          description: "Run local-only audit",
+          content: "Inspect only local project conventions.",
+          enabled: true,
+        },
+      ],
+      rules: [{ id: "pc-rule", title: "PC Rule", content: "Always check local lint.", alwaysApply: true }],
+      agents: [],
+      mcpServers: [],
+      hooks: [],
+      settingsSchema: [],
+      settingsValues: {},
+      createdAt: now,
+      updatedAt: now,
+    }
+    const ctxWithLocal = await bundle.plugins.buildPromptContextForUser(fakeAuth, [pcOnlyPlugin])
+    assert.ok(ctxWithLocal.promptSection.includes("pc-only-helper:local-audit"))
+    assert.ok(ctxWithLocal.promptSection.includes("Always check local lint."))
+    const loadedLocal = await bundle.plugins.loadSkillContent(fakeAuth, "/local-audit", [pcOnlyPlugin])
+    assert.equal(loadedLocal.ok, true)
+    assert.equal(loadedLocal.skill?.content, "Inspect only local project conventions.")
+    // Confirm the PC-only plugin was NOT persisted to the server database
+    const serverCheck = await bundle.plugins.listVisiblePlugins(fakeAuth)
+    assert.equal(serverCheck.some((p) => p.slug === "pc-only-helper"), false)
   })
 
   it("imports external PC AI app sessions, auto-creates projects by rootPath, and deduplicates re-imports", async () => {

@@ -183,6 +183,7 @@ export function registerSessionAndBridgeRoutes(
       permissionMode?: "ask_always" | "ask_smart" | "full_access"
       reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
       queue?: boolean
+      clientPlugins?: unknown[]
     }
     const hasAttachments = Array.isArray(body.attachments) && body.attachments.length > 0
     if (!body.content?.trim() && !hasAttachments) {
@@ -196,6 +197,7 @@ export function registerSessionAndBridgeRoutes(
         permissionMode: body.permissionMode,
         reasoningEffort: body.reasoningEffort,
         queue: body.queue,
+        clientPlugins: Array.isArray(body.clientPlugins) ? (body.clientPlugins as never) : undefined,
       })
       return res
     } catch (err) {
@@ -363,9 +365,15 @@ export function registerSessionAndBridgeRoutes(
       model?: string
       permissionMode?: "ask_always" | "ask_smart" | "full_access"
       reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+      clientPlugins?: unknown[]
     }
     try {
-      return await sessions.continueSession(req.auth!, id, body)
+      return await sessions.continueSession(req.auth!, id, {
+        model: body.model,
+        permissionMode: body.permissionMode,
+        reasoningEffort: body.reasoningEffort,
+        clientPlugins: Array.isArray(body.clientPlugins) ? (body.clientPlugins as never) : undefined,
+      })
     } catch (err) {
       return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
     }

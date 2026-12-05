@@ -3,6 +3,7 @@ import { join } from "node:path"
 import type { EngineDatabase } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
 import type { PluginManager } from "../plugins/manager.js"
+import type { InstalledPlugin } from "../plugins/types.js"
 import { isSubscriptionBilling } from "../providers/catalog.js"
 import { looksLikeSimpleChat, type OrchestratorStage } from "../providers/orchestrator.js"
 import { pricingRegistry, resolveEffectiveContextWindow } from "../providers/pricing.js"
@@ -156,6 +157,8 @@ export class AgentSessionRunner {
       resolve: (answer: AgentQuestionAnswer) => void
     }
   >()
+  /** Ephemeral per-session local PC plugins supplied by the user's client (never persisted globally on server). */
+  private readonly sessionClientPlugins = new Map<string, InstalledPlugin[]>()
   constructor(
     private readonly database: EngineDatabase,
     private readonly router: GatewayRouter,
@@ -592,6 +595,7 @@ export class AgentSessionRunner {
   async deleteSession(id: string): Promise<boolean> {
     await this.stopRun(id)
     await this.terminals.closeAllForSession(id)
+    this.sessionClientPlugins.delete(id)
     this.sandbox.cleanupSessionTemp(id)
     this.sandbox.forgetScopeCache(id)
     const res = await this.database.execute("DELETE FROM sessions WHERE id = ?", [id])
@@ -2677,6 +2681,7 @@ export class AgentSessionRunner {
       permissionMode?: PcPermissionMode
       reasoningEffort?: EffortLevel
       queue?: boolean
+      clientPlugins?: InstalledPlugin[]
     }
   ): Promise<{
     queued: boolean
@@ -2689,6 +2694,10 @@ export class AgentSessionRunner {
     if (!session) throw new Error("Session not found")
     if (session.userId !== auth.userId && auth.role !== "admin") {
       throw new Error("Forbidden: session belongs to another user")
+    }
+    if (Array.isArray(params.clientPlugins)) {
+      if (params.clientPlugins.length > 0) this.sessionClientPlugins.set(sessionId, params.clientPlugins)
+      else this.sessionClientPlugins.delete(sessionId)
     }
 
     const storedAttachments = this.persistUploadedAttachments(sessionId, params.attachments)
@@ -2855,12 +2864,17 @@ export class AgentSessionRunner {
       model?: string
       permissionMode?: PcPermissionMode
       reasoningEffort?: EffortLevel
+      clientPlugins?: InstalledPlugin[]
     }
   ): Promise<{ runId: string; removedErrorMessages: number }> {
     const session = await this.getSession(sessionId)
     if (!session) throw new Error("Session not found")
     if (session.userId !== auth.userId && auth.role !== "admin") {
       throw new Error("Forbidden: session belongs to another user")
+    }
+    if (Array.isArray(params?.clientPlugins)) {
+      if (params.clientPlugins.length > 0) this.sessionClientPlugins.set(sessionId, params.clientPlugins)
+      else this.sessionClientPlugins.delete(sessionId)
     }
 
     if (params?.model && params.model !== session.model) {
@@ -3328,8 +3342,11 @@ export class AgentSessionRunner {
       .filter(Boolean)
       .join("\n")
 
+    const localClientPlugins = this.sessionClientPlugins.get(session.id)
     const pluginCtx = this.plugins
-      ? await this.plugins.buildPromptContextForUser(auth).catch(() => ({ promptSection: "", skillCount: 0 }))
+      ? await this.plugins
+          .buildPromptContextForUser(auth, localClientPlugins)
+          .catch(() => ({ promptSection: "", skillCount: 0 }))
       : { promptSection: "", skillCount: 0 }
 
     const parts = [
@@ -4576,7 +4593,7 @@ export class AgentSessionRunner {
     if (name === "skill_load") {
       if (!this.plugins) return { ok: false, error: "Plugin manager not initialized" }
       const skillName = String(args.skill || "").trim()
-      return await this.plugins.loadSkillContent(auth, skillName)
+      return await this.plugins.loadSkillContent(auth, skillName, this.sessionClientPlugins.get(session.id))
     }
 
     // 0c. Persistent Multi-Terminal Tools (jailed server sandbox terminals OR local PC terminals via PC Bridge)

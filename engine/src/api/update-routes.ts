@@ -160,9 +160,9 @@ export function registerUpdateRoutes(
       compatible,
       requiresSyncUpdate: !compatible,
       reason: !compatible
-        ? `Несовместимые основные версии: клиент v${clientVersion} и сервер v${ENGINE_VERSION}. Требуется синхронное обновление до общей версии v${targetCommonTag}.`
+        ? `Несовместимые версии: клиент v${clientVersion} и сервер v${ENGINE_VERSION}. Рекомендуется обновиться до общей версии v${targetCommonTag}.`
         : clientUpdateAvailable || serverUpdateAvailable
-          ? "Доступно минорное обновление (совместимо, обновление необязательно)."
+          ? "Доступно обновление (текущие версии совместимы, обновление необязательно)."
           : "Установлена актуальная совместимая версия.",
       recommendedCommonVersion: targetCommonTag,
       recommendedClientVersion: common?.clientVersion || latestDesktop?.version || clientVersion || ENGINE_VERSION,
