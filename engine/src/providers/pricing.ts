@@ -11,11 +11,11 @@ import type { CanonicalUsage, CostSource, ProviderId } from "./types.js"
  *   2. Direct upstream API response cost (e.g. OpenRouter `usage.cost`, xAI `cost_in_usd_ticks`,
  *      or any OpenAI-compatible relay returning `usage.cost`) -> ("api_response").
  *   3. Live API-discovered per-model pricing (provider `/models` pricing first, then OpenRouter's
- *      public live `/api/v1/models` pricing & context-window catalog cached in SQLite) -> ("api_catalog").
+ *      public live `/api/v1/models` pricing & context-window catalog cached in PostgreSQL) -> ("api_catalog").
  *   4. Accurate fallback rates with proper cache-read & cache-write discounts -> ("estimated").
  *
  * Currency handling:
- *   - Fetches live FX rates (USD -> CNY / RUB / EUR / GBP) cached in SQLite for 12h with safe fallbacks.
+ *   - Fetches live FX rates (USD -> CNY / RUB / EUR / GBP) cached in PostgreSQL for 12h with safe fallbacks.
  *   - Converts every request's cost into BOTH `costUsd` (for cross-account aggregation) AND
  *     `costNative` in the account's real billing currency (e.g. CNY for DeepSeek China accounts),
  *     so ¥5 CNY is NEVER displayed or booked as $5 USD!

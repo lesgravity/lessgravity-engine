@@ -27,7 +27,7 @@ export const CONTEXT_COMPACT_DEFAULTS = {
   minKeepMessages: 4,
   /** Do not bother compacting a handful of tiny messages. */
   minCoveredMessages: 2,
-  /** Single tool result kept verbatim in the prompt (full text stays in SQLite / temp). */
+  /** Single tool result kept verbatim in the prompt (full text stays in PostgreSQL / temp). */
   maxToolResultChars: 4_000,
   /** Any single prompt message cap (user/assistant text). */
   maxMessageChars: 30_000,

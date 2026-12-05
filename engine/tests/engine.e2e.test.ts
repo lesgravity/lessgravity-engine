@@ -659,7 +659,7 @@ describe("Lessgravity Engine — Full E2E Integration Suite", () => {
         pcWs.send(
           JSON.stringify({
             type: "register",
-            clientId: "test_macbook",
+            clientId: "test_pc_client",
             hostname: "dev-workstation",
             platform: "darwin",
             arch: "arm64",
