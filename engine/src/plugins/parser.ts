@@ -118,6 +118,21 @@ function normalizeSettingFields(raw: unknown): PluginSettingField[] {
   return out
 }
 
+export function dedupePluginItemsById<T extends { id: string; content?: string }>(items: T[]): T[] {
+  const byId = new Map<string, T>()
+  for (const item of items || []) {
+    if (!item || !item.id) continue
+    const key = String(item.id).toLowerCase()
+    const existing = byId.get(key)
+    if (!existing) {
+      byId.set(key, item)
+    } else if ((item.content?.length || 0) > (existing.content?.length || 0)) {
+      byId.set(key, item)
+    }
+  }
+  return Array.from(byId.values())
+}
+
 export function buildDefaultSettingsValues(
   schema: PluginSettingField[],
   existing?: Record<string, unknown>
@@ -354,16 +369,20 @@ export function parsePluginFiles(
     }
   }
 
+  const uniqueSkills = dedupePluginItemsById(skills)
+  const uniqueRules = dedupePluginItemsById(rules)
+  const uniqueAgents = dedupePluginItemsById(agents)
+
   const name =
     String(rawManifest.name || "").trim() ||
-    (skills.length === 1 ? skills[0].name : "") ||
+    (uniqueSkills.length === 1 ? uniqueSkills[0].name : "") ||
     fallbackName ||
     "Untitled Plugin"
   const version = String(rawManifest.version || "1.0").trim()
   const description =
     String(rawManifest.description || "").trim() ||
-    (skills.length === 1 ? skills[0].description : "") ||
-    `${format === "claude-code" ? "Claude Code" : "Lessgravity"} plugin (${skills.length} skills)`
+    (uniqueSkills.length === 1 ? uniqueSkills[0].description : "") ||
+    `${format === "claude-code" ? "Claude Code" : "Lessgravity"} plugin (${uniqueSkills.length} skills)`
   const author = normalizeAuthor(rawManifest.author)
   const slug = slugifyPluginName(String(rawManifest.id || rawManifest.slug || name))
 
@@ -390,9 +409,9 @@ export function parsePluginFiles(
     author,
     format,
     manifest,
-    skills,
-    rules,
-    agents,
+    skills: uniqueSkills,
+    rules: uniqueRules,
+    agents: uniqueAgents,
     mcpServers,
     hooks,
     settingsSchema,
@@ -472,9 +491,9 @@ export function normalizePluginImportBundle(bundle: PluginImportBundle) {
     author: typeof manifest.author === "string" ? manifest.author : normalizeAuthor(manifest.author),
     format: bundle.format || "lessgravity",
     manifest,
-    skills,
-    rules,
-    agents,
+    skills: dedupePluginItemsById(skills),
+    rules: dedupePluginItemsById(rules),
+    agents: dedupePluginItemsById(agents),
     mcpServers: bundle.mcpServers || [],
     hooks: bundle.hooks || [],
     settingsSchema: schema,

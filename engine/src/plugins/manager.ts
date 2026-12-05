@@ -2,7 +2,12 @@ import type { EngineDatabase } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
 import type { AuthContext } from "../security/auth.js"
 import { generateId } from "../security/crypto.js"
-import { buildDefaultSettingsValues, normalizePluginImportBundle, slugifyPluginName } from "./parser.js"
+import {
+  buildDefaultSettingsValues,
+  dedupePluginItemsById,
+  normalizePluginImportBundle,
+  slugifyPluginName,
+} from "./parser.js"
 import type {
   InstalledPlugin,
   PluginAgentDef,
@@ -189,9 +194,9 @@ export class PluginManager {
       sourceUrl: String(row.source_url || ""),
       enabled: Boolean(row.enabled),
       manifest,
-      skills: parseJson<PluginSkill[]>(row.skills_json, []),
-      rules: parseJson<PluginRule[]>(row.rules_json, []),
-      agents: parseJson<PluginAgentDef[]>(row.agents_json, []),
+      skills: dedupePluginItemsById(parseJson<PluginSkill[]>(row.skills_json, [])),
+      rules: dedupePluginItemsById(parseJson<PluginRule[]>(row.rules_json, [])),
+      agents: dedupePluginItemsById(parseJson<PluginAgentDef[]>(row.agents_json, [])),
       mcpServers: parseJson<PluginMcpServer[]>(row.mcp_servers_json, []),
       hooks: parseJson<PluginHookDef[]>(row.hooks_json, []),
       settingsSchema,
@@ -606,39 +611,57 @@ export class PluginManager {
     string,
     {
       at: number
-      items: Array<{
-        fullName: string
-        name: string
-        description: string
-        stars: number
-        url: string
-        topics: string[]
-        updatedAt: string
-        author: string
-      }>
+      result: {
+        results: Array<{
+          fullName: string
+          name: string
+          description: string
+          stars: number
+          forks: number
+          url: string
+          topics: string[]
+          updatedAt: string
+          author: string
+        }>
+        page: number
+        hasMore: boolean
+        totalCount: number
+        sort: "stars" | "updated" | "forks" | "relevance"
+      }
     }
   >()
 
   private async runGitHubSearch(
     searchQuery: string,
-    perPage = 15
-  ): Promise<
-    Array<{
+    opts?: {
+      perPage?: number
+      page?: number
+      sort?: "stars" | "updated" | "forks" | "relevance"
+    }
+  ): Promise<{
+    items: Array<{
       fullName: string
       name: string
       description: string
       stars: number
+      forks: number
       url: string
       topics: string[]
       updatedAt: string
       author: string
     }>
-  > {
-    const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(searchQuery)}&sort=stars&order=desc&per_page=${perPage}`
+    totalCount: number
+    rawCount: number
+  }> {
+    const perPage = Math.max(5, Math.min(30, Math.round(opts?.perPage ?? 15)))
+    const page = Math.max(1, Math.min(15, Math.round(opts?.page ?? 1)))
+    const sort = opts?.sort || "stars"
+    const sortParams = sort === "relevance" ? "" : `&sort=${encodeURIComponent(sort)}&order=desc`
+    const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(searchQuery)}${sortParams}&per_page=${perPage}&page=${page}`
     const ghToken = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || ""
     const headers: Record<string, string> = {
       Accept: "application/vnd.github+json",
-      "User-Agent": "Lessgravity-Engine/2.1",
+      "User-Agent": "Lessgravity-Engine/2.4",
     }
     if (ghToken) headers.Authorization = `Bearer ${ghToken}`
 
@@ -646,35 +669,60 @@ export class PluginManager {
       headers,
       signal: AbortSignal.timeout(10_000),
     })
-    if (!res.ok) return []
+    if (!res.ok) return { items: [], totalCount: 0, rawCount: 0 }
     const json = (await res.json()) as {
+      total_count?: number
       items?: Array<{
         full_name: string
         name: string
         description: string | null
         stargazers_count: number
+        forks_count?: number
         html_url: string
         topics?: string[]
         updated_at: string
         owner?: { login?: string }
       }>
     }
-    return (json.items || []).map((item) => ({
-      fullName: item.full_name,
-      name: item.name,
-      description: item.description || "",
-      stars: item.stargazers_count || 0,
-      url: item.html_url,
-      topics: item.topics || [],
-      updatedAt: item.updated_at,
-      author: item.owner?.login || "",
-    }))
+    const rawItems = json.items || []
+    return {
+      totalCount: Number(json.total_count || 0),
+      rawCount: rawItems.length,
+      items: rawItems.map((item) => ({
+        fullName: item.full_name,
+        name: item.name,
+        description: item.description || "",
+        stars: item.stargazers_count || 0,
+        forks: item.forks_count || 0,
+        url: item.html_url,
+        topics: item.topics || [],
+        updatedAt: item.updated_at,
+        author: item.owner?.login || "",
+      })),
+    }
   }
 
   private mergeAndRankGitHubHits<
-    T extends { fullName: string; stars: number; topics: string[] },
-  >(batches: T[][], limit = 24): T[] {
+    T extends { fullName: string; stars: number; forks: number; updatedAt: string; topics: string[] },
+  >(
+    batches: T[][],
+    opts: { sort: "stars" | "updated" | "forks" | "relevance"; page: number; limit?: number }
+  ): T[] {
     const seen = new Map<string, T>()
+    if (opts.sort === "relevance") {
+      // Interleave batches so each query contributes top-relevant hits cleanly
+      const maxLen = batches.reduce((m, b) => Math.max(m, b.length), 0)
+      for (let i = 0; i < maxLen; i++) {
+        for (const list of batches) {
+          const hit = list[i]
+          if (!hit) continue
+          const key = hit.fullName.toLowerCase()
+          if (!seen.has(key)) seen.set(key, hit)
+        }
+      }
+      return Array.from(seen.values()).slice(0, opts.limit ?? 30)
+    }
+
     for (const list of batches) {
       for (const hit of list) {
         const key = hit.fullName.toLowerCase()
@@ -684,84 +732,130 @@ export class PluginManager {
     const hasLgTopic = (h: T) => h.topics.some((t) => t.toLowerCase() === "lessgravity-plugin")
     return Array.from(seen.values())
       .sort((a, b) => {
-        const aLg = hasLgTopic(a) ? 1 : 0
-        const bLg = hasLgTopic(b) ? 1 : 0
-        if (aLg !== bLg) return bLg - aLg
+        if (opts.sort === "stars" && opts.page === 1) {
+          const aLg = hasLgTopic(a) ? 1 : 0
+          const bLg = hasLgTopic(b) ? 1 : 0
+          if (aLg !== bLg) return bLg - aLg
+        }
+        if (opts.sort === "updated") {
+          return (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0)
+        }
+        if (opts.sort === "forks") {
+          return (b.forks || 0) - (a.forks || 0) || b.stars - a.stars
+        }
         return b.stars - a.stars
       })
-      .slice(0, limit)
+      .slice(0, opts.limit ?? 30)
   }
 
   /**
-   * GitHub marketplace discovery: searches public GitHub repositories compatible with
-   * Lessgravity and Claude Code without parenthesized OR syntax (which GitHub API rejects with 0 hits).
+   * GitHub marketplace discovery with sorting (`stars` | `updated` | `forks` | `relevance`)
+   * and pagination (`page`, `hasMore`) without parenthesized OR syntax.
    */
-  async searchGitHubPlugins(query: string): Promise<
-    Array<{
+  async searchGitHubPlugins(
+    query: string,
+    opts?: {
+      page?: number
+      sort?: "stars" | "updated" | "forks" | "relevance"
+      perPage?: number
+    }
+  ): Promise<{
+    results: Array<{
       fullName: string
       name: string
       description: string
       stars: number
+      forks: number
       url: string
       topics: string[]
       updatedAt: string
       author: string
     }>
-  > {
+    page: number
+    hasMore: boolean
+    totalCount: number
+    sort: "stars" | "updated" | "forks" | "relevance"
+  }> {
     const q = String(query || "").trim()
-    const cacheKey = q.toLowerCase()
+    const rawSort = String(opts?.sort || "stars").toLowerCase()
+    const sort: "stars" | "updated" | "forks" | "relevance" =
+      rawSort === "updated" || rawSort === "forks" || rawSort === "relevance" ? rawSort : "stars"
+    const page = Math.max(1, Math.min(15, Math.round(Number(opts?.page || 1) || 1)))
+    const perPage = Math.max(8, Math.min(25, Math.round(Number(opts?.perPage || 15) || 15)))
+
+    const cacheKey = `${q.toLowerCase()}|${sort}|${page}|${perPage}`
     const cached = this.ghSearchCache.get(cacheKey)
     if (cached && Date.now() - cached.at < 90_000) {
-      return cached.items
+      return cached.result
     }
 
-    let results: Array<{
-      fullName: string
-      name: string
-      description: string
-      stars: number
-      url: string
-      topics: string[]
-      updatedAt: string
-      author: string
-    }> = []
+    const executeQueries = async (queries: string[], batchPerPage = perPage) => {
+      const settled = await Promise.all(
+        queries.map((subQ) => this.runGitHubSearch(subQ, { perPage: batchPerPage, page, sort }))
+      )
+      const items = this.mergeAndRankGitHubHits(
+        settled.map((s) => s.items),
+        { sort, page, limit: Math.max(24, batchPerPage * queries.length) }
+      )
+      const hasMore =
+        page < 15 &&
+        settled.some((s) => s.rawCount >= batchPerPage && page * batchPerPage < Math.min(s.totalCount, 1000))
+      const totalCount = settled.reduce((sum, s) => sum + Math.min(s.totalCount, 1000), 0)
+      return { items, hasMore, totalCount }
+    }
+
+    let outcome: {
+      items: Array<{
+        fullName: string
+        name: string
+        description: string
+        stars: number
+        forks: number
+        url: string
+        topics: string[]
+        updatedAt: string
+        author: string
+      }>
+      hasMore: boolean
+      totalCount: number
+    }
 
     if (!q) {
-      const batches = await Promise.all([
-        this.runGitHubSearch("topic:lessgravity-plugin", 12),
-        this.runGitHubSearch("topic:claude-code-plugin", 12),
-        this.runGitHubSearch("topic:claude-skills", 12),
-      ])
-      results = this.mergeAndRankGitHubHits(batches)
-      if (results.length < 5) {
-        const extra = await this.runGitHubSearch("topic:agent-skills", 15)
-        results = this.mergeAndRankGitHubHits([results, extra])
-      }
+      outcome = await executeQueries(
+        ["topic:lessgravity-plugin", "topic:claude-code-plugin", "topic:claude-skills", "topic:agent-skills"],
+        12
+      )
     } else if (/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(q)) {
-      const batches = await Promise.all([
-        this.runGitHubSearch(`repo:${q}`, 5),
-        this.runGitHubSearch(`${q.replace("/", " ")} claude in:name,description`, 10),
-      ])
-      results = this.mergeAndRankGitHubHits(batches)
+      outcome = await executeQueries(
+        page === 1
+          ? [`repo:${q}`, `${q.replace("/", " ")} claude in:name,description`]
+          : [`${q.replace("/", " ")} claude in:name,description`],
+        12
+      )
     } else {
-      const primary = await Promise.all([
-        this.runGitHubSearch(`${q} claude skill in:name,description`, 15),
-        this.runGitHubSearch(`${q} claude plugin in:name,description`, 15),
-      ])
-      results = this.mergeAndRankGitHubHits(primary)
-      if (results.length === 0) {
-        const secondary = await Promise.all([
-          this.runGitHubSearch(`${q} agent skill in:name,description`, 15),
-          this.runGitHubSearch(`${q} mcp in:name,description`, 15),
-        ])
-        results = this.mergeAndRankGitHubHits(secondary)
+      outcome = await executeQueries(
+        [`${q} claude skill in:name,description`, `${q} claude plugin in:name,description`],
+        perPage
+      )
+      if (outcome.items.length === 0 && page === 1) {
+        outcome = await executeQueries(
+          [`${q} agent skill in:name,description`, `${q} mcp in:name,description`],
+          perPage
+        )
       }
-      if (results.length === 0) {
-        results = await this.runGitHubSearch(`${q} lessgravity in:name,description,readme`, 15)
+      if (outcome.items.length === 0 && page === 1) {
+        outcome = await executeQueries([`${q} lessgravity in:name,description,readme`], perPage)
       }
     }
 
-    this.ghSearchCache.set(cacheKey, { at: Date.now(), items: results })
-    return results
+    const result = {
+      results: outcome.items,
+      page,
+      hasMore: outcome.hasMore,
+      totalCount: outcome.totalCount,
+      sort,
+    }
+    this.ghSearchCache.set(cacheKey, { at: Date.now(), result })
+    return result
   }
 }

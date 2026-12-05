@@ -90,12 +90,26 @@ export function registerPluginRoutes(
   })
 
   app.get("/api/plugins/github-search", { preHandler: authService.requireAuth }, async (req) => {
-    const q = (req.query as { q?: string }).q || ""
+    const queryObj = (req.query || {}) as {
+      q?: string
+      page?: string
+      sort?: "stars" | "updated" | "forks" | "relevance"
+      perPage?: string
+    }
+    const q = queryObj.q || ""
+    const page = Number(queryObj.page || 1) || 1
+    const perPage = queryObj.perPage ? Number(queryObj.perPage) : undefined
     try {
-      const results = await plugins.searchGitHubPlugins(q)
-      return { results }
+      return await plugins.searchGitHubPlugins(q, { page, sort: queryObj.sort, perPage })
     } catch (err) {
-      return { results: [], error: err instanceof Error ? err.message : String(err) }
+      return {
+        results: [],
+        page,
+        hasMore: false,
+        totalCount: 0,
+        sort: queryObj.sort || "stars",
+        error: err instanceof Error ? err.message : String(err),
+      }
     }
   })
 

@@ -416,4 +416,25 @@ describe("Claude-Compatible Plugins & Skills, PC AI App Session Import & Update 
     })
     assert.equal((afterStats.json() as { byProvider: unknown[] }).byProvider.length, 0)
   })
+
+  it("deduplicates skills and rules with identical ids when parsing mirrored plugin directories", () => {
+    const parsed = parsePluginFiles({
+      "skills/ponytail/SKILL.md": "---\nname: ponytail\ndescription: Short\n---\nShort body",
+      ".claude/skills/ponytail/SKILL.md":
+        "---\nname: ponytail\ndescription: Full description\n---\nFull detailed skill instructions for ponytail.",
+      "skills/ponytail-review/SKILL.md": "---\nname: ponytail-review\ndescription: Review\n---\nReview instructions",
+      ".claude/skills/ponytail-review/SKILL.md":
+        "---\nname: ponytail-review\ndescription: Review\n---\nReview instructions",
+      "AGENTS.md": "# Agents rule\nKeep changes minimal.",
+      "rules/AGENTS.md": "# Agents rule\nKeep changes minimal and verified with tests.",
+    })
+
+    assert.equal(parsed.skills.length, 2, "Duplicate SKILL.md mirrors must be collapsed by id")
+    const mainSkill = parsed.skills.find((s) => s.id === "ponytail")
+    assert.ok(mainSkill)
+    assert.match(mainSkill!.content, /Full detailed skill instructions/)
+
+    assert.equal(parsed.rules.length, 1, "Duplicate rules with identical id must be collapsed")
+    assert.match(parsed.rules[0].content, /verified with tests/)
+  })
 })
