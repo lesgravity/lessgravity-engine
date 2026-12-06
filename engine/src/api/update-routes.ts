@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import type { FastifyInstance } from "fastify"
 import type { EngineEnv } from "../config/env.js"
 import {
@@ -128,6 +129,7 @@ export function registerUpdateRoutes(
 ): void {
   const { env, database, authService, bus } = deps
   const selfUpdater = new ServerSelfUpdater(env.port)
+  const bootId = randomUUID()
 
   app.get("/api/updates/status", { preHandler: authService.requireAuth }, async (req) => {
     const q = req.query as { clientVersion?: string; force?: string }
@@ -182,6 +184,7 @@ export function registerUpdateRoutes(
       dockerImage: DOCKER_IMAGE,
       isLocalDeploy: env.isLocalDeploy,
       selfUpdateSupported,
+      bootId,
       serverUpdateProgress: selfUpdater.getProgress(),
       checkedAt: new Date(catalog.fetchedAt).toISOString(),
       fetchError: catalog.error || null,
@@ -192,6 +195,8 @@ export function registerUpdateRoutes(
     const supported = await selfUpdater.isSupported()
     return {
       supported,
+      bootId,
+      serverVersion: ENGINE_VERSION,
       progress: selfUpdater.getProgress(),
     }
   })
@@ -213,7 +218,7 @@ export function registerUpdateRoutes(
 
     const current = selfUpdater.getProgress()
     if (["pulling", "preparing", "restarting"].includes(current.status)) {
-      return { ok: true, alreadyRunning: true, progress: current }
+      return { ok: true, alreadyRunning: true, bootId, serverVersion: ENGINE_VERSION, progress: current }
     }
 
     await database.addAuditLog({
@@ -229,6 +234,8 @@ export function registerUpdateRoutes(
     return {
       ok: true,
       started: true,
+      bootId,
+      serverVersion: ENGINE_VERSION,
       targetVersion: rawTag,
       image: `${DOCKER_IMAGE}:${rawTag}`,
       progress: selfUpdater.getProgress(),

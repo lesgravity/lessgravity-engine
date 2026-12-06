@@ -10,9 +10,14 @@ const DOCKER_IMAGE_REPO = "ghcr.io/lesgravity/lessgravity-engine"
 
 export interface ServerSelfUpdateProgress {
   status: "idle" | "pulling" | "preparing" | "restarting" | "done" | "error"
+  phase?: "idle" | "pulling" | "extracting" | "preparing" | "restarting" | "done" | "error"
   targetTag: string
   image: string
   percent: number
+  downloadedBytes?: number
+  totalBytes?: number
+  layersDone?: number
+  layersTotal?: number
   message: string
   error?: string
   updatedAt: string
@@ -166,10 +171,15 @@ export class ServerSelfUpdater {
 
         this.setProgress({
           status: "pulling",
+          phase: "pulling",
           targetTag: cleanTag,
           image: targetImage,
           percent: 5,
-          message: `Загрузка образа ${targetImage}...`,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          layersDone: 0,
+          layersTotal: 0,
+          message: `Подключение к реестру ${targetImage}...`,
           error: undefined,
         })
 
@@ -180,9 +190,14 @@ export class ServerSelfUpdater {
           onProgress: (p) => {
             this.setProgress({
               status: "pulling",
+              phase: p.phase,
               targetTag: cleanTag,
               image: targetImage,
               percent: p.percent,
+              downloadedBytes: p.downloadedBytes,
+              totalBytes: p.totalBytes,
+              layersDone: p.layersDone,
+              layersTotal: p.layersTotal,
               message: p.message,
             })
           },
@@ -193,16 +208,17 @@ export class ServerSelfUpdater {
           const err = isDenied
             ? `Образ сервера (${targetImage}) временно недоступен для загрузки. Попробуйте позже или выберите другую версию.`
             : `Не удалось загрузить образ сервера (${targetImage}): ${pullRes.error || "ошибка сети"}`
-          this.setProgress({ status: "error", targetTag: cleanTag, image: targetImage, percent: 0, message: err, error: err })
+          this.setProgress({ status: "error", phase: "error", targetTag: cleanTag, image: targetImage, percent: 0, message: err, error: err })
           return { ok: false, status: "error" as const, image: targetImage, message: err, error: err }
         }
 
         this.setProgress({
           status: "preparing",
+          phase: "preparing",
           targetTag: cleanTag,
           image: targetImage,
           percent: 96,
-          message: "Подготовка безопасного перезапуска сервера...",
+          message: "Образ загружен. Подготовка безопасного перезапуска сервера...",
         })
 
         const containerName = self.Name.replace(/^\/+/, "") || "lessgravity-engine"
@@ -325,6 +341,7 @@ export class ServerSelfUpdater {
         const msg = `Перезапуск сервера на версию ${cleanTag === "latest" ? "последнюю" : `v${cleanTag}`}...`
         this.setProgress({
           status: "restarting",
+          phase: "restarting",
           targetTag: cleanTag,
           image: targetImage,
           percent: 100,

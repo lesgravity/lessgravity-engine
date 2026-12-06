@@ -7,13 +7,21 @@
 #   3. Embedded Lessgravity Web UI (auto-built from lesgravity/Lessgravity if absent)
 # ==============================================================================
 
+# Production-only node_modules derived solely from package-lock.json so minor version
+# bumps in package.json NEVER invalidate the ~59 MB node_modules Docker layer!
+FROM node:22-bookworm-slim AS prod-deps
+WORKDIR /deps
+COPY engine/package-lock.json ./package-lock.json
+RUN node -e 'const fs=require("fs");const l=JSON.parse(fs.readFileSync("package-lock.json","utf8"));const p=l.packages?.[""]||{};fs.writeFileSync("package.json",JSON.stringify({name:p.name||l.name||"lessgravity-engine-core",version:p.version||l.version||"2.0.0",type:"module",dependencies:p.dependencies||{},devDependencies:p.devDependencies||{}},null,2))' \
+  && npm ci --omit=dev --no-audit --no-fund
+
 FROM node:22-bookworm-slim AS engine-builder
 WORKDIR /build/engine
 COPY engine/package.json engine/package-lock.json* ./
-RUN npm install
+RUN npm ci --no-audit --no-fund || npm install --no-audit --no-fund
 COPY engine/tsconfig.json ./
 COPY engine/src ./src
-RUN npm run build && npm prune --omit=dev
+RUN npm run build
 
 FROM node:22-bookworm-slim AS web-builder
 ARG AUTO_FETCH_WEB_UI=true
@@ -58,12 +66,13 @@ COPY --from=singbox-fetcher /usr/local/bin/sing-box /usr/local/bin/sing-box
 COPY --from=singbox-fetcher /usr/local/bin/xray /usr/local/bin/xray
 
 WORKDIR /app
-COPY --from=engine-builder /build/engine/package.json ./engine/package.json
-COPY --from=engine-builder /build/engine/node_modules ./engine/node_modules
-COPY --from=engine-builder /build/engine/dist ./engine/dist
-COPY --from=web-builder /web-dist ./engine/web-dist
+# Order layers from least-frequently-changing to most-frequently-changing for fast OTA pulls
+COPY --from=prod-deps /deps/node_modules ./engine/node_modules
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+COPY --from=engine-builder /build/engine/package.json ./engine/package.json
+COPY --from=engine-builder /build/engine/dist ./engine/dist
+COPY --from=web-builder /web-dist ./engine/web-dist
 
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
