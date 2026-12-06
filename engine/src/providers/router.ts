@@ -1142,7 +1142,12 @@ export class GatewayRouter {
 
     if (err instanceof UpstreamHttpError) {
       // 1. OAuth token expiry (401, or Copilot's 403 'forbidden: access denied' when 30m JWT expires)
+      // Never call Lessgravity's direct OAuth refresh for plugin-managed accounts (the plugin refreshes natively).
+      const isPluginManaged =
+        Boolean(account.credentials.pluginManaged) ||
+        Boolean(this.pluginRuntime?.findActiveProviderPluginForUserId(userId ?? account.ownerUserId, account.provider))
       const isRefreshableAuth =
+        !isPluginManaged &&
         (parsed.kind === "auth_401" ||
           (account.provider === "copilot" && parsed.kind === "forbidden_403")) &&
         effectiveAgent.autoRefreshOn401 &&

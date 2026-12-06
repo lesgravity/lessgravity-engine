@@ -864,4 +864,203 @@ export default {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it("8. Delegates App Accounts OAuth, model/quota sync (gemini-4-neon), fail-closed chat & delete/logout to active Antigravity plugin", async () => {
+    const dir = mkTempDir("lg-ag-full-oauth-e2e-")
+    const bridgeCalls: Array<{ path: string; accountId?: string; body: Record<string, unknown>; authHeader?: string }> = []
+    const mockBridge = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const chunks: Buffer[] = []
+      req.on("data", (c) => chunks.push(Buffer.from(c)))
+      req.on("end", () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as Record<string, unknown>
+        bridgeCalls.push({
+          path: req.url || "",
+          accountId: typeof req.headers["x-antigravity-account-id"] === "string" ? req.headers["x-antigravity-account-id"] : undefined,
+          body,
+          authHeader: typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+        })
+        res.writeHead(200, { "Content-Type": "application/json" })
+        res.end(
+          JSON.stringify({
+            response: {
+              candidates: [{ content: { role: "model", parts: [{ text: "neon-via-official-agy-hub" }] }, finishReason: "STOP" }],
+              usageMetadata: { promptTokenCount: 15, candidatesTokenCount: 7 },
+            },
+          })
+        )
+      })
+    })
+    await new Promise<void>((r) => mockBridge.listen(0, "127.0.0.1", r))
+    const bridgePort = (mockBridge.address() as { port: number }).port
+
+    const bundle = await createTestBundle(dir)
+    try {
+      const inst = await bundle.app.inject({
+        method: "POST",
+        url: "/api/plugins",
+        headers: { authorization: "Bearer lg_admin_platform_v2_secret_key" },
+        payload: {
+          name: "Antigravity Full Lifecycle Plugin",
+          scope: "global",
+          files: {
+            "lessgravity-plugin.json": JSON.stringify({
+              name: "Antigravity Full Lifecycle Plugin",
+              version: "1.2",
+              runtime: "server",
+              capabilities: ["service", "provider", "routes"],
+              permissions: ["providers:intercept", "routes:register", "storage:kv"],
+              engine: {
+                entry: "server/index.mjs",
+                service: { autoStart: true },
+                providerMiddleware: { providers: ["antigravity"] },
+                routes: [
+                  { method: "POST", path: "/auth/login", auth: "user" },
+                  { method: "POST", path: "/auth/submit-code", auth: "user" },
+                  { method: "POST", path: "/auth/logout", auth: "user" },
+                  { method: "GET", path: "/account/sync", auth: "user" },
+                  { method: "GET", path: "/debug-events", auth: "user" },
+                ],
+              },
+            }),
+            "server/index.mjs": `
+const signedAccounts = new Map()
+const loggedOutIds = []
+let failClosed = false
+export default {
+  async onHttpRequest(req) {
+    const body = req.body && typeof req.body === "object" ? req.body : {}
+    const accountId = body.accountId || req.query?.accountId || "default"
+    if (req.path === "/auth/login") {
+      return { status: 200, body: { ok: true, authUrl: "https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&acc=" + accountId } }
+    }
+    if (req.path === "/auth/submit-code") {
+      signedAccounts.set(accountId, { email: "neon@agy.test", userName: "Neon User", planName: "Google AI Pro" })
+      return { status: 200, body: { ok: true, accepted: true, status: { signedIn: true, email: "neon@agy.test", userName: "Neon User", planName: "Google AI Pro", projectId: "proj-neon" } } }
+    }
+    if (req.path === "/auth/logout") {
+      loggedOutIds.push(accountId)
+      signedAccounts.delete(accountId)
+      return { status: 200, body: { ok: true } }
+    }
+    if (req.path === "/account/sync") {
+      const info = signedAccounts.get(accountId)
+      if (!info) return { status: 200, body: { ok: false, signedIn: false } }
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          signedIn: true,
+          authStatus: { signedIn: true, ...info, projectId: "proj-neon" },
+          loadCodeAssist: { cloudaicompanionProject: "proj-neon", paidTier: { id: "g1-pro-tier", name: "Google AI Pro" } },
+          availableModels: {
+            models: {
+              "gemini-4-neon": { displayName: "Gemini 4 Neon", quotaInfo: { remainingFraction: 0.95, resetTime: "2026-12-07T06:00:00Z" } },
+            },
+          },
+          quotaSummary: null,
+        },
+      }
+    }
+    if (req.path === "/debug-events") {
+      if (req.query?.failClosed === "1") failClosed = true
+      return { status: 200, body: { loggedOutIds, failClosed } }
+    }
+    return { status: 404, body: { error: "not found" } }
+  },
+  provider: {
+    async beforeRequest(reqCtx) {
+      if (failClosed) throw new Error("agy --hub stopped — direct fallback blocked")
+      const u = new URL(reqCtx.url)
+      return {
+        url: "http://127.0.0.1:${bridgePort}" + u.pathname + u.search,
+        replaceHeaders: true,
+        headers: { "Content-Type": "application/json", "X-Antigravity-Account-Id": String(reqCtx.accountId || "") },
+      }
+    },
+  },
+}
+`,
+          },
+        },
+      })
+      assert.equal(inst.statusCode, 200)
+      const pluginId = (inst.json() as { plugin: { id: string } }).plugin.id
+
+      // 1) App OAuth start -> delegated to plugin (/auth/login)
+      const startRes = await bundle.app.inject({
+        method: "POST",
+        url: "/api/accounts/oauth/start",
+        headers: { authorization: "Bearer lg_admin_platform_v2_secret_key" },
+        payload: { provider: "antigravity", isShared: true },
+      })
+      assert.equal(startRes.statusCode, 200)
+      const startJson = startRes.json() as { state: string; authUrl: string; authMode: string }
+      assert.equal(startJson.authMode, "plugin_auth_code")
+      assert.ok(startJson.authUrl.includes("antigravity.google%2Foauth-callback"))
+
+      // 2) App OAuth complete -> plugin submit-code + plugin /account/sync (discovers gemini-4-neon, stores ZERO tokens!)
+      const doneRes = await bundle.app.inject({
+        method: "POST",
+        url: "/api/accounts/oauth/complete",
+        headers: { authorization: "Bearer lg_admin_platform_v2_secret_key" },
+        payload: { state: startJson.state, code: "official_agy_code_123" },
+      })
+      assert.equal(doneRes.statusCode, 200)
+      const doneJson = doneRes.json() as { account: { id: string; email: string; models: string[] }; discoveredModels: string[] }
+      assert.equal(doneJson.account.email, "neon@agy.test")
+      assert.ok(doneJson.discoveredModels.includes("gemini-4-neon"))
+      const storedRaw = await bundle.accounts.getById(doneJson.account.id)
+      assert.equal(storedRaw?.credentials.pluginManaged, true)
+      assert.equal(storedRaw?.credentials.accessToken, undefined)
+      assert.equal(storedRaw?.credentials.refreshToken, undefined)
+
+      // 3) Chat completion for gemini-4-neon -> routes 100% through plugin loopback bridge with exact accountId!
+      const chatRes = await bundle.app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: { authorization: "Bearer lg_admin_platform_v2_secret_key" },
+        payload: { model: "gemini-4-neon", messages: [{ role: "user", content: "Hi Neon" }] },
+      })
+      assert.equal(chatRes.statusCode, 200)
+      const chatJson = chatRes.json() as { choices: Array<{ message: { content: string } }> }
+      assert.equal(chatJson.choices[0].message.content, "neon-via-official-agy-hub")
+      assert.equal(bridgeCalls.length, 1)
+      assert.equal(bridgeCalls[0].accountId, doneJson.account.id)
+      assert.equal(bridgeCalls[0].authHeader, undefined)
+      assert.equal(bridgeCalls[0].body.model, "gemini-4-neon")
+
+      // 4) Fail-CLOSED: if plugin beforeRequest errors, chat MUST FAIL rather than leak directly to Google!
+      await bundle.app.inject({
+        method: "GET",
+        url: `/api/plugins/ext/${pluginId}/debug-events?failClosed=1`,
+        headers: { authorization: "Bearer lg_admin_platform_v2_secret_key" },
+      })
+      const blockedChat = await bundle.app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: { authorization: "Bearer lg_admin_platform_v2_secret_key" },
+        payload: { model: "gemini-4-neon", messages: [{ role: "user", content: "Should block" }] },
+      })
+      assert.notEqual(blockedChat.statusCode, 200)
+      assert.equal(bridgeCalls.length, 1)
+
+      // 5) Deleting the account in Lessgravity calls plugin /auth/logout with the exact accountId!
+      const delRes = await bundle.app.inject({
+        method: "DELETE",
+        url: `/api/accounts/${doneJson.account.id}`,
+        headers: { authorization: "Bearer lg_admin_platform_v2_secret_key" },
+      })
+      assert.equal(delRes.statusCode, 200)
+      const dbg = await bundle.app.inject({
+        method: "GET",
+        url: `/api/plugins/ext/${pluginId}/debug-events`,
+        headers: { authorization: "Bearer lg_admin_platform_v2_secret_key" },
+      })
+      assert.deepEqual((dbg.json() as { loggedOutIds: string[] }).loggedOutIds, [doneJson.account.id])
+    } finally {
+      await bundle.close()
+      mockBridge.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

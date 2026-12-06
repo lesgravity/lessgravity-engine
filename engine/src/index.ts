@@ -76,6 +76,8 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
   })
   plugins.attachRuntimeHost(pluginRuntime)
   router.setPluginRuntime(pluginRuntime)
+  accounts.setPluginRuntime(pluginRuntime)
+  oauth.setPluginRuntime(pluginRuntime)
   try {
     const enabledServerPlugins = await plugins.listAllEnabledServerPlugins()
     await pluginRuntime.startAllEnabled(enabledServerPlugins)

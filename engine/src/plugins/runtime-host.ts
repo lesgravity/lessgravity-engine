@@ -1006,7 +1006,8 @@ export class PluginRuntimeHost {
       headers: Record<string, string | string[] | undefined>
       body: unknown
       actor: { userId: string; username: string; role: string } | null
-    }
+    },
+    timeoutMs = 30_000
   ): Promise<{ status: number; headers?: Record<string, string>; body: unknown }> {
     let worker = this.workers.get(plugin.id)
     if (!worker || worker.status.state !== "running") {
@@ -1029,7 +1030,7 @@ export class PluginRuntimeHost {
       worker,
       "http_request",
       { request: { ...request, headers: safeHeaders } },
-      15_000
+      timeoutMs
     )) as { status?: number; headers?: Record<string, string>; body?: unknown } | null
     return {
       status: typeof res?.status === "number" ? res.status : 200,
@@ -1112,11 +1113,13 @@ export class PluginRuntimeHost {
           }
         }
       } catch (err) {
-        this.pushLog(
-          worker,
-          "warn",
-          `provider.beforeRequest skipped (${params.provider}): ${err instanceof Error ? err.message : String(err)}`
-        )
+        const reason = err instanceof Error ? err.message : String(err)
+        this.pushLog(worker, "error", `provider.beforeRequest blocked (${params.provider}): ${reason}`)
+        // FAIL-CLOSED: When a provider middleware plugin explicitly handles a specific provider
+        // (e.g. `antigravity`), NEVER silently fall back to direct upstream requests!
+        if (!pm.providers.includes("*")) {
+          throw new Error(`Плагин «${plugin.name}» заблокировал прямой запрос (${params.provider}): ${reason}`)
+        }
       }
     }
     return current
@@ -1160,6 +1163,10 @@ export class PluginRuntimeHost {
    * plugin over global plugin when both are running).
    */
   findActiveProviderPlugin(auth: AuthContext, provider: string): InstalledPlugin | null {
+    return this.findActiveProviderPluginForUserId(auth.userId, provider)
+  }
+
+  findActiveProviderPluginForUserId(userId: string | null | undefined, provider: string): InstalledPlugin | null {
     const providerLower = provider.trim().toLowerCase()
     let globalMatch: InstalledPlugin | null = null
     for (const worker of this.workers.values()) {
@@ -1169,7 +1176,7 @@ export class PluginRuntimeHost {
       if (!pm) continue
       if (!pm.providers.includes("*") && !pm.providers.includes(providerLower)) continue
       if (plugin.scope === "user") {
-        if (plugin.ownerUserId === auth.userId) return plugin
+        if (userId && plugin.ownerUserId === userId) return plugin
         continue
       }
       if (!globalMatch) globalMatch = plugin

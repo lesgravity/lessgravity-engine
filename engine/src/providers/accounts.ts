@@ -1,6 +1,8 @@
 import type { EngineDatabase } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
 import type { ProxyManager } from "../network/proxy-manager.js"
+import type { PluginRuntimeHost } from "../plugins/runtime-host.js"
+import type { InstalledPlugin } from "../plugins/types.js"
 import type { AuthContext } from "../security/auth.js"
 import type { CryptoVault } from "../security/crypto.js"
 import { generateId } from "../security/crypto.js"
@@ -135,6 +137,7 @@ function parseAntigravityQuotaSummaryResponse(summaryJson: unknown): QuotaGroup[
 
 export class AccountManager {
   private tokenRefresher: ((account: AccountRecord) => Promise<AccountRecord | null>) | null = null
+  private pluginRuntime: PluginRuntimeHost | null = null
   private readonly dirtyQuotaAccountIds = new Set<string>()
   private readonly refreshingQuotaIds = new Set<string>()
   private activeQuotaTimer: ReturnType<typeof setInterval> | null = null
@@ -154,6 +157,10 @@ export class AccountManager {
 
   setTokenRefresher(fn: (account: AccountRecord) => Promise<AccountRecord | null>): void {
     this.tokenRefresher = fn
+  }
+
+  setPluginRuntime(runtime: PluginRuntimeHost): void {
+    this.pluginRuntime = runtime
   }
 
   /**
@@ -498,6 +505,7 @@ export class AccountManager {
   }
 
   async createAccount(params: {
+    id?: string
     ownerUserId: string | null
     isShared: boolean
     provider: ProviderId
@@ -514,7 +522,7 @@ export class AccountManager {
     weight?: number
     enabled?: boolean
   }): Promise<AccountRecord> {
-    const id = generateId("acc")
+    const id = params.id?.trim() || generateId("acc")
     const now = new Date().toISOString()
     const meta = PROVIDER_META[params.provider]
     const defaultModels = params.models && params.models.length > 0 ? params.models : meta?.defaultModels || []
@@ -695,6 +703,26 @@ export class AccountManager {
   async deleteAccount(id: string): Promise<boolean> {
     const existing = await this.getById(id)
     if (!existing) return false
+
+    // Sign out inside the provider plugin (e.g. agy --hub AuthLogout) when removing a plugin-managed account
+    const providerPlugin = this.pluginRuntime?.findActiveProviderPluginForUserId(existing.ownerUserId, existing.provider)
+    if (providerPlugin && this.pluginRuntime?.matchDeclaredRoute(providerPlugin, "POST", "/auth/logout")) {
+      await this.pluginRuntime
+        .invokeHttpRoute(
+          providerPlugin,
+          {
+            method: "POST",
+            path: "/auth/logout",
+            query: {},
+            headers: {},
+            body: { accountId: existing.id },
+            actor: null,
+          },
+          10_000
+        )
+        .catch(() => {})
+    }
+
     await this.database.execute("DELETE FROM accounts WHERE id = ?", [id])
     this.bus.publish({
       type: "account.updated",
@@ -1184,8 +1212,14 @@ export class AccountManager {
       ownerUserId: acc.ownerUserId,
     }
 
-    // 1) Rich live discovery for Google Antigravity (modern Hub UA >= 2.35 + loadCodeAssist + fetchAvailableModels + retrieveUserQuotaSummary)
+    // 1) Rich live discovery for Google Antigravity
+    // When an official Antigravity plugin (e.g. lessgravity-antigravity-fix) is running,
+    // delegate 100% of discovery/quotas through the plugin's `agy --hub` (/account/sync) — ZERO direct cloudcode-pa calls!
     if (acc.provider === "antigravity") {
+      const agPlugin = this.pluginRuntime?.findActiveProviderPluginForUserId(acc.ownerUserId, "antigravity") || null
+      if (agPlugin && this.pluginRuntime?.matchDeclaredRoute(agPlugin, "GET", "/account/sync")) {
+        return await this.refreshAntigravityViaPlugin(acc, agPlugin, started)
+      }
       await refreshAntigravityHubVersionIfStale()
       const makeAgHeaders = (desktop = false) => getAntigravityHeaders(acc!.credentials.accessToken || "", desktop)
       let projectId = acc.credentials.projectId || ""
@@ -2542,6 +2576,302 @@ export class AccountManager {
         account: await this.sanitize((await this.getById(acc.id))!),
         discoveredModels: acc.models,
         statusCode: 0,
+        latencyMs: Date.now() - started,
+        error: msg,
+      }
+    }
+  }
+
+  /**
+   * Synchronizes an Antigravity account's profile, tier, available models, and multi-window quotas
+   * strictly through the active official Antigravity plugin (`agy --hub`), making ZERO direct HTTP calls
+   * to `cloudcode-pa.googleapis.com`.
+   */
+  private async refreshAntigravityViaPlugin(
+    acc: AccountRecord,
+    plugin: InstalledPlugin,
+    started: number
+  ): Promise<{
+    ok: boolean
+    account: Awaited<ReturnType<AccountManager["sanitize"]>> | null
+    discoveredModels: string[]
+    statusCode: number
+    latencyMs: number
+    error?: string
+  }> {
+    try {
+      const syncRes = await this.pluginRuntime!.invokeHttpRoute(
+        plugin,
+        {
+          method: "GET",
+          path: "/account/sync",
+          query: { accountId: acc.id },
+          headers: {},
+          body: undefined,
+          actor: null,
+        },
+        35_000
+      )
+      const body = (syncRes.body && typeof syncRes.body === "object" ? syncRes.body : {}) as {
+        ok?: boolean
+        signedIn?: boolean
+        authStatus?: {
+          signedIn?: boolean
+          email?: string | null
+          userName?: string | null
+          planName?: string | null
+          projectId?: string | null
+        }
+        loadCodeAssist?: {
+          cloudaicompanionProject?: string
+          paidTier?: { id?: string; name?: string }
+          currentTier?: { id?: string; name?: string }
+        } | null
+        availableModels?: {
+          models?: Record<
+            string,
+            {
+              displayName?: string
+              isInternal?: boolean
+              disabled?: boolean
+              isDisabled?: boolean
+              deprecated?: boolean
+              status?: string
+              tagTitle?: string
+              quotaInfo?: { remainingFraction?: number; resetTime?: string }
+            }
+          >
+          groupedModels?: Record<
+            string,
+            {
+              displayName?: string
+              supportedThinkingLevels?: Array<{ thinkingSuffix?: string }>
+            }
+          >
+        } | null
+        quotaSummary?: unknown
+        cascadeModelConfigData?: {
+          clientModelConfigs?: Array<{
+            label?: string
+            modelId?: string
+            disabled?: boolean
+            quotaInfo?: { remainingFraction?: number; resetTime?: string }
+          }>
+        } | null
+      }
+
+      if (syncRes.status >= 400 || !body.signedIn) {
+        const msg =
+          "Аккаунт не авторизован внутри официального плагина Antigravity (agy --hub). Войдите в этот аккаунт заново через «Добавить аккаунт → Antigravity»."
+        await this.markAccountIssue(acc.id, "expired_401", msg)
+        return {
+          ok: false,
+          account: await this.sanitize((await this.getById(acc.id))!),
+          discoveredModels: acc.models,
+          statusCode: 401,
+          latencyMs: Date.now() - started,
+          error: msg,
+        }
+      }
+
+      const projectId =
+        body.loadCodeAssist?.cloudaicompanionProject ||
+        body.authStatus?.projectId ||
+        acc.credentials.projectId ||
+        ""
+      let tier: AccountTier = acc.tier
+      let subscriptionName = acc.quota.subscriptionName || body.authStatus?.planName || ""
+      if (body.loadCodeAssist) {
+        const chosenTier =
+          body.loadCodeAssist.paidTier?.id || body.loadCodeAssist.paidTier?.name
+            ? body.loadCodeAssist.paidTier
+            : body.loadCodeAssist.currentTier
+        if (chosenTier) {
+          const mapped = mapAntigravityTierDisplayName(chosenTier.name, chosenTier.id)
+          tier = mapped.tier
+          subscriptionName = mapped.subscriptionName
+        }
+      }
+
+      let discovered: string[] = [...acc.models]
+      const perModelQuota: Record<
+        string,
+        { remainingPct: number; resetAt?: string | null; cooldownUntil?: string | null; lastError?: string; windowLabel?: string }
+      > = {}
+      const modelDisplayNames: Record<string, string> = {}
+      const modelEffortGroups: Record<string, Record<string, string>> = {}
+      let quotaSum = 0
+      let quotaCount = 0
+
+      const liveIds: string[] = []
+      const seenLive = new Set<string>()
+      const modelsMap = body.availableModels?.models
+      if (modelsMap && typeof modelsMap === "object") {
+        for (const [mId, info] of Object.entries(modelsMap)) {
+          const isDisabledFlag =
+            info?.disabled === true ||
+            info?.isDisabled === true ||
+            info?.deprecated === true ||
+            String(info?.status || "").toUpperCase() === "DISABLED" ||
+            String(info?.tagTitle || "").toLowerCase().includes("disabled")
+          if (typeof info?.quotaInfo?.remainingFraction === "number" && !isDisabledFlag) {
+            const pct = Math.round(info.quotaInfo.remainingFraction * 100)
+            perModelQuota[mId] = {
+              remainingPct: pct,
+              resetAt: info.quotaInfo.resetTime || null,
+              windowLabel: "5h",
+            }
+            quotaSum += pct
+            quotaCount++
+          }
+          if (info?.isInternal === true || isDisabledFlag || isAntigravityNonChatModel(mId)) {
+            continue
+          }
+          if (!seenLive.has(mId)) {
+            seenLive.add(mId)
+            liveIds.push(mId)
+          }
+          if (info?.displayName) modelDisplayNames[mId] = info.displayName
+        }
+      }
+
+      for (const cfg of body.cascadeModelConfigData?.clientModelConfigs || []) {
+        if (!cfg || cfg.disabled) continue
+        const mId = String(cfg.modelId || "").trim()
+        if (!mId || isAntigravityNonChatModel(mId)) continue
+        if (!seenLive.has(mId)) {
+          seenLive.add(mId)
+          liveIds.push(mId)
+        }
+        if (cfg.label && !modelDisplayNames[mId]) modelDisplayNames[mId] = cfg.label
+        if (typeof cfg.quotaInfo?.remainingFraction === "number" && !perModelQuota[mId]) {
+          const pct = Math.round(cfg.quotaInfo.remainingFraction * 100)
+          perModelQuota[mId] = {
+            remainingPct: pct,
+            resetAt: cfg.quotaInfo.resetTime || null,
+            windowLabel: "5h",
+          }
+          quotaSum += pct
+          quotaCount++
+        }
+      }
+
+      if (liveIds.length > 0) discovered = liveIds
+
+      const grouped = body.availableModels?.groupedModels
+      if (grouped && typeof grouped === "object" && modelsMap) {
+        for (const [groupKey, groupInfo] of Object.entries(grouped)) {
+          if (groupInfo?.displayName) modelDisplayNames[groupKey] = groupInfo.displayName
+          const levels = groupInfo?.supportedThinkingLevels
+          if (!Array.isArray(levels)) continue
+          const variants: Record<string, string> = {}
+          for (const lvl of levels) {
+            const suffix = lvl?.thinkingSuffix?.trim()
+            if (!suffix) continue
+            const effort = normalizeEffortToken(suffix)
+            const memberId = `${groupKey}-${suffix}`
+            if (effort && modelsMap[memberId]) variants[effort] = memberId
+          }
+          if (Object.keys(variants).length > 0) modelEffortGroups[groupKey] = variants
+        }
+      }
+
+      const quotaGroups: QuotaGroup[] = body.quotaSummary ? parseAntigravityQuotaSummaryResponse(body.quotaSummary) : []
+      const geminiPerModel = Object.entries(perModelQuota).filter(
+        ([k]) => k.toLowerCase().startsWith("gemini") && !isAntigravityNonChatModel(k)
+      )
+      const partnerPerModel = Object.entries(perModelQuota).filter(
+        ([k]) => k.toLowerCase().startsWith("claude") || k.toLowerCase().startsWith("gpt")
+      )
+      const minBucket = (entries: Array<[string, { remainingPct: number; resetAt?: string | null }]>) => {
+        if (entries.length === 0) return null
+        return entries.reduce((best, cur) => (cur[1].remainingPct < best[1].remainingPct ? cur : best))[1]
+      }
+      const gemini5h = minBucket(geminiPerModel)
+      const partner5h = minBucket(partnerPerModel)
+      if (quotaGroups.length > 0) {
+        for (const g of quotaGroups) {
+          if (!g.windows.some((w) => w.id === "5h")) {
+            const fb = g.id === "claude_gpt" ? partner5h : g.id === "gemini" ? gemini5h : null
+            if (fb) g.windows.push({ id: "5h", label: "Лимит 5ч", remainingPct: fb.remainingPct, resetAt: fb.resetAt || null })
+          }
+        }
+      } else {
+        if (gemini5h) {
+          quotaGroups.push({
+            id: "gemini",
+            displayName: "Gemini Models",
+            windows: [{ id: "5h", label: "Лимит 5ч", remainingPct: gemini5h.remainingPct, resetAt: gemini5h.resetAt || null }],
+          })
+        }
+        if (partner5h) {
+          quotaGroups.push({
+            id: "claude_gpt",
+            displayName: "Claude & GPT Models",
+            windows: [{ id: "5h", label: "Лимит 5ч", remainingPct: partner5h.remainingPct, resetAt: partner5h.resetAt || null }],
+          })
+        }
+      }
+
+      const all5h = quotaGroups.flatMap((g) => g.windows.filter((w) => w.id === "5h"))
+      const allWeekly = quotaGroups.flatMap((g) => g.windows.filter((w) => w.id === "weekly"))
+      const allWins = quotaGroups.flatMap((g) => g.windows)
+      const avg5h =
+        all5h.length > 0
+          ? Math.round(all5h.reduce((s, w) => s + w.remainingPct, 0) / all5h.length)
+          : quotaCount > 0
+            ? Math.round(quotaSum / quotaCount)
+            : acc.quota.fiveHourRemainingPct ?? 100
+      const avgWeekly =
+        allWeekly.length > 0
+          ? Math.round(allWeekly.reduce((s, w) => s + w.remainingPct, 0) / allWeekly.length)
+          : acc.quota.weeklyRemainingPct ?? 100
+      const overallPct =
+        allWins.length > 0 ? Math.round(allWins.reduce((s, w) => s + w.remainingPct, 0) / allWins.length) : avg5h
+
+      const freshAcc = (await this.getById(acc.id)) || acc
+      const nextEmail = body.authStatus?.email?.trim() || freshAcc.email
+      const updated = (await this.updateAccount(acc.id, {
+        email: nextEmail,
+        tier,
+        credentials: {
+          ...(projectId ? { projectId } : {}),
+          pluginManaged: true,
+        },
+        models: discovered,
+        healthStatus: "healthy",
+        cooldownUntil: null,
+        lastError: "",
+        quota: {
+          ...freshAcc.quota,
+          subscriptionName: subscriptionName || freshAcc.quota.subscriptionName,
+          overallRemainingPct: overallPct,
+          fiveHourRemainingPct: avg5h,
+          weeklyRemainingPct: avgWeekly,
+          groups: quotaGroups.length > 0 ? quotaGroups : freshAcc.quota.groups,
+          perModel: Object.keys(perModelQuota).length > 0 ? perModelQuota : freshAcc.quota.perModel,
+          modelDisplayNames: Object.keys(modelDisplayNames).length > 0 ? modelDisplayNames : freshAcc.quota.modelDisplayNames,
+          modelEffortGroups: Object.keys(modelEffortGroups).length > 0 ? modelEffortGroups : freshAcc.quota.modelEffortGroups,
+          lastCheckedAt: new Date().toISOString(),
+          source: quotaGroups.length > 0 || quotaCount > 0 ? "live_api" : freshAcc.quota.source,
+        },
+      }))!
+
+      return {
+        ok: true,
+        account: await this.sanitize(updated),
+        discoveredModels: discovered,
+        statusCode: 200,
+        latencyMs: Date.now() - started,
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      await this.markAccountIssue(acc.id, "error", msg)
+      return {
+        ok: false,
+        account: await this.sanitize((await this.getById(acc.id))!),
+        discoveredModels: acc.models,
+        statusCode: 502,
         latencyMs: Date.now() - started,
         error: msg,
       }

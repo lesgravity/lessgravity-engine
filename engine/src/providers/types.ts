@@ -113,6 +113,7 @@ export interface AccountCredentials {
   projectId?: string
   orgId?: string
   accountId?: string
+  pluginManaged?: boolean
   customHeaders?: Record<string, string>
 }
 

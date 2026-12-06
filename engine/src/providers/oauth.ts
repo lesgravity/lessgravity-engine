@@ -1,6 +1,8 @@
 import { createHash, randomBytes } from "node:crypto"
 import type { EngineDatabase } from "../db/database.js"
 import type { ProxyManager } from "../network/proxy-manager.js"
+import type { PluginRuntimeHost } from "../plugins/runtime-host.js"
+import { generateId } from "../security/crypto.js"
 import type { AccountManager } from "./accounts.js"
 import type { AccountRecord, AccountTier, ProviderId } from "./types.js"
 
@@ -149,11 +151,17 @@ function decodeJwtPayload(jwt?: string): Record<string, unknown> {
 }
 
 export class OAuthManager {
+  private pluginRuntime: PluginRuntimeHost | null = null
+
   constructor(
     private readonly database: EngineDatabase,
     private readonly proxies: ProxyManager,
     private readonly accounts: AccountManager
   ) {}
+
+  setPluginRuntime(runtime: PluginRuntimeHost): void {
+    this.pluginRuntime = runtime
+  }
 
   async startFlow(params: {
     provider: ProviderId
@@ -173,7 +181,84 @@ export class OAuthManager {
     callbackPort: number
     callbackPath: string
     expiresAt: string
+    authMode?: "browser_callback" | "plugin_auth_code"
+    pluginName?: string
   }> {
+    // Delegate OAuth sign-in to an active provider plugin (e.g. lessgravity-antigravity-fix -> agy --hub)
+    // so Google OAuth happens strictly inside the official plugin with ZERO credentials stored in Lessgravity.
+    const activeProviderPlugin = this.pluginRuntime?.findActiveProviderPluginForUserId(params.userId, params.provider)
+    if (
+      activeProviderPlugin &&
+      this.pluginRuntime?.matchDeclaredRoute(activeProviderPlugin, "POST", "/auth/login")
+    ) {
+      const state = base64Url(randomBytes(24))
+      const pluginAccountId = generateId("acc")
+      const now = new Date()
+      const expiresAt = new Date(now.getTime() + 15 * 60 * 1000).toISOString()
+      const cleanCountry = params.proxyCountry ? params.proxyCountry.trim().toUpperCase() : ""
+      const effectiveProxyMode = params.proxyMode || (params.proxyId ? "specific" : "auto")
+
+      const loginRes = await this.pluginRuntime.invokeHttpRoute(
+        activeProviderPlugin,
+        {
+          method: "POST",
+          path: "/auth/login",
+          query: {},
+          headers: {},
+          body: { accountId: pluginAccountId },
+          actor: { userId: params.userId, username: params.userId, role: params.isShared ? "admin" : "user" },
+        },
+        60_000
+      )
+      const loginBody = (loginRes.body && typeof loginRes.body === "object" ? loginRes.body : {}) as {
+        ok?: boolean
+        authUrl?: string | null
+        error?: string | { message?: string }
+      }
+      if (loginRes.status >= 400 || !loginBody.authUrl) {
+        const errMsg =
+          typeof loginBody.error === "string"
+            ? loginBody.error
+            : loginBody.error?.message || `Плагин «${activeProviderPlugin.name}» не вернул ссылку для входа (HTTP ${loginRes.status})`
+        throw new Error(errMsg)
+      }
+
+      await this.database.execute(
+        `INSERT INTO oauth_states (state, provider, user_id, is_shared, label, proxy_id, code_verifier, redirect_uri, extra_json, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          state,
+          params.provider,
+          params.userId,
+          params.isShared ? 1 : 0,
+          params.label || "",
+          params.proxyId ?? null,
+          "",
+          "https://antigravity.google/oauth-callback",
+          JSON.stringify({
+            pluginManaged: true,
+            pluginId: activeProviderPlugin.id,
+            pluginAccountId,
+            proxyMode: effectiveProxyMode,
+            proxyCountry: cleanCountry,
+          }),
+          now.toISOString(),
+          expiresAt,
+        ]
+      )
+
+      return {
+        state,
+        authUrl: loginBody.authUrl,
+        redirectUri: "https://antigravity.google/oauth-callback",
+        callbackPort: 0,
+        callbackPath: "",
+        expiresAt,
+        authMode: "plugin_auth_code",
+        pluginName: activeProviderPlugin.name,
+      }
+    }
+
     const cfg = getOAuthConfig(params.provider)
     if (!cfg) {
       throw new Error(`Provider '${params.provider}' does not use browser OAuth; use Device Flow or API key.`)
@@ -256,10 +341,95 @@ export class OAuthManager {
     if (!cfg) throw new Error(`Unsupported OAuth provider: ${provider}`)
 
     const extra = JSON.parse(String(row.extra_json || "{}")) as {
+      pluginManaged?: boolean
+      pluginId?: string
+      pluginAccountId?: string
       clientIdOverride?: string
       clientSecretOverride?: string
       proxyMode?: "auto" | "direct" | "specific" | "pool"
       proxyCountry?: string
+    }
+
+    // Complete plugin-managed OAuth strictly inside the provider plugin (e.g. agy --hub SubmitLoginAuthCode)
+    if (extra.pluginManaged) {
+      const userId = String(row.user_id || "admin")
+      const plugin = this.pluginRuntime?.findActiveProviderPluginForUserId(userId, provider) || null
+      if (!plugin || !this.pluginRuntime) {
+        throw new Error(`Плагин для провайдера '${provider}' не запущен — невозможно завершить вход`)
+      }
+      const pluginAccountId = extra.pluginAccountId || generateId("acc")
+      const submitRes = await this.pluginRuntime.invokeHttpRoute(
+        plugin,
+        {
+          method: "POST",
+          path: "/auth/submit-code",
+          query: {},
+          headers: {},
+          body: { code: params.code, accountId: pluginAccountId },
+          actor: { userId, username: userId, role: Boolean(row.is_shared) ? "admin" : "user" },
+        },
+        30_000
+      )
+      const submitBody = (submitRes.body && typeof submitRes.body === "object" ? submitRes.body : {}) as {
+        ok?: boolean
+        accepted?: boolean
+        retryError?: string | null
+        error?: string | { message?: string }
+        status?: {
+          signedIn?: boolean
+          email?: string | null
+          userName?: string | null
+          planName?: string | null
+          projectId?: string | null
+        }
+      }
+      if (submitRes.status >= 400 || submitBody.accepted === false || submitBody.retryError) {
+        const msg =
+          submitBody.retryError ||
+          (typeof submitBody.error === "string" ? submitBody.error : submitBody.error?.message) ||
+          `Не удалось подтвердить код в плагине «${plugin.name}»`
+        throw new Error(msg)
+      }
+
+      const st = submitBody.status || {}
+      const email = String(st.email || "").trim()
+      const displayName = String(row.label || "").trim() || String(st.userName || "").trim() || email || `${provider} (${plugin.name})`
+      const ownerUserId = userId === "admin" && Boolean(row.is_shared) ? null : userId
+      const proxyId = row.proxy_id ? String(row.proxy_id) : null
+      const proxyMode = extra.proxyMode || (proxyId ? "specific" : "auto")
+      const proxyCountry = extra.proxyCountry ? extra.proxyCountry.trim().toUpperCase() : null
+
+      const created = await this.accounts.createAccount({
+        id: pluginAccountId,
+        ownerUserId,
+        isShared: Boolean(row.is_shared),
+        provider,
+        authType: "oauth",
+        label: displayName,
+        email,
+        tier: "pro",
+        quota: {
+          ...(st.planName ? { subscriptionName: String(st.planName) } : {}),
+          ...(proxyCountry && proxyMode !== "direct" ? { stickyCountry: proxyCountry } : {}),
+        },
+        proxyMode,
+        proxyId,
+        models: [],
+        credentials: {
+          accountId: pluginAccountId,
+          ...(st.projectId ? { projectId: String(st.projectId) } : {}),
+          pluginManaged: true,
+        },
+      })
+
+      await this.database.execute("DELETE FROM oauth_states WHERE state = ?", [params.state])
+
+      // Immediately sync LIVE models & REAL quotas through the plugin (agy --hub)!
+      const refreshed = await this.accounts.refreshAccountQuotaAndModels(created.id)
+      return {
+        account: refreshed.account || (await this.accounts.sanitize(created)),
+        discoveredModels: refreshed.discoveredModels,
+      }
     }
     const clientId = extra.clientIdOverride || cfg.clientId
     const clientSecret = extra.clientSecretOverride || cfg.clientSecret
@@ -928,6 +1098,10 @@ export class OAuthManager {
   }
 
   async refreshAccountToken(account: AccountRecord): Promise<AccountRecord | null> {
+    if (account.credentials.pluginManaged) return null
+    if (this.pluginRuntime?.findActiveProviderPluginForUserId(account.ownerUserId, account.provider)) {
+      return null
+    }
     if (!account.credentials.refreshToken) return null
 
     // Copilot re-mints short-lived Copilot bearer using stored GitHub OAuth token
