@@ -47,6 +47,8 @@ export interface ServerSettings {
   maxTerminalsPerSession: number
   /** Strip ANSI/progress spam and deduplicate terminal output to save tokens. */
   terminalCompactOutput: boolean
+  /** Allow regular users to run isolated personal server-side plugins (e.g. personal Telegram bots). */
+  allowUserServerPlugins: boolean
 }
 
 export const DEFAULT_SERVER_SETTINGS: ServerSettings = {
@@ -86,6 +88,7 @@ export const DEFAULT_SERVER_SETTINGS: ServerSettings = {
   sandboxStrictIsolation: true,
   maxTerminalsPerSession: 6,
   terminalCompactOutput: true,
+  allowUserServerPlugins: true,
 }
 
 export interface UserQuotas {
@@ -451,12 +454,34 @@ export class EngineDatabase {
         hooks_json TEXT NOT NULL DEFAULT '[]',
         settings_schema_json TEXT NOT NULL DEFAULT '[]',
         settings_values_json TEXT NOT NULL DEFAULT '{}',
+        runtime TEXT NOT NULL DEFAULT 'sandbox',
+        capabilities_json TEXT NOT NULL DEFAULT '["agent"]',
+        permissions_json TEXT NOT NULL DEFAULT '[]',
+        files_json TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
 
       CREATE INDEX IF NOT EXISTS idx_installed_plugins_owner ON installed_plugins(owner_user_id, enabled);
       CREATE INDEX IF NOT EXISTS idx_installed_plugins_slug ON installed_plugins(slug);
+
+      CREATE TABLE IF NOT EXISTS plugin_user_settings (
+        plugin_id TEXT NOT NULL REFERENCES installed_plugins(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL,
+        enabled_override INTEGER,
+        settings_values_json TEXT NOT NULL DEFAULT '{}',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (plugin_id, user_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS plugin_kv_storage (
+        plugin_id TEXT NOT NULL REFERENCES installed_plugins(id) ON DELETE CASCADE,
+        scope_user_id TEXT NOT NULL DEFAULT '',
+        key TEXT NOT NULL,
+        value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (plugin_id, scope_user_id, key)
+      );
     `)
 
     // Idempotent forward migrations for existing PostgreSQL deployments
@@ -472,6 +497,10 @@ export class EngineDatabase {
       ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS slug TEXT NOT NULL DEFAULT '';
       ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'local';
       ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS source_url TEXT NOT NULL DEFAULT '';
+      ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS runtime TEXT NOT NULL DEFAULT 'sandbox';
+      ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS capabilities_json TEXT NOT NULL DEFAULT '["agent"]';
+      ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS permissions_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS files_json TEXT NOT NULL DEFAULT '{}';
       UPDATE request_logs
         SET estimated_cost_usd = 0, cost_native = 0, cost_source = 'subscription'
         WHERE estimated_cost_usd > 0 AND provider IN ('antigravity', 'copilot', 'zcode');

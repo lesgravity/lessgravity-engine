@@ -1,14 +1,296 @@
 import type {
   PluginAgentDef,
+  PluginCapability,
+  PluginDesktopAssetDef,
+  PluginDesktopConfig,
+  PluginEngineConfig,
   PluginFormat,
   PluginHookDef,
   PluginImportBundle,
+  PluginInstallScope,
   PluginManifest,
   PluginMcpServer,
+  PluginPermission,
+  PluginRouteDef,
   PluginRule,
+  PluginRuntimeTarget,
   PluginSettingField,
   PluginSkill,
+  PluginUiActionDef,
+  PluginUiConfig,
 } from "./types.js"
+
+const VALID_RUNTIMES = new Set<PluginRuntimeTarget>(["sandbox", "server", "desktop", "cross-platform"])
+const VALID_SCOPES = new Set<PluginInstallScope>(["user", "global"])
+const VALID_CAPABILITIES = new Set<PluginCapability>([
+  "agent",
+  "service",
+  "provider",
+  "routes",
+  "events",
+  "desktop",
+  "ui",
+])
+const VALID_PERMISSIONS = new Set<PluginPermission>([
+  "sessions:read",
+  "sessions:write",
+  "messages:send",
+  "models:read",
+  "accounts:read",
+  "providers:intercept",
+  "events:subscribe",
+  "network:outbound",
+  "storage:kv",
+  "routes:register",
+  "desktop:assets",
+  "desktop:sidecar",
+  "sandbox:exec",
+])
+
+/**
+ * Sanitizes relative bundle file paths and enforces safe per-file & total bundle size bounds.
+ * Rejects path traversal (`..`), absolute paths, and null bytes.
+ */
+export function sanitizePluginFiles(files?: Record<string, string>): Record<string, string> {
+  if (!files || typeof files !== "object") return {}
+  const out: Record<string, string> = {}
+  let totalBytes = 0
+  const MAX_FILE_BYTES = 256 * 1024
+  const MAX_TOTAL_BYTES = 2 * 1024 * 1024
+
+  for (const [rawKey, val] of Object.entries(files)) {
+    if (typeof val !== "string") continue
+    const rawNorm = String(rawKey || "").replace(/\\/g, "/").trim()
+    if (!rawNorm || rawNorm.includes("\0") || rawNorm.startsWith("/") || /^[a-zA-Z]:\//.test(rawNorm)) continue
+    const clean = rawNorm.replace(/^\.\//, "")
+    if (!clean) continue
+    const segments = clean.split("/")
+    if (segments.some((s) => !s || s === "." || s === "..")) continue
+    const bytes = Buffer.byteLength(val, "utf8")
+    if (bytes > MAX_FILE_BYTES) continue
+    if (totalBytes + bytes > MAX_TOTAL_BYTES) break
+    out[clean] = val
+    totalBytes += bytes
+  }
+  return out
+}
+
+function normalizeEngineConfig(raw: unknown): PluginEngineConfig | undefined {
+  if (!raw || typeof raw !== "object") return undefined
+  const obj = raw as Record<string, unknown>
+  const entry =
+    typeof obj.entry === "string"
+      ? obj.entry.replace(/\\/g, "/").replace(/^\.?\//, "").trim()
+      : undefined
+  const safeEntry =
+    entry && !entry.includes("..") && !entry.startsWith("/") ? entry : undefined
+
+  const rawSvc = obj.service && typeof obj.service === "object" ? (obj.service as Record<string, unknown>) : undefined
+  const service = rawSvc
+    ? {
+        autoStart: rawSvc.autoStart !== false,
+        restartOnCrash: rawSvc.restartOnCrash !== false,
+        maxRestarts:
+          typeof rawSvc.maxRestarts === "number" && Number.isFinite(rawSvc.maxRestarts)
+            ? Math.max(0, Math.min(20, Math.round(rawSvc.maxRestarts)))
+            : 5,
+      }
+    : undefined
+
+  const events = Array.isArray(obj.events)
+    ? obj.events.map((e) => String(e || "").trim()).filter(Boolean)
+    : undefined
+
+  const routes: PluginRouteDef[] | undefined = Array.isArray(obj.routes)
+    ? (obj.routes as Array<Record<string, unknown>>)
+        .map((r) => {
+          const method = String(r?.method || "GET").toUpperCase() as PluginRouteDef["method"]
+          const rawPath = String(r?.path || "").trim()
+          const path = rawPath.startsWith("/") ? rawPath : rawPath ? `/${rawPath}` : ""
+          const auth: "public" | "user" | "admin" =
+            r?.auth === "public" || r?.auth === "admin" || r?.auth === "user" ? r.auth : "user"
+          return {
+            method: (["GET", "POST", "PUT", "PATCH", "DELETE", "ALL"].includes(method) ? method : "GET") as PluginRouteDef["method"],
+            path,
+            auth,
+            description: typeof r?.description === "string" ? r.description : undefined,
+          }
+        })
+        .filter((r) => Boolean(r.path))
+    : undefined
+
+  const rawPm =
+    obj.providerMiddleware && typeof obj.providerMiddleware === "object"
+      ? (obj.providerMiddleware as Record<string, unknown>)
+      : undefined
+  const providerMiddleware = rawPm
+    ? {
+        providers: Array.isArray(rawPm.providers)
+          ? rawPm.providers.map((p) => String(p || "").trim().toLowerCase()).filter(Boolean)
+          : ["*"],
+        hooks: Array.isArray(rawPm.hooks)
+          ? (rawPm.hooks as string[]).filter(
+              (h): h is "beforeRequest" | "afterResponse" | "resolveHeaders" =>
+                h === "beforeRequest" || h === "afterResponse" || h === "resolveHeaders"
+            )
+          : (["beforeRequest", "afterResponse"] as Array<"beforeRequest" | "afterResponse" | "resolveHeaders">),
+      }
+    : undefined
+
+  if (!safeEntry && !service && !(events && events.length) && !(routes && routes.length) && !providerMiddleware) {
+    return undefined
+  }
+  return {
+    ...(safeEntry ? { entry: safeEntry } : {}),
+    ...(service ? { service } : {}),
+    ...(events && events.length ? { events } : {}),
+    ...(routes && routes.length ? { routes } : {}),
+    ...(providerMiddleware ? { providerMiddleware } : {}),
+  }
+}
+
+function normalizeDesktopConfig(raw: unknown): PluginDesktopConfig | undefined {
+  if (!raw || typeof raw !== "object") return undefined
+  const obj = raw as Record<string, unknown>
+  const entry =
+    typeof obj.entry === "string"
+      ? obj.entry.replace(/\\/g, "/").replace(/^\.?\//, "").trim()
+      : undefined
+  const safeEntry =
+    entry && !entry.includes("..") && !entry.startsWith("/") ? entry : undefined
+  const assets: PluginDesktopAssetDef[] | undefined = Array.isArray(obj.assets)
+    ? (obj.assets as Array<Record<string, unknown>>)
+        .map((a, idx): PluginDesktopAssetDef | null => {
+          const url = String(a?.url || "").trim()
+          if (!/^https?:\/\//i.test(url)) return null
+          const rawKind = String(a?.kind || "file")
+          const kind: PluginDesktopAssetDef["kind"] =
+            rawKind === "vsix" || rawKind === "zip" || rawKind === "binary" ? rawKind : "file"
+          return {
+            id: slugifyPluginName(String(a?.id || `asset-${idx + 1}`)),
+            label: typeof a?.label === "string" ? a.label : undefined,
+            kind,
+            url,
+            filename: typeof a?.filename === "string" ? a.filename : undefined,
+            sha256: typeof a?.sha256 === "string" ? a.sha256.trim().toLowerCase() : undefined,
+            extract: a?.extract === true || kind === "vsix" || kind === "zip",
+          }
+        })
+        .filter((x): x is PluginDesktopAssetDef => Boolean(x))
+    : undefined
+  const minClientVersion =
+    typeof obj.minClientVersion === "string" ? obj.minClientVersion.trim() : undefined
+  if (!safeEntry && !(assets && assets.length) && !minClientVersion) return undefined
+  return {
+    ...(safeEntry ? { entry: safeEntry } : {}),
+    ...(assets && assets.length ? { assets } : {}),
+    ...(minClientVersion ? { minClientVersion } : {}),
+  }
+}
+
+function normalizeUiConfig(raw: unknown): PluginUiConfig | undefined {
+  if (!raw || typeof raw !== "object") return undefined
+  const obj = raw as Record<string, unknown>
+  const actions: PluginUiActionDef[] | undefined = Array.isArray(obj.actions)
+    ? (obj.actions as Array<Record<string, unknown>>)
+        .map((a): PluginUiActionDef | null => {
+          const id = String(a?.id || "").trim()
+          const label = String(a?.label || id).trim()
+          if (!id) return null
+          const variant =
+            a?.variant === "primary" || a?.variant === "danger" ? a.variant : "secondary"
+          const target = a?.target === "desktop" ? "desktop" : "server"
+          return {
+            id,
+            label,
+            description: typeof a?.description === "string" ? a.description : undefined,
+            variant,
+            target,
+          }
+        })
+        .filter((x): x is PluginUiActionDef => Boolean(x))
+    : undefined
+  const statusBadge = typeof obj.statusBadge === "string" ? obj.statusBadge.trim() : undefined
+  if (!(actions && actions.length) && !statusBadge) return undefined
+  return {
+    ...(actions && actions.length ? { actions } : {}),
+    ...(statusBadge ? { statusBadge } : {}),
+  }
+}
+
+export function resolvePluginPlatformMeta(input: {
+  rawRuntime?: unknown
+  rawAllowedScopes?: unknown
+  rawCapabilities?: unknown
+  rawPermissions?: unknown
+  engine?: PluginEngineConfig
+  desktop?: PluginDesktopConfig
+  ui?: PluginUiConfig
+  hasAgentComponents: boolean
+}): {
+  runtime: PluginRuntimeTarget
+  allowedScopes: PluginInstallScope[]
+  capabilities: PluginCapability[]
+  permissions: PluginPermission[]
+} {
+  const hasEngine = Boolean(input.engine)
+  const hasDesktop = Boolean(input.desktop)
+
+  let runtime: PluginRuntimeTarget = "sandbox"
+  if (typeof input.rawRuntime === "string" && VALID_RUNTIMES.has(input.rawRuntime as PluginRuntimeTarget)) {
+    runtime = input.rawRuntime as PluginRuntimeTarget
+  } else if (hasEngine && hasDesktop) {
+    runtime = "cross-platform"
+  } else if (hasEngine) {
+    runtime = "server"
+  } else if (hasDesktop) {
+    runtime = "desktop"
+  }
+
+  const allowedScopesRaw = Array.isArray(input.rawAllowedScopes)
+    ? (input.rawAllowedScopes as string[]).filter((s): s is PluginInstallScope =>
+        VALID_SCOPES.has(s as PluginInstallScope)
+      )
+    : []
+  const allowedScopes: PluginInstallScope[] =
+    allowedScopesRaw.length > 0 ? Array.from(new Set(allowedScopesRaw)) : ["user", "global"]
+
+  const capSet = new Set<PluginCapability>()
+  if (Array.isArray(input.rawCapabilities)) {
+    for (const c of input.rawCapabilities) {
+      if (VALID_CAPABILITIES.has(c as PluginCapability)) capSet.add(c as PluginCapability)
+    }
+  }
+  if (input.hasAgentComponents) capSet.add("agent")
+  if (input.engine?.service || (input.engine?.entry && !input.engine?.providerMiddleware && !input.engine?.routes)) {
+    capSet.add("service")
+  }
+  if (input.engine?.providerMiddleware) capSet.add("provider")
+  if (input.engine?.routes && input.engine.routes.length > 0) capSet.add("routes")
+  if (input.engine?.events && input.engine.events.length > 0) capSet.add("events")
+  if (hasDesktop || runtime === "desktop") capSet.add("desktop")
+  if (input.ui) capSet.add("ui")
+  if (capSet.size === 0) capSet.add("agent")
+
+  const permSet = new Set<PluginPermission>()
+  if (Array.isArray(input.rawPermissions)) {
+    for (const p of input.rawPermissions) {
+      if (VALID_PERMISSIONS.has(p as PluginPermission)) permSet.add(p as PluginPermission)
+    }
+  }
+  // Auto-ensure minimal matching permissions for declared manifest capabilities
+  if (input.engine?.providerMiddleware) permSet.add("providers:intercept")
+  if (input.engine?.routes && input.engine.routes.length > 0) permSet.add("routes:register")
+  if (input.engine?.events && input.engine.events.length > 0) permSet.add("events:subscribe")
+  if (input.desktop?.assets && input.desktop.assets.length > 0) permSet.add("desktop:assets")
+
+  return {
+    runtime,
+    allowedScopes,
+    capabilities: Array.from(capSet),
+    permissions: Array.from(permSet),
+  }
+}
 
 /**
  * Lightweight, zero-dependency YAML frontmatter parser for Claude Code `SKILL.md`,
@@ -176,6 +458,7 @@ function normalizeSettingFields(raw: unknown): PluginSettingField[] {
             .filter((o) => o.value)
         : undefined,
       section: typeof f.section === "string" ? f.section : undefined,
+      scope: f.scope === "user" ? "user" : "install",
     })
   }
   return out
@@ -225,6 +508,10 @@ export function parsePluginFiles(
   description: string
   author: string
   format: PluginFormat
+  runtime: PluginRuntimeTarget
+  allowedScopes: PluginInstallScope[]
+  capabilities: PluginCapability[]
+  permissions: PluginPermission[]
   manifest: PluginManifest
   skills: PluginSkill[]
   rules: PluginRule[]
@@ -232,13 +519,11 @@ export function parsePluginFiles(
   mcpServers: PluginMcpServer[]
   hooks: PluginHookDef[]
   settingsSchema: PluginSettingField[]
+  files: Record<string, string>
 } {
-  // Normalize all keys to forward-slash relative paths without leading "./"
-  const normFiles = new Map<string, string>()
-  for (const [k, v] of Object.entries(files || {})) {
-    const clean = k.replace(/\\/g, "/").replace(/^\.?\//, "")
-    if (clean && typeof v === "string") normFiles.set(clean, v)
-  }
+  // Normalize & sanitize all keys to safe relative forward-slash paths
+  const cleanFiles = sanitizePluginFiles(files)
+  const normFiles = new Map<string, string>(Object.entries(cleanFiles))
 
   let format: PluginFormat = "lessgravity"
   let rawManifest: Record<string, unknown> = {}
@@ -449,6 +734,26 @@ export function parsePluginFiles(
   const author = normalizeAuthor(rawManifest.author)
   const slug = slugifyPluginName(String(rawManifest.id || rawManifest.slug || name))
 
+  const engineCfg = normalizeEngineConfig(rawManifest.engine)
+  const desktopCfg = normalizeDesktopConfig(rawManifest.desktop)
+  const uiCfg = normalizeUiConfig(rawManifest.ui)
+  const hasAgentComponents =
+    uniqueSkills.length > 0 ||
+    uniqueRules.length > 0 ||
+    uniqueAgents.length > 0 ||
+    mcpServers.length > 0 ||
+    hooks.length > 0
+  const platformMeta = resolvePluginPlatformMeta({
+    rawRuntime: rawManifest.runtime,
+    rawAllowedScopes: rawManifest.allowedScopes,
+    rawCapabilities: rawManifest.capabilities,
+    rawPermissions: rawManifest.permissions,
+    engine: engineCfg,
+    desktop: desktopCfg,
+    ui: uiCfg,
+    hasAgentComponents,
+  })
+
   const manifest: PluginManifest = {
     id: slug,
     name,
@@ -460,6 +765,15 @@ export function parsePluginFiles(
     license: typeof rawManifest.license === "string" ? rawManifest.license : undefined,
     keywords: Array.isArray(rawManifest.keywords) ? rawManifest.keywords.map(String) : undefined,
     icon: typeof rawManifest.icon === "string" ? rawManifest.icon : undefined,
+    runtime: platformMeta.runtime,
+    allowedScopes: platformMeta.allowedScopes,
+    capabilities: platformMeta.capabilities,
+    permissions: platformMeta.permissions,
+    ...(engineCfg ? { engine: engineCfg } : {}),
+    ...(desktopCfg ? { desktop: desktopCfg } : {}),
+    ...(uiCfg ? { ui: uiCfg } : {}),
+    minEngineVersion: typeof rawManifest.minEngineVersion === "string" ? rawManifest.minEngineVersion : undefined,
+    minClientVersion: typeof rawManifest.minClientVersion === "string" ? rawManifest.minClientVersion : undefined,
     settingsSchema,
     ...(format === "claude-code" ? { claudeMetadata: rawManifest } : {}),
   }
@@ -471,6 +785,10 @@ export function parsePluginFiles(
     description,
     author,
     format,
+    runtime: platformMeta.runtime,
+    allowedScopes: platformMeta.allowedScopes,
+    capabilities: platformMeta.capabilities,
+    permissions: platformMeta.permissions,
     manifest,
     skills: uniqueSkills,
     rules: uniqueRules,
@@ -478,13 +796,34 @@ export function parsePluginFiles(
     mcpServers,
     hooks,
     settingsSchema,
+    files: cleanFiles,
   }
 }
 
 export function normalizePluginImportBundle(bundle: PluginImportBundle) {
   if (bundle.files && Object.keys(bundle.files).length > 0) {
     const parsed = parsePluginFiles(bundle.files, bundle.name)
-    const schema = bundle.settingsSchema?.length ? bundle.settingsSchema : parsed.settingsSchema
+    const schema = bundle.settingsSchema?.length ? normalizeSettingFields(bundle.settingsSchema) : parsed.settingsSchema
+    const mergedManifest: PluginManifest = { ...parsed.manifest, ...(bundle.manifest || {}) }
+    const engineCfg = normalizeEngineConfig(mergedManifest.engine)
+    const desktopCfg = normalizeDesktopConfig(mergedManifest.desktop)
+    const uiCfg = normalizeUiConfig(mergedManifest.ui)
+    const hasAgentComponents =
+      parsed.skills.length > 0 ||
+      parsed.rules.length > 0 ||
+      parsed.agents.length > 0 ||
+      parsed.mcpServers.length > 0 ||
+      parsed.hooks.length > 0
+    const platformMeta = resolvePluginPlatformMeta({
+      rawRuntime: bundle.runtime ?? mergedManifest.runtime ?? parsed.runtime,
+      rawAllowedScopes: bundle.allowedScopes ?? mergedManifest.allowedScopes ?? parsed.allowedScopes,
+      rawCapabilities: bundle.capabilities ?? mergedManifest.capabilities ?? parsed.capabilities,
+      rawPermissions: bundle.permissions ?? mergedManifest.permissions ?? parsed.permissions,
+      engine: engineCfg,
+      desktop: desktopCfg,
+      ui: uiCfg,
+      hasAgentComponents,
+    })
     return {
       slug: slugifyPluginName(bundle.slug || parsed.slug),
       name: bundle.name?.trim() || parsed.name,
@@ -492,7 +831,20 @@ export function normalizePluginImportBundle(bundle: PluginImportBundle) {
       description: bundle.description?.trim() || parsed.description,
       author: bundle.author?.trim() || parsed.author,
       format: bundle.format || parsed.format,
-      manifest: { ...parsed.manifest, ...(bundle.manifest || {}) },
+      runtime: platformMeta.runtime,
+      allowedScopes: platformMeta.allowedScopes,
+      capabilities: platformMeta.capabilities,
+      permissions: platformMeta.permissions,
+      manifest: {
+        ...mergedManifest,
+        runtime: platformMeta.runtime,
+        allowedScopes: platformMeta.allowedScopes,
+        capabilities: platformMeta.capabilities,
+        permissions: platformMeta.permissions,
+        ...(engineCfg ? { engine: engineCfg } : {}),
+        ...(desktopCfg ? { desktop: desktopCfg } : {}),
+        ...(uiCfg ? { ui: uiCfg } : {}),
+      },
       skills: parsed.skills,
       rules: parsed.rules,
       agents: parsed.agents,
@@ -500,6 +852,7 @@ export function normalizePluginImportBundle(bundle: PluginImportBundle) {
       hooks: parsed.hooks,
       settingsSchema: schema,
       settingsValues: buildDefaultSettingsValues(schema, bundle.settingsValues),
+      files: parsed.files,
     }
   }
 
@@ -533,6 +886,26 @@ export function normalizePluginImportBundle(bundle: PluginImportBundle) {
     tools: a.tools,
   }))
 
+  const engineCfg = normalizeEngineConfig(bundle.manifest?.engine)
+  const desktopCfg = normalizeDesktopConfig(bundle.manifest?.desktop)
+  const uiCfg = normalizeUiConfig(bundle.manifest?.ui)
+  const hasAgentComponents =
+    skills.length > 0 ||
+    rules.length > 0 ||
+    agents.length > 0 ||
+    (bundle.mcpServers?.length || 0) > 0 ||
+    (bundle.hooks?.length || 0) > 0
+  const platformMeta = resolvePluginPlatformMeta({
+    rawRuntime: bundle.runtime ?? bundle.manifest?.runtime,
+    rawAllowedScopes: bundle.allowedScopes ?? bundle.manifest?.allowedScopes,
+    rawCapabilities: bundle.capabilities ?? bundle.manifest?.capabilities,
+    rawPermissions: bundle.permissions ?? bundle.manifest?.permissions,
+    engine: engineCfg,
+    desktop: desktopCfg,
+    ui: uiCfg,
+    hasAgentComponents,
+  })
+
   const manifest: PluginManifest = {
     id: slug,
     name,
@@ -543,6 +916,15 @@ export function normalizePluginImportBundle(bundle: PluginImportBundle) {
     repository: bundle.manifest?.repository,
     keywords: bundle.manifest?.keywords,
     icon: bundle.manifest?.icon,
+    runtime: platformMeta.runtime,
+    allowedScopes: platformMeta.allowedScopes,
+    capabilities: platformMeta.capabilities,
+    permissions: platformMeta.permissions,
+    ...(engineCfg ? { engine: engineCfg } : {}),
+    ...(desktopCfg ? { desktop: desktopCfg } : {}),
+    ...(uiCfg ? { ui: uiCfg } : {}),
+    minEngineVersion: bundle.manifest?.minEngineVersion,
+    minClientVersion: bundle.manifest?.minClientVersion,
     settingsSchema: schema,
   }
 
@@ -553,6 +935,10 @@ export function normalizePluginImportBundle(bundle: PluginImportBundle) {
     description: manifest.description,
     author: typeof manifest.author === "string" ? manifest.author : normalizeAuthor(manifest.author),
     format: bundle.format || "lessgravity",
+    runtime: platformMeta.runtime,
+    allowedScopes: platformMeta.allowedScopes,
+    capabilities: platformMeta.capabilities,
+    permissions: platformMeta.permissions,
     manifest,
     skills: dedupePluginItemsById(skills),
     rules: dedupePluginItemsById(rules),
@@ -561,5 +947,6 @@ export function normalizePluginImportBundle(bundle: PluginImportBundle) {
     hooks: bundle.hooks || [],
     settingsSchema: schema,
     settingsValues: buildDefaultSettingsValues(schema, bundle.settingsValues),
+    files: {},
   }
 }

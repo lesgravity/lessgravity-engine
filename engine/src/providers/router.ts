@@ -181,6 +181,7 @@ export interface ModelRouteRule {
 
 export class GatewayRouter {
   private rrCounter = 0
+  private pluginRuntime: import("../plugins/runtime-host.js").PluginRuntimeHost | null = null
 
   constructor(
     private readonly database: EngineDatabase,
@@ -189,6 +190,10 @@ export class GatewayRouter {
     private readonly proxies: ProxyManager,
     private readonly bus: EventBus
   ) {}
+
+  setPluginRuntime(host: import("../plugins/runtime-host.js").PluginRuntimeHost): void {
+    this.pluginRuntime = host
+  }
 
   private mapRouteRow(r: Record<string, unknown>): ModelRouteRule {
     const targetModel = String(r.target_model)
@@ -1262,6 +1267,26 @@ export class GatewayRouter {
             avoidProxyIds,
             excludeProxyIds,
             signal,
+            transformBuiltRequest: this.pluginRuntime
+              ? (built) =>
+                  this.pluginRuntime!.runProviderBeforeRequest({
+                    auth,
+                    provider: account.provider,
+                    model: resolvedModel,
+                    accountId: account.id,
+                    ...built,
+                  })
+              : undefined,
+            onUpstreamResponse: this.pluginRuntime
+              ? ({ status }) =>
+                  this.pluginRuntime!.runProviderAfterResponse({
+                    auth,
+                    provider: account.provider,
+                    model: resolvedModel,
+                    accountId: account.id,
+                    status,
+                  })
+              : undefined,
           })
           if (route.proxy) {
             await this.accounts.pinStickyProxy(account.id, route.proxy)
@@ -1393,6 +1418,26 @@ export class GatewayRouter {
             avoidProxyIds,
             excludeProxyIds,
             signal,
+            transformBuiltRequest: this.pluginRuntime
+              ? (built) =>
+                  this.pluginRuntime!.runProviderBeforeRequest({
+                    auth,
+                    provider: account.provider,
+                    model: resolvedModel,
+                    accountId: account.id,
+                    ...built,
+                  })
+              : undefined,
+            onUpstreamResponse: this.pluginRuntime
+              ? ({ status }) =>
+                  this.pluginRuntime!.runProviderAfterResponse({
+                    auth,
+                    provider: account.provider,
+                    model: resolvedModel,
+                    accountId: account.id,
+                    status,
+                  })
+              : undefined,
           })
 
           let usage: CanonicalUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 }

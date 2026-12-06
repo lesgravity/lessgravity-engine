@@ -1271,13 +1271,22 @@ export async function invokeUpstreamChat(params: {
   avoidProxyIds?: string[]
   excludeProxyIds?: string[]
   signal?: AbortSignal
+  transformBuiltRequest?: (built: {
+    url: string
+    headers: Record<string, string>
+    body: string
+  }) => Promise<{ url: string; headers: Record<string, string>; body: string }>
+  onUpstreamResponse?: (info: { status: number }) => Promise<void>
 }): Promise<{
   response: CanonicalChatResponse
   route: ResolvedRoute
   rateLimit?: AccountRateLimitSnapshot
 }> {
   const started = Date.now()
-  const built = buildUpstreamRequest(params.account, params.request, params.resolvedModel, false)
+  let built = buildUpstreamRequest(params.account, params.request, params.resolvedModel, false)
+  if (params.transformBuiltRequest) {
+    built = { ...built, ...(await params.transformBuiltRequest(built)) }
+  }
 
   const { response, route } = await params.proxies.routedFetch(built.url, {
     method: "POST",
@@ -1293,6 +1302,9 @@ export async function invokeUpstreamChat(params: {
     ownerUserId: params.account.ownerUserId,
     excludeProxyIds: params.excludeProxyIds,
   })
+  if (params.onUpstreamResponse) {
+    params.onUpstreamResponse({ status: response.status }).catch(() => {})
+  }
 
   const rawText = await response.text()
   if (!response.ok) {
@@ -1438,12 +1450,21 @@ export async function* streamUpstreamChat(params: {
   avoidProxyIds?: string[]
   excludeProxyIds?: string[]
   signal?: AbortSignal
+  transformBuiltRequest?: (built: {
+    url: string
+    headers: Record<string, string>
+    body: string
+  }) => Promise<{ url: string; headers: Record<string, string>; body: string }>
+  onUpstreamResponse?: (info: { status: number }) => Promise<void>
 }): AsyncGenerator<
   CanonicalStreamChunk,
   { usage: CanonicalUsage; route: ResolvedRoute; rateLimit?: AccountRateLimitSnapshot },
   void
 > {
-  const built = buildUpstreamRequest(params.account, params.request, params.resolvedModel, true)
+  let built = buildUpstreamRequest(params.account, params.request, params.resolvedModel, true)
+  if (params.transformBuiltRequest) {
+    built = { ...built, ...(await params.transformBuiltRequest(built)) }
+  }
   const { response, route } = await params.proxies.routedFetch(built.url, {
     method: "POST",
     headers: built.headers,
@@ -1458,6 +1479,9 @@ export async function* streamUpstreamChat(params: {
     ownerUserId: params.account.ownerUserId,
     excludeProxyIds: params.excludeProxyIds,
   })
+  if (params.onUpstreamResponse) {
+    params.onUpstreamResponse({ status: response.status }).catch(() => {})
+  }
 
   if (!response.ok) {
     const errText = await response.text()

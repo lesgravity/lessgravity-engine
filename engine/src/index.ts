@@ -19,6 +19,7 @@ import { EventBus } from "./events/bus.js"
 import { registerGatewayRoutes } from "./gateway/routes.js"
 import { ProxyManager } from "./network/proxy-manager.js"
 import { PluginManager } from "./plugins/manager.js"
+import { PluginRuntimeHost } from "./plugins/runtime-host.js"
 import { AccountManager } from "./providers/accounts.js"
 import { OAuthManager } from "./providers/oauth.js"
 import { pricingRegistry } from "./providers/pricing.js"
@@ -36,6 +37,7 @@ export interface EngineServerBundle {
   pcBridge: PcBridgeHub
   terminals: TerminalManager
   plugins: PluginManager
+  pluginRuntime: PluginRuntimeHost
   sessions: AgentSessionRunner
   close: () => Promise<void>
 }
@@ -62,6 +64,24 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
   const plugins = new PluginManager(database, bus)
   await plugins.seedBuiltins()
   const sessions = new AgentSessionRunner(database, router, sandbox, pcBridge, bus, terminals, plugins)
+  const pluginRuntime = new PluginRuntimeHost({
+    env,
+    database,
+    bus,
+    getSessions: () => sessions,
+    getRouter: () => router,
+    getPcBridge: () => pcBridge,
+    getPluginById: (id) => plugins.getById(id),
+    getUserPluginSettings: (pluginId, userId) => plugins.getUserPluginSettings(pluginId, userId),
+  })
+  plugins.attachRuntimeHost(pluginRuntime)
+  router.setPluginRuntime(pluginRuntime)
+  try {
+    const enabledServerPlugins = await plugins.listAllEnabledServerPlugins()
+    await pluginRuntime.startAllEnabled(enabledServerPlugins)
+  } catch (err) {
+    console.warn("[plugins] startup sync warning:", err instanceof Error ? err.message : err)
+  }
 
   // Any run that was in flight died with the previous process -> never leave sessions stuck in "running".
   try {
@@ -146,6 +166,7 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
   registerPluginRoutes(app, {
     authService,
     plugins,
+    pluginRuntime,
     database,
   })
   registerUpdateRoutes(app, {
@@ -180,8 +201,10 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     pcBridge,
     terminals,
     plugins,
+    pluginRuntime,
     sessions,
     close: async () => {
+      await pluginRuntime.shutdownAll()
       pricingRegistry.stopBackgroundRefresh()
       accounts.stopActiveQuotaRefresher()
       terminals.shutdownAll()

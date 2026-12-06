@@ -6,17 +6,24 @@ import {
   buildDefaultSettingsValues,
   dedupePluginItemsById,
   normalizePluginImportBundle,
+  resolvePluginPlatformMeta,
+  sanitizePluginFiles,
   slugifyPluginName,
 } from "./parser.js"
+import type { PluginRuntimeHost } from "./runtime-host.js"
 import type {
   InstalledPlugin,
   PluginAgentDef,
+  PluginCapability,
   PluginFormat,
   PluginHookDef,
   PluginImportBundle,
+  PluginInstallScope,
   PluginManifest,
   PluginMcpServer,
+  PluginPermission,
   PluginRule,
+  PluginRuntimeTarget,
   PluginSettingField,
   PluginSkill,
   PluginSource,
@@ -179,10 +186,20 @@ const BUILTIN_STARTER_PLUGINS: Array<PluginImportBundle & { slug: string; source
 ]
 
 export class PluginManager {
+  private runtimeHost: PluginRuntimeHost | null = null
+
   constructor(
     private readonly database: EngineDatabase,
     private readonly bus: EventBus
   ) {}
+
+  attachRuntimeHost(host: PluginRuntimeHost): void {
+    this.runtimeHost = host
+  }
+
+  getRuntimeHost(): PluginRuntimeHost | null {
+    return this.runtimeHost
+  }
 
   async seedBuiltins(): Promise<void> {
     const existing = await this.database.query<{ slug: string }>(
@@ -213,10 +230,34 @@ export class PluginManager {
       settingsSchema,
       parseJson<Record<string, unknown>>(row.settings_values_json, {})
     )
-    return {
+    const skills = dedupePluginItemsById(parseJson<PluginSkill[]>(row.skills_json, []))
+    const rules = dedupePluginItemsById(parseJson<PluginRule[]>(row.rules_json, []))
+    const agents = dedupePluginItemsById(parseJson<PluginAgentDef[]>(row.agents_json, []))
+    const mcpServers = parseJson<PluginMcpServer[]>(row.mcp_servers_json, [])
+    const hooks = parseJson<PluginHookDef[]>(row.hooks_json, [])
+    const files = sanitizePluginFiles(parseJson<Record<string, string>>(row.files_json, {}))
+
+    const platformMeta = resolvePluginPlatformMeta({
+      rawRuntime: row.runtime || manifest.runtime,
+      rawAllowedScopes: manifest.allowedScopes,
+      rawCapabilities: parseJson<PluginCapability[]>(row.capabilities_json, manifest.capabilities || []),
+      rawPermissions: parseJson<PluginPermission[]>(row.permissions_json, manifest.permissions || []),
+      engine: manifest.engine,
+      desktop: manifest.desktop,
+      ui: manifest.ui,
+      hasAgentComponents:
+        skills.length > 0 || rules.length > 0 || agents.length > 0 || mcpServers.length > 0 || hooks.length > 0,
+    })
+
+    const ownerUserId = row.owner_user_id ? String(row.owner_user_id) : null
+    const isShared = Boolean(row.is_shared)
+    const scope: PluginInstallScope = isShared && !ownerUserId ? "global" : "user"
+
+    const mapped: InstalledPlugin = {
       id: String(row.id),
-      ownerUserId: row.owner_user_id ? String(row.owner_user_id) : null,
-      isShared: Boolean(row.is_shared),
+      ownerUserId,
+      isShared,
+      scope,
       slug: String(row.slug),
       name: String(row.name),
       version: String(row.version || "1.0"),
@@ -226,24 +267,126 @@ export class PluginManager {
       source: (String(row.source || "local") as PluginSource),
       sourceUrl: String(row.source_url || ""),
       enabled: Boolean(row.enabled),
-      manifest,
-      skills: dedupePluginItemsById(parseJson<PluginSkill[]>(row.skills_json, [])),
-      rules: dedupePluginItemsById(parseJson<PluginRule[]>(row.rules_json, [])),
-      agents: dedupePluginItemsById(parseJson<PluginAgentDef[]>(row.agents_json, [])),
-      mcpServers: parseJson<PluginMcpServer[]>(row.mcp_servers_json, []),
-      hooks: parseJson<PluginHookDef[]>(row.hooks_json, []),
+      runtime: platformMeta.runtime,
+      capabilities: platformMeta.capabilities,
+      permissions: platformMeta.permissions,
+      allowedScopes: platformMeta.allowedScopes,
+      manifest: {
+        ...manifest,
+        runtime: platformMeta.runtime,
+        capabilities: platformMeta.capabilities,
+        permissions: platformMeta.permissions,
+        allowedScopes: platformMeta.allowedScopes,
+      },
+      skills,
+      rules,
+      agents,
+      mcpServers,
+      hooks,
       settingsSchema,
       settingsValues,
+      ...(Object.keys(files).length > 0 ? { files } : {}),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     }
+    if (this.runtimeHost) {
+      mapped.runtimeStatus = this.runtimeHost.getStatusForPlugin(mapped)
+    }
+    return mapped
+  }
+
+  async getUserPluginSettingsRow(
+    pluginId: string,
+    userId: string
+  ): Promise<{ enabledOverride: boolean | null; settingsValues: Record<string, unknown> }> {
+    const row = await this.database.queryOne<{
+      enabled_override: number | null
+      settings_values_json: string
+    }>(
+      "SELECT enabled_override, settings_values_json FROM plugin_user_settings WHERE plugin_id = ? AND user_id = ?",
+      [pluginId, userId]
+    )
+    if (!row) return { enabledOverride: null, settingsValues: {} }
+    let parsed: Record<string, unknown> = {}
+    try {
+      parsed = JSON.parse(row.settings_values_json || "{}") as Record<string, unknown>
+    } catch {
+      parsed = {}
+    }
+    return {
+      enabledOverride: row.enabled_override === null || row.enabled_override === undefined ? null : Boolean(row.enabled_override),
+      settingsValues: parsed,
+    }
+  }
+
+  async getUserPluginSettings(pluginId: string, userId: string): Promise<Record<string, unknown>> {
+    const res = await this.getUserPluginSettingsRow(pluginId, userId)
+    return res.settingsValues
+  }
+
+  async setUserPluginSettings(
+    pluginId: string,
+    userId: string,
+    patch: { enabledOverride?: boolean | null; settingsValues?: Record<string, unknown> }
+  ): Promise<{ enabledOverride: boolean | null; settingsValues: Record<string, unknown> }> {
+    const plugin = await this.getById(pluginId)
+    if (!plugin) throw new Error("Plugin not found")
+    const prev = await this.getUserPluginSettingsRow(pluginId, userId)
+
+    // Only allow writing fields explicitly marked scope === "user" on shared global plugins (owner can edit anything)
+    const userScopedKeys = new Set(
+      plugin.settingsSchema.filter((f) => f.scope === "user").map((f) => f.key)
+    )
+    const mergedValues: Record<string, unknown> = { ...prev.settingsValues }
+    if (patch.settingsValues && typeof patch.settingsValues === "object") {
+      for (const [k, v] of Object.entries(patch.settingsValues)) {
+        if (plugin.ownerUserId === userId || userScopedKeys.has(k)) {
+          mergedValues[k] = v
+        }
+      }
+    }
+    const nextEnabledOverride =
+      patch.enabledOverride === undefined ? prev.enabledOverride : patch.enabledOverride
+
+    const now = new Date().toISOString()
+    await this.database.execute(
+      `INSERT INTO plugin_user_settings (plugin_id, user_id, enabled_override, settings_values_json, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (plugin_id, user_id)
+       DO UPDATE SET enabled_override = EXCLUDED.enabled_override,
+                     settings_values_json = EXCLUDED.settings_values_json,
+                     updated_at = EXCLUDED.updated_at`,
+      [
+        pluginId,
+        userId,
+        nextEnabledOverride === null ? null : nextEnabledOverride ? 1 : 0,
+        JSON.stringify(mergedValues),
+        now,
+      ]
+    )
+    this.bus.publish({
+      type: "plugins.updated",
+      userId,
+      payload: { action: "user_settings_updated", pluginId },
+    })
+    return { enabledOverride: nextEnabledOverride, settingsValues: mergedValues }
+  }
+
+  async listAllEnabledServerPlugins(): Promise<InstalledPlugin[]> {
+    const rows = await this.database.query<Record<string, unknown>>(
+      "SELECT * FROM installed_plugins WHERE enabled = 1 AND runtime IN ('server', 'cross-platform')"
+    )
+    return rows.map((r) => this.mapRow(r))
   }
 
   async listVisiblePlugins(auth: AuthContext): Promise<InstalledPlugin[]> {
     const rows =
       auth.role === "admin"
         ? await this.database.query<Record<string, unknown>>(
-            "SELECT * FROM installed_plugins ORDER BY CASE WHEN source = 'builtin' THEN 0 ELSE 1 END, created_at ASC"
+            `SELECT * FROM installed_plugins
+             WHERE (owner_user_id IS NULL AND is_shared = 1) OR owner_user_id = ?
+             ORDER BY CASE WHEN source = 'builtin' THEN 0 ELSE 1 END, created_at ASC`,
+            [auth.userId]
           )
         : await this.database.query<Record<string, unknown>>(
             `SELECT * FROM installed_plugins
@@ -251,7 +394,45 @@ export class PluginManager {
              ORDER BY CASE WHEN source = 'builtin' THEN 0 ELSE 1 END, created_at ASC`,
             [auth.userId]
           )
-    return rows.map((r) => this.mapRow(r))
+
+    const userOverrideRows = await this.database.query<{
+      plugin_id: string
+      enabled_override: number | null
+      settings_values_json: string
+    }>(
+      "SELECT plugin_id, enabled_override, settings_values_json FROM plugin_user_settings WHERE user_id = ?",
+      [auth.userId]
+    )
+    const overrideMap = new Map<string, { enabledOverride: boolean | null; settingsValues: Record<string, unknown> }>()
+    for (const r of userOverrideRows) {
+      let vals: Record<string, unknown> = {}
+      try {
+        vals = JSON.parse(r.settings_values_json || "{}") as Record<string, unknown>
+      } catch {
+        vals = {}
+      }
+      overrideMap.set(r.plugin_id, {
+        enabledOverride: r.enabled_override === null || r.enabled_override === undefined ? null : Boolean(r.enabled_override),
+        settingsValues: vals,
+      })
+    }
+
+    return rows.map((r) => {
+      const p = this.mapRow(r)
+      const isOwner = Boolean(p.ownerUserId && p.ownerUserId === auth.userId)
+      const canModify = auth.role === "admin" || isOwner
+      p.canEdit = canModify
+      p.canDelete = canModify && p.source !== "builtin"
+      const ov = overrideMap.get(p.id)
+      if (ov) {
+        p.userEnabledOverride = ov.enabledOverride
+        p.userSettingsValues = ov.settingsValues
+      } else {
+        p.userEnabledOverride = null
+        p.userSettingsValues = {}
+      }
+      return p
+    })
   }
 
   async getById(id: string): Promise<InstalledPlugin | null> {
@@ -295,13 +476,33 @@ export class PluginManager {
       ...norm.settingsValues,
     })
 
+    const targetScope: PluginInstallScope = opts.isShared && !opts.userId ? "global" : "user"
+    if (!norm.allowedScopes.includes(targetScope)) {
+      throw new Error(
+        targetScope === "user"
+          ? `Плагин «${norm.name}» поддерживает только глобальную установку на сервер`
+          : `Плагин «${norm.name}» поддерживает только персональную установку «Для себя»`
+      )
+    }
+
     if (existing) {
+      const existingFiles = sanitizePluginFiles(
+        (() => {
+          try {
+            return JSON.parse(String(existing.files_json || "{}")) as Record<string, string>
+          } catch {
+            return {}
+          }
+        })()
+      )
+      const nextFiles = Object.keys(norm.files).length > 0 ? norm.files : existingFiles
       await this.database.execute(
         `UPDATE installed_plugins SET
           name = ?, version = ?, description = ?, author = ?, format = ?,
           source = ?, source_url = ?, enabled = ?, manifest_json = ?,
           skills_json = ?, rules_json = ?, agents_json = ?, mcp_servers_json = ?,
-          hooks_json = ?, settings_schema_json = ?, settings_values_json = ?, updated_at = ?
+          hooks_json = ?, settings_schema_json = ?, settings_values_json = ?,
+          runtime = ?, capabilities_json = ?, permissions_json = ?, files_json = ?, updated_at = ?
          WHERE id = ?`,
         [
           norm.name,
@@ -320,6 +521,10 @@ export class PluginManager {
           JSON.stringify(norm.hooks),
           JSON.stringify(norm.settingsSchema),
           JSON.stringify(mergedSettings),
+          norm.runtime,
+          JSON.stringify(norm.capabilities),
+          JSON.stringify(norm.permissions),
+          JSON.stringify(nextFiles),
           now,
           id,
         ]
@@ -329,8 +534,9 @@ export class PluginManager {
         `INSERT INTO installed_plugins (
           id, owner_user_id, is_shared, slug, name, version, description, author, format,
           source, source_url, enabled, manifest_json, skills_json, rules_json, agents_json,
-          mcp_servers_json, hooks_json, settings_schema_json, settings_values_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          mcp_servers_json, hooks_json, settings_schema_json, settings_values_json,
+          runtime, capabilities_json, permissions_json, files_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           id,
           opts.userId,
@@ -352,13 +558,21 @@ export class PluginManager {
           JSON.stringify(norm.hooks),
           JSON.stringify(norm.settingsSchema),
           JSON.stringify(mergedSettings),
+          norm.runtime,
+          JSON.stringify(norm.capabilities),
+          JSON.stringify(norm.permissions),
+          JSON.stringify(norm.files),
           now,
           now,
         ]
       )
     }
 
-    const saved = (await this.getById(id))!
+    let saved = (await this.getById(id))!
+    if (this.runtimeHost) {
+      await this.runtimeHost.syncPlugin(saved).catch(() => {})
+      saved = (await this.getById(id))!
+    }
     this.bus.publish({
       type: "plugins.updated",
       userId: saved.ownerUserId,
@@ -373,6 +587,11 @@ export class PluginManager {
       name: string
       description: string
       enabled: boolean
+      runtime: PluginRuntimeTarget
+      capabilities: PluginCapability[]
+      permissions: PluginPermission[]
+      manifest: Partial<PluginManifest>
+      files: Record<string, string>
       skills: PluginSkill[]
       rules: PluginRule[]
       agents: PluginAgentDef[]
@@ -390,18 +609,31 @@ export class PluginManager {
       patch.settingsValues !== undefined
         ? buildDefaultSettingsValues(nextSchema, { ...existing.settingsValues, ...patch.settingsValues })
         : existing.settingsValues
+    const nextManifest: PluginManifest = patch.manifest
+      ? { ...existing.manifest, ...patch.manifest }
+      : existing.manifest
+    const nextRuntime = patch.runtime ?? nextManifest.runtime ?? existing.runtime
+    const nextCapabilities = patch.capabilities ?? nextManifest.capabilities ?? existing.capabilities
+    const nextPermissions = patch.permissions ?? nextManifest.permissions ?? existing.permissions
+    nextManifest.runtime = nextRuntime
+    nextManifest.capabilities = nextCapabilities
+    nextManifest.permissions = nextPermissions
+    const nextFiles =
+      patch.files !== undefined ? sanitizePluginFiles(patch.files) : existing.files || {}
     const now = new Date().toISOString()
 
     await this.database.execute(
       `UPDATE installed_plugins SET
-        name = ?, description = ?, enabled = ?, skills_json = ?, rules_json = ?,
+        name = ?, description = ?, enabled = ?, manifest_json = ?, skills_json = ?, rules_json = ?,
         agents_json = ?, mcp_servers_json = ?, hooks_json = ?,
-        settings_schema_json = ?, settings_values_json = ?, updated_at = ?
+        settings_schema_json = ?, settings_values_json = ?,
+        runtime = ?, capabilities_json = ?, permissions_json = ?, files_json = ?, updated_at = ?
        WHERE id = ?`,
       [
         patch.name !== undefined ? patch.name.trim() || existing.name : existing.name,
         patch.description !== undefined ? patch.description : existing.description,
         patch.enabled === undefined ? (existing.enabled ? 1 : 0) : patch.enabled ? 1 : 0,
+        JSON.stringify(nextManifest),
         JSON.stringify(patch.skills ?? existing.skills),
         JSON.stringify(patch.rules ?? existing.rules),
         JSON.stringify(patch.agents ?? existing.agents),
@@ -409,12 +641,20 @@ export class PluginManager {
         JSON.stringify(patch.hooks ?? existing.hooks),
         JSON.stringify(nextSchema),
         JSON.stringify(nextValues),
+        nextRuntime,
+        JSON.stringify(nextCapabilities),
+        JSON.stringify(nextPermissions),
+        JSON.stringify(nextFiles),
         now,
         id,
       ]
     )
 
-    const updated = (await this.getById(id))!
+    let updated = (await this.getById(id))!
+    if (this.runtimeHost) {
+      await this.runtimeHost.syncPlugin(updated).catch(() => {})
+      updated = (await this.getById(id))!
+    }
     this.bus.publish({
       type: "plugins.updated",
       userId: updated.ownerUserId,
@@ -426,6 +666,9 @@ export class PluginManager {
   async deletePlugin(id: string): Promise<boolean> {
     const existing = await this.getById(id)
     if (!existing) return false
+    if (this.runtimeHost) {
+      await this.runtimeHost.removePlugin(id).catch(() => {})
+    }
     const res = await this.database.execute("DELETE FROM installed_plugins WHERE id = ?", [id])
     const ok = Number(res.changes) > 0
     if (ok) {
@@ -442,7 +685,17 @@ export class PluginManager {
     serverPlugins: InstalledPlugin[],
     extraLocalPlugins?: InstalledPlugin[]
   ): InstalledPlugin[] {
-    const activeServer = serverPlugins.filter((p) => p.enabled)
+    const activeServer = serverPlugins
+      .filter((p) => p.enabled && p.userEnabledOverride !== false)
+      .map((p) => {
+        if (p.userSettingsValues && Object.keys(p.userSettingsValues).length > 0) {
+          return {
+            ...p,
+            settingsValues: { ...p.settingsValues, ...p.userSettingsValues },
+          }
+        }
+        return p
+      })
     if (!Array.isArray(extraLocalPlugins) || extraLocalPlugins.length === 0) {
       return activeServer
     }
@@ -676,7 +929,8 @@ export class PluginManager {
           /(^|\/)SKILL\.md$/i.test(p) ||
           /^commands\/[^/]+\.md$/i.test(p) ||
           /^agents\/[^/]+\.md$/i.test(p) ||
-          /^rules\/[^/]+\.md$/i.test(p)
+          /^rules\/[^/]+\.md$/i.test(p) ||
+          /^(server|desktop|scripts)\/[^/]+(?:\/[^/]+)?\.(mjs|cjs|js|json|sh)$/i.test(p)
       )
       .slice(0, 80)
 
