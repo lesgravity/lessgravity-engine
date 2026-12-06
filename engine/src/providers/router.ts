@@ -1279,17 +1279,30 @@ export class GatewayRouter {
               ? async (built) => {
                   let proxyUrl: string | null = null
                   if (account.proxyMode !== "direct") {
-                    const preRoute = await this.proxies
-                      .resolveRoute(built.url, {
-                        preferredProxyMode: account.proxyMode,
-                        preferredProxyId: account.proxyId,
-                        stickyProxyId: account.quota.stickyProxyId,
-                        stickyCountry: account.quota.stickyCountry,
-                        avoidProxyIds,
-                        ownerUserId: account.ownerUserId,
-                        excludeProxyIds,
-                      })
-                      .catch(() => null)
+                    const preRoute =
+                      account.provider === "antigravity"
+                        ? await this.proxies
+                            .resolveGoogleCleanRoute({
+                              preferredProxyMode: account.proxyMode,
+                              preferredProxyId: account.proxyId,
+                              stickyProxyId: account.quota.stickyProxyId,
+                              stickyCountry: account.quota.stickyCountry,
+                              avoidProxyIds,
+                              ownerUserId: account.ownerUserId,
+                              excludeProxyIds,
+                            })
+                            .catch(() => null)
+                        : await this.proxies
+                            .resolveRoute(built.url, {
+                              preferredProxyMode: account.proxyMode,
+                              preferredProxyId: account.proxyId,
+                              stickyProxyId: account.quota.stickyProxyId,
+                              stickyCountry: account.quota.stickyCountry,
+                              avoidProxyIds,
+                              ownerUserId: account.ownerUserId,
+                              excludeProxyIds,
+                            })
+                            .catch(() => null)
                     proxyUrl = preRoute?.effectiveProxyUrl || null
                   }
                   return await this.pluginRuntime!.runProviderBeforeRequest({
@@ -1447,17 +1460,30 @@ export class GatewayRouter {
               ? async (built) => {
                   let proxyUrl: string | null = null
                   if (account.proxyMode !== "direct") {
-                    const preRoute = await this.proxies
-                      .resolveRoute(built.url, {
-                        preferredProxyMode: account.proxyMode,
-                        preferredProxyId: account.proxyId,
-                        stickyProxyId: account.quota.stickyProxyId,
-                        stickyCountry: account.quota.stickyCountry,
-                        avoidProxyIds,
-                        ownerUserId: account.ownerUserId,
-                        excludeProxyIds,
-                      })
-                      .catch(() => null)
+                    const preRoute =
+                      account.provider === "antigravity"
+                        ? await this.proxies
+                            .resolveGoogleCleanRoute({
+                              preferredProxyMode: account.proxyMode,
+                              preferredProxyId: account.proxyId,
+                              stickyProxyId: account.quota.stickyProxyId,
+                              stickyCountry: account.quota.stickyCountry,
+                              avoidProxyIds,
+                              ownerUserId: account.ownerUserId,
+                              excludeProxyIds,
+                            })
+                            .catch(() => null)
+                        : await this.proxies
+                            .resolveRoute(built.url, {
+                              preferredProxyMode: account.proxyMode,
+                              preferredProxyId: account.proxyId,
+                              stickyProxyId: account.quota.stickyProxyId,
+                              stickyCountry: account.quota.stickyCountry,
+                              avoidProxyIds,
+                              ownerUserId: account.ownerUserId,
+                              excludeProxyIds,
+                            })
+                            .catch(() => null)
                     proxyUrl = preRoute?.effectiveProxyUrl || null
                   }
                   return await this.pluginRuntime!.runProviderBeforeRequest({

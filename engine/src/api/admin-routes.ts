@@ -11,7 +11,7 @@ import {
   type UserQuotas,
 } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
-import type { ProxyManager } from "../network/proxy-manager.js"
+import { validateTunnelTarget, type ProxyManager } from "../network/proxy-manager.js"
 import type { AccountManager } from "../providers/accounts.js"
 import { canonicalModelKey, cleanBaseDisplayName, parseEffortVariant } from "../providers/antigravity-client.js"
 import { BUILTIN_MODEL_CATALOG, PROVIDER_META } from "../providers/catalog.js"
@@ -1806,5 +1806,146 @@ export function registerAdminAndManagementRoutes(
     )
     proxies.doh.clearCache()
     return { ok: true }
+  })
+
+  // --- WebSocket: Authenticated Proxy TCP Tunnel for Desktop Embedded OAuth Browser (/ws/proxy-tunnel) ---
+  app.get("/ws/proxy-tunnel", { websocket: true }, async (socket, req) => {
+    const token = authService.extractToken(req)
+    const auth = await authService.authenticateToken(token)
+    if (!auth) {
+      socket.close(4401, "Unauthorized")
+      return
+    }
+
+    const parsedUrl = new URL(req.url || "/ws/proxy-tunnel", "http://localhost")
+    const hostParam = parsedUrl.searchParams.get("host") || ""
+    const portParam = Number(parsedUrl.searchParams.get("port") || "443")
+    const proxyModeRaw = parsedUrl.searchParams.get("proxyMode") || ""
+    const proxyMode = (["auto", "direct", "specific", "pool"].includes(proxyModeRaw)
+      ? proxyModeRaw
+      : undefined) as "auto" | "direct" | "specific" | "pool" | undefined
+    const proxyId = parsedUrl.searchParams.get("proxyId") || null
+    const proxyCountry = parsedUrl.searchParams.get("proxyCountry") || null
+    const preferGoogleClean =
+      parsedUrl.searchParams.get("preferGoogleClean") === "1" ||
+      parsedUrl.searchParams.get("preferGoogleClean") === "true"
+
+    const targetCheck = validateTunnelTarget(hostParam, portParam)
+    if (!targetCheck.ok) {
+      socket.close(4403, targetCheck.reason || "Blocked target")
+      return
+    }
+
+    let closed = false
+    let upstream: import("node:net").Socket | null = null
+    const pendingWrites: Buffer[] = []
+
+    const toBuf = (data: unknown): Buffer => {
+      if (Buffer.isBuffer(data)) return data
+      if (data instanceof ArrayBuffer) return Buffer.from(data)
+      if (Array.isArray(data)) return Buffer.concat(data.map((d) => (Buffer.isBuffer(d) ? d : Buffer.from(d))))
+      if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+      return Buffer.from(String(data))
+    }
+
+    const closeAll = () => {
+      if (closed) return
+      closed = true
+      pendingWrites.length = 0
+      if (upstream && !upstream.destroyed) {
+        upstream.destroy()
+      }
+      if (socket.readyState === 1 || socket.readyState === 0) {
+        try {
+          socket.close(1000)
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    socket.on("message", (raw: unknown, isBinary?: boolean) => {
+      if (closed) return
+      // Ignore any stray control text frames from client; only binary frames carry TCP payload
+      if (isBinary === false) return
+      const buf = toBuf(raw)
+      if (buf.length === 0) return
+      if (upstream && !upstream.destroyed) {
+        upstream.write(buf)
+      } else if (pendingWrites.length < 64) {
+        pendingWrites.push(buf)
+      }
+    })
+    socket.on("close", closeAll)
+    socket.on("error", closeAll)
+
+    try {
+      const opened = await proxies.openTcpTunnel({
+        host: targetCheck.host,
+        port: targetCheck.port,
+        proxyMode,
+        proxyId,
+        proxyCountry,
+        ownerUserId: auth.userId,
+        preferGoogleClean,
+        timeoutMs: 15_000,
+      })
+
+      if (closed || socket.readyState !== 1) {
+        opened.socket.destroy()
+        return
+      }
+
+      upstream = opened.socket
+
+      socket.send(
+        JSON.stringify({
+          type: "ready",
+          mode: opened.route.mode,
+          proxyId: opened.route.proxy?.id || null,
+          proxyName: opened.route.proxy?.name || null,
+          proxyCountry: opened.route.proxy?.country || null,
+        })
+      )
+
+      if (opened.initialData.length > 0 && socket.readyState === 1) {
+        socket.send(opened.initialData)
+      }
+
+      for (const chunk of pendingWrites) {
+        if (!upstream.destroyed) upstream.write(chunk)
+      }
+      pendingWrites.length = 0
+
+      upstream.on("data", (chunk: Buffer) => {
+        if (closed || socket.readyState !== 1) {
+          upstream?.destroy()
+          return
+        }
+        socket.send(chunk)
+      })
+      upstream.on("end", () => {
+        if (!closed && socket.readyState === 1) {
+          try {
+            socket.close(1000)
+          } catch {
+            // ignore
+          }
+        }
+      })
+      upstream.on("error", () => closeAll())
+      upstream.on("close", () => closeAll())
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      if (!closed && socket.readyState === 1) {
+        try {
+          socket.send(JSON.stringify({ type: "error", message }))
+          socket.close(1011, message.slice(0, 120))
+        } catch {
+          // ignore
+        }
+      }
+      closeAll()
+    }
   })
 }

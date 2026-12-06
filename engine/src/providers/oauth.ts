@@ -183,6 +183,10 @@ export class OAuthManager {
     expiresAt: string
     authMode?: "browser_callback" | "plugin_auth_code"
     pluginName?: string
+    resolvedProxyId?: string | null
+    resolvedProxyName?: string | null
+    resolvedProxyCountry?: string | null
+    googleGeoWarning?: string | null
   }> {
     // Delegate OAuth sign-in to an active provider plugin (e.g. lessgravity-antigravity-fix -> agy --hub)
     // so Google OAuth happens strictly inside the official plugin with ZERO credentials stored in Lessgravity.
@@ -199,11 +203,15 @@ export class OAuthManager {
       const effectiveProxyMode = params.proxyMode || (params.proxyId ? "specific" : "auto")
 
       let effectiveProxyUrl: string | undefined
+      let resolvedProxyId: string | null = null
+      let resolvedProxyName: string | null = null
+      let resolvedProxyCountry: string | null = null
+      let googleGeoWarning: string | null = null
       if (effectiveProxyMode !== "direct") {
-        // Resolve against `daily-cloudcode-pa.googleapis.com` (in GEO_RESTRICTED_AI_HOSTS)
-        // so "auto" mode reliably picks a working non-RU proxy for agy --hub's loadCodeAssist & model traffic!
+        // Verify Google's OWN GeoIP (hl != ru) so "auto" mode automatically skips VPN nodes
+        // that ipinfo marks as PL/NL/US while Google itself classifies them as restricted (hl=ru)!
         const preRoute = await this.proxies
-          .resolveRoute("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist", {
+          .resolveGoogleCleanRoute({
             preferredProxyMode: effectiveProxyMode,
             preferredProxyId: params.proxyId ?? null,
             stickyCountry: cleanCountry || null,
@@ -211,6 +219,12 @@ export class OAuthManager {
           })
           .catch(() => null)
         if (preRoute?.effectiveProxyUrl) effectiveProxyUrl = preRoute.effectiveProxyUrl
+        if (preRoute?.proxy) {
+          resolvedProxyId = preRoute.proxy.id
+          resolvedProxyName = preRoute.proxy.name
+          resolvedProxyCountry = preRoute.proxy.country || null
+        }
+        if (preRoute?.googleGeoWarning) googleGeoWarning = preRoute.googleGeoWarning
       }
 
       const loginRes = await this.pluginRuntime.invokeHttpRoute(
@@ -256,6 +270,9 @@ export class OAuthManager {
             pluginAccountId,
             proxyMode: effectiveProxyMode,
             proxyCountry: cleanCountry,
+            resolvedProxyId,
+            resolvedProxyName,
+            resolvedProxyCountry,
           }),
           now.toISOString(),
           expiresAt,
@@ -271,6 +288,10 @@ export class OAuthManager {
         expiresAt,
         authMode: "plugin_auth_code",
         pluginName: activeProviderPlugin.name,
+        resolvedProxyId,
+        resolvedProxyName,
+        resolvedProxyCountry,
+        googleGeoWarning,
       }
     }
 
@@ -290,6 +311,39 @@ export class OAuthManager {
     const cleanCountry = params.proxyCountry ? params.proxyCountry.trim().toUpperCase() : ""
     const effectiveProxyMode = params.proxyMode || (params.proxyId ? "specific" : "auto")
 
+    let resolvedProxyId: string | null = null
+    let resolvedProxyName: string | null = null
+    let resolvedProxyCountry: string | null = null
+    let googleGeoWarning: string | null = null
+    if (effectiveProxyMode !== "direct") {
+      const preRoute =
+        params.provider === "antigravity" || params.provider === "gemini"
+          ? await this.proxies
+              .resolveGoogleCleanRoute({
+                preferredProxyMode: effectiveProxyMode,
+                preferredProxyId: params.proxyId ?? null,
+                stickyCountry: cleanCountry || null,
+                ownerUserId: params.userId,
+              })
+              .catch(() => null)
+          : await this.proxies
+              .resolveRoute(cfg.tokenUrl, {
+                preferredProxyMode: effectiveProxyMode,
+                preferredProxyId: params.proxyId ?? null,
+                stickyCountry: cleanCountry || null,
+                ownerUserId: params.userId,
+              })
+              .catch(() => null)
+      if (preRoute?.proxy) {
+        resolvedProxyId = preRoute.proxy.id
+        resolvedProxyName = preRoute.proxy.name
+        resolvedProxyCountry = preRoute.proxy.country || null
+      }
+      if (preRoute && "googleGeoWarning" in preRoute && typeof preRoute.googleGeoWarning === "string") {
+        googleGeoWarning = preRoute.googleGeoWarning
+      }
+    }
+
     await this.database.execute(
       `INSERT INTO oauth_states (state, provider, user_id, is_shared, label, proxy_id, code_verifier, redirect_uri, extra_json, created_at, expires_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -307,6 +361,9 @@ export class OAuthManager {
           clientSecretOverride: params.clientSecretOverride || "",
           proxyMode: effectiveProxyMode,
           proxyCountry: cleanCountry,
+          resolvedProxyId,
+          resolvedProxyName,
+          resolvedProxyCountry,
         }),
         now.toISOString(),
         expiresAt,
@@ -334,6 +391,10 @@ export class OAuthManager {
       callbackPort: cfg.defaultPort,
       callbackPath: cfg.defaultCallbackPath,
       expiresAt,
+      resolvedProxyId,
+      resolvedProxyName,
+      resolvedProxyCountry,
+      googleGeoWarning,
     }
   }
 
@@ -363,6 +424,9 @@ export class OAuthManager {
       clientSecretOverride?: string
       proxyMode?: "auto" | "direct" | "specific" | "pool"
       proxyCountry?: string
+      resolvedProxyId?: string | null
+      resolvedProxyName?: string | null
+      resolvedProxyCountry?: string | null
     }
 
     // Complete plugin-managed OAuth strictly inside the provider plugin (e.g. agy --hub SubmitLoginAuthCode)
@@ -407,8 +471,25 @@ export class OAuthManager {
           submitBody.status?.uiMessage ||
           (typeof submitBody.error === "string" ? submitBody.error : submitBody.error?.message) ||
           `Не удалось завершить вход в плагине «${plugin.name}»`
-        const geoHint = /location|region|country|eligible|license_required/i.test(rawReason)
-          ? " — выберите прокси (например, Авто или страну NL/SE/PL) вместо «Нет (напрямую)» и попробуйте снова."
+        const isGeoBlock = /location|region|country|eligible|license_required/i.test(rawReason)
+        if (isGeoBlock && extra.resolvedProxyId) {
+          const outcome = {
+            ok: false,
+            statusCode: 451,
+            latencyMs: 0,
+            blocked: true,
+            domainOnly: true,
+            domainCooldownSec: 1800,
+            error: rawReason.slice(0, 220),
+          }
+          await this.proxies.recordProxyOutcome(extra.resolvedProxyId, "daily-cloudcode-pa.googleapis.com", outcome).catch(() => {})
+          await this.proxies.recordProxyOutcome(extra.resolvedProxyId, "cloudcode-pa.googleapis.com", outcome).catch(() => {})
+        }
+        const proxyTag = extra.resolvedProxyName ? ` (прокси: ${extra.resolvedProxyName})` : ""
+        const geoHint = isGeoBlock
+          ? extra.resolvedProxyId
+            ? `${proxyTag} — этот прокси отмечен как недоступный для Google, попробуйте войти снова (подберётся другой чистый узел) или выберите другой узел вручную.`
+            : " — выберите рабочий прокси (например, Авто или другую страну) вместо «Нет (напрямую)» и попробуйте снова."
           : ""
         await this.database.execute("DELETE FROM oauth_states WHERE state = ?", [params.state]).catch(() => {})
         throw new Error(`${rawReason}${geoHint}`)
@@ -420,7 +501,10 @@ export class OAuthManager {
       const ownerUserId = userId === "admin" && Boolean(row.is_shared) ? null : userId
       const proxyId = row.proxy_id ? String(row.proxy_id) : null
       const proxyMode = extra.proxyMode || (proxyId ? "specific" : "auto")
-      const proxyCountry = extra.proxyCountry ? extra.proxyCountry.trim().toUpperCase() : null
+      const proxyCountry =
+        (extra.proxyCountry ? extra.proxyCountry.trim().toUpperCase() : "") ||
+        (extra.resolvedProxyCountry ? extra.resolvedProxyCountry.trim().toUpperCase() : "") ||
+        null
 
       const created = await this.accounts.createAccount({
         id: pluginAccountId,
@@ -433,6 +517,7 @@ export class OAuthManager {
         tier: "pro",
         quota: {
           ...(st.planName ? { subscriptionName: String(st.planName) } : {}),
+          ...(extra.resolvedProxyId && proxyMode !== "direct" ? { stickyProxyId: extra.resolvedProxyId } : {}),
           ...(proxyCountry && proxyMode !== "direct" ? { stickyCountry: proxyCountry } : {}),
         },
         proxyMode,
@@ -458,10 +543,14 @@ export class OAuthManager {
     const clientSecret = extra.clientSecretOverride || cfg.clientSecret
     const proxyId = row.proxy_id ? String(row.proxy_id) : null
     const proxyMode = extra.proxyMode || (proxyId ? "specific" : "auto")
-    const proxyCountry = extra.proxyCountry ? extra.proxyCountry.trim().toUpperCase() : null
+    const proxyCountry =
+      (extra.proxyCountry ? extra.proxyCountry.trim().toUpperCase() : "") ||
+      (extra.resolvedProxyCountry ? extra.resolvedProxyCountry.trim().toUpperCase() : "") ||
+      null
     const oauthProxyOpts = {
       preferredProxyMode: proxyMode,
       preferredProxyId: proxyId,
+      stickyProxyId: extra.resolvedProxyId ?? null,
       stickyCountry: proxyCountry,
     }
 
@@ -626,6 +715,7 @@ export class OAuthManager {
       tier,
       quota: {
         ...(subscriptionName ? { subscriptionName } : {}),
+        ...(extra.resolvedProxyId && proxyMode !== "direct" ? { stickyProxyId: extra.resolvedProxyId } : {}),
         ...(proxyCountry && proxyMode !== "direct" ? { stickyCountry: proxyCountry } : {}),
       },
       proxyMode,
@@ -666,10 +756,13 @@ export class OAuthManager {
     verificationUri: string
     interval: number
     expiresIn: number
+    resolvedProxyId?: string | null
+    resolvedProxyName?: string | null
+    resolvedProxyCountry?: string | null
   }> {
     const cleanCountry = params.proxyCountry ? params.proxyCountry.trim().toUpperCase() : ""
     const effectiveProxyMode = params.proxyMode || (params.proxyId ? "specific" : "auto")
-    const { response } = await this.proxies.routedFetch("https://github.com/login/device/code", {
+    const { response, route } = await this.proxies.routedFetch("https://github.com/login/device/code", {
       method: "POST",
       headers: {
         Accept: "application/json",
@@ -696,6 +789,10 @@ export class OAuthManager {
       expires_in?: number
     }
 
+    const resolvedProxyId = route.proxy?.id || null
+    const resolvedProxyName = route.proxy?.name || null
+    const resolvedProxyCountry = route.proxy?.country || null
+
     const now = new Date()
     const expiresAt = new Date(now.getTime() + (data.expires_in || 900) * 1000).toISOString()
     await this.database.execute(
@@ -715,7 +812,13 @@ export class OAuthManager {
         params.isShared ? 1 : 0,
         params.proxyId ?? null,
         data.user_code,
-        JSON.stringify({ proxyMode: effectiveProxyMode, proxyCountry: cleanCountry }),
+        JSON.stringify({
+          proxyMode: effectiveProxyMode,
+          proxyCountry: cleanCountry,
+          resolvedProxyId,
+          resolvedProxyName,
+          resolvedProxyCountry,
+        }),
         now.toISOString(),
         expiresAt,
       ]
@@ -728,6 +831,9 @@ export class OAuthManager {
       // Add +1s safety buffer so client timer jitter never trips GitHub's strict 5s slow_down rule
       interval: Math.max(6, (data.interval || 5) + 1),
       expiresIn: data.expires_in || 900,
+      resolvedProxyId,
+      resolvedProxyName,
+      resolvedProxyCountry,
     }
   }
 
@@ -745,17 +851,26 @@ export class OAuthManager {
     if (!row) return { status: "expired" }
 
     const proxyId = row.proxy_id ? String(row.proxy_id) : null
-    let cpExtra: { proxyMode?: "auto" | "direct" | "specific" | "pool"; proxyCountry?: string } = {}
+    let cpExtra: {
+      proxyMode?: "auto" | "direct" | "specific" | "pool"
+      proxyCountry?: string
+      resolvedProxyId?: string | null
+      resolvedProxyCountry?: string | null
+    } = {}
     try {
       cpExtra = JSON.parse(String(row.extra_json || "{}"))
     } catch {
       cpExtra = {}
     }
     const proxyMode = cpExtra.proxyMode || (proxyId ? "specific" : "auto")
-    const proxyCountry = cpExtra.proxyCountry ? cpExtra.proxyCountry.trim().toUpperCase() : null
+    const proxyCountry =
+      (cpExtra.proxyCountry ? cpExtra.proxyCountry.trim().toUpperCase() : "") ||
+      (cpExtra.resolvedProxyCountry ? cpExtra.resolvedProxyCountry.trim().toUpperCase() : "") ||
+      null
     const cpProxyOpts = {
       preferredProxyMode: proxyMode,
       preferredProxyId: proxyId,
+      stickyProxyId: cpExtra.resolvedProxyId ?? null,
       stickyCountry: proxyCountry,
     }
     const { response } = await this.proxies.routedFetch(
@@ -874,7 +989,13 @@ export class OAuthManager {
       label: login,
       email,
       tier: "pro",
-      quota: proxyCountry && proxyMode !== "direct" ? { stickyCountry: proxyCountry } : undefined,
+      quota:
+        proxyMode !== "direct" && (cpExtra.resolvedProxyId || proxyCountry)
+          ? {
+              ...(cpExtra.resolvedProxyId ? { stickyProxyId: cpExtra.resolvedProxyId } : {}),
+              ...(proxyCountry ? { stickyCountry: proxyCountry } : {}),
+            }
+          : undefined,
       proxyMode,
       proxyId,
       models: [],
@@ -911,13 +1032,16 @@ export class OAuthManager {
     authorizeUrl: string
     interval: number
     expiresIn: number
+    resolvedProxyId?: string | null
+    resolvedProxyName?: string | null
+    resolvedProxyCountry?: string | null
   }> {
     const cleanCountry = params.proxyCountry ? params.proxyCountry.trim().toUpperCase() : ""
     const effectiveProxyMode = params.proxyMode || (params.proxyId ? "specific" : "auto")
     const initBearer = randomBytes(32).toString("hex")
     const zProvider = params.zcodeProvider === "bigmodel" ? "bigmodel" : "zai"
 
-    const { response } = await this.proxies.routedFetch("https://zcode.z.ai/api/v1/oauth/cli/init", {
+    const { response, route } = await this.proxies.routedFetch("https://zcode.z.ai/api/v1/oauth/cli/init", {
       method: "POST",
       headers: {
         Authorization: `Bearer ${initBearer}`,
@@ -952,6 +1076,10 @@ export class OAuthManager {
       throw new Error(json.msg || "Некорректный ответ ZCode OAuth init")
     }
 
+    const resolvedProxyId = route.proxy?.id || null
+    const resolvedProxyName = route.proxy?.name || null
+    const resolvedProxyCountry = route.proxy?.country || null
+
     const pollToken = (d.poll_token || initBearer).trim()
     const expiresInSec =
       typeof d.expires_at === "number" && typeof d.server_time === "number" && d.expires_at > d.server_time
@@ -981,6 +1109,9 @@ export class OAuthManager {
           zcodeProvider: zProvider,
           proxyMode: effectiveProxyMode,
           proxyCountry: cleanCountry,
+          resolvedProxyId,
+          resolvedProxyName,
+          resolvedProxyCountry,
         }),
         now.toISOString(),
         expiresAt,
@@ -992,6 +1123,9 @@ export class OAuthManager {
       authorizeUrl: d.authorize_url,
       interval: Math.max(3, Number(d.poll_interval_sec || 2) + 1),
       expiresIn: expiresInSec,
+      resolvedProxyId,
+      resolvedProxyName,
+      resolvedProxyCountry,
     }
   }
 
@@ -1017,6 +1151,8 @@ export class OAuthManager {
       zcodeProvider?: string
       proxyMode?: "auto" | "direct" | "specific" | "pool"
       proxyCountry?: string
+      resolvedProxyId?: string | null
+      resolvedProxyCountry?: string | null
     } = {}
     try {
       extra = JSON.parse(String(row.extra_json || "{}"))
@@ -1024,7 +1160,10 @@ export class OAuthManager {
       extra = {}
     }
     const proxyMode = extra.proxyMode || (proxyId ? "specific" : "auto")
-    const proxyCountry = extra.proxyCountry ? extra.proxyCountry.trim().toUpperCase() : null
+    const proxyCountry =
+      (extra.proxyCountry ? extra.proxyCountry.trim().toUpperCase() : "") ||
+      (extra.resolvedProxyCountry ? extra.resolvedProxyCountry.trim().toUpperCase() : "") ||
+      null
 
     const { response } = await this.proxies.routedFetch(
       `https://zcode.z.ai/api/v1/oauth/cli/poll/${encodeURIComponent(flowId)}`,
@@ -1037,6 +1176,7 @@ export class OAuthManager {
         timeoutMs: 15_000,
         preferredProxyMode: proxyMode,
         preferredProxyId: proxyId,
+        stickyProxyId: extra.resolvedProxyId ?? null,
         stickyCountry: proxyCountry,
       }
     )
@@ -1098,6 +1238,7 @@ export class OAuthManager {
       tier: "pro",
       quota: {
         subscriptionName: "ZCode Plan",
+        ...(extra.resolvedProxyId && proxyMode !== "direct" ? { stickyProxyId: extra.resolvedProxyId } : {}),
         ...(proxyCountry && proxyMode !== "direct" ? { stickyCountry: proxyCountry } : {}),
       },
       proxyMode,

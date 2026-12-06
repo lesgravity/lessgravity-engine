@@ -2601,9 +2601,11 @@ export class AccountManager {
   }> {
     try {
       let effectiveProxyUrl: string | undefined
+      let resolvedProxyId: string | null = null
+      let resolvedProxyCountry: string | null = null
       if (acc.proxyMode !== "direct") {
         const preRoute = await this.proxies
-          .resolveRoute("https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels", {
+          .resolveGoogleCleanRoute({
             preferredProxyMode: acc.proxyMode,
             preferredProxyId: acc.proxyId,
             stickyProxyId: acc.quota.stickyProxyId,
@@ -2612,6 +2614,10 @@ export class AccountManager {
           })
           .catch(() => null)
         if (preRoute?.effectiveProxyUrl) effectiveProxyUrl = preRoute.effectiveProxyUrl
+        if (preRoute?.proxy) {
+          resolvedProxyId = preRoute.proxy.id
+          resolvedProxyCountry = preRoute.proxy.country || null
+        }
       }
 
       const syncRes = await this.pluginRuntime!.invokeHttpRoute(
@@ -2858,6 +2864,10 @@ export class AccountManager {
         lastError: "",
         quota: {
           ...freshAcc.quota,
+          ...(resolvedProxyId && acc.proxyMode !== "direct" ? { stickyProxyId: resolvedProxyId } : {}),
+          ...(resolvedProxyCountry && !freshAcc.quota.stickyCountry && acc.proxyMode !== "direct"
+            ? { stickyCountry: resolvedProxyCountry }
+            : {}),
           subscriptionName: subscriptionName || freshAcc.quota.subscriptionName,
           overallRemainingPct: overallPct,
           fiveHourRemainingPct: avg5h,

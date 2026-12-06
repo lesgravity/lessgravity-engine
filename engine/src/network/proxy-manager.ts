@@ -1,6 +1,9 @@
+import dns from "node:dns/promises"
 import http from "node:http"
 import https from "node:https"
+import net from "node:net"
 import { Readable } from "node:stream"
+import tls from "node:tls"
 import { constants as zlibConstants, createBrotliDecompress, createGunzip, createInflate } from "node:zlib"
 import { HttpsProxyAgent } from "https-proxy-agent"
 import { SocksProxyAgent } from "socks-proxy-agent"
@@ -89,9 +92,14 @@ export interface RoutedFetchOptions {
   avoidProxyIds?: string[]
   ownerUserId?: string | null
   excludeProxyIds?: string[]
+  skipRecordOutcome?: boolean
 }
 
 const RESTRICTED_ORIGIN_COUNTRIES = new Set(["RU", "BY", "CN", "IR", "KP", "SY", "CU"])
+const GOOGLE_BLOCKED_HL = new Set(["ru", "be", "zh-cn", "fa", "ko-kp"])
+const GOOGLE_CLOUDCODE_HOST = "daily-cloudcode-pa.googleapis.com"
+const GOOGLE_CLOUDCODE_ALT_HOST = "cloudcode-pa.googleapis.com"
+const GOOGLE_GEO_CACHE_TTL_MS = 30 * 60 * 1000
 const GEO_RESTRICTED_AI_HOSTS = [
   "googleapis.com",
   "anthropic.com",
@@ -100,6 +108,97 @@ const GEO_RESTRICTED_AI_HOSTS = [
   "chatgpt.com",
   "githubcopilot.com",
 ]
+
+function isPrivateOrReservedIpv4(ip: string): boolean {
+  const parts = ip.split(".").map((n) => Number(n))
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true
+  const [a, b] = parts
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 100 && b >= 64 && b <= 127) return true // CGNAT
+  if (a === 169 && b === 254) return true // Link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true // RFC1918
+  if (a === 192 && b === 168) return true // RFC1918
+  if (a === 192 && b === 0 && (parts[2] === 0 || parts[2] === 2)) return true
+  if (a === 198 && (b === 18 || b === 19)) return true
+  if (a >= 224) return true // Multicast / reserved
+  return false
+}
+
+function isPrivateOrReservedIp(ip: string): boolean {
+  const trimmed = ip.trim().toLowerCase()
+  const ver = net.isIP(trimmed)
+  if (ver === 4) return isPrivateOrReservedIpv4(trimmed)
+  if (ver === 6) {
+    if (trimmed === "::" || trimmed === "::1") return true
+    if (trimmed.startsWith("fe80:") || trimmed.startsWith("fc") || trimmed.startsWith("fd") || trimmed.startsWith("ff")) {
+      return true
+    }
+    const v4Mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(trimmed)
+    if (v4Mapped) return isPrivateOrReservedIpv4(v4Mapped[1])
+    return false
+  }
+  return true
+}
+
+export function validateTunnelTarget(hostRaw: string, portRaw: number): { ok: boolean; host: string; port: number; reason?: string } {
+  const host = String(hostRaw || "").trim().replace(/^\[|\]$/g, "").toLowerCase()
+  const port = Number(portRaw)
+  if (!Number.isInteger(port) || (port !== 443 && port !== 80)) {
+    return { ok: false, host, port, reason: "Only ports 443 and 80 are allowed for proxy tunnel" }
+  }
+  if (!host || host.length > 253 || /[\s/\\@#?:"'<>|`$;\r\n]/.test(host)) {
+    return { ok: false, host, port, reason: "Invalid target hostname" }
+  }
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".lan") ||
+    host.endsWith(".home.arpa")
+  ) {
+    return { ok: false, host, port, reason: "Private/local hostnames are blocked" }
+  }
+  const ipVer = net.isIP(host)
+  if (ipVer !== 0) {
+    if (isPrivateOrReservedIp(host)) {
+      return { ok: false, host, port, reason: "Private or loopback IP addresses are blocked" }
+    }
+    return { ok: true, host, port }
+  }
+  if (!host.includes(".") || !/^[a-z0-9.-]+$/.test(host) || host.startsWith(".") || host.endsWith(".") || host.includes("..")) {
+    return { ok: false, host, port, reason: "Public FQDN required for proxy tunnel" }
+  }
+  return { ok: true, host, port }
+}
+
+function isRestrictedGoogleHl(hl: string | undefined): boolean {
+  if (!hl) return false
+  const lower = hl.trim().toLowerCase()
+  if (GOOGLE_BLOCKED_HL.has(lower)) return true
+  if (lower.startsWith("ru-") || lower.startsWith("be-") || lower.startsWith("fa-")) return true
+  return false
+}
+
+export interface GoogleGeoProbeResult {
+  ok: boolean
+  blocked: boolean
+  hl?: string
+  latencyMs: number
+  error?: string
+}
+
+export interface GoogleCleanRouteResult extends ResolvedRoute {
+  googleHl?: string
+  googleGeoVerified?: boolean
+  googleGeoWarning?: string
+}
+
+export interface OpenedTcpTunnel {
+  socket: net.Socket
+  initialData: Buffer
+  route: ResolvedRoute
+}
 
 function isGeoRestrictedAiHost(hostname: string): boolean {
   const lower = hostname.toLowerCase()
@@ -783,7 +882,15 @@ export class ProxyManager {
   async recordProxyOutcome(
     proxyId: string,
     hostname: string,
-    outcome: { ok: boolean; statusCode: number; latencyMs: number; error?: string; blocked?: boolean }
+    outcome: {
+      ok: boolean
+      statusCode: number
+      latencyMs: number
+      error?: string
+      blocked?: boolean
+      domainOnly?: boolean
+      domainCooldownSec?: number
+    }
   ): Promise<void> {
     const proxy = await this.getProxyById(proxyId)
     if (!proxy) return
@@ -793,15 +900,21 @@ export class ProxyManager {
     const nowIso = now.toISOString()
     const verified = { ...proxy.verifiedDomains }
 
-    const failCount = outcome.ok ? 0 : proxy.failCount + 1
-    let cooldownUntil: string | null = null
+    const failCount = outcome.domainOnly
+      ? proxy.failCount
+      : outcome.ok
+        ? 0
+        : proxy.failCount + 1
+    let cooldownUntil: string | null = outcome.domainOnly ? proxy.cooldownUntil : null
     let domainCooldown: string | null = null
 
     if (!outcome.ok) {
-      const backoffSec = Math.min(3600, settings.proxyFailCooldownSec * Math.pow(2, Math.min(4, failCount - 1)))
+      const backoffSec =
+        outcome.domainCooldownSec ??
+        Math.min(3600, settings.proxyFailCooldownSec * Math.pow(2, Math.min(4, Math.max(0, failCount - 1))))
       const until = new Date(now.getTime() + backoffSec * 1000).toISOString()
       domainCooldown = until
-      if (failCount >= 3) cooldownUntil = until
+      if (!outcome.domainOnly && failCount >= 3) cooldownUntil = until
     }
 
     verified[hostname] = {
@@ -813,13 +926,17 @@ export class ProxyManager {
       cooldownUntil: domainCooldown,
     }
 
-    const healthStatus: ProxyRecord["healthStatus"] = outcome.ok
-      ? "healthy"
-      : outcome.blocked
-        ? "blocked"
-        : failCount >= 2
-          ? "degraded"
-          : proxy.healthStatus
+    const healthStatus: ProxyRecord["healthStatus"] = outcome.domainOnly
+      ? outcome.ok && proxy.healthStatus === "unchecked"
+        ? "healthy"
+        : proxy.healthStatus
+      : outcome.ok
+        ? "healthy"
+        : outcome.blocked
+          ? "blocked"
+          : failCount >= 2
+            ? "degraded"
+            : proxy.healthStatus
 
     await this.database.execute(
       `UPDATE proxies SET
@@ -828,16 +945,555 @@ export class ProxyManager {
        WHERE id = ?`,
       [
         healthStatus,
-        outcome.latencyMs,
+        outcome.latencyMs || proxy.latencyMs,
         JSON.stringify(verified),
         failCount,
         cooldownUntil,
         nowIso,
-        outcome.error || "",
+        outcome.domainOnly ? proxy.lastError : outcome.error || "",
         nowIso,
         proxyId,
       ]
     )
+  }
+
+  /**
+   * Probes Google directly through a specific proxy to verify Google's OWN GeoIP classification
+   * (independent of ipinfo.io — many residential/hosting VPN nodes labeled PL/NL/US are classified
+   * as Russia `hl=ru` by Google and immediately rejected by Antigravity `loadCodeAssist`).
+   */
+  async probeProxyGoogleGeo(proxy: ProxyRecord, timeoutMs = 4500): Promise<GoogleGeoProbeResult> {
+    const effectiveProxyUrl = this.getEffectiveProxyUrl(proxy)
+    if (!effectiveProxyUrl) {
+      return { ok: false, blocked: false, latencyMs: 0, error: "Proxy has no active local endpoint" }
+    }
+    const route: ResolvedRoute = {
+      mode: "proxy",
+      proxy,
+      effectiveProxyUrl,
+      forceIpv4: false,
+      dohEnabled: false,
+      matchedRule: null,
+    }
+    const started = Date.now()
+    let targetUrl = "https://www.google.com/"
+    try {
+      for (let hop = 0; hop < 3; hop++) {
+        const { response } = await this.executeSingleRoutedFetch(targetUrl, route, {
+          method: "GET",
+          headers: {
+            "Accept-Language": "en-US,en;q=0.9",
+            "User-Agent":
+              "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+            Accept: "text/html,application/xhtml+xml",
+          },
+          timeoutMs,
+          skipRecordOutcome: true,
+        })
+        const latencyMs = Date.now() - started
+        const status = response.status
+        const location = response.headers.get("location") || ""
+
+        if (status >= 300 && status < 400 && location) {
+          const locLower = location.toLowerCase()
+          const locHl = /[?&]hl=([a-zA-Z]{2}(?:-[a-zA-Z]{2})?)/i.exec(location)?.[1]?.toLowerCase()
+          if (locLower.includes("google.ru") || locLower.includes("google.by") || locLower.includes("/sorry/") || isRestrictedGoogleHl(locHl)) {
+            return {
+              ok: false,
+              blocked: true,
+              hl: locHl || (locLower.includes("google.ru") ? "ru" : "blocked"),
+              latencyMs,
+              error: `Google GeoIP отклонил IP прокси «${proxy.name}» (редирект: ${locHl || "RU/sorry"})`,
+            }
+          }
+          try {
+            targetUrl = new URL(location, targetUrl).toString()
+            continue
+          } catch {
+            // fall through
+          }
+        }
+
+        const html = (await response.text()).slice(0, 16_384)
+        const htmlLower = html.toLowerCase()
+
+        if (status === 451 || status === 403 || htmlLower.includes("/sorry/index") || htmlLower.includes("unusual traffic")) {
+          return {
+            ok: false,
+            blocked: true,
+            latencyMs,
+            error: `Google заблокировал/ограничил IP прокси «${proxy.name}» (HTTP ${status})`,
+          }
+        }
+
+        const hlMatch =
+          /\bhl=([a-zA-Z]{2}(?:-[a-zA-Z]{2})?)/i.exec(html) ||
+          /<html[^>]*\blang=["']([a-zA-Z]{2}(?:-[a-zA-Z]{2})?)["']/i.exec(html)
+        const hl = hlMatch?.[1]?.toLowerCase()
+
+        if (isRestrictedGoogleHl(hl)) {
+          return {
+            ok: false,
+            blocked: true,
+            hl,
+            latencyMs,
+            error: `Google определяет IP прокси «${proxy.name}» как заблокированный регион (hl=${hl})`,
+          }
+        }
+
+        if (status >= 200 && status < 400) {
+          return { ok: true, blocked: false, hl: hl || "en", latencyMs }
+        }
+
+        return {
+          ok: false,
+          blocked: false,
+          hl,
+          latencyMs,
+          error: `Google probe HTTP ${status}`,
+        }
+      }
+      return { ok: false, blocked: false, latencyMs: Date.now() - started, error: "Too many Google redirects" }
+    } catch (err) {
+      return {
+        ok: false,
+        blocked: false,
+        latencyMs: Date.now() - started,
+        error: err instanceof Error ? err.message : String(err),
+      }
+    }
+  }
+
+  /**
+   * Resolves a proxy guaranteed to be recognized by Google as a supported non-restricted region
+   * (skipping VPN nodes that ipinfo labels PL/NL/US while Google's own GeoIP labels them `hl=ru`).
+   */
+  async resolveGoogleCleanRoute(options?: {
+    preferredProxyMode?: "auto" | "direct" | "specific" | "pool"
+    preferredProxyId?: string | null
+    stickyProxyId?: string | null
+    stickyCountry?: string | null
+    avoidProxyIds?: string[]
+    ownerUserId?: string | null
+    excludeProxyIds?: string[]
+    maxProbes?: number
+  }): Promise<GoogleCleanRouteResult> {
+    const targetUrl = `https://${GOOGLE_CLOUDCODE_HOST}/v1internal:loadCodeAssist`
+    const mode = options?.preferredProxyMode || "auto"
+
+    if (mode === "direct") {
+      const direct = await this.resolveRoute(targetUrl, { ...options, preferredProxyMode: "direct" })
+      return { ...direct, googleGeoVerified: false }
+    }
+
+    const isFreshGoogleVerified = (p: ProxyRecord): boolean => {
+      const dc = p.verifiedDomains[GOOGLE_CLOUDCODE_HOST]
+      if (!dc?.ok || !dc.checkedAt) return false
+      const age = Date.now() - Date.parse(dc.checkedAt)
+      return Number.isFinite(age) && age >= 0 && age < GOOGLE_GEO_CACHE_TTL_MS
+    }
+
+    const markGoogleProbeOutcome = async (proxyId: string, probe: GoogleGeoProbeResult): Promise<void> => {
+      const payload = {
+        ok: probe.ok,
+        statusCode: probe.ok ? 200 : probe.blocked ? 451 : 0,
+        latencyMs: probe.latencyMs,
+        blocked: probe.blocked,
+        error: probe.error,
+        domainOnly: true,
+        domainCooldownSec: probe.blocked ? 1800 : 120,
+      }
+      await this.recordProxyOutcome(proxyId, GOOGLE_CLOUDCODE_HOST, payload)
+      await this.recordProxyOutcome(proxyId, GOOGLE_CLOUDCODE_ALT_HOST, payload)
+    }
+
+    // Explicit specific proxy: respect user's choice, probe to give clear warning if Google flags it as RU
+    if (mode === "specific" && options?.preferredProxyId) {
+      const route = await this.resolveRoute(targetUrl, options)
+      if (!route.proxy) return { ...route, googleGeoVerified: false }
+      if (isFreshGoogleVerified(route.proxy)) {
+        return { ...route, googleGeoVerified: true }
+      }
+      const probe = await this.probeProxyGoogleGeo(route.proxy)
+      await markGoogleProbeOutcome(route.proxy.id, probe).catch(() => {})
+      return {
+        ...route,
+        googleHl: probe.hl,
+        googleGeoVerified: probe.ok,
+        ...(probe.blocked ? { googleGeoWarning: probe.error } : {}),
+      }
+    }
+
+    // Auto / pool mode: probe top candidate proxies in parallel batches of 3 until we find a Google-clean IP
+    const tried = new Set<string>(options?.excludeProxyIds || [])
+    const maxProbes = Math.max(3, Math.min(options?.maxProbes ?? 18, 30))
+    let firstFallback: ResolvedRoute | null = null
+    let probesRun = 0
+
+    while (probesRun < maxProbes) {
+      const batch: ResolvedRoute[] = []
+      const batchExcluded = new Set<string>(tried)
+
+      while (batch.length < 3 && probesRun + batch.length < maxProbes) {
+        const candidate = await this.resolveRoute(targetUrl, {
+          ...options,
+          excludeProxyIds: Array.from(batchExcluded),
+        })
+        if (candidate.mode !== "proxy" || !candidate.proxy) break
+        if (!firstFallback) firstFallback = candidate
+        if (isFreshGoogleVerified(candidate.proxy)) {
+          return { ...candidate, googleGeoVerified: true }
+        }
+        batch.push(candidate)
+        batchExcluded.add(candidate.proxy.id)
+      }
+
+      if (batch.length === 0) break
+
+      const probeResults = await Promise.all(
+        batch.map(async (cand) => ({
+          cand,
+          probe: await this.probeProxyGoogleGeo(cand.proxy!),
+        }))
+      )
+      probesRun += batch.length
+
+      // Persist probe outcomes for all tested proxies in this batch
+      await Promise.all(
+        probeResults.map(({ cand, probe }) => markGoogleProbeOutcome(cand.proxy!.id, probe).catch(() => {}))
+      )
+
+      const winner = probeResults.find((r) => r.probe.ok)
+      if (winner) {
+        return {
+          ...winner.cand,
+          googleHl: winner.probe.hl,
+          googleGeoVerified: true,
+        }
+      }
+
+      for (const { cand } of probeResults) {
+        tried.add(cand.proxy!.id)
+      }
+    }
+
+    if (firstFallback) {
+      return {
+        ...firstFallback,
+        googleGeoVerified: false,
+        googleGeoWarning:
+          "Ни один из проверенных прокси не прошёл Google GeoIP (возможно, Google определяет их как RU) — попробуйте добавить или выбрать другой узел.",
+      }
+    }
+    const direct = await this.resolveRoute(targetUrl, { ...options, preferredProxyMode: "direct" })
+    return { ...direct, googleGeoVerified: false }
+  }
+
+  /**
+   * Opens a raw TCP tunnel to a validated public host:port through the resolved Engine proxy
+   * (xray/sing-box HTTP CONNECT, upstream HTTP/HTTPS proxy, SOCKS5 proxy, or SSRF-checked direct TCP).
+   * Used by `/ws/proxy-tunnel` so Lessgravity Desktop's embedded OAuth BrowserWindow shares the exact
+   * same verified proxy exit IP as the Engine without exposing internal sing-box ports.
+   */
+  async openTcpTunnel(params: {
+    host: string
+    port: number
+    proxyMode?: "auto" | "direct" | "specific" | "pool"
+    proxyId?: string | null
+    proxyCountry?: string | null
+    ownerUserId?: string | null
+    preferGoogleClean?: boolean
+    timeoutMs?: number
+  }): Promise<OpenedTcpTunnel> {
+    const check = validateTunnelTarget(params.host, params.port)
+    if (!check.ok) {
+      throw new Error(check.reason || "Blocked tunnel target")
+    }
+    const { host, port } = check
+    const timeoutMs = params.timeoutMs ?? 15_000
+    const mode = params.proxyMode || (params.proxyId ? "specific" : "auto")
+    const targetUrl = `${port === 443 ? "https" : "http"}://${host}:${port}/`
+
+    const route =
+      params.preferGoogleClean && mode !== "direct" && !params.proxyId
+        ? await this.resolveGoogleCleanRoute({
+            preferredProxyMode: mode,
+            preferredProxyId: params.proxyId ?? null,
+            stickyCountry: params.proxyCountry ?? null,
+            ownerUserId: params.ownerUserId ?? null,
+          })
+        : await this.resolveRoute(targetUrl, {
+            preferredProxyMode: mode,
+            preferredProxyId: params.proxyId ?? null,
+            stickyCountry: params.proxyCountry ?? null,
+            ownerUserId: params.ownerUserId ?? null,
+          })
+
+    if (route.mode === "direct" || !route.effectiveProxyUrl) {
+      // Prevent DNS-rebinding SSRF when tunneling directly from Engine
+      let resolvedAddress = host
+      if (net.isIP(host) === 0) {
+        const records = await dns.lookup(host, { all: true })
+        if (!records.length || records.some((r) => isPrivateOrReservedIp(r.address))) {
+          throw new Error("Target DNS resolved to private or loopback address")
+        }
+        const preferred = route.forceIpv4 ? records.find((r) => r.family === 4) || records[0] : records[0]
+        resolvedAddress = preferred.address
+      }
+      const socket = await new Promise<net.Socket>((resolveConnect, rejectConnect) => {
+        const sock = net.connect({ host: resolvedAddress, port })
+        const timer = setTimeout(() => {
+          sock.destroy()
+          rejectConnect(new Error(`Direct tunnel timeout to ${host}:${port}`))
+        }, timeoutMs)
+        sock.once("connect", () => {
+          clearTimeout(timer)
+          sock.setNoDelay(true)
+          resolveConnect(sock)
+        })
+        sock.once("error", (err) => {
+          clearTimeout(timer)
+          rejectConnect(err)
+        })
+      })
+      return { socket, initialData: Buffer.alloc(0), route }
+    }
+
+    const proxyParsed = new URL(route.effectiveProxyUrl)
+    const proto = proxyParsed.protocol.toLowerCase()
+    const proxyHost = proxyParsed.hostname
+    const proxyPort = Number(proxyParsed.port) || (proto === "https:" ? 443 : proto.startsWith("socks") ? 1080 : 80)
+    const proxyUser = proxyParsed.username ? decodeURIComponent(proxyParsed.username) : ""
+    const proxyPass = proxyParsed.password ? decodeURIComponent(proxyParsed.password) : ""
+
+    if (proto === "socks5:" || proto === "socks5h:" || proto === "socks:") {
+      return await this.openSocks5Tunnel({
+        proxyHost,
+        proxyPort,
+        proxyUser,
+        proxyPass,
+        targetHost: host,
+        targetPort: port,
+        timeoutMs,
+        route,
+      })
+    }
+
+    // HTTP / HTTPS proxy CONNECT (covers all sing-box/xray localPort nodes & manual HTTP/HTTPS proxies)
+    return await this.openHttpConnectTunnel({
+      proxyHost,
+      proxyPort,
+      useTls: proto === "https:",
+      proxyUser,
+      proxyPass,
+      targetHost: host,
+      targetPort: port,
+      timeoutMs,
+      route,
+    })
+  }
+
+  private openHttpConnectTunnel(params: {
+    proxyHost: string
+    proxyPort: number
+    useTls: boolean
+    proxyUser: string
+    proxyPass: string
+    targetHost: string
+    targetPort: number
+    timeoutMs: number
+    route: ResolvedRoute
+  }): Promise<OpenedTcpTunnel> {
+    return new Promise((resolveTunnel, rejectTunnel) => {
+      let settled = false
+      const sock: net.Socket = params.useTls
+        ? tls.connect({ host: params.proxyHost, port: params.proxyPort, servername: params.proxyHost })
+        : net.connect({ host: params.proxyHost, port: params.proxyPort })
+
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        sock.destroy()
+        rejectTunnel(new Error(`Proxy CONNECT timeout (${params.targetHost}:${params.targetPort})`))
+      }, params.timeoutMs)
+
+      const fail = (err: Error) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        sock.destroy()
+        rejectTunnel(err)
+      }
+
+      let headerBuf = Buffer.alloc(0)
+      const onData = (chunk: Buffer) => {
+        headerBuf = Buffer.concat([headerBuf, chunk])
+        const idx = headerBuf.indexOf("\r\n\r\n")
+        if (idx === -1) {
+          if (headerBuf.length > 16_384) fail(new Error("Proxy CONNECT header overflow"))
+          return
+        }
+        sock.removeListener("data", onData)
+        sock.removeListener("error", fail)
+        sock.removeListener("close", onCloseBeforeReady)
+        clearTimeout(timer)
+
+        const headStr = headerBuf.subarray(0, idx).toString("latin1")
+        const statusLine = headStr.split("\r\n")[0] || ""
+        const match = /^HTTP\/\d+\.\d+\s+(\d{3})/i.exec(statusLine)
+        const code = match ? Number(match[1]) : 0
+        if (code < 200 || code >= 300) {
+          settled = true
+          sock.destroy()
+          rejectTunnel(new Error(`Proxy CONNECT rejected: ${statusLine || "unknown error"}`))
+          return
+        }
+        settled = true
+        sock.setNoDelay(true)
+        const initialData = headerBuf.subarray(idx + 4)
+        resolveTunnel({ socket: sock, initialData, route: params.route })
+      }
+
+      const onCloseBeforeReady = () => fail(new Error("Proxy closed connection before CONNECT completed"))
+
+      sock.on("data", onData)
+      sock.once("error", fail)
+      sock.once("close", onCloseBeforeReady)
+
+      const sendConnect = () => {
+        const lines = [
+          `CONNECT ${params.targetHost}:${params.targetPort} HTTP/1.1`,
+          `Host: ${params.targetHost}:${params.targetPort}`,
+          "Proxy-Connection: keep-alive",
+        ]
+        if (params.proxyUser || params.proxyPass) {
+          const auth = Buffer.from(`${params.proxyUser}:${params.proxyPass}`).toString("base64")
+          lines.push(`Proxy-Authorization: Basic ${auth}`)
+        }
+        lines.push("", "")
+        sock.write(lines.join("\r\n"))
+      }
+
+      if (params.useTls) {
+        sock.once("secureConnect", sendConnect)
+      } else {
+        sock.once("connect", sendConnect)
+      }
+    })
+  }
+
+  private openSocks5Tunnel(params: {
+    proxyHost: string
+    proxyPort: number
+    proxyUser: string
+    proxyPass: string
+    targetHost: string
+    targetPort: number
+    timeoutMs: number
+    route: ResolvedRoute
+  }): Promise<OpenedTcpTunnel> {
+    return new Promise((resolveTunnel, rejectTunnel) => {
+      let settled = false
+      const sock = net.connect({ host: params.proxyHost, port: params.proxyPort })
+      const hasAuth = Boolean(params.proxyUser || params.proxyPass)
+      let stage: "greeting" | "auth" | "connect" = "greeting"
+      let buf = Buffer.alloc(0)
+
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        sock.destroy()
+        rejectTunnel(new Error(`SOCKS5 tunnel timeout (${params.targetHost}:${params.targetPort})`))
+      }, params.timeoutMs)
+
+      const fail = (err: Error) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        sock.destroy()
+        rejectTunnel(err)
+      }
+
+      const sendConnectReq = () => {
+        const hostBuf = Buffer.from(params.targetHost, "utf8")
+        if (hostBuf.length > 255) {
+          fail(new Error("Target hostname too long for SOCKS5"))
+          return
+        }
+        const req = Buffer.alloc(7 + hostBuf.length)
+        req[0] = 0x05 // VER
+        req[1] = 0x01 // CMD=CONNECT
+        req[2] = 0x00 // RSV
+        req[3] = 0x03 // ATYP=DOMAINNAME
+        req[4] = hostBuf.length
+        hostBuf.copy(req, 5)
+        req.writeUInt16BE(params.targetPort, 5 + hostBuf.length)
+        stage = "connect"
+        sock.write(req)
+      }
+
+      const onData = (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk])
+        if (stage === "greeting") {
+          if (buf.length < 2) return
+          if (buf[0] !== 0x05) return fail(new Error("Invalid SOCKS5 greeting response"))
+          const method = buf[1]
+          buf = buf.subarray(2)
+          if (method === 0x00) {
+            sendConnectReq()
+          } else if (method === 0x02 && hasAuth) {
+            const uBuf = Buffer.from(params.proxyUser, "utf8")
+            const pBuf = Buffer.from(params.proxyPass, "utf8")
+            const authReq = Buffer.concat([Buffer.from([0x01, uBuf.length]), uBuf, Buffer.from([pBuf.length]), pBuf])
+            stage = "auth"
+            sock.write(authReq)
+          } else {
+            return fail(new Error(`SOCKS5 proxy rejected auth method (${method})`))
+          }
+        }
+        if (stage === "auth") {
+          if (buf.length < 2) return
+          if (buf[1] !== 0x00) return fail(new Error("SOCKS5 authentication failed"))
+          buf = buf.subarray(2)
+          sendConnectReq()
+        }
+        if (stage === "connect") {
+          if (buf.length < 4) return
+          if (buf[0] !== 0x05 || buf[1] !== 0x00) {
+            return fail(new Error(`SOCKS5 CONNECT failed (rep=0x${buf[1].toString(16)})`))
+          }
+          const atyp = buf[3]
+          let totalLen = 0
+          if (atyp === 0x01) totalLen = 4 + 4 + 2
+          else if (atyp === 0x04) totalLen = 4 + 16 + 2
+          else if (atyp === 0x03) {
+            if (buf.length < 5) return
+            totalLen = 5 + buf[4] + 2
+          } else {
+            return fail(new Error(`Unsupported SOCKS5 ATYP (${atyp})`))
+          }
+          if (buf.length < totalLen) return
+
+          sock.removeListener("data", onData)
+          sock.removeListener("error", fail)
+          sock.removeListener("close", onCloseBeforeReady)
+          clearTimeout(timer)
+          settled = true
+          sock.setNoDelay(true)
+          const initialData = buf.subarray(totalLen)
+          resolveTunnel({ socket: sock, initialData, route: params.route })
+        }
+      }
+
+      const onCloseBeforeReady = () => fail(new Error("SOCKS5 proxy closed before handshake completed"))
+
+      sock.on("data", onData)
+      sock.once("error", fail)
+      sock.once("close", onCloseBeforeReady)
+      sock.once("connect", () => {
+        sock.write(hasAuth ? Buffer.from([0x05, 0x02, 0x00, 0x02]) : Buffer.from([0x05, 0x01, 0x00]))
+      })
+    })
   }
 
   async routedFetch(url: string, options: RoutedFetchOptions = {}): Promise<RoutedFetchResult> {
@@ -1031,7 +1687,7 @@ export class ProxyManager {
           })
 
           const latencyMs = Date.now() - started
-          if (route.proxy && status < 500 && status !== 403 && status !== 451) {
+          if (!options.skipRecordOutcome && route.proxy && status < 500 && status !== 403 && status !== 451) {
             this.recordProxyOutcome(route.proxy.id, parsedUrl.hostname, {
               ok: true,
               statusCode: status,
@@ -1053,7 +1709,7 @@ export class ProxyManager {
       req.on("timeout", () => req.destroy(new Error(`Upstream timeout after ${timeoutMs}ms`)))
       req.on("error", (err) => {
         cleanupAbort()
-        if (route.proxy) {
+        if (!options.skipRecordOutcome && route.proxy) {
           this.recordProxyOutcome(route.proxy.id, parsedUrl.hostname, {
             ok: false,
             statusCode: 0,
