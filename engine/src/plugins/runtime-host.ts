@@ -1050,6 +1050,7 @@ export class PluginRuntimeHost {
     provider: string
     model: string
     accountId: string
+    proxyUrl?: string | null
     url: string
     headers: Record<string, string>
     body: string
@@ -1079,6 +1080,7 @@ export class PluginRuntimeHost {
               provider: params.provider,
               model: params.model,
               accountId: params.accountId,
+              proxyUrl: params.proxyUrl || undefined,
               userId: params.auth.userId,
               url: current.url,
               headers: current.headers,

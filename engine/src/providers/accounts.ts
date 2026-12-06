@@ -2600,12 +2600,26 @@ export class AccountManager {
     error?: string
   }> {
     try {
+      let effectiveProxyUrl: string | undefined
+      if (acc.proxyMode !== "direct") {
+        const preRoute = await this.proxies
+          .resolveRoute("https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels", {
+            preferredProxyMode: acc.proxyMode,
+            preferredProxyId: acc.proxyId,
+            stickyProxyId: acc.quota.stickyProxyId,
+            stickyCountry: acc.quota.stickyCountry,
+            ownerUserId: acc.ownerUserId,
+          })
+          .catch(() => null)
+        if (preRoute?.effectiveProxyUrl) effectiveProxyUrl = preRoute.effectiveProxyUrl
+      }
+
       const syncRes = await this.pluginRuntime!.invokeHttpRoute(
         plugin,
         {
           method: "GET",
           path: "/account/sync",
-          query: { accountId: acc.id },
+          query: { accountId: acc.id, ...(effectiveProxyUrl ? { proxyUrl: effectiveProxyUrl } : {}) },
           headers: {},
           body: undefined,
           actor: null,

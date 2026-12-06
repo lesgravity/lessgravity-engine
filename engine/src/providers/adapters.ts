@@ -395,12 +395,15 @@ export function parseUpstreamError(err: unknown): ParsedUpstreamError {
     }
 
     if (st >= 500 || st === 529) {
+      const cleanDetail = rawSummary && !rawSummary.trim().startsWith("<") ? rawSummary.trim().slice(0, 180) : ""
       return {
         kind: "upstream_5xx",
         statusCode: st,
         retryAfterSec: retryAfterSec ?? 15,
         isModelSpecific: false,
-        shortReason: `Сервер провайдера временно перегружен или недоступен (HTTP ${st})`,
+        shortReason: cleanDetail
+          ? `Сервер провайдера временно недоступен (HTTP ${st}): ${cleanDetail}`
+          : `Сервер провайдера временно перегружен или недоступен (HTTP ${st})`,
         rawSummary,
       }
     }

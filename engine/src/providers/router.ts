@@ -1276,14 +1276,31 @@ export class GatewayRouter {
             excludeProxyIds,
             signal,
             transformBuiltRequest: this.pluginRuntime
-              ? (built) =>
-                  this.pluginRuntime!.runProviderBeforeRequest({
+              ? async (built) => {
+                  let proxyUrl: string | null = null
+                  if (account.proxyMode !== "direct") {
+                    const preRoute = await this.proxies
+                      .resolveRoute(built.url, {
+                        preferredProxyMode: account.proxyMode,
+                        preferredProxyId: account.proxyId,
+                        stickyProxyId: account.quota.stickyProxyId,
+                        stickyCountry: account.quota.stickyCountry,
+                        avoidProxyIds,
+                        ownerUserId: account.ownerUserId,
+                        excludeProxyIds,
+                      })
+                      .catch(() => null)
+                    proxyUrl = preRoute?.effectiveProxyUrl || null
+                  }
+                  return await this.pluginRuntime!.runProviderBeforeRequest({
                     auth,
                     provider: account.provider,
                     model: resolvedModel,
                     accountId: account.id,
+                    proxyUrl,
                     ...built,
                   })
+                }
               : undefined,
             onUpstreamResponse: this.pluginRuntime
               ? ({ status }) =>
@@ -1427,14 +1444,31 @@ export class GatewayRouter {
             excludeProxyIds,
             signal,
             transformBuiltRequest: this.pluginRuntime
-              ? (built) =>
-                  this.pluginRuntime!.runProviderBeforeRequest({
+              ? async (built) => {
+                  let proxyUrl: string | null = null
+                  if (account.proxyMode !== "direct") {
+                    const preRoute = await this.proxies
+                      .resolveRoute(built.url, {
+                        preferredProxyMode: account.proxyMode,
+                        preferredProxyId: account.proxyId,
+                        stickyProxyId: account.quota.stickyProxyId,
+                        stickyCountry: account.quota.stickyCountry,
+                        avoidProxyIds,
+                        ownerUserId: account.ownerUserId,
+                        excludeProxyIds,
+                      })
+                      .catch(() => null)
+                    proxyUrl = preRoute?.effectiveProxyUrl || null
+                  }
+                  return await this.pluginRuntime!.runProviderBeforeRequest({
                     auth,
                     provider: account.provider,
                     model: resolvedModel,
                     accountId: account.id,
+                    proxyUrl,
                     ...built,
                   })
+                }
               : undefined,
             onUpstreamResponse: this.pluginRuntime
               ? ({ status }) =>

@@ -198,6 +198,19 @@ export class OAuthManager {
       const cleanCountry = params.proxyCountry ? params.proxyCountry.trim().toUpperCase() : ""
       const effectiveProxyMode = params.proxyMode || (params.proxyId ? "specific" : "auto")
 
+      let effectiveProxyUrl: string | undefined
+      if (effectiveProxyMode !== "direct") {
+        const preRoute = await this.proxies
+          .resolveRoute("https://accounts.google.com/o/oauth2/auth", {
+            preferredProxyMode: effectiveProxyMode,
+            preferredProxyId: params.proxyId ?? null,
+            stickyCountry: cleanCountry || null,
+            ownerUserId: params.userId,
+          })
+          .catch(() => null)
+        if (preRoute?.effectiveProxyUrl) effectiveProxyUrl = preRoute.effectiveProxyUrl
+      }
+
       const loginRes = await this.pluginRuntime.invokeHttpRoute(
         activeProviderPlugin,
         {
@@ -205,7 +218,7 @@ export class OAuthManager {
           path: "/auth/login",
           query: {},
           headers: {},
-          body: { accountId: pluginAccountId },
+          body: { accountId: pluginAccountId, ...(effectiveProxyUrl ? { proxyUrl: effectiveProxyUrl } : {}) },
           actor: { userId: params.userId, username: params.userId, role: params.isShared ? "admin" : "user" },
         },
         60_000
