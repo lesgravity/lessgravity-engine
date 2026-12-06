@@ -545,7 +545,16 @@ export default {
     assert.equal(claudeRepo.format, "claude-code")
     assert.equal(claudeRepo.skills.length, 2)
     assert.equal(claudeRepo.rules.length, 1)
-    assert.ok(!/Lessgravity plugin/i.test(claudeRepo.description))
+    assert.equal(claudeRepo.description, "Lazy senior dev mode")
+    assert.ok(!/(?:Lessgravity|Claude Code) plugin/i.test(claudeRepo.description))
+
+    const claudeWithReadme = parsePluginFiles({
+      "plugin.json": JSON.stringify({ name: "ponytail", version: "1.0.0" }),
+      "README.md": "# Ponytail\n\n[![CI](https://example.com/ci.svg)](https://example.com)\n\nSmart developer workflow toolkit for concise code reviews.\n",
+      "skills/one/SKILL.md": "---\nname: one\ndescription: First skill\n---\n# One",
+      "skills/two/SKILL.md": "---\nname: two\ndescription: Second skill\n---\n# Two",
+    })
+    assert.equal(claudeWithReadme.description, "Smart developer workflow toolkit for concise code reviews.")
 
     const claudePluginDir = parsePluginFiles({
       ".claude-plugin/plugin.json": JSON.stringify({ name: "team-skills", version: "2.0" }),

@@ -479,6 +479,108 @@ export function dedupePluginItemsById<T extends { id: string; content?: string }
   return Array.from(byId.values())
 }
 
+const GENERIC_PLUGIN_DESC_RE =
+  /^(?:(?:claude\s*code|lessgravity)\s+plugin|плагин\s+(?:claude\s*code|lessgravity))\s*\(/i
+
+export function isGenericPluginDescription(desc: string | null | undefined): boolean {
+  const s = String(desc || "").trim()
+  if (!s) return true
+  return GENERIC_PLUGIN_DESC_RE.test(s)
+}
+
+export function extractReadmeSummary(markdown: string | null | undefined): string {
+  if (!markdown) return ""
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n")
+  let inCodeBlock = false
+  const paragraphLines: string[] = []
+  for (const raw of lines) {
+    const trimmed = raw.trim()
+    if (trimmed.startsWith("```")) {
+      inCodeBlock = !inCodeBlock
+      continue
+    }
+    if (inCodeBlock) continue
+    if (!trimmed) {
+      if (paragraphLines.length > 0) break
+      continue
+    }
+    if (
+      trimmed.startsWith("#") ||
+      trimmed.startsWith("![") ||
+      trimmed.startsWith("[![") ||
+      trimmed.startsWith("<") ||
+      /^[-*_]{3,}$/.test(trimmed) ||
+      trimmed.startsWith(">")
+    ) {
+      if (paragraphLines.length > 0) break
+      continue
+    }
+    paragraphLines.push(
+      trimmed
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+        .replace(/[`*_~]+/g, "")
+        .trim()
+    )
+    if (paragraphLines.join(" ").length >= 220) break
+  }
+  const summary = paragraphLines.join(" ").replace(/\s+/g, " ").trim()
+  if (!summary) return ""
+  return summary.length > 260 ? `${summary.slice(0, 257).trimEnd()}...` : summary
+}
+
+export function derivePluginDescription(params: {
+  manifestDescription?: string | null
+  name?: string
+  slug?: string
+  readmeContent?: string | null
+  skills?: Array<{ id?: string; name?: string; description?: string }>
+  rules?: Array<{ title?: string; content?: string }>
+}): string {
+  const direct = String(params.manifestDescription || "").trim()
+  if (direct && !isGenericPluginDescription(direct)) {
+    return direct
+  }
+
+  const fromReadme = extractReadmeSummary(params.readmeContent)
+  if (fromReadme && !isGenericPluginDescription(fromReadme)) {
+    return fromReadme
+  }
+
+  const skills = params.skills || []
+  const normName = String(params.name || "").trim().toLowerCase()
+  const normSlug = String(params.slug || "").trim().toLowerCase()
+  const primarySkill =
+    skills.find((s) => {
+      const sn = String(s.name || "").trim().toLowerCase()
+      const si = String(s.id || "").trim().toLowerCase()
+      return Boolean(s.description?.trim()) && (sn === normName || si === normSlug || sn === normSlug)
+    }) || skills.find((s) => Boolean(s.description?.trim()))
+
+  if (primarySkill?.description?.trim()) {
+    const d = primarySkill.description.trim()
+    return d.length > 260 ? `${d.slice(0, 257).trimEnd()}...` : d
+  }
+
+  const rules = params.rules || []
+  for (const r of rules) {
+    const fromRule = extractReadmeSummary(r.content)
+    if (fromRule) return fromRule
+    if (r.title?.trim()) return r.title.trim()
+  }
+
+  if (skills.length > 0) {
+    const names = skills
+      .map((s) => s.name || s.id || "")
+      .filter(Boolean)
+      .slice(0, 4)
+      .join(", ")
+    if (names) {
+      return `Скиллы: ${names}${skills.length > 4 ? ` и ещё ${skills.length - 4}` : ""}`
+    }
+  }
+  return ""
+}
+
 export function buildDefaultSettingsValues(
   schema: PluginSettingField[],
   existing?: Record<string, unknown>
@@ -749,14 +851,23 @@ export function parsePluginFiles(
     fallbackName ||
     "Untitled Plugin"
   const version = String(rawManifest.version || "1.0").trim()
-  const description =
-    String(rawManifest.description || "").trim() ||
-    (uniqueSkills.length === 1 ? uniqueSkills[0].description : "") ||
-    (format === "claude-code"
-      ? `Плагин Claude Code (${uniqueSkills.length} скиллов)`
-      : `Плагин Lessgravity (${uniqueSkills.length} скиллов)`)
   const author = normalizeAuthor(rawManifest.author)
   const slug = slugifyPluginName(String(rawManifest.id || rawManifest.slug || name))
+  let readmeContent: string | null = null
+  for (const [relPath, content] of normFiles.entries()) {
+    if (/^readme\.md$/i.test(relPath)) {
+      readmeContent = content
+      break
+    }
+  }
+  const description = derivePluginDescription({
+    manifestDescription: String(rawManifest.description || ""),
+    name,
+    slug,
+    readmeContent,
+    skills: uniqueSkills,
+    rules: uniqueRules,
+  })
 
   const engineCfg = normalizeEngineConfig(rawManifest.engine)
   const desktopCfg = normalizeDesktopConfig(rawManifest.desktop)
@@ -852,7 +963,9 @@ export function normalizePluginImportBundle(bundle: PluginImportBundle) {
       slug: slugifyPluginName(bundle.slug || parsed.slug),
       name: bundle.name?.trim() || parsed.name,
       version: bundle.version?.trim() || parsed.version,
-      description: bundle.description?.trim() || parsed.description,
+      description:
+        (bundle.description?.trim() && !isGenericPluginDescription(bundle.description) ? bundle.description.trim() : "") ||
+        parsed.description,
       author: bundle.author?.trim() || parsed.author,
       format: bundle.format || parsed.format,
       runtime: platformMeta.runtime,
@@ -930,11 +1043,22 @@ export function normalizePluginImportBundle(bundle: PluginImportBundle) {
     hasAgentComponents,
   })
 
+  const dedupedSkills = dedupePluginItemsById(skills)
+  const dedupedRules = dedupePluginItemsById(rules)
+  const dedupedAgents = dedupePluginItemsById(agents)
+  const resolvedDescription = derivePluginDescription({
+    manifestDescription: bundle.description || bundle.manifest?.description || "",
+    name,
+    slug,
+    skills: dedupedSkills,
+    rules: dedupedRules,
+  })
+
   const manifest: PluginManifest = {
     id: slug,
     name,
     version: bundle.version || bundle.manifest?.version || "1.0",
-    description: bundle.description || bundle.manifest?.description || "",
+    description: resolvedDescription,
     author: bundle.author || normalizeAuthor(bundle.manifest?.author),
     homepage: bundle.manifest?.homepage,
     repository: bundle.manifest?.repository,
@@ -964,9 +1088,9 @@ export function normalizePluginImportBundle(bundle: PluginImportBundle) {
     capabilities: platformMeta.capabilities,
     permissions: platformMeta.permissions,
     manifest,
-    skills: dedupePluginItemsById(skills),
-    rules: dedupePluginItemsById(rules),
-    agents: dedupePluginItemsById(agents),
+    skills: dedupedSkills,
+    rules: dedupedRules,
+    agents: dedupedAgents,
     mcpServers: bundle.mcpServers || [],
     hooks: bundle.hooks || [],
     settingsSchema: schema,

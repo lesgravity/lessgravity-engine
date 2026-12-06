@@ -5,6 +5,8 @@ import { generateId } from "../security/crypto.js"
 import {
   buildDefaultSettingsValues,
   dedupePluginItemsById,
+  derivePluginDescription,
+  isGenericPluginDescription,
   normalizePluginImportBundle,
   resolvePluginPlatformMeta,
   sanitizePluginFiles,
@@ -210,12 +212,11 @@ export class PluginManager {
       if (existingSlugs.has(starter.slug)) continue
       await this.installPlugin(starter, { userId: null, isShared: true, source: "builtin" })
     }
-    // Repair legacy GitHub-imported Claude Code plugins that were mistakenly tagged as "lessgravity"
+    // Repair legacy GitHub-imported Claude Code plugins mistakenly tagged as "lessgravity"
     await this.database
       .execute(
         `UPDATE installed_plugins
-         SET format = 'claude-code',
-             description = REPLACE(description, 'Lessgravity plugin (', 'Claude Code plugin (')
+         SET format = 'claude-code'
          WHERE source = 'github'
            AND format = 'lessgravity'
            AND runtime = 'sandbox'
@@ -223,6 +224,44 @@ export class PluginManager {
            AND manifest_json NOT LIKE '%"desktop":%'`
       )
       .catch(() => {})
+
+    // Replace empty or generic placeholder descriptions ("Claude Code plugin (6 skills)", etc.)
+    // with real descriptions derived from README.md, primary skill, or rules.
+    const allRows = await this.database
+      .query<{
+        id: string
+        slug: string
+        name: string
+        description: string
+        skills_json: string
+        rules_json: string
+        files_json: string
+      }>("SELECT id, slug, name, description, skills_json, rules_json, files_json FROM installed_plugins")
+      .catch(() => [])
+    for (const r of allRows) {
+      if (!isGenericPluginDescription(r.description)) continue
+      try {
+        const skills = JSON.parse(r.skills_json || "[]") as PluginSkill[]
+        const rules = JSON.parse(r.rules_json || "[]") as PluginRule[]
+        const files = JSON.parse(r.files_json || "{}") as Record<string, string>
+        const readmeKey = Object.keys(files).find((k) => /^readme\.md$/i.test(k))
+        const better = derivePluginDescription({
+          name: r.name,
+          slug: r.slug,
+          readmeContent: readmeKey ? files[readmeKey] : null,
+          skills,
+          rules,
+        })
+        if (better && better !== r.description) {
+          await this.database.execute(
+            "UPDATE installed_plugins SET description = ?, updated_at = ? WHERE id = ?",
+            [better, new Date().toISOString(), r.id]
+          )
+        }
+      } catch {
+        // best-effort repair
+      }
+    }
   }
 
   private mapRow(row: Record<string, unknown>): InstalledPlugin {
@@ -949,6 +988,7 @@ export class PluginManager {
           p === "hooks/hooks.json" ||
           p === "CLAUDE.md" ||
           p === "AGENTS.md" ||
+          /^readme\.md$/i.test(p) ||
           /(^|\/)SKILL\.md$/i.test(p) ||
           /^commands\/[^/]+\.md$/i.test(p) ||
           /^agents\/[^/]+\.md$/i.test(p) ||
