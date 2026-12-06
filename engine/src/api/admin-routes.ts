@@ -3,7 +3,13 @@ import type { PcBridgeHub } from "../agent/pc-bridge.js"
 import type { AgentSessionRunner } from "../agent/runner.js"
 import type { EngineEnv } from "../config/env.js"
 import { ENGINE_VERSION } from "../config/version.js"
-import { DEFAULT_USER_QUOTAS, type EngineDatabase, type ServerSettings, type UserQuotas } from "../db/database.js"
+import {
+  DEFAULT_USER_QUOTAS,
+  type EngineDatabase,
+  type ServerSettings,
+  type UserAgentPreferences,
+  type UserQuotas,
+} from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
 import type { ProxyManager } from "../network/proxy-manager.js"
 import type { AccountManager } from "../providers/accounts.js"
@@ -13,7 +19,7 @@ import type { OAuthManager } from "../providers/oauth.js"
 import { pricingRegistry } from "../providers/pricing.js"
 import type { GatewayRouter } from "../providers/router.js"
 import type { AccountTier, ProviderId } from "../providers/types.js"
-import type { AuthService } from "../security/auth.js"
+import type { AuthContext, AuthService } from "../security/auth.js"
 import { generateId, generateUserApiKey } from "../security/crypto.js"
 
 export function registerAdminAndManagementRoutes(
@@ -68,12 +74,71 @@ export function registerAdminAndManagementRoutes(
     return pricingRegistry.getFxRates()
   })
 
-  // --- Dashboard Overview (Antigravity-Manager inspired!) ---
+  // Helper: allows Admin to inspect any specific user's Dashboard / Quota telemetry via `?userId=<id>`
+  const resolveInspectionScope = async (
+    callerAuth: AuthContext,
+    requestedUserId?: string
+  ): Promise<{
+    targetAuth: AuthContext
+    strictLogUserId: string | null
+    inspectedUser: { id: string; username: string; displayName: string; role: "admin" | "user" } | null
+  }> => {
+    const cleanTargetId = typeof requestedUserId === "string" ? requestedUserId.trim() : ""
+    if (callerAuth.role === "admin" && cleanTargetId) {
+      const row = await database.queryOne<{
+        id: string
+        username: string
+        display_name: string
+        role: string
+        quotas_json: string
+      }>("SELECT id, username, display_name, role, quotas_json FROM users WHERE id = ?", [cleanTargetId])
+      if (row) {
+        let quotas = DEFAULT_USER_QUOTAS
+        try {
+          quotas = { ...DEFAULT_USER_QUOTAS, ...JSON.parse(row.quotas_json || "{}") }
+        } catch {
+          // keep default
+        }
+        const targetRole: "admin" | "user" = row.role === "admin" ? "admin" : "user"
+        const targetAuth: AuthContext = {
+          userId: row.id,
+          username: row.username,
+          displayName: row.display_name || row.username,
+          role: targetRole,
+          isMasterAdmin: row.id === "admin",
+          apiKeyId: null,
+          scopes: ["*"],
+          quotas,
+        }
+        return {
+          targetAuth,
+          strictLogUserId: row.id,
+          inspectedUser: {
+            id: row.id,
+            username: row.username,
+            displayName: row.display_name || row.username,
+            role: targetRole,
+          },
+        }
+      }
+    }
+    return {
+      targetAuth: callerAuth,
+      strictLogUserId: callerAuth.role === "admin" ? null : callerAuth.userId,
+      inspectedUser: null,
+    }
+  }
+
+  // --- Dashboard Overview (supports admin `?userId=<id>` per-user inspection!) ---
   app.get("/api/dashboard/overview", { preHandler: authService.requireAuth }, async (req) => {
-    const auth = req.auth!
+    const query = (req.query || {}) as { userId?: string }
+    const { targetAuth: auth, strictLogUserId, inspectedUser } = await resolveInspectionScope(
+      req.auth!,
+      query.userId
+    )
     const visibleAccounts = await accounts.listVisibleAccounts(auth)
     const models = await router.getUnifiedModelCatalog(auth)
-    const visibleProxies = await proxies.listProxies(auth.role === "admin" ? undefined : auth.userId, true)
+    const visibleProxies = await proxies.listProxies(strictLogUserId ? strictLogUserId : undefined, true)
     const bestAccount = accounts.recommendBestAccount(visibleAccounts)
 
     // Group average quotas / API billing stats by provider
@@ -190,7 +255,7 @@ export function registerAdminAndManagementRoutes(
 
     const since24h = new Date(Date.now() - 24 * 3600 * 1000).toISOString()
     const stats24h =
-      auth.role === "admin"
+      !strictLogUserId
         ? await database.queryOne<Record<string, number>>(
             `SELECT
               COUNT(*) as requests,
@@ -213,10 +278,11 @@ export function registerAdminAndManagementRoutes(
               COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
               COALESCE(AVG(latency_ms), 0) as avg_latency_ms
              FROM request_logs WHERE user_id = ? AND timestamp >= ?`,
-            [auth.userId, since24h]
+            [strictLogUserId, since24h]
           )
 
     return {
+      ...(inspectedUser ? { inspectedUser } : {}),
       summary: {
         totalAccounts: visibleAccounts.length,
         healthyAccounts: visibleAccounts.filter((a) => a.enabled && a.healthStatus === "healthy").length,
@@ -266,14 +332,15 @@ export function registerAdminAndManagementRoutes(
    * aggregated from request_logs (24h / 7d / lifetime) plus live quota windows.
    */
   app.get("/api/accounts/stats", { preHandler: authService.requireAuth }, async (req) => {
-    const auth = req.auth!
+    const query = (req.query || {}) as { userId?: string }
+    const { targetAuth: auth, strictLogUserId } = await resolveInspectionScope(req.auth!, query.userId)
     const visible = await accounts.listVisibleAccounts(auth)
     const now = Date.now()
     const since24h = new Date(now - 24 * 3600_000).toISOString()
     const since7d = new Date(now - 7 * 86400_000).toISOString()
     const since14d = new Date(now - 14 * 86400_000).toISOString()
-    const userFilter = auth.role === "admin" ? "" : " AND user_id = ?"
-    const withUser = (...args: string[]) => (auth.role === "admin" ? args : [...args, auth.userId])
+    const userFilter = strictLogUserId ? " AND user_id = ?" : ""
+    const withUser = (...args: string[]) => (strictLogUserId ? [...args, strictLogUserId] : args)
 
     interface AggRow {
       account_id: string
@@ -493,9 +560,9 @@ export function registerAdminAndManagementRoutes(
        GROUP BY resolved_model, provider
        ORDER BY (COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(output_tokens), 0)) DESC
        LIMIT 12`,
-      auth.role === "admin"
+      !strictLogUserId
         ? [since24h, since24h, since24h, since14d]
-        : [since24h, since24h, since24h, since14d, auth.userId]
+        : [since24h, since24h, since24h, since14d, strictLogUserId]
     )
     const byModel = rawModels.map((r) => ({
       model: r.model,
@@ -1679,6 +1746,22 @@ export function registerAdminAndManagementRoutes(
     const { keyId } = req.params as { keyId: string }
     await database.execute("UPDATE api_keys SET revoked = 1 WHERE id = ?", [keyId])
     return { ok: true }
+  })
+
+  // --- Per-User Personal Agent & Context Preferences (available to ALL authenticated users!) ---
+  app.get("/api/user/preferences", { preHandler: authService.requireAuth }, async (req) => {
+    const userId = req.auth!.userId
+    const preferences = await database.getUserPreferences(userId)
+    const effective = await database.getEffectiveAgentSettings(userId)
+    return { preferences, effective }
+  })
+
+  app.patch("/api/user/preferences", { preHandler: authService.requireAuth }, async (req) => {
+    const userId = req.auth!.userId
+    const patch = (req.body || {}) as Partial<UserAgentPreferences>
+    const preferences = await database.updateUserPreferences(userId, patch)
+    const effective = await database.getEffectiveAgentSettings(userId)
+    return { preferences, effective }
   })
 
   // --- Admin: Full Server Settings & Runtime Controls (no SSH needed!) ---

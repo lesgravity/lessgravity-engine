@@ -182,20 +182,22 @@ export class AuthService {
   ): Promise<{ allowed: boolean; reason?: string; statusCode?: number }> {
     if (auth.isMasterAdmin) return { allowed: true }
 
-    const now = Date.now()
-    const bucketKey = `${auth.userId}:${auth.apiKeyId}`
-    const existing = this.rpmBuckets.get(bucketKey)
-    if (!existing || now - existing.windowStart >= 60_000) {
-      this.rpmBuckets.set(bucketKey, { windowStart: now, count: 1 })
-    } else {
-      if (existing.count >= auth.quotas.maxRequestsPerMinute) {
-        return {
-          allowed: false,
-          statusCode: 429,
-          reason: `User RPM limit exceeded (${auth.quotas.maxRequestsPerMinute}/min)`,
+    if (auth.quotas.maxRequestsPerMinute > 0) {
+      const now = Date.now()
+      const bucketKey = `${auth.userId}:${auth.apiKeyId}`
+      const existing = this.rpmBuckets.get(bucketKey)
+      if (!existing || now - existing.windowStart >= 60_000) {
+        this.rpmBuckets.set(bucketKey, { windowStart: now, count: 1 })
+      } else {
+        if (existing.count >= auth.quotas.maxRequestsPerMinute) {
+          return {
+            allowed: false,
+            statusCode: 429,
+            reason: `User RPM limit exceeded (${auth.quotas.maxRequestsPerMinute}/min)`,
+          }
         }
+        existing.count++
       }
-      existing.count++
     }
 
     if (
@@ -228,38 +230,42 @@ export class AuthService {
       }
     }
 
-    const startOfDay = new Date()
-    startOfDay.setUTCHours(0, 0, 0, 0)
-    const dailyUsage = await this.database.queryOne<{ total: number }>(
-      `SELECT COALESCE(SUM(input_tokens + output_tokens), 0) as total
-       FROM request_logs
-       WHERE user_id = ? AND timestamp >= ?`,
-      [auth.userId, startOfDay.toISOString()]
-    )
+    if (auth.quotas.maxDailyTokens > 0) {
+      const startOfDay = new Date()
+      startOfDay.setUTCHours(0, 0, 0, 0)
+      const dailyUsage = await this.database.queryOne<{ total: number }>(
+        `SELECT COALESCE(SUM(input_tokens + output_tokens), 0) as total
+         FROM request_logs
+         WHERE user_id = ? AND timestamp >= ?`,
+        [auth.userId, startOfDay.toISOString()]
+      )
 
-    if (Number(dailyUsage?.total || 0) >= auth.quotas.maxDailyTokens) {
-      return {
-        allowed: false,
-        statusCode: 429,
-        reason: `Daily token quota reached (${Number(dailyUsage?.total || 0)}/${auth.quotas.maxDailyTokens})`,
+      if (Number(dailyUsage?.total || 0) >= auth.quotas.maxDailyTokens) {
+        return {
+          allowed: false,
+          statusCode: 429,
+          reason: `Daily token quota reached (${Number(dailyUsage?.total || 0)}/${auth.quotas.maxDailyTokens})`,
+        }
       }
     }
 
-    const startOfMonth = new Date()
-    startOfMonth.setUTCDate(1)
-    startOfMonth.setUTCHours(0, 0, 0, 0)
-    const monthlyUsage = await this.database.queryOne<{ total: number }>(
-      `SELECT COALESCE(SUM(input_tokens + output_tokens), 0) as total
-       FROM request_logs
-       WHERE user_id = ? AND timestamp >= ?`,
-      [auth.userId, startOfMonth.toISOString()]
-    )
+    if (auth.quotas.maxMonthlyTokens > 0) {
+      const startOfMonth = new Date()
+      startOfMonth.setUTCDate(1)
+      startOfMonth.setUTCHours(0, 0, 0, 0)
+      const monthlyUsage = await this.database.queryOne<{ total: number }>(
+        `SELECT COALESCE(SUM(input_tokens + output_tokens), 0) as total
+         FROM request_logs
+         WHERE user_id = ? AND timestamp >= ?`,
+        [auth.userId, startOfMonth.toISOString()]
+      )
 
-    if (Number(monthlyUsage?.total || 0) >= auth.quotas.maxMonthlyTokens) {
-      return {
-        allowed: false,
-        statusCode: 429,
-        reason: `Monthly token quota reached (${Number(monthlyUsage?.total || 0)}/${auth.quotas.maxMonthlyTokens})`,
+      if (Number(monthlyUsage?.total || 0) >= auth.quotas.maxMonthlyTokens) {
+        return {
+          allowed: false,
+          statusCode: 429,
+          reason: `Monthly token quota reached (${Number(monthlyUsage?.total || 0)}/${auth.quotas.maxMonthlyTokens})`,
+        }
       }
     }
 

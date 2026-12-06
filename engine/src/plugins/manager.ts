@@ -210,6 +210,19 @@ export class PluginManager {
       if (existingSlugs.has(starter.slug)) continue
       await this.installPlugin(starter, { userId: null, isShared: true, source: "builtin" })
     }
+    // Repair legacy GitHub-imported Claude Code plugins that were mistakenly tagged as "lessgravity"
+    await this.database
+      .execute(
+        `UPDATE installed_plugins
+         SET format = 'claude-code',
+             description = REPLACE(description, 'Lessgravity plugin (', 'Claude Code plugin (')
+         WHERE source = 'github'
+           AND format = 'lessgravity'
+           AND runtime = 'sandbox'
+           AND manifest_json NOT LIKE '%"engine":%'
+           AND manifest_json NOT LIKE '%"desktop":%'`
+      )
+      .catch(() => {})
   }
 
   private mapRow(row: Record<string, unknown>): InstalledPlugin {
@@ -903,10 +916,19 @@ export class PluginManager {
     if (ghToken) ghHeaders.Authorization = `Bearer ${ghToken}`
 
     const treeUrl = `https://api.github.com/repos/${owner}/${repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`
-    const treeRes = await fetch(treeUrl, {
-      headers: ghHeaders,
-      signal: AbortSignal.timeout(15_000),
-    })
+    const repoMetaUrl = `https://api.github.com/repos/${owner}/${repo}`
+    const [treeRes, repoMeta] = await Promise.all([
+      fetch(treeUrl, {
+        headers: ghHeaders,
+        signal: AbortSignal.timeout(15_000),
+      }),
+      fetch(repoMetaUrl, {
+        headers: ghHeaders,
+        signal: AbortSignal.timeout(8_000),
+      })
+        .then((r) => (r.ok ? (r.json() as Promise<{ description?: string | null; owner?: { login?: string } }>) : null))
+        .catch(() => null),
+    ])
     if (!treeRes.ok) {
       throw new Error(`Не удалось загрузить репозиторий ${owner}/${repo} с GitHub (HTTP ${treeRes.status})`)
     }
@@ -963,6 +985,8 @@ export class PluginManager {
         files,
         slug: slugifyPluginName(`${owner}-${repo}`),
         name: repo,
+        description: repoMeta?.description?.trim() || undefined,
+        author: repoMeta?.owner?.login || owner,
         source: "github",
         sourceUrl: `https://github.com/${owner}/${repo}`,
       },

@@ -525,15 +525,41 @@ export function parsePluginFiles(
   const cleanFiles = sanitizePluginFiles(files)
   const normFiles = new Map<string, string>(Object.entries(cleanFiles))
 
-  let format: PluginFormat = "lessgravity"
+  let format: PluginFormat = "claude-code"
   let rawManifest: Record<string, unknown> = {}
 
-  const lgManifestRaw = normFiles.get("lessgravity-plugin.json") || normFiles.get("plugin.json")
+  const explicitLgManifestRaw = normFiles.get("lessgravity-plugin.json")
+  const genericPluginManifestRaw = normFiles.get("plugin.json")
   const claudeManifestRaw = normFiles.get(".claude-plugin/plugin.json")
-  if (lgManifestRaw) {
+
+  const hasLessgravityManifestKeys = (m: Record<string, unknown>): boolean =>
+    Boolean(
+      m &&
+        (m.runtime !== undefined ||
+          m.engine !== undefined ||
+          m.desktop !== undefined ||
+          m.allowedScopes !== undefined ||
+          m.settingsSchema !== undefined ||
+          m.minEngineVersion !== undefined ||
+          m.minClientVersion !== undefined)
+    )
+
+  const hasClaudeLayoutFiles = Array.from(normFiles.keys()).some(
+    (key) =>
+      /(^|\/)SKILL\.md$/i.test(key) ||
+      key.startsWith("commands/") ||
+      key.startsWith("agents/") ||
+      key === ".mcp.json" ||
+      key === "hooks/hooks.json" ||
+      key === "CLAUDE.md" ||
+      key === "AGENTS.md" ||
+      key === ".claude-plugin/plugin.json"
+  )
+
+  if (explicitLgManifestRaw) {
     format = "lessgravity"
     try {
-      rawManifest = JSON.parse(lgManifestRaw) as Record<string, unknown>
+      rawManifest = JSON.parse(explicitLgManifestRaw) as Record<string, unknown>
     } catch {
       rawManifest = {}
     }
@@ -544,19 +570,15 @@ export function parsePluginFiles(
     } catch {
       rawManifest = {}
     }
-  } else {
-    // Auto-detect Claude Code if SKILL.md / commands / .mcp.json / CLAUDE.md present
-    for (const key of normFiles.keys()) {
-      if (
-        /(^|\/)SKILL\.md$/i.test(key) ||
-        key.startsWith("commands/") ||
-        key === ".mcp.json" ||
-        key === "CLAUDE.md"
-      ) {
-        format = "claude-code"
-        break
-      }
+  } else if (genericPluginManifestRaw) {
+    try {
+      rawManifest = JSON.parse(genericPluginManifestRaw) as Record<string, unknown>
+    } catch {
+      rawManifest = {}
     }
+    format = hasLessgravityManifestKeys(rawManifest) && !hasClaudeLayoutFiles ? "lessgravity" : "claude-code"
+  } else {
+    format = hasClaudeLayoutFiles ? "claude-code" : "lessgravity"
   }
 
   const skills: PluginSkill[] = []
@@ -730,7 +752,9 @@ export function parsePluginFiles(
   const description =
     String(rawManifest.description || "").trim() ||
     (uniqueSkills.length === 1 ? uniqueSkills[0].description : "") ||
-    `${format === "claude-code" ? "Claude Code" : "Lessgravity"} plugin (${uniqueSkills.length} skills)`
+    (format === "claude-code"
+      ? `Плагин Claude Code (${uniqueSkills.length} скиллов)`
+      : `Плагин Lessgravity (${uniqueSkills.length} скиллов)`)
   const author = normalizeAuthor(rawManifest.author)
   const slug = slugifyPluginName(String(rawManifest.id || rawManifest.slug || name))
 

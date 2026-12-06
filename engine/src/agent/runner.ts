@@ -3447,8 +3447,15 @@ export class AgentSessionRunner {
       .filter(Boolean)
       .join("\n\n")
 
+    const effectiveAgent = await this.database.getEffectiveAgentSettings(session.userId)
+    const personalPrefix =
+      effectiveAgent.customSystemPromptPrefix &&
+      effectiveAgent.customSystemPromptPrefix !== effectiveAgent.globalSystemPromptPrefix
+        ? effectiveAgent.customSystemPromptPrefix
+        : ""
     const parts = [
-      settings.customSystemPromptPrefix,
+      effectiveAgent.globalSystemPromptPrefix,
+      personalPrefix,
       project?.defaultSystemPrompt && project.defaultSystemPrompt !== session.systemPrompt
         ? project.defaultSystemPrompt
         : "",
@@ -3636,6 +3643,7 @@ export class AgentSessionRunner {
       })
     )
 
+    const effectiveAgent = await this.database.getEffectiveAgentSettings(session.userId)
     return {
       sessionId: session.id,
       model: session.model,
@@ -3649,8 +3657,8 @@ export class AgentSessionRunner {
       messagesTotal: messages.length,
       messagesInPrompt: view.messages.length,
       compactedMessages: coveredMessages,
-      autoCompactEnabled: settings.autoCompactEnabled,
-      autoCompactAtPct: settings.autoCompactAtPct,
+      autoCompactEnabled: effectiveAgent.autoCompactEnabled,
+      autoCompactAtPct: effectiveAgent.autoCompactAtPct,
       canCompact,
       compaction: compaction || null,
       compactionsCount: this.readCompactionCount(session),
@@ -4008,12 +4016,13 @@ export class AgentSessionRunner {
         break
       }
 
-      // Auto-compaction: keep every request inside the practical context budget instead of re-sending ~800K tokens.
-      if (settings.autoCompactEnabled && autoCompactAttempts < 3) {
+      // Auto-compaction: respect user's personal agent & context preferences (falling back to server defaults).
+      const effectiveAgent = await this.database.getEffectiveAgentSettings(currentSession.userId)
+      if (effectiveAgent.autoCompactEnabled && autoCompactAttempts < 3) {
         const preStatus = await this.getContextStatus(auth, currentSession)
         const autoThresholdTokens = computeAutoCompactThresholdTokens(
           preStatus.limitTokens,
-          settings.autoCompactAtPct
+          effectiveAgent.autoCompactAtPct
         )
         if (preStatus.usedTokens >= autoThresholdTokens && preStatus.canCompact) {
           autoCompactAttempts++

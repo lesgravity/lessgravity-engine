@@ -534,4 +534,203 @@ export default {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it("5. Correctly classifies Claude Code repos with root plugin.json + SKILL.md (never mislabels as Lessgravity)", () => {
+    const claudeRepo = parsePluginFiles({
+      "plugin.json": JSON.stringify({ name: "ponytail", version: "1.0.0" }),
+      "skills/ponytail/SKILL.md": "---\nname: ponytail\ndescription: Lazy senior dev mode\n---\n# Body",
+      "skills/ponytail-review/SKILL.md": "---\nname: ponytail-review\ndescription: Diff review\n---\n# Review",
+      "CLAUDE.md": "# Always keep diffs small",
+    })
+    assert.equal(claudeRepo.format, "claude-code")
+    assert.equal(claudeRepo.skills.length, 2)
+    assert.equal(claudeRepo.rules.length, 1)
+    assert.ok(!/Lessgravity plugin/i.test(claudeRepo.description))
+
+    const claudePluginDir = parsePluginFiles({
+      ".claude-plugin/plugin.json": JSON.stringify({ name: "team-skills", version: "2.0" }),
+      "skills/audit/SKILL.md": "---\nname: audit\ndescription: Repo audit\n---\n# Audit",
+    })
+    assert.equal(claudePluginDir.format, "claude-code")
+
+    const nativeLessgravity = parsePluginFiles({
+      "lessgravity-plugin.json": JSON.stringify({
+        name: "Native Extension",
+        version: "1.0",
+        description: "First-class engine plugin",
+        runtime: "server",
+      }),
+    })
+    assert.equal(nativeLessgravity.format, "lessgravity")
+  })
+
+  it("6. Personal user agent preferences, unlimited default quotas & admin per-user quota overview (?userId=)", async () => {
+    const dir = mkTempDir("lg-user-prefs-quotas-")
+    const mockUpstream = createServer((req: IncomingMessage, res: ServerResponse) => {
+      req.resume()
+      req.on("end", () => {
+        res.writeHead(200, { "Content-Type": "application/json" })
+        res.end(
+          JSON.stringify({
+            id: "chatcmpl_quota_test",
+            object: "chat.completion",
+            created: Math.floor(Date.now() / 1000),
+            model: "quota-test-model",
+            choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150 },
+          })
+        )
+      })
+    })
+    await new Promise<void>((resolve) => mockUpstream.listen(0, "127.0.0.1", () => resolve()))
+    const port = (mockUpstream.address() as { port: number }).port
+
+    const bundle = await createTestBundle(dir)
+    try {
+      const alice = await createUserAndKey(bundle, "alice_prefs")
+      const bob = await createUserAndKey(bundle, "bob_prefs")
+
+      // Default quotas should be unlimited (0) for RPM / daily / monthly tokens
+      const aliceMe = await bundle.app.inject({
+        method: "GET",
+        url: "/api/auth/me",
+        headers: { authorization: `Bearer ${alice.apiKey}` },
+      })
+      assert.equal(aliceMe.statusCode, 200)
+      const aliceQuotas = (aliceMe.json() as { user: { quotas: { maxRequestsPerMinute: number; maxDailyTokens: number; maxMonthlyTokens: number } } }).user.quotas
+      assert.equal(aliceQuotas.maxRequestsPerMinute, 0)
+      assert.equal(aliceQuotas.maxDailyTokens, 0)
+      assert.equal(aliceQuotas.maxMonthlyTokens, 0)
+
+      // Regular user reads & updates personal agent/context preferences without touching global defaults
+      const prefsBefore = await bundle.app.inject({
+        method: "GET",
+        url: "/api/user/preferences",
+        headers: { authorization: `Bearer ${alice.apiKey}` },
+      })
+      assert.equal(prefsBefore.statusCode, 200)
+      const beforeJson = prefsBefore.json() as { preferences: Record<string, unknown>; effective: { autoCompactAtPct: number } }
+      assert.equal(beforeJson.effective.autoCompactAtPct, 0.75)
+
+      const prefsPatch = await bundle.app.inject({
+        method: "PATCH",
+        url: "/api/user/preferences",
+        headers: { authorization: `Bearer ${alice.apiKey}` },
+        payload: {
+          autoCompactEnabled: false,
+          autoCompactAtPct: 0.68,
+          rotationStrategy: "round_robin",
+          autoRotateOn429: false,
+          customSystemPromptPrefix: "Always reply concisely in Russian.",
+        },
+      })
+      assert.equal(prefsPatch.statusCode, 200)
+      const patched = prefsPatch.json() as {
+        effective: {
+          autoCompactEnabled: boolean
+          autoCompactAtPct: number
+          rotationStrategy: string
+          autoRotateOn429: boolean
+          customSystemPromptPrefix: string
+        }
+      }
+      assert.equal(patched.effective.autoCompactEnabled, false)
+      assert.equal(patched.effective.autoCompactAtPct, 0.68)
+      assert.equal(patched.effective.rotationStrategy, "round_robin")
+      assert.equal(patched.effective.autoRotateOn429, false)
+      assert.equal(patched.effective.customSystemPromptPrefix, "Always reply concisely in Russian.")
+
+      // Bob is unaffected by Alice's personal preferences
+      const bobPrefs = await bundle.app.inject({
+        method: "GET",
+        url: "/api/user/preferences",
+        headers: { authorization: `Bearer ${bob.apiKey}` },
+      })
+      const bobEff = (bobPrefs.json() as { effective: { autoCompactEnabled: boolean; autoCompactAtPct: number; customSystemPromptPrefix: string } }).effective
+      assert.equal(bobEff.autoCompactEnabled, true)
+      assert.equal(bobEff.autoCompactAtPct, 0.75)
+      assert.equal(bobEff.customSystemPromptPrefix, "")
+
+      // Add a shared account and run 2 requests as Alice, 1 request as Bob
+      const addAcc = await bundle.app.inject({
+        method: "POST",
+        url: "/api/accounts",
+        headers: { authorization: "Bearer lg_admin_platform_v2_secret_key" },
+        payload: {
+          provider: "custom_openai",
+          authType: "api_key",
+          label: "Shared Quota Test",
+          isShared: true,
+          proxyMode: "direct",
+          models: ["quota-test-model"],
+          credentials: {
+            apiKey: "test-key",
+            baseUrl: `http://127.0.0.1:${port}/v1`,
+          },
+        },
+      })
+      assert.equal(addAcc.statusCode, 200)
+
+      for (let i = 0; i < 2; i++) {
+        const r = await bundle.app.inject({
+          method: "POST",
+          url: "/v1/chat/completions",
+          headers: { authorization: `Bearer ${alice.apiKey}` },
+          payload: { model: "quota-test-model", messages: [{ role: "user", content: `alice ${i}` }] },
+        })
+        assert.equal(r.statusCode, 200)
+      }
+      const bobReq = await bundle.app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: { authorization: `Bearer ${bob.apiKey}` },
+        payload: { model: "quota-test-model", messages: [{ role: "user", content: "bob 0" }] },
+      })
+      assert.equal(bobReq.statusCode, 200)
+
+      // Admin inspects Alice specifically -> sees 2 requests, 240 input tokens (NOT Bob's!)
+      const adminInspectAliceOv = await bundle.app.inject({
+        method: "GET",
+        url: `/api/dashboard/overview?userId=${encodeURIComponent(alice.userId)}`,
+        headers: { authorization: "Bearer lg_admin_platform_v2_secret_key" },
+      })
+      assert.equal(adminInspectAliceOv.statusCode, 200)
+      const aliceOv = adminInspectAliceOv.json() as {
+        inspectedUser?: { id: string; username: string }
+        stats24h: { requests: number; inputTokens: number }
+      }
+      assert.equal(aliceOv.inspectedUser?.id, alice.userId)
+      assert.equal(aliceOv.stats24h.requests, 2)
+      assert.equal(aliceOv.stats24h.inputTokens, 240)
+
+      const adminInspectAliceStats = await bundle.app.inject({
+        method: "GET",
+        url: `/api/accounts/stats?userId=${encodeURIComponent(alice.userId)}`,
+        headers: { authorization: "Bearer lg_admin_platform_v2_secret_key" },
+      })
+      assert.equal(adminInspectAliceStats.statusCode, 200)
+      const aliceStats = adminInspectAliceStats.json() as { totals: { requests24h: number; inputTokens24h: number } }
+      assert.equal(aliceStats.totals.requests24h, 2)
+      assert.equal(aliceStats.totals.inputTokens24h, 240)
+
+      // Regular user Bob passing ?userId=alice CANNOT see Alice's stats (stays strictly scoped to Bob's 1 request)
+      const bobTryInspect = await bundle.app.inject({
+        method: "GET",
+        url: `/api/dashboard/overview?userId=${encodeURIComponent(alice.userId)}`,
+        headers: { authorization: `Bearer ${bob.apiKey}` },
+      })
+      assert.equal(bobTryInspect.statusCode, 200)
+      const bobOv = bobTryInspect.json() as {
+        inspectedUser?: unknown
+        stats24h: { requests: number; inputTokens: number }
+      }
+      assert.equal(bobOv.inspectedUser, undefined)
+      assert.equal(bobOv.stats24h.requests, 1)
+      assert.equal(bobOv.stats24h.inputTokens, 120)
+    } finally {
+      await bundle.close()
+      mockUpstream.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

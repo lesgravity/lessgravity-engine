@@ -91,6 +91,27 @@ export const DEFAULT_SERVER_SETTINGS: ServerSettings = {
   allowUserServerPlugins: true,
 }
 
+export interface UserAgentPreferences {
+  autoCompactEnabled?: boolean
+  autoCompactAtPct?: number
+  customSystemPromptPrefix?: string
+  rotationStrategy?: ServerSettings["rotationStrategy"]
+  autoRotateOn429?: boolean
+  autoRefreshOn401?: boolean
+  autoSkipOn403?: boolean
+}
+
+export interface EffectiveAgentSettings {
+  autoCompactEnabled: boolean
+  autoCompactAtPct: number
+  customSystemPromptPrefix: string
+  globalSystemPromptPrefix: string
+  rotationStrategy: ServerSettings["rotationStrategy"]
+  autoRotateOn429: boolean
+  autoRefreshOn401: boolean
+  autoSkipOn403: boolean
+}
+
 export interface UserQuotas {
   maxRequestsPerMinute: number
   maxDailyTokens: number
@@ -106,9 +127,10 @@ export interface UserQuotas {
 }
 
 export const DEFAULT_USER_QUOTAS: UserQuotas = {
-  maxRequestsPerMinute: 60,
-  maxDailyTokens: 2_000_000,
-  maxMonthlyTokens: 30_000_000,
+  /** 0 = unlimited (no artificial RPM / token caps by default) */
+  maxRequestsPerMinute: 0,
+  maxDailyTokens: 0,
+  maxMonthlyTokens: 0,
   allowedProviders: ["*"],
   allowedModels: ["*"],
   canUseSharedAccounts: true,
@@ -121,6 +143,7 @@ export const DEFAULT_USER_QUOTAS: UserQuotas = {
 
 export class EngineDatabase {
   private settingsCache: ServerSettings
+  private readonly userPrefsCache = new Map<string, UserAgentPreferences>()
 
   private constructor(
     private readonly driver: PgDriver,
@@ -501,6 +524,7 @@ export class EngineDatabase {
       ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS capabilities_json TEXT NOT NULL DEFAULT '["agent"]';
       ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS permissions_json TEXT NOT NULL DEFAULT '[]';
       ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS files_json TEXT NOT NULL DEFAULT '{}';
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS preferences_json TEXT NOT NULL DEFAULT '{}';
       UPDATE request_logs
         SET estimated_cost_usd = 0, cost_native = 0, cost_source = 'subscription'
         WHERE estimated_cost_usd > 0 AND provider IN ('antigravity', 'copilot', 'zcode');
@@ -709,6 +733,74 @@ export class EngineDatabase {
 
   getSettings(): ServerSettings {
     return { ...this.settingsCache }
+  }
+
+  async getUserPreferences(userId: string): Promise<UserAgentPreferences> {
+    if (!userId) return {}
+    const cached = this.userPrefsCache.get(userId)
+    if (cached) return { ...cached }
+    const row = await this.queryOne<{ preferences_json: string }>(
+      "SELECT preferences_json FROM users WHERE id = ?",
+      [userId]
+    )
+    let parsed: UserAgentPreferences = {}
+    if (row?.preferences_json) {
+      try {
+        const obj = JSON.parse(row.preferences_json)
+        if (obj && typeof obj === "object") parsed = obj as UserAgentPreferences
+      } catch {
+        parsed = {}
+      }
+    }
+    this.userPrefsCache.set(userId, parsed)
+    return { ...parsed }
+  }
+
+  async updateUserPreferences(
+    userId: string,
+    patch: Partial<UserAgentPreferences>
+  ): Promise<UserAgentPreferences> {
+    const prev = await this.getUserPreferences(userId)
+    const next: UserAgentPreferences = { ...prev }
+    if (typeof patch.autoCompactEnabled === "boolean") next.autoCompactEnabled = patch.autoCompactEnabled
+    if (typeof patch.autoCompactAtPct === "number" && Number.isFinite(patch.autoCompactAtPct)) {
+      next.autoCompactAtPct = Math.max(0.5, Math.min(0.95, patch.autoCompactAtPct))
+    }
+    if (typeof patch.customSystemPromptPrefix === "string") {
+      next.customSystemPromptPrefix = patch.customSystemPromptPrefix.slice(0, 12_000)
+    }
+    if (
+      patch.rotationStrategy &&
+      ["highest_quota", "tiered_priority", "round_robin", "lowest_latency"].includes(patch.rotationStrategy)
+    ) {
+      next.rotationStrategy = patch.rotationStrategy
+    }
+    if (typeof patch.autoRotateOn429 === "boolean") next.autoRotateOn429 = patch.autoRotateOn429
+    if (typeof patch.autoRefreshOn401 === "boolean") next.autoRefreshOn401 = patch.autoRefreshOn401
+    if (typeof patch.autoSkipOn403 === "boolean") next.autoSkipOn403 = patch.autoSkipOn403
+
+    await this.execute("UPDATE users SET preferences_json = ?, updated_at = ? WHERE id = ?", [
+      JSON.stringify(next),
+      new Date().toISOString(),
+      userId,
+    ])
+    this.userPrefsCache.set(userId, next)
+    return { ...next }
+  }
+
+  async getEffectiveAgentSettings(userId: string): Promise<EffectiveAgentSettings> {
+    const srv = this.settingsCache
+    const prefs = await this.getUserPreferences(userId)
+    return {
+      autoCompactEnabled: prefs.autoCompactEnabled ?? srv.autoCompactEnabled,
+      autoCompactAtPct: prefs.autoCompactAtPct ?? srv.autoCompactAtPct,
+      customSystemPromptPrefix: prefs.customSystemPromptPrefix ?? "",
+      globalSystemPromptPrefix: srv.customSystemPromptPrefix || "",
+      rotationStrategy: prefs.rotationStrategy ?? srv.rotationStrategy,
+      autoRotateOn429: prefs.autoRotateOn429 ?? srv.autoRotateOn429,
+      autoRefreshOn401: prefs.autoRefreshOn401 ?? srv.autoRefreshOn401,
+      autoSkipOn403: prefs.autoSkipOn403 ?? srv.autoSkipOn403,
+    }
   }
 
   async updateSettings(patch: Partial<ServerSettings>): Promise<ServerSettings> {

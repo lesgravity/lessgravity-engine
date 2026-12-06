@@ -807,7 +807,8 @@ export class GatewayRouter {
     let fallbackModels: string[] = Array.isArray(req.overrideFallbackModels)
       ? [...req.overrideFallbackModels]
       : []
-    let strategy = req.overrideStrategy || settings.rotationStrategy
+    const effectiveAgent = await this.database.getEffectiveAgentSettings(auth.userId)
+    let strategy = req.overrideStrategy || effectiveAgent.rotationStrategy
     let matchedRoute = Boolean(req.overrideFallbackModels || req.overrideStrategy)
 
     // Explicit provider prefix support: e.g. "provider:model-id"
@@ -1127,7 +1128,8 @@ export class GatewayRouter {
     account: AccountRecord,
     resolvedModel: string,
     err: unknown,
-    excludeProxyIds: string[]
+    excludeProxyIds: string[],
+    userId?: string
   ): Promise<{
     retrySameAccount: boolean
     stopRotating?: boolean
@@ -1135,6 +1137,7 @@ export class GatewayRouter {
     parsed: ParsedUpstreamError
   }> {
     const settings = this.database.getSettings()
+    const effectiveAgent = userId ? await this.database.getEffectiveAgentSettings(userId) : settings
     const parsed = parseUpstreamError(err)
 
     if (err instanceof UpstreamHttpError) {
@@ -1142,7 +1145,7 @@ export class GatewayRouter {
       const isRefreshableAuth =
         (parsed.kind === "auth_401" ||
           (account.provider === "copilot" && parsed.kind === "forbidden_403")) &&
-        settings.autoRefreshOn401 &&
+        effectiveAgent.autoRefreshOn401 &&
         Boolean(account.credentials.refreshToken)
 
       if (isRefreshableAuth) {
@@ -1170,7 +1173,7 @@ export class GatewayRouter {
         })
         return {
           retrySameAccount: false,
-          stopRotating: !settings.autoRotateOn429,
+          stopRotating: !effectiveAgent.autoRotateOn429,
           parsed,
         }
       }
@@ -1214,7 +1217,7 @@ export class GatewayRouter {
 
       // 6. Non-geo 403 Forbidden -> mark account issue and rotate to next account
       if (parsed.kind === "forbidden_403") {
-        if (settings.autoSkipOn403) {
+        if (effectiveAgent.autoSkipOn403) {
           await this.accounts.markAccountIssue(account.id, "forbidden_403", parsed.shortReason, settings.forbiddenCooldownSec)
         }
         return { retrySameAccount: false, parsed }
@@ -1329,7 +1332,7 @@ export class GatewayRouter {
         } catch (err) {
           lastError = err instanceof Error ? err : new Error(String(err))
           retries++
-          const recovery = await this.handleAccountError(account, resolvedModel, err, excludeProxyIds)
+          const recovery = await this.handleAccountError(account, resolvedModel, err, excludeProxyIds, auth.userId)
           if (recovery.retrySameAccount && attempt === 0) {
             if (recovery.refreshedAccount) account = recovery.refreshedAccount
             continue
@@ -1522,7 +1525,7 @@ export class GatewayRouter {
             await new Promise((r) => setTimeout(r, 700))
             continue
           }
-          const recovery = await this.handleAccountError(account, resolvedModel, err, excludeProxyIds)
+          const recovery = await this.handleAccountError(account, resolvedModel, err, excludeProxyIds, auth.userId)
           if (recovery.retrySameAccount && attempt === 0) {
             if (recovery.refreshedAccount) account = recovery.refreshedAccount
             continue
