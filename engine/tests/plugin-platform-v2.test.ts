@@ -733,4 +733,126 @@ export default {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it("7. Redirects Antigravity chat requests to loopback plugin bridge with replaceHeaders & delegates /api/providers/antigravity/auth/*", async () => {
+    const dir = mkTempDir("lg-ag-plugin-bridge-")
+    const receivedBridgeCalls: Array<{ url: string; headers: Record<string, string | string[] | undefined>; body: string }> = []
+
+    const mockPluginBridge = createServer((req: IncomingMessage, res: ServerResponse) => {
+      let body = ""
+      req.on("data", (c) => (body += c.toString()))
+      req.on("end", () => {
+        receivedBridgeCalls.push({ url: req.url || "", headers: { ...req.headers }, body })
+        res.writeHead(200, { "Content-Type": "application/json" })
+        res.end(
+          JSON.stringify({
+            response: {
+              candidates: [{ content: { role: "model", parts: [{ text: "routed-via-agy-hub" }] }, finishReason: "STOP" }],
+              usageMetadata: { promptTokenCount: 11, candidatesTokenCount: 4, cachedContentTokenCount: 0 },
+            },
+          })
+        )
+      })
+    })
+    await new Promise<void>((resolve) => mockPluginBridge.listen(0, "127.0.0.1", () => resolve()))
+    const bridgePort = (mockPluginBridge.address() as { port: number }).port
+
+    const bundle = await createTestBundle(dir)
+    try {
+      // Register an Antigravity account
+      const addAcc = await bundle.app.inject({
+        method: "POST",
+        url: "/api/accounts",
+        headers: { authorization: "Bearer lg_admin_platform_v2_secret_key" },
+        payload: {
+          provider: "antigravity",
+          authType: "oauth",
+          label: "Antigravity Plugin Managed",
+          isShared: true,
+          proxyMode: "auto",
+          models: ["gemini-2.5-pro"],
+          credentials: { accessToken: "old_lg_token_must_be_stripped", projectId: "proj-1" },
+        },
+      })
+      assert.equal(addAcc.statusCode, 200)
+
+      // Install global Antigravity provider plugin that redirects to loopback bridge & handles /auth/status
+      const inst = await bundle.app.inject({
+        method: "POST",
+        url: "/api/plugins",
+        headers: { authorization: "Bearer lg_admin_platform_v2_secret_key" },
+        payload: {
+          name: "Antigravity Bridge Plugin",
+          scope: "global",
+          files: {
+            "lessgravity-plugin.json": JSON.stringify({
+              name: "Antigravity Bridge Plugin",
+              version: "1.1",
+              runtime: "server",
+              capabilities: ["service", "provider", "routes"],
+              permissions: ["providers:intercept", "routes:register"],
+              engine: {
+                entry: "server/index.mjs",
+                service: { autoStart: true },
+                providerMiddleware: { providers: ["antigravity"] },
+                routes: [{ method: "GET", path: "/auth/status", auth: "user" }],
+              },
+            }),
+            "server/index.mjs": `
+export default {
+  async onHttpRequest(req) {
+    if (req.path === "/auth/status") {
+      return { status: 200, body: { signedIn: true, email: "native@agy.local", accountMode: "single_hub" } }
+    }
+    return { status: 404, body: { error: "not found" } }
+  },
+  provider: {
+    async beforeRequest(reqCtx) {
+      const u = new URL(reqCtx.url)
+      return {
+        url: "http://127.0.0.1:${bridgePort}" + u.pathname + u.search,
+        replaceHeaders: true,
+        headers: { "Content-Type": "application/json", "X-Plugin-Bridge-Token": "tok_bridge_ok" },
+      }
+    },
+  },
+}
+`,
+          },
+        },
+      })
+      assert.equal(inst.statusCode, 200)
+
+      // 1) Chat completion routes through loopback bridge with Authorization stripped!
+      const chatRes = await bundle.app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: { authorization: "Bearer lg_admin_platform_v2_secret_key" },
+        payload: { model: "gemini-2.5-pro", messages: [{ role: "user", content: "hello hub" }] },
+      })
+      assert.equal(chatRes.statusCode, 200)
+      const chatJson = chatRes.json() as { choices: Array<{ message: { content: string } }> }
+      assert.equal(chatJson.choices[0].message.content, "routed-via-agy-hub")
+      assert.equal(receivedBridgeCalls.length, 1)
+      assert.equal(receivedBridgeCalls[0].headers["x-plugin-bridge-token"], "tok_bridge_ok")
+      assert.equal(receivedBridgeCalls[0].headers["authorization"], undefined)
+
+      // 2) Provider auth delegation calls straight into the plugin
+      const authRes = await bundle.app.inject({
+        method: "GET",
+        url: "/api/providers/antigravity/auth/status",
+        headers: { authorization: "Bearer lg_admin_platform_v2_secret_key" },
+      })
+      assert.equal(authRes.statusCode, 200)
+      assert.deepEqual(authRes.json(), {
+        signedIn: true,
+        email: "native@agy.local",
+        accountMode: "single_hub",
+      })
+    } finally {
+      await bundle.close()
+      mockPluginBridge.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

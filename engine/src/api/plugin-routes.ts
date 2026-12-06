@@ -328,6 +328,51 @@ export function registerPluginRoutes(
     }
   })
 
+  // --- Provider-Owned Auth Delegation (`/api/providers/:provider/auth/*`) ---
+  // Keeps authentication state strictly inside the provider plugin (e.g. lessgravity-antigravity-fix);
+  // Lessgravity simply calls the plugin and returns its response.
+  app.all("/api/providers/:provider/auth/*", { preHandler: authService.requireAuth }, async (req, reply) => {
+    if (!pluginRuntime) {
+      return reply.code(503).send({ error: { message: "Plugin runtime host unavailable" } })
+    }
+    const params = req.params as { provider: string; "*": string }
+    const plugin = pluginRuntime.findActiveProviderPlugin(req.auth!, params.provider)
+    if (!plugin) {
+      return reply.code(404).send({
+        error: { message: `No active plugin registered for provider '${params.provider}'` },
+      })
+    }
+    const subPath = `/auth/${params["*"] || ""}`.replace(/\/+$/, "") || "/auth/status"
+    const declared = pluginRuntime.matchDeclaredRoute(plugin, req.method, subPath)
+    if (!declared) {
+      return reply.code(404).send({
+        error: { message: `Provider plugin '${plugin.slug}' does not expose ${req.method} ${subPath}` },
+      })
+    }
+    try {
+      const res = await pluginRuntime.invokeHttpRoute(plugin, {
+        method: req.method,
+        path: subPath,
+        query: (req.query as Record<string, unknown>) || {},
+        headers: req.headers as Record<string, string | string[] | undefined>,
+        body: req.body,
+        actor: {
+          userId: req.auth!.userId,
+          username: req.auth!.username,
+          role: req.auth!.role,
+        },
+      })
+      if (res.headers) {
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (k.toLowerCase() !== "transfer-encoding") reply.header(k, v)
+        }
+      }
+      return reply.code(res.status).send(res.body)
+    } catch (err) {
+      return reply.code(502).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+    }
+  })
+
   app.delete("/api/plugins/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
     const existing = await plugins.getById(id)

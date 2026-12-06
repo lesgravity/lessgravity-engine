@@ -1263,6 +1263,15 @@ function extractOpenAiInputTokens(u: Record<string, unknown>, fallback = 0): num
   return fallback
 }
 
+function isLoopbackHttpUrl(rawUrl: string): boolean {
+  try {
+    const h = new URL(rawUrl).hostname.toLowerCase()
+    return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]"
+  } catch {
+    return false
+  }
+}
+
 export async function invokeUpstreamChat(params: {
   account: AccountRecord
   request: CanonicalChatRequest
@@ -1287,6 +1296,7 @@ export async function invokeUpstreamChat(params: {
   if (params.transformBuiltRequest) {
     built = { ...built, ...(await params.transformBuiltRequest(built)) }
   }
+  const directLoopback = isLoopbackHttpUrl(built.url)
 
   const { response, route } = await params.proxies.routedFetch(built.url, {
     method: "POST",
@@ -1294,13 +1304,13 @@ export async function invokeUpstreamChat(params: {
     body: built.body,
     timeoutMs: 120_000,
     signal: params.signal,
-    preferredProxyMode: params.account.proxyMode,
-    preferredProxyId: params.account.proxyId,
-    stickyProxyId: params.account.quota.stickyProxyId,
-    stickyCountry: params.account.quota.stickyCountry,
-    avoidProxyIds: params.avoidProxyIds,
+    preferredProxyMode: directLoopback ? "direct" : params.account.proxyMode,
+    preferredProxyId: directLoopback ? null : params.account.proxyId,
+    stickyProxyId: directLoopback ? null : params.account.quota.stickyProxyId,
+    stickyCountry: directLoopback ? null : params.account.quota.stickyCountry,
+    avoidProxyIds: directLoopback ? [] : params.avoidProxyIds,
     ownerUserId: params.account.ownerUserId,
-    excludeProxyIds: params.excludeProxyIds,
+    excludeProxyIds: directLoopback ? [] : params.excludeProxyIds,
   })
   if (params.onUpstreamResponse) {
     params.onUpstreamResponse({ status: response.status }).catch(() => {})
@@ -1465,19 +1475,20 @@ export async function* streamUpstreamChat(params: {
   if (params.transformBuiltRequest) {
     built = { ...built, ...(await params.transformBuiltRequest(built)) }
   }
+  const directLoopback = isLoopbackHttpUrl(built.url)
   const { response, route } = await params.proxies.routedFetch(built.url, {
     method: "POST",
     headers: built.headers,
     body: built.body,
     timeoutMs: 180_000,
     signal: params.signal,
-    preferredProxyMode: params.account.proxyMode,
-    preferredProxyId: params.account.proxyId,
-    stickyProxyId: params.account.quota.stickyProxyId,
-    stickyCountry: params.account.quota.stickyCountry,
-    avoidProxyIds: params.avoidProxyIds,
+    preferredProxyMode: directLoopback ? "direct" : params.account.proxyMode,
+    preferredProxyId: directLoopback ? null : params.account.proxyId,
+    stickyProxyId: directLoopback ? null : params.account.quota.stickyProxyId,
+    stickyCountry: directLoopback ? null : params.account.quota.stickyCountry,
+    avoidProxyIds: directLoopback ? [] : params.avoidProxyIds,
     ownerUserId: params.account.ownerUserId,
-    excludeProxyIds: params.excludeProxyIds,
+    excludeProxyIds: directLoopback ? [] : params.excludeProxyIds,
   })
   if (params.onUpstreamResponse) {
     params.onUpstreamResponse({ status: response.status }).catch(() => {})

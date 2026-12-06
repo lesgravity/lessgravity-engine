@@ -944,6 +944,7 @@ export class PluginManager {
           p === "lessgravity-plugin.json" ||
           p === ".claude-plugin/plugin.json" ||
           p === "plugin.json" ||
+          p === "package.json" ||
           p === ".mcp.json" ||
           p === "hooks/hooks.json" ||
           p === "CLAUDE.md" ||
@@ -952,7 +953,7 @@ export class PluginManager {
           /^commands\/[^/]+\.md$/i.test(p) ||
           /^agents\/[^/]+\.md$/i.test(p) ||
           /^rules\/[^/]+\.md$/i.test(p) ||
-          /^(server|desktop|scripts)\/[^/]+(?:\/[^/]+)?\.(mjs|cjs|js|json|sh)$/i.test(p)
+          /^(?:server|desktop|scripts|src|lib)\/(?:[^/]+\/){0,3}[^/]+\.(?:mjs|cjs|js|json|sh)$/i.test(p)
       )
       .slice(0, 80)
 

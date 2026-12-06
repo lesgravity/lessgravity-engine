@@ -1085,14 +1085,27 @@ export class PluginRuntimeHost {
             },
           },
           3000
-        )) as { url?: string; headers?: Record<string, string>; body?: string } | null
+        )) as {
+          url?: string
+          headers?: Record<string, string | null>
+          replaceHeaders?: boolean
+          body?: string
+        } | null
 
         if (patched && typeof patched === "object") {
           if (typeof patched.url === "string" && /^https?:\/\//i.test(patched.url)) {
             current.url = patched.url
           }
           if (patched.headers && typeof patched.headers === "object") {
-            current.headers = { ...current.headers, ...patched.headers }
+            const baseHeaders: Record<string, string> = patched.replaceHeaders ? {} : { ...current.headers }
+            for (const [hk, hv] of Object.entries(patched.headers)) {
+              if (hv === null || hv === undefined) {
+                delete baseHeaders[hk]
+              } else {
+                baseHeaders[hk] = String(hv)
+              }
+            }
+            current.headers = baseHeaders
           }
           if (typeof patched.body === "string") {
             current.body = patched.body
@@ -1140,6 +1153,28 @@ export class PluginRuntimeHost {
         2500
       ).catch(() => {})
     }
+  }
+
+  /**
+   * Locates the active server plugin handling a given provider (prefers user's personal
+   * plugin over global plugin when both are running).
+   */
+  findActiveProviderPlugin(auth: AuthContext, provider: string): InstalledPlugin | null {
+    const providerLower = provider.trim().toLowerCase()
+    let globalMatch: InstalledPlugin | null = null
+    for (const worker of this.workers.values()) {
+      if (worker.status.state !== "running" || !worker.child?.connected) continue
+      const plugin = worker.plugin
+      const pm = plugin.manifest.engine?.providerMiddleware
+      if (!pm) continue
+      if (!pm.providers.includes("*") && !pm.providers.includes(providerLower)) continue
+      if (plugin.scope === "user") {
+        if (plugin.ownerUserId === auth.userId) return plugin
+        continue
+      }
+      if (!globalMatch) globalMatch = plugin
+    }
+    return globalMatch
   }
 
   async shutdownAll(): Promise<void> {
