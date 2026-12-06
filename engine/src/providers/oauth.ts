@@ -200,8 +200,10 @@ export class OAuthManager {
 
       let effectiveProxyUrl: string | undefined
       if (effectiveProxyMode !== "direct") {
+        // Resolve against `daily-cloudcode-pa.googleapis.com` (in GEO_RESTRICTED_AI_HOSTS)
+        // so "auto" mode reliably picks a working non-RU proxy for agy --hub's loadCodeAssist & model traffic!
         const preRoute = await this.proxies
-          .resolveRoute("https://accounts.google.com/o/oauth2/auth", {
+          .resolveRoute("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist", {
             preferredProxyMode: effectiveProxyMode,
             preferredProxyId: params.proxyId ?? null,
             stickyCountry: cleanCountry || null,
@@ -387,6 +389,7 @@ export class OAuthManager {
         ok?: boolean
         accepted?: boolean
         retryError?: string | null
+        uiMessage?: string | null
         error?: string | { message?: string }
         status?: {
           signedIn?: boolean
@@ -394,14 +397,21 @@ export class OAuthManager {
           userName?: string | null
           planName?: string | null
           projectId?: string | null
+          uiMessage?: string | null
         }
       }
-      if (submitRes.status >= 400 || submitBody.accepted === false || submitBody.retryError) {
-        const msg =
+      if (submitRes.status >= 400 || submitBody.accepted === false || submitBody.retryError || submitBody.status?.signedIn !== true) {
+        const rawReason =
           submitBody.retryError ||
+          submitBody.uiMessage ||
+          submitBody.status?.uiMessage ||
           (typeof submitBody.error === "string" ? submitBody.error : submitBody.error?.message) ||
-          `Не удалось подтвердить код в плагине «${plugin.name}»`
-        throw new Error(msg)
+          `Не удалось завершить вход в плагине «${plugin.name}»`
+        const geoHint = /location|region|country|eligible|license_required/i.test(rawReason)
+          ? " — выберите прокси (например, Авто или страну NL/SE/PL) вместо «Нет (напрямую)» и попробуйте снова."
+          : ""
+        await this.database.execute("DELETE FROM oauth_states WHERE state = ?", [params.state]).catch(() => {})
+        throw new Error(`${rawReason}${geoHint}`)
       }
 
       const st = submitBody.status || {}
