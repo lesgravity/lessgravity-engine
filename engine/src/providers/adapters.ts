@@ -747,7 +747,7 @@ export function buildOpenAIBody(
   return body
 }
 
-function buildAnthropicBody(req: CanonicalChatRequest, upstreamModel: string, stream: boolean) {
+export function buildAnthropicBody(req: CanonicalChatRequest, upstreamModel: string, stream: boolean) {
   const normId = createToolIdNormalizer(64)
   const systemParts: string[] = []
   const messages: Array<{ role: "user" | "assistant"; content: Array<Record<string, unknown>> }> = []
@@ -849,13 +849,36 @@ function buildAnthropicBody(req: CanonicalChatRequest, upstreamModel: string, st
     }
   }
 
+  // Anthropic Prompt Caching (up to 4 ephemeral breakpoints):
+  // 1) Last user/tool turn before the latest message (or latest user message on multi-turn loops)
+  if (messages.length >= 2) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === "user" && messages[i].content.length > 0) {
+        const lastBlock = messages[i].content[messages[i].content.length - 1]
+        if (lastBlock && (lastBlock.type === "text" || lastBlock.type === "tool_result")) {
+          lastBlock.cache_control = { type: "ephemeral" }
+        }
+        break
+      }
+    }
+  }
+
   const body: Record<string, unknown> = {
     model: upstreamModel,
     max_tokens: req.maxTokens || 8192,
     messages,
     stream,
   }
-  if (systemParts.length > 0) body.system = systemParts.join("\n\n")
+  // 2) System prompt block with ephemeral cache_control breakpoint
+  if (systemParts.length > 0) {
+    body.system = [
+      {
+        type: "text",
+        text: systemParts.join("\n\n"),
+        cache_control: { type: "ephemeral" },
+      },
+    ]
+  }
   if (req.stop && req.stop.length > 0) body.stop_sequences = req.stop
 
   // Only enable Anthropic extended thinking when history doesn't contain unsigned cross-model tool turns
@@ -890,11 +913,13 @@ function buildAnthropicBody(req: CanonicalChatRequest, upstreamModel: string, st
     if (req.topP !== undefined) body.top_p = req.topP
   }
 
+  // 3) Tools definitions with ephemeral cache_control breakpoint on the last tool
   if (req.tools && req.tools.length > 0) {
-    body.tools = req.tools.map((t) => ({
+    body.tools = req.tools.map((t, idx) => ({
       name: t.name,
       description: t.description || "",
       input_schema: t.parameters,
+      ...(idx === req.tools!.length - 1 ? { cache_control: { type: "ephemeral" } } : {}),
     }))
   }
   return body

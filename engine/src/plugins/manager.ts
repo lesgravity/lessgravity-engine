@@ -22,6 +22,39 @@ import type {
   PluginSource,
 } from "./types.js"
 
+function matchSimpleGlob(filePath: string, pattern: string): boolean {
+  const norm = String(pattern || "").replace(/\\/g, "/").replace(/^\.?\//, "")
+  if (!norm) return false
+  let rx = "^"
+  for (let i = 0; i < norm.length; i++) {
+    const ch = norm[i]
+    if (ch === "*" && norm[i + 1] === "*") {
+      if (norm[i + 2] === "/") {
+        rx += "(?:.*/)?"
+        i += 2
+      } else {
+        rx += ".*"
+        i += 1
+      }
+    } else if (ch === "*") {
+      rx += "[^/]*"
+    } else if (ch === "?") {
+      rx += "[^/]"
+    } else if (/[.+^$|()[\]{}\\]/.test(ch)) {
+      rx += `\\${ch}`
+    } else {
+      rx += ch
+    }
+  }
+  rx += "$"
+  try {
+    const re = new RegExp(rx, "i")
+    return re.test(filePath) || (!norm.includes("/") && re.test(filePath.split("/").pop() || filePath))
+  } catch {
+    return false
+  }
+}
+
 const BUILTIN_STARTER_PLUGINS: Array<PluginImportBundle & { slug: string; source: PluginSource }> = [
   {
     slug: "code-quality-guard",
@@ -432,9 +465,64 @@ export class PluginManager {
   }
 
   /**
-   * Builds a compact prompt section describing active plugin rules, active settings,
-   * and available skills (full skill instructions are loaded lazily via `skill_load` to save tokens!).
-   * Supports merging per-session client-local PC plugins alongside server-installed plugins.
+   * Returns all currently enabled plugins (server-visible + ephemeral client-local PC plugins).
+   */
+  async getActivePluginsForUser(
+    auth: AuthContext,
+    extraLocalPlugins?: InstalledPlugin[]
+  ): Promise<InstalledPlugin[]> {
+    return this.mergeWithClientPlugins(await this.listVisiblePlugins(auth), extraLocalPlugins)
+  }
+
+  /**
+   * Matches file-scoped plugin rules (`rule.globs`) against a touched file path.
+   * Returns rules whose globs match `filePath` (so glob-scoped rules activate dynamically!).
+   */
+  matchGlobRulesForFile(
+    activePlugins: InstalledPlugin[],
+    filePath: string
+  ): Array<{ pluginName: string; rule: PluginRule }> {
+    const clean = String(filePath || "").replace(/\\/g, "/").replace(/^\.?\//, "")
+    if (!clean) return []
+    const hits: Array<{ pluginName: string; rule: PluginRule }> = []
+    for (const p of activePlugins) {
+      if (!p.enabled) continue
+      for (const r of p.rules) {
+        if (!Array.isArray(r.globs) || r.globs.length === 0) continue
+        if (!r.content.trim()) continue
+        const matched = r.globs.some((g) => matchSimpleGlob(clean, g))
+        if (matched) {
+          hits.push({ pluginName: p.name, rule: r })
+        }
+      }
+    }
+    return hits
+  }
+
+  /**
+   * Looks up a specialized plugin subagent (`agents/*.md`) by id, slug:id, or name.
+   */
+  findActiveAgent(
+    activePlugins: InstalledPlugin[],
+    agentQuery: string
+  ): { plugin: InstalledPlugin; agent: PluginAgentDef } | null {
+    const q = String(agentQuery || "").trim().toLowerCase()
+    if (!q) return null
+    for (const p of activePlugins) {
+      if (!p.enabled) continue
+      for (const a of p.agents) {
+        const fullRef = `${p.slug}:${a.id}`.toLowerCase()
+        if (q === fullRef || q === a.id.toLowerCase() || q === a.name.toLowerCase()) {
+          return { plugin: p, agent: a }
+        }
+      }
+    }
+    return null
+  }
+
+  /**
+   * Builds a compact prompt section describing active plugin rules, non-secret plugin settings,
+   * available skills (loaded lazily via `skill_load`), and specialized plugin subagents (`agent_delegate`).
    */
   async buildPromptContextForUser(
     auth: AuthContext,
@@ -443,31 +531,40 @@ export class PluginManager {
     promptSection: string
     skillCount: number
   }> {
-    const activePlugins = this.mergeWithClientPlugins(
-      await this.listVisiblePlugins(auth),
-      extraLocalPlugins
-    )
+    const activePlugins = await this.getActivePluginsForUser(auth, extraLocalPlugins)
     if (activePlugins.length === 0) return { promptSection: "", skillCount: 0 }
 
     const ruleLines: string[] = []
     const skillLines: string[] = []
+    const agentLines: string[] = []
 
     for (const p of activePlugins) {
       const cfg = p.settingsValues || {}
+      const secretKeys = new Set(p.settingsSchema.filter((f) => f.type === "secret").map((f) => f.key))
+
       for (const r of p.rules) {
+        // Glob-scoped rules with alwaysApply=false activate dynamically when matching files are touched!
         if (r.alwaysApply === false) continue
+        if (Array.isArray(r.globs) && r.globs.length > 0 && r.alwaysApply !== true) continue
         if (r.content.trim()) {
           ruleLines.push(`- [${p.name} / ${r.title}]: ${r.content.trim()}`)
         }
       }
-      // Inject plugin-configured extra instructions or notable non-secret settings
+
+      // Universally expose non-secret, non-empty plugin settings (never hardcoding a single plugin slug!)
       if (typeof cfg.extraInstructions === "string" && cfg.extraInstructions.trim()) {
-        ruleLines.push(`- [${p.name} — User Settings]: ${cfg.extraInstructions.trim()}`)
+        ruleLines.push(`- [${p.name} — User Instructions]: ${cfg.extraInstructions.trim()}`)
       }
-      if (p.slug === "code-quality-guard" && cfg.reviewDepth) {
-        ruleLines.push(
-          `- [${p.name}]: reviewDepth=${String(cfg.reviewDepth)}, strictTypecheck=${Boolean(cfg.strictTypecheck)}`
-        )
+      const settingPairs: string[] = []
+      for (const [k, v] of Object.entries(cfg)) {
+        if (k === "extraInstructions" || secretKeys.has(k)) continue
+        if (v === undefined || v === null || v === "") continue
+        if (Array.isArray(v) && v.length === 0) continue
+        const rendered = Array.isArray(v) ? v.join(", ") : String(v)
+        settingPairs.push(`${k}=${rendered.slice(0, 120)}`)
+      }
+      if (settingPairs.length > 0) {
+        ruleLines.push(`- [${p.name} Settings]: ${settingPairs.join(", ")}`)
       }
 
       for (const s of p.skills) {
@@ -475,6 +572,11 @@ export class PluginManager {
         const ref = `${p.slug}:${s.id}`
         const cmd = s.command ? ` (${s.command})` : ""
         skillLines.push(`- ${ref}${cmd}: ${s.description || s.name}`)
+      }
+
+      for (const a of p.agents) {
+        const ref = `${p.slug}:${a.id}`
+        agentLines.push(`- ${ref}: ${a.description || a.name}${a.model ? ` [model: ${a.model}]` : ""}`)
       }
     }
 
@@ -485,6 +587,11 @@ export class PluginManager {
     if (skillLines.length > 0) {
       blocks.push(
         `AVAILABLE_PLUGIN_SKILLS (call \`skill_load\` with skill="<plugin>:<skill>" when relevant):\n${skillLines.join("\n")}`
+      )
+    }
+    if (agentLines.length > 0) {
+      blocks.push(
+        `AVAILABLE_PLUGIN_AGENTS (invoke via \`agent_delegate\` with agent_name="<plugin>:<agent>"):\n${agentLines.join("\n")}`
       )
     }
 
@@ -535,12 +642,16 @@ export class PluginManager {
     const repo = m[2]
     const ref = (opts.ref || "").trim() || "HEAD"
 
+    const ghToken = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || ""
+    const ghHeaders: Record<string, string> = {
+      Accept: "application/vnd.github+json",
+      "User-Agent": "Lessgravity-Engine/2.5",
+    }
+    if (ghToken) ghHeaders.Authorization = `Bearer ${ghToken}`
+
     const treeUrl = `https://api.github.com/repos/${owner}/${repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`
     const treeRes = await fetch(treeUrl, {
-      headers: {
-        Accept: "application/vnd.github+json",
-        "User-Agent": "Lessgravity-Engine/2.0",
-      },
+      headers: ghHeaders,
       signal: AbortSignal.timeout(15_000),
     })
     if (!treeRes.ok) {
@@ -567,7 +678,7 @@ export class PluginManager {
           /^agents\/[^/]+\.md$/i.test(p) ||
           /^rules\/[^/]+\.md$/i.test(p)
       )
-      .slice(0, 40)
+      .slice(0, 80)
 
     if (wantedPaths.length === 0) {
       throw new Error(
@@ -581,7 +692,10 @@ export class PluginManager {
       wantedPaths.map(async (relPath) => {
         const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${encodeURIComponent(branch)}/${relPath}`
         const r = await fetch(rawUrl, {
-          headers: { "User-Agent": "Lessgravity-Engine/2.0" },
+          headers: {
+            "User-Agent": "Lessgravity-Engine/2.5",
+            ...(ghToken ? { Authorization: `Bearer ${ghToken}` } : {}),
+          },
           signal: AbortSignal.timeout(12_000),
         })
         if (r.ok) {

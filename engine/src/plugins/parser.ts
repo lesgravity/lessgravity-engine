@@ -30,17 +30,86 @@ export function parseMarkdownFrontmatter(raw: string): {
   const body = normalized.slice(endIdx + 4).replace(/^\s*\n/, "").trim()
 
   const fm: Record<string, unknown> = {}
+  const lines = fmBlock.split("\n")
   let currentListKey: string | null = null
-  for (const rawLine of fmBlock.split("\n")) {
+  let blockScalar: { key: string; folded: boolean; indent: number; lines: string[] } | null = null
+  let currentMapKey: string | null = null
+
+  const flushBlock = () => {
+    if (!blockScalar) return
+    const joined = blockScalar.folded
+      ? blockScalar.lines
+          .map((l) => l.trim())
+          .join(" ")
+          .replace(/\s+/g, " ")
+          .trim()
+      : blockScalar.lines.join("\n").trimEnd()
+    fm[blockScalar.key] = joined
+    blockScalar = null
+  }
+
+  const parseScalar = (valRaw: string): unknown => {
+    if (valRaw.startsWith("[") && valRaw.endsWith("]")) {
+      return valRaw
+        .slice(1, -1)
+        .split(",")
+        .map((s) => s.trim().replace(/^["']|["']$/g, ""))
+        .filter(Boolean)
+    }
+    if (valRaw === "true") return true
+    if (valRaw === "false") return false
+    if (/^-?\d+(?:\.\d+)?$/.test(valRaw)) return Number(valRaw)
+    return valRaw.replace(/^["']|["']$/g, "")
+  }
+
+  for (const rawLine of lines) {
+    if (blockScalar) {
+      const indentMatch = /^(\s*)/.exec(rawLine)
+      const indent = indentMatch ? indentMatch[1].length : 0
+      if (rawLine.trim() === "") {
+        blockScalar.lines.push("")
+        continue
+      }
+      if (blockScalar.indent < 0 && indent > 0) {
+        blockScalar.indent = indent
+      }
+      if (indent >= Math.max(1, blockScalar.indent)) {
+        blockScalar.lines.push(rawLine.slice(Math.max(1, blockScalar.indent)))
+        continue
+      }
+      flushBlock()
+    }
+
     const trimmed = rawLine.trim()
     if (!trimmed || trimmed.startsWith("#")) continue
+    const leadingSpaces = /^(\s*)/.exec(rawLine)?.[1].length || 0
+
     if (currentListKey && /^\s*-\s+/.test(rawLine)) {
       const item = rawLine.replace(/^\s*-\s+/, "").trim().replace(/^["']|["']$/g, "")
       const existing = fm[currentListKey]
       if (Array.isArray(existing)) existing.push(item)
       continue
     }
+
+    // Nested map entry under an empty top-level key (e.g. `metadata:\n  author: foo`)
+    if ((currentListKey || currentMapKey) && leadingSpaces >= 2 && trimmed.includes(":")) {
+      const parentKey: string = currentMapKey || currentListKey!
+      if (Array.isArray(fm[parentKey]) && (fm[parentKey] as unknown[]).length === 0) {
+        fm[parentKey] = {}
+      }
+      currentListKey = null
+      currentMapKey = parentKey
+      const subColon = trimmed.indexOf(":")
+      const subKey = trimmed.slice(0, subColon).trim()
+      const subVal = trimmed.slice(subColon + 1).trim()
+      if (subKey && fm[parentKey] && typeof fm[parentKey] === "object" && !Array.isArray(fm[parentKey])) {
+        ;(fm[parentKey] as Record<string, unknown>)[subKey] = parseScalar(subVal)
+      }
+      continue
+    }
+
     currentListKey = null
+    currentMapKey = null
     const colon = trimmed.indexOf(":")
     if (colon <= 0) continue
     const key = trimmed.slice(0, colon).trim()
@@ -50,19 +119,13 @@ export function parseMarkdownFrontmatter(raw: string): {
       currentListKey = key
       continue
     }
-    if (valRaw.startsWith("[") && valRaw.endsWith("]")) {
-      fm[key] = valRaw
-        .slice(1, -1)
-        .split(",")
-        .map((s) => s.trim().replace(/^["']|["']$/g, ""))
-        .filter(Boolean)
+    if (/^[|>][+-]?$/.test(valRaw)) {
+      blockScalar = { key, folded: valRaw.startsWith(">"), indent: -1, lines: [] }
       continue
     }
-    if (valRaw === "true") fm[key] = true
-    else if (valRaw === "false") fm[key] = false
-    else if (/^-?\d+(?:\.\d+)?$/.test(valRaw)) fm[key] = Number(valRaw)
-    else fm[key] = valRaw.replace(/^["']|["']$/g, "")
+    fm[key] = parseScalar(valRaw)
   }
+  flushBlock()
   return { frontmatter: fm, body }
 }
 

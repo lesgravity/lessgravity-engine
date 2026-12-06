@@ -34,8 +34,12 @@ export const CONTEXT_COMPACT_DEFAULTS = {
   minKeepMessages: 4,
   /** Do not bother compacting a handful of tiny messages. */
   minCoveredMessages: 2,
-  /** Single tool result kept verbatim in the prompt (full text stays in PostgreSQL / temp). */
+  /** Hard cap for old (>6 steps ago) tool results kept in the prompt (full text stays in DB/temp). */
   maxToolResultChars: 4_000,
+  /** Medium recency tier (steps 3..6 ago) tool result char budget. */
+  mediumToolResultChars: 8_000,
+  /** Fresh recency tier (latest 3 tool results) char budget so the agent sees full files/diffs/skills. */
+  recentToolResultChars: 24_000,
   /** Any single prompt message cap (user/assistant text). */
   maxMessageChars: 30_000,
   /** Budget for the transcript we feed into the summarizer. */
@@ -45,7 +49,7 @@ export const CONTEXT_COMPACT_DEFAULTS = {
   /** Hard cap for the summary that ends up inside the system prompt. */
   summaryMaxChars: 24_000,
   /** Estimated overhead for tool JSON schemas attached to agent turns. */
-  toolSchemaOverheadTokens: 2_200,
+  toolSchemaOverheadTokens: 4_200,
 } as const
 
 export interface CompactableMessage {
@@ -116,17 +120,77 @@ export function estimateTokens(text: string): number {
 }
 
 /**
- * Estimates the tokens a message will ACTUALLY consume inside the prompt
- * (respecting `trimForPrompt` caps, tool calls, and multimodal attachments).
+ * Returns the recency-tiered character budget for a tool result:
+ * - Latest 3 tool results (`recencyIndex < 3`): 24,000 chars (never blinds the agent on fresh reads/diffs/skills)
+ * - Medium recency (`3 <= recencyIndex < 7`): 8,000 chars
+ * - Older tool results (`recencyIndex >= 7`): 4,000 chars
  */
-export function estimateMessageTokens(msg: CompactableMessage, opts?: { applyPromptCaps?: boolean }): number {
+export function toolResultCapForRecency(recencyIndex: number): number {
+  if (recencyIndex < 3) return CONTEXT_COMPACT_DEFAULTS.recentToolResultChars
+  if (recencyIndex < 7) return CONTEXT_COMPACT_DEFAULTS.mediumToolResultChars
+  return CONTEXT_COMPACT_DEFAULTS.maxToolResultChars
+}
+
+/**
+ * JSON-aware recency-tiered trimming for tool results.
+ * When a tool result is a JSON object exceeding `maxChars`, trims large inner string fields
+ * (`content`, `output`, `stdout`, `stderr`, `diff`, `text`) FIRST so valid JSON structure is preserved!
+ */
+export function trimToolResultForPrompt(
+  raw: string,
+  recencyIndex: number,
+  note = "результат инструмента сокращён"
+): string {
+  const maxChars = toolResultCapForRecency(recencyIndex)
+  if (!raw || raw.length <= maxChars) return raw
+
+  const trimmedStart = raw.trimStart()
+  if (trimmedStart.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const shrinkableKeys = ["content", "output", "stdout", "stderr", "diff", "text", "body"]
+        const copy: Record<string, unknown> = { ...parsed }
+        const fieldCap = Math.max(800, Math.floor(maxChars * 0.78))
+        let changed = false
+        for (const k of shrinkableKeys) {
+          const val = copy[k]
+          if (typeof val === "string" && val.length > fieldCap) {
+            copy[k] = trimForPrompt(val, fieldCap, note)
+            changed = true
+          }
+        }
+        if (changed) {
+          copy._truncatedForContext = true
+          const serialized = JSON.stringify(copy)
+          if (serialized.length <= maxChars + 512) {
+            return serialized
+          }
+        }
+      }
+    } catch {
+      // not valid JSON — fall back to plain head+tail trim
+    }
+  }
+  return trimForPrompt(raw, maxChars, note)
+}
+
+/**
+ * Estimates the tokens a message will ACTUALLY consume inside the prompt
+ * (respecting recency-tiered tool result caps, tool calls, and multimodal attachments).
+ */
+export function estimateMessageTokens(
+  msg: CompactableMessage,
+  opts?: { applyPromptCaps?: boolean; toolRecencyIndex?: number }
+): number {
   let content = msg.content || ""
   if (opts?.applyPromptCaps) {
-    const cap =
-      msg.role === "tool"
-        ? CONTEXT_COMPACT_DEFAULTS.maxToolResultChars
-        : CONTEXT_COMPACT_DEFAULTS.maxMessageChars
-    if (content.length > cap) content = trimForPrompt(content, cap)
+    if (msg.role === "tool") {
+      const recency = opts.toolRecencyIndex ?? 99
+      content = trimToolResultForPrompt(content, recency)
+    } else if (content.length > CONTEXT_COMPACT_DEFAULTS.maxMessageChars) {
+      content = trimForPrompt(content, CONTEXT_COMPACT_DEFAULTS.maxMessageChars)
+    }
   }
   let tokens = estimateTokens(content) + 4
   if (msg.toolCalls && msg.toolCalls.length > 0) {
@@ -150,7 +214,16 @@ export function estimateMessagesTokens(
   opts?: { applyPromptCaps?: boolean }
 ): number {
   let total = 0
-  for (const m of msgs) total += estimateMessageTokens(m, opts)
+  let toolSeenFromEnd = 0
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i]
+    if (m.role === "tool") {
+      total += estimateMessageTokens(m, opts?.applyPromptCaps ? { applyPromptCaps: true, toolRecencyIndex: toolSeenFromEnd } : undefined)
+      toolSeenFromEnd++
+    } else {
+      total += estimateMessageTokens(m, opts)
+    }
+  }
   return total
 }
 
@@ -237,6 +310,8 @@ export function selectCompactionBoundary(
     acc += estimateMessageTokens(msgs[targetIdx], capOpts)
   }
 
+  const targetCoverTokens = estimateMessagesTokens(msgs.slice(0, targetIdx), capOpts)
+
   // Candidate 1: nearest `user` boundary at or after targetIdx (cleanest cut)
   let userIdx = targetIdx
   while (userIdx < msgs.length && msgs[userIdx].role !== "user") userIdx++
@@ -255,12 +330,20 @@ export function selectCompactionBoundary(
     const covered = msgs.slice(0, userIdx)
     const keep = sanitizeKeptMessages(msgs.slice(userIdx))
     if (covered.length >= minCovered && keep.length >= 1) {
-      return {
-        keepFromIndex: userIdx,
-        coveredCount: covered.length,
-        coveredTokens: estimateMessagesTokens(covered, capOpts),
-        keepTokens: estimateMessagesTokens(keep, capOpts),
-        midTurnCut: false,
+      const coveredTokens = estimateMessagesTokens(covered, capOpts)
+      // Do NOT let a tiny earlier `user` turn shadow a necessary mid-turn compaction on turn >= 2!
+      const meaningfulUserCut =
+        !allowMidTurn ||
+        userIdx >= targetIdx ||
+        coveredTokens >= Math.max(800, Math.round(targetCoverTokens * 0.3))
+      if (meaningfulUserCut) {
+        return {
+          keepFromIndex: userIdx,
+          coveredCount: covered.length,
+          coveredTokens,
+          keepTokens: estimateMessagesTokens(keep, capOpts),
+          midTurnCut: false,
+        }
       }
     }
   }
@@ -445,15 +528,15 @@ export function buildSummarizerMessages(
     {
       role: "system",
       content: [
-        "Ты — модуль сжатия контекста в coding-агенте. Твоя задача: превратить транскрипт старой части диалога в плотную, фактическую сводку, чтобы агент мог продолжить работу без потери смысла.",
-        "Правила:",
-        "1) Пиши на языке диалога (по умолчанию русский), кратко и по делу, без воды и без обращений к пользователю.",
-        "2) Обязательно сохрани: исходную задачу и её текущее состояние, все решения и их обоснование, изменённые/созданные файлы с путями, выполненные команды и их значимые результаты, найденные ошибки и способы их решения, открытые вопросы и следующие шаги.",
-        "3) Если передана предыдущая сводка — аккуратно объедини её с новыми событиями, убирая уже неактуальное.",
-        "4) Не выдумывай факты. Если чего-то нет в транскрипте — не пиши.",
-        "5) Никаких больших фрагментов кода: только пути файлов, имена функций и суть изменений.",
-        "6) Формат — Markdown с заголовками: «## Задача», «## Состояние», «## Изменения в файлах», «## Проверки и команды», «## Ошибки и решения», «## Дальше по плану».",
-        `7) Объём — строго не более ${maxWords} слов (${maxChars} символов). Сводка обязана быть в разы короче транскрипта.`,
+        "You are a context compaction module for an autonomous software engineering agent. Compress the older transcript into a dense, factual handoff summary so the agent can continue seamlessly without losing progress.",
+        "Rules:",
+        "1) Match the primary language of the user's conversation (Russian, English, etc.). Be concise and factual — no filler or greetings.",
+        "2) Preserve all critical engineering facts: original goal & acceptance criteria, current execution plan state, modified/created files (exact paths & key changes), verified commands/test outcomes, discovered root causes/bugs, and remaining next steps.",
+        "3) If a previous summary is provided, merge and deduplicate it with the new events, dropping superseded details.",
+        "4) Never fabricate file paths, command results, or decisions absent from the transcript.",
+        "5) Do not copy large code blocks — keep exact file paths, symbol names, and brief descriptions of changes.",
+        "6) Structure with clean Markdown sections: Goal, Current State, File Changes, Verification & Commands, Issues & Fixes, Next Steps (in the conversation's language).",
+        `7) Stay strictly within ${maxWords} words (${maxChars} chars). The summary must be much shorter than the transcript.`,
       ].join("\n"),
     },
     { role: "user", content: `${prevSection}Транскрипт старой части диалога:\n\n${transcript}` },

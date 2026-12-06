@@ -3,7 +3,7 @@ import type { CanonicalToolDefinition } from "../providers/types.js"
 export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "sandbox_list_files",
-    description: "List files and directories inside the persistent server-side session sandbox.",
+    description: "List files and directories inside the persistent server-side session sandbox (capped at 400 entries; use sandbox_glob for larger projects).",
     parameters: {
       type: "object",
       properties: { path: { type: "string", description: "Relative subdirectory (default '.')" } },
@@ -11,10 +11,15 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
   },
   {
     name: "sandbox_read_file",
-    description: "Read a file inside the server-side session sandbox.",
+    description:
+      "Read a file inside the server-side session sandbox with 1-based line numbers. Supports line ranges (`start_line`/`end_line`, default first 300 lines, up to 600 lines per call) so large files can be inspected cleanly without truncation.",
     parameters: {
       type: "object",
-      properties: { path: { type: "string", description: "Relative file path inside sandbox" } },
+      properties: {
+        path: { type: "string", description: "Relative file path inside sandbox" },
+        start_line: { type: "number", description: "Optional 1-based start line (default 1)" },
+        end_line: { type: "number", description: "Optional 1-based inclusive end line (default start_line + 299)" },
+      },
       required: ["path"],
     },
   },
@@ -32,20 +37,83 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
   },
   {
     name: "sandbox_edit_file",
-    description: "Replace exact text inside a file in the server-side session sandbox.",
+    description:
+      "Surgically replace a unique snippet in a sandbox file (returns a compact unified diff). Fails if old_text is empty or appears multiple times unless replace_all=true.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string" },
-        old_text: { type: "string" },
-        new_text: { type: "string" },
+        path: { type: "string", description: "Relative file path inside sandbox" },
+        old_text: { type: "string", description: "Non-empty exact snippet to replace (include surrounding lines for uniqueness)" },
+        new_text: { type: "string", description: "Replacement snippet" },
+        replace_all: { type: "boolean", description: "Set true to replace every occurrence in the file (default false)" },
       },
       required: ["path", "old_text", "new_text"],
     },
   },
   {
+    name: "sandbox_apply_patch",
+    description:
+      "Atomically apply multiple surgical edits to a single sandbox file in one call (all-or-nothing, returns unified diff). Prefer over repeated sandbox_edit_file calls on the same file.",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Relative file path inside sandbox" },
+        edits: {
+          type: "array",
+          description: "Ordered list of edits to apply atomically",
+          items: {
+            type: "object",
+            properties: {
+              old_text: { type: "string", description: "Non-empty exact snippet to replace" },
+              new_text: { type: "string", description: "Replacement snippet" },
+              replace_all: { type: "boolean", description: "Optional replace all occurrences (default false)" },
+            },
+            required: ["old_text", "new_text"],
+          },
+        },
+      },
+      required: ["path", "edits"],
+    },
+  },
+  {
+    name: "sandbox_grep",
+    description:
+      "Fast ripgrep-backed regex/text search across the sandbox (no 400-file cap). Supports glob filtering, context lines, and 'content'/'files'/'count' modes.",
+    parameters: {
+      type: "object",
+      properties: {
+        pattern: { type: "string", description: "Regular expression (or literal text when fixed_strings=true)" },
+        path: { type: "string", description: "Optional relative file or directory to restrict search (default '.')" },
+        glob: { type: "string", description: "Optional glob filter (e.g. '*.ts', 'src/**/*.tsx')" },
+        case_insensitive: { type: "boolean", description: "Ignore case (default false)" },
+        fixed_strings: { type: "boolean", description: "Treat pattern as literal text instead of regex (default false)" },
+        context_lines: { type: "number", description: "Optional surrounding context lines (0–5)" },
+        output_mode: {
+          type: "string",
+          enum: ["content", "files", "count"],
+          description: "'content' (matching lines), 'files' (paths only), or 'count' (counts per file)",
+        },
+        max_results: { type: "number", description: "Max results to return (default 120, max 300)" },
+      },
+      required: ["pattern"],
+    },
+  },
+  {
+    name: "sandbox_glob",
+    description: "Find files in the sandbox matching a glob pattern (e.g. '**/*.ts', 'src/**/test*'), sorted by most recently modified first.",
+    parameters: {
+      type: "object",
+      properties: {
+        pattern: { type: "string", description: "Glob pattern (e.g. '**/*.ts', '*.json')" },
+        path: { type: "string", description: "Optional starting subdirectory (default '.')" },
+        max_results: { type: "number", description: "Max files to return (default 150, max 500)" },
+      },
+      required: ["pattern"],
+    },
+  },
+  {
     name: "sandbox_search_files",
-    description: "Search for a text string across all files in the server-side session sandbox.",
+    description: "Quick case-insensitive literal substring search across the sandbox (alias for sandbox_grep with fixed_strings=true).",
     parameters: {
       type: "object",
       properties: { query: { type: "string" } },
@@ -53,9 +121,25 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
     },
   },
   {
+    name: "sandbox_git_status",
+    description: "Return current git branch and short working-tree status inside the sandbox.",
+    parameters: { type: "object", properties: {} },
+  },
+  {
+    name: "sandbox_git_diff",
+    description: "Return git diff (stat + patch) inside the sandbox, optionally scoped to a path or staged changes.",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Optional relative file or folder path" },
+        staged: { type: "boolean", description: "Show staged (--cached) diff instead of unstaged (default false)" },
+      },
+    },
+  },
+  {
     name: "sandbox_delete_file",
     description:
-      "Delete a file OR a whole folder (recursively) from the server-side session sandbox. Anything tracked in temp/.followg is also deleted from the user's PC (tracked children of a deleted folder included).",
+      "Delete a file OR folder (recursively) from the server-side session sandbox. If tracked in temp/.followg, PC deletion respects session PC_ACCESS_POLICY.",
     parameters: {
       type: "object",
       properties: { path: { type: "string", description: "Relative path inside sandbox (file or folder)" } },
@@ -65,7 +149,7 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "sandbox_run_command",
     description:
-      "Execute a shell command inside the isolated server-side session sandbox (runs even when user's PC is turned off).",
+      "Execute a one-shot shell command inside the isolated server-side session sandbox (runs even when user's PC is offline). For stateful or repeated commands, prefer persistent terminal_* tools.",
     parameters: {
       type: "object",
       properties: {
@@ -80,13 +164,12 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
 export const PC_BRIDGE_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "pc_list_dir",
-    description:
-      "List files in a directory on the user's LOCAL PC outside the server sandbox. ALWAYS requires manual user approval.",
+    description: "List files in a directory on the user's LOCAL PC. Subject to session PC_ACCESS_POLICY.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Absolute directory path on the user's PC" },
-        reason: { type: "string", description: "Clear explanation shown to user for approval" },
+        path: { type: "string", description: "Directory path on the user's PC (absolute or relative to PROJECT_ROOT_PATH)" },
+        reason: { type: "string", description: "Clear explanation shown to user" },
       },
       required: ["path", "reason"],
     },
@@ -94,26 +177,61 @@ export const PC_BRIDGE_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "pc_read_file",
     description:
-      "Read a file on the user's LOCAL PC outside the server sandbox. ALWAYS requires manual user approval.",
+      "Read a file on the user's LOCAL PC with 1-based line numbers and optional start_line/end_line windowing. Subject to session PC_ACCESS_POLICY.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Absolute file path on the user's PC" },
-        reason: { type: "string", description: "Clear explanation shown to user for approval" },
+        path: { type: "string", description: "File path on the user's PC (absolute or relative to PROJECT_ROOT_PATH)" },
+        start_line: { type: "number", description: "Optional 1-based start line (default 1)" },
+        end_line: { type: "number", description: "Optional 1-based inclusive end line (default start_line + 299)" },
+        reason: { type: "string", description: "Clear explanation shown to user" },
       },
       required: ["path", "reason"],
     },
   },
   {
-    name: "pc_run_command",
+    name: "pc_grep",
     description:
-      "Execute a command or local test on the user's LOCAL PC. ALWAYS requires manual user approval.",
+      "Fast regex/text search inside a directory on the user's LOCAL PC (ripgrep when available, Node fallback). Subject to session PC_ACCESS_POLICY.",
+    parameters: {
+      type: "object",
+      properties: {
+        pattern: { type: "string", description: "Regex or literal search pattern" },
+        path: { type: "string", description: "Directory or file path on PC (default PROJECT_ROOT_PATH)" },
+        glob: { type: "string", description: "Optional glob filter (e.g. '*.ts')" },
+        case_insensitive: { type: "boolean" },
+        output_mode: { type: "string", enum: ["content", "files", "count"] },
+        max_results: { type: "number" },
+        reason: { type: "string", description: "Clear explanation shown to user" },
+      },
+      required: ["pattern", "reason"],
+    },
+  },
+  {
+    name: "pc_glob",
+    description:
+      "Find files matching a glob pattern on the user's LOCAL PC, sorted by most recently modified first. Subject to session PC_ACCESS_POLICY.",
+    parameters: {
+      type: "object",
+      properties: {
+        pattern: { type: "string", description: "Glob pattern (e.g. '**/*.tsx')" },
+        path: { type: "string", description: "Directory path on PC (default PROJECT_ROOT_PATH)" },
+        max_results: { type: "number" },
+        reason: { type: "string", description: "Clear explanation shown to user" },
+      },
+      required: ["pattern", "reason"],
+    },
+  },
+  {
+    name: "pc_run_command",
+    description: "Execute a one-shot shell command on the user's LOCAL PC. Subject to session PC_ACCESS_POLICY.",
     parameters: {
       type: "object",
       properties: {
         command: { type: "string", description: "Exact shell command to execute on the user's PC" },
         cwd: { type: "string", description: "Optional working directory on the user's PC" },
-        reason: { type: "string", description: "Clear explanation shown to user for approval" },
+        timeout_sec: { type: "number", description: "Optional timeout in seconds (default 60, max 180)" },
+        reason: { type: "string", description: "Clear explanation shown to user" },
       },
       required: ["command", "reason"],
     },
@@ -121,44 +239,39 @@ export const PC_BRIDGE_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "pc_http_probe",
     description:
-      "Send an HTTP request to a localhost service running on the user's LOCAL PC to verify local behavior. ALWAYS requires manual user approval.",
+      "Send an HTTP request from the user's LOCAL PC (e.g. to verify a local dev server on localhost). Read-only GET/HEAD to localhost auto-runs in ask_smart; mutating methods or external URLs require approval.",
     parameters: {
       type: "object",
       properties: {
-        url: { type: "string", description: "Local URL such as http://localhost:3000/health" },
+        url: { type: "string", description: "URL such as http://localhost:3000/health" },
         method: { type: "string", description: "HTTP method (default GET)" },
-        reason: { type: "string", description: "Clear explanation shown to user for approval" },
+        reason: { type: "string", description: "Clear explanation shown to user" },
       },
       required: ["url", "reason"],
     },
   },
   {
     name: "pc_copy_to_sandbox",
-    description:
-      "Read a file from the user's LOCAL PC and copy it into the server sandbox. ALWAYS requires manual user approval.",
+    description: "Read a file from the user's LOCAL PC and copy it into the server sandbox. Subject to session PC_ACCESS_POLICY.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Absolute source file path on the user's PC" },
+        path: { type: "string", description: "Source file path on the user's PC" },
         sandbox_dest: { type: "string", description: "Relative destination path inside server sandbox" },
-        reason: { type: "string", description: "Clear explanation shown to user for approval" },
+        reason: { type: "string", description: "Clear explanation shown to user" },
       },
       required: ["path", "sandbox_dest", "reason"],
     },
   },
   {
     name: "pc_write_file",
-    description:
-      "Create or overwrite a file on the user's LOCAL PC (typically inside the session's project folder). Follows PC permission policy.",
+    description: "Create or overwrite a file on the user's LOCAL PC. Subject to session PC_ACCESS_POLICY.",
     parameters: {
       type: "object",
       properties: {
-        path: {
-          type: "string",
-          description: "File path on the user's PC (absolute, or relative to project root)",
-        },
+        path: { type: "string", description: "File path on PC (absolute or relative to PROJECT_ROOT_PATH)" },
         content: { type: "string", description: "Full file contents to write" },
-        reason: { type: "string", description: "Clear explanation shown to user for approval" },
+        reason: { type: "string", description: "Clear explanation shown to user" },
       },
       required: ["path", "content", "reason"],
     },
@@ -166,33 +279,53 @@ export const PC_BRIDGE_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "pc_edit_file",
     description:
-      "Replace exact text inside an existing file on the user's LOCAL PC. Follows PC permission policy.",
+      "Surgically replace a unique text snippet inside a file on the user's LOCAL PC (returns compact unified diff). Fails on empty old_text or ambiguous matches unless replace_all=true. Subject to session PC_ACCESS_POLICY.",
     parameters: {
       type: "object",
       properties: {
-        path: {
-          type: "string",
-          description: "File path on the user's PC (absolute, or relative to project root)",
-        },
-        old_text: { type: "string", description: "Exact snippet to replace" },
+        path: { type: "string", description: "File path on PC (absolute or relative to PROJECT_ROOT_PATH)" },
+        old_text: { type: "string", description: "Non-empty exact snippet to replace" },
         new_text: { type: "string", description: "Replacement text" },
-        reason: { type: "string", description: "Clear explanation shown to user for approval" },
+        replace_all: { type: "boolean", description: "Replace all occurrences (default false)" },
+        reason: { type: "string", description: "Clear explanation shown to user" },
       },
       required: ["path", "old_text", "new_text", "reason"],
     },
   },
   {
-    name: "pc_delete_file",
+    name: "pc_apply_patch",
     description:
-      "Delete a single file (files only, NOT directories) on the user's LOCAL PC. If tracked in temp/.followg, it is also removed from the server sandbox.",
+      "Atomically apply multiple surgical edits to a single file on the user's LOCAL PC (all-or-nothing, returns unified diff). Subject to session PC_ACCESS_POLICY.",
     parameters: {
       type: "object",
       properties: {
-        path: {
-          type: "string",
-          description: "File path on the user's PC (absolute, or relative to project root)",
+        path: { type: "string", description: "File path on PC (absolute or relative to PROJECT_ROOT_PATH)" },
+        edits: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              old_text: { type: "string" },
+              new_text: { type: "string" },
+              replace_all: { type: "boolean" },
+            },
+            required: ["old_text", "new_text"],
+          },
         },
-        reason: { type: "string", description: "Clear explanation shown to user for approval" },
+        reason: { type: "string", description: "Clear explanation shown to user" },
+      },
+      required: ["path", "edits", "reason"],
+    },
+  },
+  {
+    name: "pc_delete_file",
+    description:
+      "Delete a single file (NOT directories) on the user's LOCAL PC. Subject to session PC_ACCESS_POLICY.",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "File path on PC (absolute or relative to PROJECT_ROOT_PATH)" },
+        reason: { type: "string", description: "Clear explanation shown to user" },
       },
       required: ["path", "reason"],
     },
@@ -203,14 +336,11 @@ export const SESSION_TEMP_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "session_temp_write",
     description:
-      "Write a personal temp/memory file into THIS session's own folder temp/<sessionId>/ (shown as temp/ in explorer) — e.g. PLAN.md, MEMORY.md, notes. Only `.followg`/`.ignoreg` are shared by the whole project. Use .md files like 'MEMORY.md' or 'PLAN.md' to record compact architecture/findings and save input tokens across turns. Writing '.followg' or '.ignoreg' updates PC file sync and ignore rules.",
+      "Write a personal note/memory file into THIS session's isolated temp/<sessionId>/ folder (e.g. MEMORY.md, NOTES.md). Writing '.followg' or '.ignoreg' updates project sync rules (restricted strictly inside PROJECT_ROOT_PATH).",
     parameters: {
       type: "object",
       properties: {
-        filename: {
-          type: "string",
-          description: "Relative file name inside temp/, e.g. 'MEMORY.md', 'PLAN.md', '.followg', '.ignoreg'",
-        },
+        filename: { type: "string", description: "Relative file name inside temp/ (e.g. 'MEMORY.md', '.ignoreg')" },
         content: { type: "string", description: "File contents" },
       },
       required: ["filename", "content"],
@@ -229,60 +359,48 @@ export const SESSION_TEMP_TOOLS: CanonicalToolDefinition[] = [
   },
   {
     name: "session_temp_list",
-    description: "List files currently stored in this session's temp/ directory.",
-    parameters: {
-      type: "object",
-      properties: {},
-    },
+    description: "List files stored in this session's temp/ directory.",
+    parameters: { type: "object", properties: {} },
   },
   {
     name: "session_temp_delete",
-    description:
-      "Delete a file OR a whole folder (recursively) from this session's temp/ directory (server copy + the PC mirror).",
+    description: "Delete a file or folder from this session's temp/ directory.",
     parameters: {
       type: "object",
       properties: {
-        filename: { type: "string", description: "Relative path inside temp/ (file or folder)" },
+        filename: { type: "string", description: "Relative path inside temp/" },
       },
       required: ["filename"],
     },
   },
   {
     name: "session_set_title",
-    description:
-      "Rename the current chat session to a concise, meaningful 2–5 word title in the user's language (replacing default titles like 'Сессия №3'). Call once early in a new session once you understand the user's goal.",
+    description: "Set a concise 2–5 word title for this session in the user's language.",
     parameters: {
       type: "object",
       properties: {
-        title: { type: "string", description: "Short descriptive title (2–5 words, max 60 chars)" },
+        title: { type: "string", description: "Short descriptive title (max 60 chars)" },
       },
       required: ["title"],
     },
   },
   {
     name: "session_update_plan",
-    description:
-      "Create or update the live execution plan shown in the user's top-right Plan Tracker widget (and mirrored to temp/PLAN.md). For any multi-step engineering, coding, debugging, or research task, call this FIRST with 3–8 concise steps (first step 'in_progress'), update step statuses as you work ('done' -> next 'in_progress'), and mark all steps complete before finishing. Skip for trivial 1-turn Q&A.",
+    description: "Create or update the live checklist shown in the Plan Tracker widget (mirrored to temp/PLAN.md).",
     parameters: {
       type: "object",
       properties: {
-        title: {
-          type: "string",
-          description: "Short plan title in the user's language (e.g. 'Рефакторинг авторизации')",
-        },
+        title: { type: "string", description: "Short plan title in the user's language" },
         steps: {
           type: "array",
-          description: "Full ordered checklist of steps (replaces previous step list)",
+          description: "Ordered checklist of 3–8 concise steps",
           items: {
             type: "object",
             properties: {
-              id: { type: "string", description: "Optional stable step id (e.g. '1', '2')" },
-              title: { type: "string", description: "Concise imperative step description (2–8 words)" },
-              status: {
-                type: "string",
-                enum: ["pending", "in_progress", "done", "failed", "skipped"],
-              },
-              detail: { type: "string", description: "Optional short progress note or result" },
+              id: { type: "string" },
+              title: { type: "string" },
+              status: { type: "string", enum: ["pending", "in_progress", "done", "failed", "skipped"] },
+              detail: { type: "string" },
             },
             required: ["title", "status"],
           },
@@ -293,39 +411,27 @@ export const SESSION_TEMP_TOOLS: CanonicalToolDefinition[] = [
   },
   {
     name: "session_ask_user",
-    description:
-      "Ask the user 1–4 clarifying questions with selectable multiple-choice options (and optional custom free-text input) BEFORE making irreversible or ambiguous architectural decisions. Execution pauses cleanly until the user submits their choices. Use sparingly — only when genuine ambiguity blocks high-quality execution.",
+    description: "Pause and ask the user 1–4 concise multiple-choice clarifying questions when genuine architectural ambiguity exists.",
     parameters: {
       type: "object",
       properties: {
-        title: {
-          type: "string",
-          description: "Short header for the questionnaire card (e.g. 'Уточните детали реализации')",
-        },
+        title: { type: "string" },
         questions: {
           type: "array",
-          description: "Ordered list of 1–4 concise questions",
           items: {
             type: "object",
             properties: {
-              id: { type: "string", description: "Optional stable question key" },
-              question: { type: "string", description: "Clear question in the user's language" },
-              multiSelect: {
-                type: "boolean",
-                description: "True if the user may pick multiple options (default false)",
-              },
-              allowCustom: {
-                type: "boolean",
-                description: "Allow typing a custom answer in addition to choices (default true)",
-              },
+              id: { type: "string" },
+              question: { type: "string" },
+              multiSelect: { type: "boolean" },
+              allowCustom: { type: "boolean" },
               options: {
                 type: "array",
-                description: "2–6 concrete selectable options",
                 items: {
                   type: "object",
                   properties: {
-                    label: { type: "string", description: "Short option label" },
-                    description: { type: "string", description: "Optional brief trade-off note" },
+                    label: { type: "string" },
+                    description: { type: "string" },
                   },
                   required: ["label"],
                 },
@@ -338,108 +444,92 @@ export const SESSION_TEMP_TOOLS: CanonicalToolDefinition[] = [
       required: ["questions"],
     },
   },
+  {
+    name: "skill_load",
+    description:
+      "Load full instructions and non-secret settings of an enabled plugin skill (from AVAILABLE_PLUGIN_SKILLS) on demand. Pass '<pluginSlug>:<skillId>' or slash command (e.g. '/review').",
+    parameters: {
+      type: "object",
+      properties: {
+        skill: { type: "string", description: "Skill identifier or slash command" },
+      },
+      required: ["skill"],
+    },
+  },
 ]
+
+export const LIGHT_CHAT_TOOLS: CanonicalToolDefinition[] = SESSION_TEMP_TOOLS.filter(
+  (t) => t.name === "session_set_title" || t.name === "skill_load"
+)
 
 export const TERMINAL_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "terminal_open",
     description:
-      "Open a persistent interactive terminal for this session (saves tokens: working directory, env vars, venvs & background servers stay alive across calls!). Use target='sandbox' (default) for a jailed shell strictly inside the server sandbox, or target='pc' to open a regular terminal at any path on the user's PC via PC Bridge.",
+      "Open a persistent interactive terminal (preserves cwd, env, venvs, background servers across calls). target='sandbox' (jailed server shell) or target='pc' (local PC via PC Bridge).",
     parameters: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Short label (e.g. 'dev-server', 'tests', 'build')" },
-        target: {
-          type: "string",
-          enum: ["sandbox", "pc"],
-          description: "Where to spawn the terminal: 'sandbox' (strictly jailed on server) or 'pc' (user's local PC via PC Bridge)",
-        },
-        cwd: {
-          type: "string",
-          description: "Initial working directory (relative subdirectory inside sandbox, or absolute/project-relative path on PC)",
-        },
-        reason: { type: "string", description: "Short reason shown to user when target='pc'" },
+        name: { type: "string", description: "Short label (e.g. 'tests', 'dev-server', 'build')" },
+        target: { type: "string", enum: ["sandbox", "pc"] },
+        cwd: { type: "string", description: "Initial working directory" },
+        reason: { type: "string", description: "Reason shown to user when target='pc'" },
       },
     },
   },
   {
     name: "terminal_exec",
     description:
-      "Execute a command in an already-open persistent terminal (keeps cwd/env/venv between calls and returns compact ANSI-stripped output!). For long-running servers/watchers, set wait_ms (e.g. 3000) so it returns while the process keeps running in the background.",
+      "Run a command in an open persistent terminal (returns compact ANSI-stripped output). Set smaller wait_ms (e.g. 3000) for background servers/watchers.",
     parameters: {
       type: "object",
       properties: {
-        terminal_id: { type: "string", description: "Terminal ID returned by terminal_open or terminal_list" },
-        command: { type: "string", description: "Shell command to run in this terminal" },
-        wait_ms: {
-          type: "number",
-          description: "Milliseconds to wait before returning running status (default 15000, max 180000)",
-        },
-        reason: { type: "string", description: "Short reason shown to user when running in a PC terminal" },
+        terminal_id: { type: "string" },
+        command: { type: "string" },
+        wait_ms: { type: "number", description: "Wait ms before returning running status (default 15000, max 180000)" },
+        reason: { type: "string" },
       },
       required: ["terminal_id", "command"],
     },
   },
   {
     name: "terminal_read",
-    description:
-      "Read ONLY new incremental output from a persistent terminal since the last read (compact & ANSI-stripped — saves tokens!). Ideal for checking background servers, builds, or long tests.",
+    description: "Read ONLY new incremental output from a persistent terminal since the last read.",
     parameters: {
       type: "object",
       properties: {
-        terminal_id: { type: "string", description: "Terminal ID" },
-        from_offset: {
-          type: "number",
-          description: "Optional byte/char offset to read from (omit to read only new output since last read)",
-        },
-        max_lines: { type: "number", description: "Max output lines to return (default 160)" },
+        terminal_id: { type: "string" },
+        from_offset: { type: "number" },
+        max_lines: { type: "number" },
       },
       required: ["terminal_id"],
     },
   },
   {
     name: "terminal_write",
-    description:
-      "Send raw stdin text or Ctrl+C (interrupt=true) to a running persistent terminal.",
+    description: "Send stdin text or Ctrl+C (interrupt=true) to a persistent terminal.",
     parameters: {
       type: "object",
       properties: {
-        terminal_id: { type: "string", description: "Terminal ID" },
-        input: { type: "string", description: "Text to send to stdin (include '\\n' for Enter)" },
-        interrupt: { type: "boolean", description: "Set true to send SIGINT (Ctrl+C) to stop the active foreground command" },
+        terminal_id: { type: "string" },
+        input: { type: "string" },
+        interrupt: { type: "boolean" },
       },
       required: ["terminal_id"],
     },
   },
   {
     name: "terminal_list",
-    description: "List all active persistent terminals in the current session with their target, cwd, and status.",
+    description: "List active persistent terminals in the current session.",
     parameters: { type: "object", properties: {} },
   },
   {
     name: "terminal_close",
-    description: "Close a persistent terminal and terminate its background processes.",
+    description: "Close a persistent terminal and stop its background processes.",
     parameters: {
       type: "object",
-      properties: {
-        terminal_id: { type: "string", description: "Terminal ID to close" },
-      },
+      properties: { terminal_id: { type: "string" } },
       required: ["terminal_id"],
-    },
-  },
-  {
-    name: "skill_load",
-    description:
-      "Load the full instructions and settings of an enabled plugin skill (from AVAILABLE_PLUGIN_SKILLS) on demand. Pass skill='<pluginSlug>:<skillId>' or slash command (e.g. '/review').",
-    parameters: {
-      type: "object",
-      properties: {
-        skill: {
-          type: "string",
-          description: "Skill identifier (e.g. 'code-quality-guard:deep-code-review' or '/review')",
-        },
-      },
-      required: ["skill"],
     },
   },
 ]
@@ -448,14 +538,11 @@ export const FOLLOWG_SYNC_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "followg_project_inspect",
     description:
-      "Inspect the project folder tree on the user's PC respecting temp/.ignoreg (returns compact folder counts, sizes, and file list WITHOUT reading file contents). Use this before syncing large folders so you never pull junk or unnecessary files.",
+      "Inspect project folder tree on PC respecting temp/.ignoreg (counts/sizes/paths without reading file contents).",
     parameters: {
       type: "object",
       properties: {
-        path: {
-          type: "string",
-          description: "Optional subdirectory relative to project root (default '.')",
-        },
+        path: { type: "string", description: "Optional subdirectory relative to project root (default '.')" },
         max_depth: { type: "number", description: "Max recursion depth (default 4)" },
       },
     },
@@ -463,41 +550,86 @@ export const FOLLOWG_SYNC_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "followg_sync_paths",
     description:
-      "Index specific files or directories (relative to project root or absolute PC paths) into temp/.followg — automatically skipping anything matched by temp/.ignoreg and binaries — and immediately sync those files into the server sandbox for fast local access.",
+      "Index specific project files/folders into temp/.followg (strictly within PROJECT_ROOT_PATH, respecting temp/.ignoreg) and pull them into the server sandbox.",
     parameters: {
       type: "object",
       properties: {
-        paths: {
-          type: "array",
-          items: { type: "string" },
-          description: "Files or directories to index & sync, e.g. ['src/api', 'package.json']",
-        },
-        max_files: {
-          type: "number",
-          description: "Safety cap on number of files to index in one call (default 80, max 250)",
-        },
+        paths: { type: "array", items: { type: "string" } },
+        max_files: { type: "number", description: "Safety cap (default 80, max 250)" },
       },
       required: ["paths"],
     },
   },
   {
     name: "followg_ignore_add",
-    description:
-      "Add gitignore-style patterns (folders or files, e.g. 'assets/', '*.min.js', 'docs/archive/') to temp/.ignoreg so they are excluded from project syncing, and optionally prune matching paths from temp/.followg.",
+    description: "Add gitignore-style patterns to temp/.ignoreg and optionally prune matching entries from temp/.followg.",
     parameters: {
       type: "object",
       properties: {
-        patterns: {
-          type: "array",
-          items: { type: "string" },
-          description: "Gitignore-style patterns to add to temp/.ignoreg",
-        },
-        prune_followg: {
-          type: "boolean",
-          description: "Remove any newly-ignored paths from temp/.followg (default true)",
-        },
+        patterns: { type: "array", items: { type: "string" } },
+        prune_followg: { type: "boolean" },
       },
       required: ["patterns"],
+    },
+  },
+]
+
+export const WEB_TOOLS: CanonicalToolDefinition[] = [
+  {
+    name: "web_search",
+    description: "Search the public web for up-to-date documentation, library APIs, error explanations, or references.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Concise search query" },
+        max_results: { type: "number", description: "Max results (default 6, max 12)" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "web_fetch",
+    description:
+      "Fetch a public HTTP/HTTPS web page or documentation URL and convert HTML into clean readable text/Markdown (SSRF-protected).",
+    parameters: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "Public http:// or https:// URL" },
+        max_chars: { type: "number", description: "Max characters to return (default 14000, max 24000)" },
+      },
+      required: ["url"],
+    },
+  },
+]
+
+export const DELEGATION_TOOLS: CanonicalToolDefinition[] = [
+  {
+    name: "agent_delegate",
+    description:
+      "Delegate a focused subtask (e.g. broad codebase exploration, security audit, log analysis, or invoking a specialized plugin agent from AVAILABLE_PLUGIN_AGENTS) to an isolated subagent with its own clean context window. Returns a concise report without bloating your main context.",
+    parameters: {
+      type: "object",
+      properties: {
+        task: { type: "string", description: "Clear self-contained task description and expected output format" },
+        agent_name: {
+          type: "string",
+          description: "Optional specialized plugin agent id/name from AVAILABLE_PLUGIN_AGENTS",
+        },
+        readonly: {
+          type: "boolean",
+          description: "Restrict subagent strictly to read-only inspection/search tools (default true)",
+        },
+        context_files: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional sandbox file paths the subagent should inspect first",
+        },
+        max_steps: {
+          type: "number",
+          description: "Max tool steps for the subagent (default 10, max 15)",
+        },
+      },
+      required: ["task"],
     },
   },
 ]
@@ -513,8 +645,16 @@ const TOOL_STAGE_LABELS: Record<string, { label: string; detailKey?: string }> =
   session_temp_write: { label: "Сохранение заметки в temp/...", detailKey: "filename" },
   pc_edit_file: { label: "Редактирование файла на ПК...", detailKey: "path" },
   sandbox_edit_file: { label: "Редактирование файла...", detailKey: "path" },
+  pc_apply_patch: { label: "Патч файла на ПК...", detailKey: "path" },
+  sandbox_apply_patch: { label: "Применение патча к файлу...", detailKey: "path" },
   pc_list_dir: { label: "Просмотр папки на ПК...", detailKey: "path" },
   sandbox_list_files: { label: "Просмотр файлов песочницы...", detailKey: "path" },
+  pc_grep: { label: "Поиск по коду на ПК...", detailKey: "pattern" },
+  sandbox_grep: { label: "Поиск по коду (grep)...", detailKey: "pattern" },
+  pc_glob: { label: "Поиск файлов на ПК...", detailKey: "pattern" },
+  sandbox_glob: { label: "Поиск файлов (glob)...", detailKey: "pattern" },
+  sandbox_git_status: { label: "Проверка git status..." },
+  sandbox_git_diff: { label: "Просмотр git diff...", detailKey: "path" },
   session_temp_list: { label: "Просмотр файлов temp/..." },
   session_temp_delete: { label: "Удаление файла из temp/...", detailKey: "filename" },
   session_set_title: { label: "Обновление названия сессии...", detailKey: "title" },
@@ -535,12 +675,19 @@ const TOOL_STAGE_LABELS: Record<string, { label: string; detailKey?: string }> =
   terminal_list: { label: "Список терминалов сессии..." },
   terminal_close: { label: "Закрытие терминала...", detailKey: "terminal_id" },
   skill_load: { label: "Загрузка скилла плагина...", detailKey: "skill" },
+  web_search: { label: "Поиск в интернете...", detailKey: "query" },
+  web_fetch: { label: "Чтение веб-страницы...", detailKey: "url" },
+  agent_delegate: { label: "Запуск субагента...", detailKey: "agent_name" },
 }
 
 export function describeToolStage(
   name: string,
   args: Record<string, unknown>
 ): { label: string; detail?: string } {
+  if (name.startsWith("mcp__")) {
+    const parts = name.split("__")
+    return { label: `Вызов MCP (${parts[1] || "plugin"})...`, detail: parts.slice(2).join("__") || undefined }
+  }
   const entry = TOOL_STAGE_LABELS[name]
   if (!entry) return { label: `Выполняется действие: ${name}...` }
   if (!entry.detailKey) return { label: entry.label }

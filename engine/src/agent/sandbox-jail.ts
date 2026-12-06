@@ -263,8 +263,12 @@ export function buildSanitizedSandboxEnv(workspaceDir: string, visibleWorkspaceD
       // ignore
     }
   }
+  const basePath =
+    process.platform === "darwin"
+      ? "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      : "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   return {
-    PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    PATH: basePath,
     HOME: home,
     PWD: home,
     TMPDIR: tmpDir,
@@ -307,7 +311,20 @@ const FORBIDDEN_HOST_PATH_PATTERNS: Array<{ re: RegExp; reason: string }> = [
   { re: /(?:^|[\s"'=:(;`])\/root(?:\/|$|[\s"'`;&|)])/i, reason: "access to /root is forbidden" },
   { re: /(?:^|[\s"'=:(;`])~\/?\.(?:ssh|aws|kube|gnupg|claude|codex|gemini|npmrc|netrc|env)/i, reason: "access to host credential dotfiles is forbidden" },
   { re: /\bln\s+-[a-zA-Z]*s[a-zA-Z]*\s+[^\n]*?(?:\/|\.\.\/)/i, reason: "creating symlinks targeting paths outside sandbox is forbidden" },
+  { re: /\b(?:builtin\s+(?:cd|pushd)|unset\s+(?:-f\s+)?(?:cd|pushd)|enable\s+-n\s+)/i, reason: "bypassing jailed shell builtins is forbidden" },
 ]
+
+/**
+ * Returns the workspace path visible to shell commands running inside the sandbox
+ * (`/workspace` when Linux bubblewrap mount namespace is active, otherwise `workspaceReal`).
+ */
+export function getVisibleSandboxWorkspace(workspaceDir: string, strictIsolation = true): string {
+  const workspaceReal = existsSync(workspaceDir) ? realpathSync(workspaceDir) : resolve(workspaceDir)
+  if (strictIsolation && process.platform !== "win32" && isBubblewrapAvailable()) {
+    return "/workspace"
+  }
+  return workspaceReal
+}
 
 /**
  * Validates a command string for sandbox escape attempts when strict isolation is enabled.
@@ -320,17 +337,30 @@ export function validateSandboxCommand(
   const cmd = String(command || "")
   if (!cmd.trim()) return { allowed: true }
 
-  const workspaceReal = existsSync(workspaceDir) ? realpathSync(workspaceDir) : resolve(workspaceDir)
+  const workspaceAbs = resolve(workspaceDir)
+  const workspaceReal = existsSync(workspaceDir) ? realpathSync(workspaceDir) : workspaceAbs
+
+  // Normalize references strictly inside `workspaceReal` or `workspaceAbs` (handles macOS /var -> /private/var
+  // symlinks AND Docker `DATA_DIR=/data/workspaces/...`) BEFORE running host-path blocklists!
+  let cmdWithoutSelfWs = cmd
+  for (const wsCandidate of Array.from(new Set([workspaceReal, workspaceAbs]))) {
+    const escapedWs = wsCandidate.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    const selfWorkspaceRe = new RegExp(
+      `${escapedWs}(?:\\/(?!\\.\\.\\b)[^\\s"'\\x60;&|)]*)?(?=$|[\\s"'\\x60;&|)])`,
+      "g"
+    )
+    cmdWithoutSelfWs = cmdWithoutSelfWs.replace(selfWorkspaceRe, "/workspace")
+  }
 
   // 1. Check explicit forbidden host/server secret targets
   for (const rule of FORBIDDEN_HOST_PATH_PATTERNS) {
-    if (rule.re.test(cmd)) {
+    if (rule.re.test(cmdWithoutSelfWs)) {
       return { allowed: false, reason: `Sandbox isolation blocked command: ${rule.reason}` }
     }
   }
 
   // 2. Scan absolute paths referenced in the command (ignoring URLs like https://... and regexes)
-  const strippedUrls = cmd.replace(/[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'`)]+/g, " ")
+  const strippedUrls = cmdWithoutSelfWs.replace(/[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'`)]+/g, " ")
   const absPathMatches = strippedUrls.match(/(?:^|[\s"'=:(;,])(\/[a-zA-Z0-9._~/@+-]+)/g) || []
   for (const rawMatch of absPathMatches) {
     const pathToken = rawMatch.replace(/^[\s"'=:(;,]+/, "")
@@ -347,7 +377,6 @@ export function validateSandboxCommand(
     if (SAFE_SYSTEM_PATH_PREFIXES.some((p) => pathToken === p || pathToken.startsWith(p))) {
       continue
     }
-    // Allow common non-path CLI flags/mime types like application/json (those don't start with `/`)
     // Block unknown host filesystem paths such as `/Users/...`, `/home/...`, `/var/...`, `/tmp/host...`, `/etc/...`
     if (/^\/(?:Users|home|var|etc|tmp|private|Volumes|mnt|srv|proc|sys|boot|root|data|app|opt)(?:\/|$)/i.test(pathToken)) {
       return {
@@ -357,15 +386,15 @@ export function validateSandboxCommand(
     }
   }
 
-  // 3. Block obvious parent directory escape (`cd ..` when already at root, or multi-level `../../` traversal)
-  if (/(?:^|[\s"'=:(;])(?:\.\.\/){2,}/.test(cmd)) {
+  // 3. Block deep traversal targeting host/system roots (`../../../etc/...` or 3+ levels of `../`)
+  if (/(?:^|[\s"'=:(;])(?:\.\.\/){3,}/.test(cmdWithoutSelfWs) || /\.\.\/[^\s"'`]*?(?:etc\/|proc\/|root\/|var\/|Users\/|home\/)/i.test(cmdWithoutSelfWs)) {
     return {
       allowed: false,
-      reason: "Sandbox isolation blocked multi-level parent traversal ('../../')",
+      reason: "Sandbox isolation blocked multi-level parent traversal outside sandbox",
     }
   }
-  // Block single `../` targeting hidden/parent sibling paths directly via file commands from workspace root
-  if (/(?:^|[\s;&|(])(?:cat|head|tail|less|more|ls|find|cp|mv|rm|python3?|node|grep|rg|awk|sed)\s+[^\n]*?(?:^|\s)\.\.(?:\/|\s|$)/.test(cmd)) {
+  // Block bare `../` targeting sibling directories from workspace root via file commands
+  if (/(?:^|[\s;&|(])(?:cat|head|tail|less|more|ls|find|cp|mv|rm|python3?|node|grep|rg|awk|sed)\s+[^\n]*?(?:^|\s)\.\.(?:\/(?:etc|var|root|data|app|Users|home)|\s|$)/i.test(cmdWithoutSelfWs)) {
     return {
       allowed: false,
       reason: "Sandbox isolation blocked accessing parent directory ('..') outside sandbox",
@@ -395,6 +424,7 @@ export function buildJailedBashPreamble(jailedRoot: string): string {
     `  builtin cd -- "$resolved"`,
     `}`,
     `pushd() { cd "$@"; }`,
+    `ulimit -f 2097152 2>/dev/null || true`,
     `builtin cd -- "$SANDBOX_ROOT"`,
   ].join("\n")
 }

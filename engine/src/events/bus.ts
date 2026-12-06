@@ -5,6 +5,7 @@ export interface EngineEvent {
     | "session.updated"
     | "session.message"
     | "session.delta"
+    | "session.delta_reset"
     | "session.thinking"
     | "session.tool_call"
     | "session.tool_result"

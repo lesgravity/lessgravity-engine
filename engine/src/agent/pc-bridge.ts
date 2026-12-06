@@ -19,17 +19,46 @@ export interface ConnectedPcClient {
 
 export type PcPermissionMode = "ask_always" | "ask_smart" | "full_access"
 
-const READONLY_PC_TOOLS = new Set(["pc_list_dir", "pc_read_file", "pc_http_probe", "pc_terminal_read", "pc_terminal_close"])
+const READONLY_PC_TOOLS = new Set([
+  "pc_list_dir",
+  "pc_read_file",
+  "pc_grep",
+  "pc_glob",
+  "pc_terminal_read",
+  "pc_terminal_close",
+])
+// Only per-session AppData temp mirroring and strictly project-scoped read-only sync scans
+// are auto-approved; PC writes/deletes via followg MUST respect session permissionMode!
 const ISOLATED_TEMP_TOOLS = new Set([
   "session_temp_list",
   "session_temp_read",
   "session_temp_write",
   "session_temp_delete",
   "followg_stat_read",
-  "followg_write_file",
-  "followg_delete_file",
   "followg_scan_tree",
 ])
+
+const DESTRUCTIVE_CMD_RE =
+  /(rm\s|sudo\b|chmod\b|chown\b|mkfs\b|dd\s|shutdown\b|reboot\b|halt\b|curl[^\n]*\|\s*(?:ba)?sh|wget[^\n]*\|\s*(?:ba)?sh|>\s*\/dev\/|killall\b)/i
+
+/**
+ * Returns true ONLY for read-only HTTP GET/HEAD probes targeting loopback (`localhost`, `127.0.0.1`, `[::1]`).
+ * External URLs or mutating methods (POST/PUT/DELETE/PATCH) require manual approval in `ask_smart`.
+ */
+export function isSafeLocalHttpProbe(args: Record<string, unknown>): boolean {
+  const method = String(args.method || "GET").trim().toUpperCase()
+  if (method !== "GET" && method !== "HEAD") return false
+  const rawUrl = String(args.url || "").trim()
+  if (!rawUrl) return false
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false
+    const host = parsed.hostname.toLowerCase()
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]"
+  } catch {
+    return false
+  }
+}
 
 export interface PcApprovalRecord {
   id: string
@@ -135,6 +164,21 @@ export class PcBridgeHub {
     })
 
     socket.on("close", () => {
+      // Fail any in-flight RPCs targeting this disconnected PC immediately instead of hanging 60s
+      for (const [reqId, waiter] of Array.from(this.rpcWaiters.entries())) {
+        if (waiter.socket !== socket) continue
+        clearTimeout(waiter.timer)
+        this.rpcWaiters.delete(reqId)
+        try {
+          waiter.resolve({
+            ok: false,
+            data: null,
+            error: "PC Bridge disconnected while tool was executing.",
+          })
+        } catch {
+          // already settled
+        }
+      }
       if (registeredClientId) {
         this.clients.delete(registeredClientId)
         this.bus.publish({
@@ -162,15 +206,18 @@ export class PcBridgeHub {
   }
 
   getClientsForUser(userId: string) {
-    const out: ReturnType<PcBridgeHub["serializeClient"]>[] = []
+    const own: ReturnType<PcBridgeHub["serializeClient"]>[] = []
+    const other: ReturnType<PcBridgeHub["serializeClient"]>[] = []
     for (const c of this.clients.values()) {
-      if (c.userId === userId || userId === "admin") {
-        if (c.socket.readyState === 1) {
-          out.push(this.serializeClient(c))
-        }
+      if (c.socket.readyState !== 1) continue
+      if (c.userId === userId) {
+        own.push(this.serializeClient(c))
+      } else if (userId === "admin") {
+        other.push(this.serializeClient(c))
       }
     }
-    return out
+    // Own connected clients ALWAYS come first so admin never accidentally targets another user's PC
+    return [...own, ...other]
   }
 
   isPcOnlineForUser(userId: string): boolean {
@@ -178,9 +225,15 @@ export class PcBridgeHub {
   }
 
   private getActiveClientForUser(userId: string): ConnectedPcClient | null {
+    // Strictly prefer a client owned by `userId` first
     for (const c of this.clients.values()) {
-      if ((c.userId === userId || userId === "admin") && c.socket.readyState === 1) {
+      if (c.userId === userId && c.socket.readyState === 1) {
         return c
+      }
+    }
+    if (userId === "admin") {
+      for (const c of this.clients.values()) {
+        if (c.socket.readyState === 1) return c
       }
     }
     return null
@@ -231,18 +284,24 @@ export class PcBridgeHub {
     return row ? this.mapApprovalRow(row) : null
   }
 
-  private assessRisk(toolName: string, args: Record<string, unknown>): "low" | "medium" | "high" {
-    if (toolName === "pc_run_command") {
-      const cmd = String(args.command || "").toLowerCase()
-      if (/(rm\s|sudo|chmod|chown|mkfs|dd\s|shutdown|reboot|curl.*\|\s*sh)/.test(cmd)) {
+  assessRisk(toolName: string, args: Record<string, unknown>): "low" | "medium" | "high" {
+    if (toolName === "pc_run_command" || toolName === "pc_terminal_exec" || toolName === "pc_terminal_write") {
+      const cmd = String(args.command ?? args.input ?? "")
+      if (DESTRUCTIVE_CMD_RE.test(cmd)) {
         return "high"
       }
       return "medium"
     }
-    if (toolName === "pc_delete_file") {
+    if (toolName === "pc_delete_file" || toolName === "followg_delete_file") {
       return "high"
     }
-    if (toolName === "pc_list_dir" || toolName === "pc_http_probe" || ISOLATED_TEMP_TOOLS.has(toolName)) {
+    if (toolName === "pc_http_probe") {
+      const method = String(args.method || "GET").trim().toUpperCase()
+      if (isSafeLocalHttpProbe(args)) return "low"
+      if (method === "DELETE") return "high"
+      return "medium"
+    }
+    if (READONLY_PC_TOOLS.has(toolName) || ISOLATED_TEMP_TOOLS.has(toolName)) {
       return "low"
     }
     return "medium"
@@ -264,6 +323,7 @@ export class PcBridgeHub {
     reason: string
     permissionMode?: PcPermissionMode
     signal?: AbortSignal
+    timeoutMs?: number
   }): Promise<{ ok: boolean; status: string; data?: unknown; error?: string }> {
     const settings = this.database.getSettings()
     if (!settings.allowPcBridge) {
@@ -287,10 +347,14 @@ export class PcBridgeHub {
     const now = new Date().toISOString()
     const riskLevel = this.assessRisk(params.toolName, params.args)
 
+    const isSafeReadonlyForSmart =
+      READONLY_PC_TOOLS.has(params.toolName) ||
+      (params.toolName === "pc_http_probe" && isSafeLocalHttpProbe(params.args))
+
     const autoApproveByPolicy =
       ISOLATED_TEMP_TOOLS.has(params.toolName) ||
       mode === "full_access" ||
-      (mode === "ask_smart" && READONLY_PC_TOOLS.has(params.toolName) && riskLevel !== "high")
+      (mode === "ask_smart" && isSafeReadonlyForSmart && riskLevel !== "high")
 
     if (autoApproveByPolicy) {
       await this.database.execute(
@@ -435,12 +499,22 @@ export class PcBridgeHub {
     const finalArgs = resolvedRecord?.editedArgs || params.args
     const requestId = generateId("pcrpc")
 
+    const rpcTimeoutMs = Math.max(15_000, Math.min(300_000, Number(params.timeoutMs || 60_000)))
     const rpcResult = await new Promise<{ ok: boolean; data: unknown; error?: string }>((resolveRpc) => {
       let settled = false
       const timer = setTimeout(() => {
         this.rpcWaiters.delete(requestId)
-        settle({ ok: false, data: null, error: "PC Bridge RPC execution timed out (60s)" })
-      }, 60_000)
+        try {
+          activeClient.socket.send(JSON.stringify({ type: "cancel_tool", requestId }))
+        } catch {
+          // PC already gone
+        }
+        settle({
+          ok: false,
+          data: null,
+          error: `PC Bridge RPC execution timed out (${Math.round(rpcTimeoutMs / 1000)}s)`,
+        })
+      }, rpcTimeoutMs)
 
       const settle = (result: { ok: boolean; data: unknown; error?: string }) => {
         if (settled) return

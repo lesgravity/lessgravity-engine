@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process"
+import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 import { existsSync, mkdirSync, realpathSync } from "node:fs"
 import { resolve } from "node:path"
 import type { EngineDatabase } from "../db/database.js"
@@ -387,6 +387,7 @@ export class TerminalManager {
         reason: params.reason || `Run '${params.command.slice(0, 100)}' in PC terminal '${pcTerm.info.name}'`,
         permissionMode: params.permissionMode || "ask_always",
         signal: params.signal,
+        timeoutMs: Math.max(60_000, waitMs + 15_000),
       })
 
       if (!rpc.ok) {
@@ -467,8 +468,16 @@ export class TerminalManager {
       }
     }
 
-    const startOffset = sb.buffer.length
-    const token = `__LG_DONE_${generateId("cmd")}__`
+    const sentinel: {
+      token: string
+      startOffset: number
+      resolve: (res: { exitCode: number; cwd: string }) => void
+    } = {
+      token: `__LG_DONE_${generateId("cmd")}__`,
+      startOffset: sb.buffer.length,
+      resolve: () => {},
+    }
+    const token = sentinel.token
     sb.info.status = "running"
     sb.info.lastCommand = params.command
     sb.info.updatedAt = new Date().toISOString()
@@ -499,13 +508,10 @@ export class TerminalManager {
         done({ finished: false, exitCode: null, cwd: sb.info.cwd })
       }, waitMs)
 
-      sb.activeSentinel = {
-        token,
-        startOffset,
-        resolve: ({ exitCode, cwd }) => {
-          done({ finished: true, exitCode, cwd })
-        },
+      sentinel.resolve = ({ exitCode, cwd }) => {
+        done({ finished: true, exitCode, cwd })
       }
+      sb.activeSentinel = sentinel
 
       // Run command in current shell (so `cd`, `export`, `source .venv/bin/activate` persist!)
       // then emit sentinel with exit code and physical cwd.
@@ -516,7 +522,8 @@ export class TerminalManager {
       sb.child!.stdin!.write(payload)
     })
 
-    const rawDelta = sb.buffer.slice(startOffset)
+    // Read from `sentinel.startOffset` (which adjusts automatically if buffer trimmed past 256 KB!)
+    const rawDelta = sb.buffer.slice(Math.max(0, sentinel.startOffset))
     sb.lastReadCursor = sb.buffer.length
     const formatted = compact ? compactTerminalOutput(rawDelta, { maxChars }) : rawDelta.slice(-maxChars)
     this.emitUpdate(params.userId, params.sessionId, sb.info.status, { ...sb.info })
@@ -664,6 +671,13 @@ export class TerminalManager {
       }
       sb.info.status = "idle"
     } else if (typeof params.input === "string" && sb.child.stdin?.writable) {
+      const settings = this.database.getSettings()
+      if (settings.sandboxStrictIsolation !== false && params.input.trim()) {
+        const check = validateSandboxCommand(params.input, sb.workspaceReal)
+        if (!check.allowed) {
+          throw new Error(check.reason || "Input blocked by sandbox isolation")
+        }
+      }
       sb.child.stdin.write(params.input)
     }
     sb.info.updatedAt = new Date().toISOString()
@@ -733,7 +747,12 @@ export class TerminalManager {
     if (!child) return
     try {
       if (process.platform !== "win32" && typeof child.pid === "number") {
-        process.kill(-child.pid, "SIGINT")
+        // Prefer interrupting child processes of the shell so the persistent bash itself stays alive
+        // even without a PTY; fall back to process group SIGINT if pkill is unavailable or found none.
+        const res = spawnSync("pkill", ["-INT", "-P", String(child.pid)], { stdio: "ignore", timeout: 1000 })
+        if (res.status !== 0) {
+          process.kill(-child.pid, "SIGINT")
+        }
       } else {
         child.kill("SIGINT")
       }

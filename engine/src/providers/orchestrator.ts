@@ -106,6 +106,10 @@ export interface OrchestratorStageContext {
   hasPlan: boolean
   /** explicitly force a role (e.g. reviewer verification pass) */
   forceRole?: OrchestratorRoleId
+  /** steps already spent in the planner phase of this run */
+  plannerSteps?: number
+  /** steps already spent in the reviewer phase of this run */
+  reviewerSteps?: number
 }
 
 export interface OrchestratorStage {
@@ -137,6 +141,9 @@ export function pickOrchestratorStage(schema: OrchestratorSchema, ctx: Orchestra
   const worker = schema.roles.worker
 
   if (ctx.forceRole && enabled.has(ctx.forceRole)) {
+    if (ctx.forceRole === "reviewer" && (ctx.reviewerSteps ?? 0) >= 6) {
+      return toStage("worker", worker, hasReviewer)
+    }
     return toStage(ctx.forceRole, enabled.get(ctx.forceRole)!, hasReviewer)
   }
   if (schema.mode === "single_chain") return toStage("worker", worker, false)
@@ -145,19 +152,28 @@ export function pickOrchestratorStage(schema: OrchestratorSchema, ctx: Orchestra
   if (fast && ctx.step === 0 && ctx.isSimpleChat) return toStage("fast", fast, hasReviewer)
 
   const planner = enabled.get("planner")
+  const plannerSteps = ctx.plannerSteps ?? ctx.step
   const wantsPlanner =
-    planner && ctx.step === 0 && (schema.mode === "always_pipeline" || (!ctx.isSimpleChat && !ctx.hasPlan))
+    planner &&
+    !ctx.hasPlan &&
+    plannerSteps < 4 &&
+    (schema.mode === "always_pipeline" || !ctx.isSimpleChat)
   if (wantsPlanner) return toStage("planner", planner!, hasReviewer)
 
   return toStage("worker", worker, hasReviewer)
 }
 
-/** Lightweight heuristic used for the Fast role and planner skipping. */
+/**
+ * Conservative heuristic for routing trivial conversational greetings/small-talk to the `fast` role.
+ * Never classifies file paths, code references, debugging/review/audit/search/status questions as simple chat.
+ */
 export function looksLikeSimpleChat(text: string, hasAttachments: boolean): boolean {
   if (hasAttachments) return false
   const t = text.trim()
-  if (!t || t.length > 160 || t.includes("\n") || t.includes("```")) return false
-  return !/(код|скрипт|функци|исправ|напиши|сделай|реализ|рефактор|файл|проект|тест|баг|ошибк|deploy|code|script|fix|implement|refactor|file|test|bug|build|install|запусти|создай|добав|удали|настрой)/i.test(
+  if (!t || t.length > 140 || t.includes("\n") || t.includes("```") || t.includes("`")) return false
+  // File paths, extensions, CLI flags, URLs, or slash commands are never trivial small-talk
+  if (/[\/\\]|\.[a-z0-9]{1,5}\b|--[a-z]/i.test(t)) return false
+  return !/(код|скрипт|функци|исправ|почин|напиши|сделай|реализ|рефактор|файл|проект|тест|баг|ошибк|падает|упал|провер|почему|объясни|найди|покажи|аудит|ревью|статус|лог|кэш|токен|плагин|скилл|сервер|баз[ауы]|бд|терминал|сборк|деплой|deploy|code|script|fix|implement|refactor|file|project|test|bug|error|fail|crash|build|install|explain|why|check|review|audit|find|search|status|diff|git|docker|sql|api|auth|db|log|cache|token|plugin|skill|server|terminal|запусти|создай|добав|удали|настрой)/i.test(
     t
   )
 }

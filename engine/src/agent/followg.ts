@@ -37,6 +37,41 @@ function isAbsoluteAnyPlatform(p: string): boolean {
   return p.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(p)
 }
 
+const SENSITIVE_PC_PATH_PATTERNS: Array<{ re: RegExp; reason: string }> = [
+  { re: /(?:^|\/)\.(?:ssh|aws|gnupg|kube|docker|npmrc|netrc|pypirc|git-credentials)(?:\/|$)/i, reason: "sensitive credential directory or file" },
+  { re: /(?:^|\/)(?:\.zshrc|\.bashrc|\.bash_profile|\.zprofile|\.profile|\.bash_history|\.zsh_history)$/i, reason: "shell startup/history dotfile" },
+  { re: /(?:^|\/)(?:id_rsa|id_ed25519|id_ecdsa|id_dsa|authorized_keys|known_hosts)$/i, reason: "SSH key material" },
+  { re: /(?:^|\/)Library\/Keychains(?:\/|$)/i, reason: "macOS Keychain storage" },
+  { re: /^\/(?:etc|root|proc|sys|boot|dev)(?:\/|$)/i, reason: "system directory" },
+  { re: /(?:^|\/)docker\.sock$/i, reason: "Docker daemon socket" },
+]
+
+/**
+ * Checks whether a PC path targets sensitive credential/system files that must NEVER be
+ * auto-synced via `.followg` without explicit out-of-band user action.
+ */
+export function detectSensitivePcPath(pcPath: string): string | null {
+  const norm = normalizeSlashes(String(pcPath || "").trim())
+  if (!norm) return null
+  for (const rule of SENSITIVE_PC_PATH_PATTERNS) {
+    if (rule.re.test(norm)) return rule.reason
+  }
+  return null
+}
+
+/**
+ * Returns true if `targetPath` resolves strictly inside (or equal to) `rootPath`.
+ */
+export function isPcPathWithinRoot(targetPath: string, rootPath: string): boolean {
+  const cleanTarget = String(targetPath || "").trim()
+  const cleanRoot = String(rootPath || "").trim()
+  if (!cleanTarget || !cleanRoot) return false
+  const absRoot = resolve(cleanRoot)
+  const absTarget = isAbsolute(cleanTarget) ? resolve(cleanTarget) : resolve(absRoot, cleanTarget)
+  const rel = normalizeSlashes(relative(absRoot, absTarget))
+  return rel === "" || (!rel.startsWith("../") && rel !== ".." && !isAbsoluteAnyPlatform(rel))
+}
+
 /**
  * Returns true if the raw line explicitly denotes a folder rather than a file.
  * `.followg` strictly ignores directories — only files are tracked and synced.
@@ -86,12 +121,14 @@ export function mapPcPathToSandboxPath(pcPath: string, projectRoot: string): str
  */
 export function parseFollowgContent(
   raw: string,
-  projectRoot: string
+  projectRoot: string,
+  opts?: { enforceProjectRoot?: boolean }
 ): { entries: FollowgEntry[]; skipped: Array<{ line: string; reason: string }> } {
   const entries: FollowgEntry[] = []
   const skipped: Array<{ line: string; reason: string }> = []
   const seenKeys = new Set<string>()
   const cleanRoot = projectRoot.trim()
+  const enforceRoot = opts?.enforceProjectRoot !== false && Boolean(cleanRoot)
 
   for (const rawLine of (raw || "").split(/\r?\n/)) {
     const trimmed = rawLine.trim()
@@ -137,6 +174,18 @@ export function parseFollowgContent(
     if (!sandboxPath || sandboxPath === "." || sandboxPath.endsWith("/")) {
       skipped.push({ line: trimmed, reason: "invalid_file_path" })
       continue
+    }
+
+    if (pcPath) {
+      const sensitive = detectSensitivePcPath(pcPath)
+      if (sensitive) {
+        skipped.push({ line: trimmed, reason: `sensitive_path_blocked:${sensitive}` })
+        continue
+      }
+      if (enforceRoot && !isPcPathWithinRoot(pcPath, cleanRoot)) {
+        skipped.push({ line: trimmed, reason: "outside_project_root" })
+        continue
+      }
     }
 
     const dedupeKey = `${sandboxPath}::${pcPath}`

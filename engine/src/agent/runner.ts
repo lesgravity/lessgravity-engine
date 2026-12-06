@@ -2,7 +2,9 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { EngineDatabase } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
+import { executePluginHooks } from "../plugins/hooks-runner.js"
 import type { PluginManager } from "../plugins/manager.js"
+import { PluginMcpRuntime } from "../plugins/mcp-client.js"
 import type { InstalledPlugin } from "../plugins/types.js"
 import { isSubscriptionBilling } from "../providers/catalog.js"
 import { looksLikeSimpleChat, type OrchestratorStage } from "../providers/orchestrator.js"
@@ -40,12 +42,15 @@ import {
   selectCompactionBoundary,
   summaryBudget,
   trimForPrompt,
+  trimToolResultForPrompt,
   type CompactionRecord,
 } from "./context.js"
 import {
   addFileToFollowgText,
+  detectSensitivePcPath,
   FOLLOWG_FILENAME,
   isDirectoryLikeLine,
+  isPcPathWithinRoot,
   mapPcPathToSandboxPath,
   parseFollowgContent,
   removeFileFromFollowgText,
@@ -60,16 +65,21 @@ import {
   IgnoregMatcher,
 } from "./ignoreg.js"
 import type { PcBridgeHub, PcPermissionMode } from "./pc-bridge.js"
+import { getVisibleSandboxWorkspace } from "./sandbox-jail.js"
 import type { SandboxFileEntry, SandboxManager } from "./sandbox.js"
 import type { TerminalManager } from "./terminal-manager.js"
 import {
+  DELEGATION_TOOLS,
   describeToolStage,
   FOLLOWG_SYNC_TOOLS,
+  LIGHT_CHAT_TOOLS,
   PC_BRIDGE_TOOLS,
   SANDBOX_TOOLS,
   SESSION_TEMP_TOOLS,
   TERMINAL_TOOLS,
+  WEB_TOOLS,
 } from "./tools.js"
+import { webFetchUrl, webSearchQuery } from "./web-tools.js"
 
 export interface ProjectRecord {
   id: string
@@ -160,6 +170,8 @@ export class AgentSessionRunner {
   >()
   /** Ephemeral per-session local PC plugins supplied by the user's client (never persisted globally on server). */
   private readonly sessionClientPlugins = new Map<string, InstalledPlugin[]>()
+  /** Runtime MCP client manager for `.mcp.json` plugin servers (Streamable HTTP & Stdio JSON-RPC 2.0). */
+  private readonly mcpRuntime = new PluginMcpRuntime()
   constructor(
     private readonly database: EngineDatabase,
     private readonly router: GatewayRouter,
@@ -648,22 +660,55 @@ export class AgentSessionRunner {
     )
   }
 
-  private callPcSyncTool(
+  private async callPcSyncTool(
     session: SessionRecord,
     toolName: string,
     args: Record<string, unknown>,
     reason: string,
-    idPrefix = "pcsync"
+    idPrefix = "pcsync",
+    opts?: { initiatedBy?: "user" | "agent"; signal?: AbortSignal }
   ) {
+    const { rootPath } = await this.getResolvedProjectRoot(session)
+    const isFollowgTool = toolName.startsWith("followg_")
+    const isFollowgMutation = toolName === "followg_write_file" || toolName === "followg_delete_file"
+
+    // Defense-in-depth: block sensitive host credential/shell dotfiles and paths outside PROJECT_ROOT_PATH
+    if (isFollowgTool && typeof args.path === "string" && args.path.trim()) {
+      const targetPath = args.path.trim()
+      const sensitive = detectSensitivePcPath(targetPath)
+      if (sensitive) {
+        return {
+          ok: false,
+          status: "blocked",
+          error: `Blocked sensitive PC path (${sensitive}): ${targetPath}`,
+        }
+      }
+      if (rootPath && !isPcPathWithinRoot(targetPath, rootPath)) {
+        return {
+          ok: false,
+          status: "blocked",
+          error: `Blocked PC sync path outside project root (${rootPath}): ${targetPath}`,
+        }
+      }
+    }
+
+    const enrichedArgs =
+      isFollowgTool && rootPath && !args.projectRoot ? { ...args, projectRoot: rootPath } : args
+    const sessionPermMode = (session.metadata?.permissionMode as PcPermissionMode | undefined) || "ask_always"
+    // Agent-triggered PC writes/deletes through `.followg` MUST respect session permissionMode!
+    const effectiveMode: PcPermissionMode =
+      isFollowgMutation && opts?.initiatedBy === "agent" ? sessionPermMode : "full_access"
+
     return this.pcBridge.requestAndExecutePcTool({
       userId: session.userId,
       sessionId: session.id,
       runId: session.activeRunId || "sync",
       toolCallId: generateId(idPrefix),
       toolName,
-      args,
+      args: enrichedArgs,
       reason,
-      permissionMode: "full_access",
+      permissionMode: effectiveMode,
+      signal: opts?.signal,
     })
   }
 
@@ -706,7 +751,7 @@ export class AgentSessionRunner {
     session: SessionRecord,
     filename: string,
     content: string,
-    opts?: { skipAutoSync?: boolean }
+    opts?: { skipAutoSync?: boolean; initiatedBy?: "user" | "agent"; signal?: AbortSignal }
   ): Promise<{ ok: true; path: string; location: "pc_appdata" | "server_appdata"; bytes: number; sync?: FollowgSyncSummary }> {
     const cleanName = filename.replace(/^[/\\]+/, "").replace(/\\/g, "/")
     // Always persist to server session-temp so .followg & scratch files stay available even when PC is offline
@@ -719,14 +764,18 @@ export class AgentSessionRunner {
         "session_temp_write",
         { ...this.pcTempArgs(session, cleanName), content },
         `Mirror temp/${cleanName}`,
-        "tmpw"
+        "tmpw",
+        { signal: opts?.signal }
       )
       if (pcRes.ok) location = "pc_appdata"
     }
 
     let sync: FollowgSyncSummary | undefined
     if (!opts?.skipAutoSync && cleanName === FOLLOWG_FILENAME) {
-      sync = await this.syncFollowgForSession(session.id)
+      sync = await this.syncFollowgForSession(session.id, {
+        initiatedBy: opts?.initiatedBy,
+        signal: opts?.signal,
+      })
     }
 
     // Report the path as it is shown in the explorer (temp/<sessionId>/… for personal files).
@@ -958,7 +1007,8 @@ export class AgentSessionRunner {
     sandboxPath: string,
     pcPath: string,
     direction?: "to_pc" | "from_pc",
-    knownContent?: string
+    knownContent?: string,
+    opts?: { initiatedBy?: "user" | "agent"; signal?: AbortSignal }
   ): Promise<void> {
     if (!pcPath) return
     const pcOnline = this.canUsePcCapability(session, "followg_stat_read")
@@ -985,7 +1035,8 @@ export class AgentSessionRunner {
         "followg_write_file",
         { path: pcPath, content: sb.content },
         `Sync ${sandboxPath} -> PC`,
-        "fgwr"
+        "fgwr",
+        opts
       )
       if (wr.ok) {
         const wrData = (wr.data || {}) as { mtimeMs?: number; sha256?: string }
@@ -1046,9 +1097,18 @@ export class AgentSessionRunner {
     session: SessionRecord,
     sandboxPath: string,
     pcPath: string,
-    opts?: { syncNow?: boolean; direction?: "to_pc" | "from_pc"; knownContent?: string }
+    opts?: {
+      syncNow?: boolean
+      direction?: "to_pc" | "from_pc"
+      knownContent?: string
+      initiatedBy?: "user" | "agent"
+      signal?: AbortSignal
+    }
   ): Promise<boolean> {
     if (isDirectoryLikeLine(sandboxPath) || (pcPath && isDirectoryLikeLine(pcPath))) {
+      return false
+    }
+    if (pcPath && detectSensitivePcPath(pcPath)) {
       return false
     }
     // Never track files inside temp/ itself
@@ -1069,6 +1129,9 @@ export class AgentSessionRunner {
     }
 
     const { rootPath } = await this.getResolvedProjectRoot(session)
+    if (rootPath && pcPath && !isPcPathWithinRoot(pcPath, rootPath)) {
+      return false
+    }
     const existingRaw = await this.readTempFileLocalFirst(session, FOLLOWG_FILENAME)
     const { content, added } = addFileToFollowgText(existingRaw, normSb, pcPath, rootPath)
     if (added) {
@@ -1076,9 +1139,15 @@ export class AgentSessionRunner {
     }
     if (opts?.syncNow !== false) {
       if (opts?.direction && pcPath) {
-        await this.syncSingleTrackedFile(session, normSb, pcPath, opts.direction, opts.knownContent)
+        await this.syncSingleTrackedFile(session, normSb, pcPath, opts.direction, opts.knownContent, {
+          initiatedBy: opts.initiatedBy,
+          signal: opts.signal,
+        })
       } else {
-        await this.syncFollowgForSession(session.id)
+        await this.syncFollowgForSession(session.id, {
+          initiatedBy: opts?.initiatedBy,
+          signal: opts?.signal,
+        })
       }
     }
     return added
@@ -1400,7 +1469,7 @@ export class AgentSessionRunner {
    */
   async syncFollowgForSession(
     sessionId: string,
-    opts?: { manual?: boolean }
+    opts?: { manual?: boolean; initiatedBy?: "user" | "agent"; signal?: AbortSignal }
   ): Promise<FollowgSyncSummary> {
     const emptySummary: FollowgSyncSummary = {
       ok: true,
@@ -1607,7 +1676,8 @@ export class AgentSessionRunner {
                 "followg_write_file",
                 { path: entry.pcPath, content: sb.content },
                 `Sync ${entry.sandboxPath} -> PC`,
-                "fgwr"
+                "fgwr",
+                { initiatedBy: opts?.initiatedBy, signal: opts?.signal }
               )
               if (wr.ok) {
                 const wrData = (wr.data || {}) as { mtimeMs?: number; sha256?: string }
@@ -1662,7 +1732,8 @@ export class AgentSessionRunner {
               "followg_write_file",
               { path: entry.pcPath, content: sb.content },
               `Create tracked file on PC: ${entry.pcPath}`,
-              "fgwr"
+              "fgwr",
+              { initiatedBy: opts?.initiatedBy, signal: opts?.signal }
             )
             if (wr.ok) {
               const wrData = (wr.data || {}) as { mtimeMs?: number; sha256?: string }
@@ -1690,7 +1761,8 @@ export class AgentSessionRunner {
               "followg_delete_file",
               { path: entry.pcPath },
               `Delete removed tracked file on PC: ${entry.pcPath}`,
-              "fgdel"
+              "fgdel",
+              { initiatedBy: opts?.initiatedBy, signal: opts?.signal }
             )
             delete state[entry.sandboxPath]
             const rem = removeFileFromFollowgText(rawFollowg, { sandboxPath: entry.sandboxPath, pcPath: entry.pcPath }, rootPath)
@@ -1788,7 +1860,7 @@ export class AgentSessionRunner {
   async deleteFileEverywhere(
     session: SessionRecord,
     rawPath: string,
-    opts?: { pcPathOverride?: string }
+    opts?: { pcPathOverride?: string; initiatedBy?: "user" | "agent"; signal?: AbortSignal }
   ): Promise<{ ok: true; deletedSandbox: boolean; deletedPc: boolean; pendingPcDelete: boolean; path: string }> {
     const requested = rawPath.replace(/\\/g, "/").replace(/^\/+/, "")
     if (requested === "temp") {
@@ -1836,7 +1908,8 @@ export class AgentSessionRunner {
               "followg_delete_file",
               { path: child.pcPath },
               `Delete tracked file everywhere: ${child.pcPath}`,
-              "fgdel"
+              "fgdel",
+              { initiatedBy: opts?.initiatedBy, signal: opts?.signal }
             )
             if (pcRes.ok) deletedPc = true
           }
@@ -1882,7 +1955,8 @@ export class AgentSessionRunner {
           "followg_delete_file",
           { path: pcPath },
           `Delete tracked file everywhere: ${pcPath}`,
-          "fgdel"
+          "fgdel",
+          { initiatedBy: opts?.initiatedBy, signal: opts?.signal }
         )
         if (pcRes.ok && pcRes.data && typeof pcRes.data === "object" && (pcRes.data as { deleted?: boolean }).deleted) {
           deletedPc = true
@@ -3189,30 +3263,55 @@ export class AgentSessionRunner {
     })
   }
 
+  /**
+   * Builds compact persistent memory context STRICTLY from THIS session's personal temp folder
+   * (never picking other sessions' notes, never pulling `context/*` compaction transcripts, and
+   * never duplicating `PLAN.md` which is already rendered in `CURRENT_EXECUTION_PLAN`).
+   */
   private buildTempMemoryContext(session: SessionRecord): string {
     const tempList = this.sandbox.listSessionTempFiles(session.id)
-    const mdFiles = tempList.files.filter(
-      (f) => f.type === "file" && f.path.toLowerCase().endsWith(".md")
-    )
-    if (mdFiles.length === 0) return ""
+    const personalPrefix = this.sandbox.personalTempPrefix(session.id)
+    const ownMdFiles = tempList.files
+      .filter((f) => {
+        if (f.type !== "file" || !f.path.toLowerCase().endsWith(".md")) return false
+        const norm = f.path.replace(/\\/g, "/").replace(/^\/+/, "")
+        if (norm.startsWith("context/")) return false
+        if (personalPrefix) {
+          if (!norm.startsWith(personalPrefix)) return false
+        }
+        const relName = personalPrefix && norm.startsWith(personalPrefix) ? norm.slice(personalPrefix.length) : norm
+        if (relName.toLowerCase() === "plan.md") return false
+        return true
+      })
+      .map((f) => {
+        const norm = f.path.replace(/\\/g, "/").replace(/^\/+/, "")
+        const relName = personalPrefix && norm.startsWith(personalPrefix) ? norm.slice(personalPrefix.length) : norm
+        return { ...f, relName }
+      })
+
+    if (ownMdFiles.length === 0) return ""
 
     const lines: string[] = [
-      `EXISTING_MEMORY_NOTES_IN_TEMP: ${mdFiles.map((f) => `temp/${f.path} (${f.size}B)`).join(", ")}`,
+      `EXISTING_MEMORY_NOTES_IN_TEMP: ${ownMdFiles.map((f) => `temp/${f.relName} (${f.size}B)`).join(", ")}`,
     ]
-    const priorityNames = ["MEMORY.md", "memory.md", "PLAN.md", "plan.md", "NOTES.md", "notes.md"]
+    const priorityNames = new Set(["memory.md", "notes.md", "architecture.md"])
     const ordered = [
-      ...mdFiles.filter((f) => priorityNames.includes(f.path)),
-      ...mdFiles.filter((f) => !priorityNames.includes(f.path)),
+      ...ownMdFiles.filter((f) => f.relName.toLowerCase() === "memory.md"),
+      ...ownMdFiles.filter(
+        (f) => f.relName.toLowerCase() !== "memory.md" && priorityNames.has(f.relName.toLowerCase())
+      ),
+      ...ownMdFiles.filter((f) => !priorityNames.has(f.relName.toLowerCase())),
     ]
     let budget = 3500
     for (const f of ordered.slice(0, 3)) {
       if (budget <= 200) break
       try {
-        const res = this.sandbox.readSessionTempFile(session.id, f.path)
+        const res = this.sandbox.readSessionTempFile(session.id, f.relName)
         const body = res.content.trim()
         if (!body) continue
-        const snippet = body.length > budget ? `${body.slice(0, budget)}\n... [truncated — read full via session_temp_read]` : body
-        lines.push(`--- temp/${f.path} ---\n${snippet}\n--- end temp/${f.path} ---`)
+        const snippet =
+          body.length > budget ? `${body.slice(0, budget)}\n... [truncated — read full via session_temp_read]` : body
+        lines.push(`--- temp/${f.relName} ---\n${snippet}\n--- end temp/${f.relName} ---`)
         budget -= snippet.length
       } catch {
         // ignore unreadable note
@@ -3272,46 +3371,45 @@ export class AgentSessionRunner {
       permMode === "full_access"
         ? "FULL ACCESS (PC tools execute automatically without pausing for confirmation)."
         : permMode === "ask_smart"
-          ? "SMART APPROVAL (read-only PC tools run automatically; commands and file writes require manual confirmation)."
+          ? "SMART APPROVAL (read-only PC tools & GET/HEAD localhost probes run automatically; commands and file writes require manual confirmation)."
           : "ALWAYS ASK (every single pc_* call pauses execution and requires manual user confirmation)."
+
+    const visibleSandboxPath = getVisibleSandboxWorkspace(
+      session.sandboxPath,
+      settings.sandboxStrictIsolation !== false
+    )
+
+    const engineeringDiscipline = [
+      "ENGINEERING_DISCIPLINE:",
+      "1. Read before editing: locate symbols with `sandbox_grep`/`sandbox_glob` (or `pc_grep`/`pc_glob`), then inspect exact line ranges via `read_file(start_line, end_line)`. Never edit blindly from memory.",
+      "2. Surgical minimal diffs: prefer `sandbox_edit_file` / `sandbox_apply_patch` (or `pc_edit_file` / `pc_apply_patch`) with unique surrounding context instead of rewriting entire files. Never leave dead code, placeholders, or hardcoded hacks.",
+      "3. Verify after editing: run real typecheck, lint, build, or unit tests in a persistent terminal (`terminal_open` + `terminal_exec`) and report actual observed results. Never fabricate file paths, command outputs, or passing tests.",
+      "4. Anti-thrashing: if an edit or command fails twice with the same error, stop and diagnose the root cause (re-read the failing lines, inspect diff/status, or ask via `session_ask_user`) rather than retrying identically.",
+      "5. Workspace workflow matrix: use `sandbox_*` for fast autonomous work on synced/sandbox files; use `followg_project_inspect` + `followg_sync_paths` to pull only relevant project folders from PC; use `pc_*` or `terminal_open(target='pc')` for direct local PC execution/verification; use `agent_delegate` to offload broad multi-file exploration without polluting main context.",
+      "6. Safety & scope: never run destructive commands (`rm -rf`, force pushes, dropping data) without explicit user intent. Always match the user's language in explanations and plans.",
+    ].join("\n")
 
     const projectSection = rootPath
       ? [
           project ? `ACTIVE_PROJECT: ${project.name}${project.description ? ` — ${project.description}` : ""}` : "",
           `PROJECT_ROOT_PATH: ${rootPath}`,
-          "When working on this project via PC tools or followg sync tools, treat PROJECT_ROOT_PATH as the default project folder unless the user explicitly asks about another directory.",
+          "When working on this project via PC tools or followg sync tools, treat PROJECT_ROOT_PATH as the default project folder.",
           projectTreeSummary ? `PROJECT_TREE_OVERVIEW:\n${projectTreeSummary}` : "",
         ]
           .filter(Boolean)
           .join("\n")
       : ""
 
-    const planSection = [
-      "EXECUTION PLAN (session_update_plan): For any multi-step engineering, coding, debugging, refactoring, or research task, call `session_update_plan` FIRST with a concise 3–8 step checklist (mark step 1 as 'in_progress'). Keep statuses updated as you complete steps ('done' -> next 'in_progress') so the user sees live progress in the top-right Plan Tracker widget, and mark all finished steps 'done' before your final reply. Skip for trivial 1-turn greetings or quick questions.",
-      "CLARIFYING QUESTIONS (session_ask_user): When requirements have genuine architectural ambiguity or important choices before executing a complex task, call `session_ask_user` with 1–4 concise multiple-choice questions instead of guessing blindly. Do not overuse it for obvious defaults.",
-      activePlan ? `CURRENT_EXECUTION_PLAN:\n${this.formatPlanMarkdown(activePlan).trim()}` : "",
-    ]
-      .filter(Boolean)
-      .join("\n")
-
-    const orchestratorSection = orchestratorStage
-      ? `ORCHESTRATOR_ACTIVE_ROLE: ${orchestratorStage.role.toUpperCase()} (${orchestratorStage.roleLabel})\n${orchestratorStage.instruction}`
-      : ""
-
-    const tempSection = [
+    const staticWorkflowRules = [
+      "PLAN & QUESTIONS: For multi-step engineering tasks, call `session_update_plan` FIRST (3–8 steps, mark step 1 `in_progress`, keep statuses current, mark all done before final reply). Use `session_ask_user` sparingly when genuine ambiguity exists.",
+      "SESSION TITLE: If this session still has a generic placeholder title ('Новая сессия', 'New Session', 'Сессия №N'), call `session_set_title` once with a crisp 2–5 word title in the user's language.",
+      "STRICT SERVER SANDBOX ISOLATION: On the server, you can ONLY access files and run commands strictly inside YOUR session sandbox workspace. Host paths (/data, /app, /etc, /root, other sessions) and server secrets are inaccessible.",
+      "PERSISTENT MULTI-TERMINAL WORKFLOW: Open persistent named terminals with `terminal_open` (target='sandbox' or target='pc') and reuse them with `terminal_exec` / `terminal_read` / `terminal_write` / `terminal_close` to preserve cwd, venvs, and background servers while saving tokens.",
       `SESSION_TEMP_DIR: ${tempInfo.path} (visible in Explorer as 'temp/')`,
-      "PERSONAL TEMP FILES (per-session isolation): every file you write through `session_temp_*` tools belongs to THIS session only and lives in its own folder `temp/<sessionId>/` (e.g. `PLAN.md`, `MEMORY.md`, notes). Other agents working in the same project have their own folders, so never worry about overwriting their plan/memory — and never write your plan/memory into the project root or the shared `temp/` root.",
-      "AGENT PERSISTENT MEMORY (temp/*.md — TOKEN SAVING): Like Claude Code / Codex, proactively create and update concise Markdown notes (e.g. `MEMORY.md` for architecture, key file paths, conventions, verified facts) via `session_temp_write`. Refer to your notes instead of re-reading large files every turn to save input tokens.",
-      memoryContext,
-      "SMART SYNC SYSTEM (temp/.followg & temp/.ignoreg — the ONLY files shared by all sessions of the project):",
-      "- `temp/.ignoreg` works like `.gitignore` for ALL files and directories — anything matched by `.ignoreg` is NEVER synced. Use `followg_ignore_add` to exclude build artifacts, large assets, or unrelated folders.",
-      "- `temp/.followg` lists tracked FILE paths (one file per line; directories ignored) synced bidirectionally between server sandbox and PC.",
-      "- Use `followg_project_inspect` to preview folder counts/sizes without pulling contents, and `followg_sync_paths` to index & sync specific directories or files into `.followg` + sandbox (respecting `.ignoreg`). Never pull unnecessary junk.",
-      "- Deleting a tracked file deletes it everywhere (sandbox + PC).",
-      "SESSION TITLE: If this session still has a generic placeholder title (such as 'Новая сессия', 'New Session', or 'Сессия №N'), call `session_set_title` once with a crisp 2–5 word title in the user's language.",
-    ]
-      .filter(Boolean)
-      .join("\n")
+      "PERSONAL TEMP MEMORY: Files written via `session_temp_*` live in THIS session's isolated folder `temp/<sessionId>/` (e.g. `MEMORY.md` for architecture, verified commands, key file paths). Only `.followg`/`.ignoreg` are project-shared.",
+      "SMART SYNC (temp/.followg & temp/.ignoreg): `.ignoreg` excludes build artifacts/junk; `.followg` tracks project files strictly inside PROJECT_ROOT_PATH for bidirectional sync (PC writes/deletes follow session PC_ACCESS_POLICY).",
+      "Your session and sandbox files persist on the server even if the user shuts down their computer.",
+    ].join("\n")
 
     const pcSection = pcOnline
       ? [
@@ -3320,21 +3418,10 @@ export class AgentSessionRunner {
         ].join("\n")
       : [
           "USER_PC_STATUS: OFFLINE (The user's PC is disconnected or turned off).",
-          "PC_ACCESS_POLICY: Local PC tools are UNAVAILABLE right now. Work autonomously inside your persistent server sandbox workspace (or session_temp_* for scratch files) so everything is ready when the user reconnects.",
+          "PC_ACCESS_POLICY: Local PC tools are UNAVAILABLE right now. Work autonomously inside your persistent server sandbox workspace.",
         ].join("\n")
 
     const activeTerminals = this.terminals.listForSession(session.id).filter((t) => t.status !== "closed")
-    const terminalSection = [
-      "STRICT SERVER SANDBOX ISOLATION: On the server, you can ONLY access files and run commands strictly inside YOUR session sandbox workspace. Host filesystem paths (/data, /app, /etc, /root, other sessions) and server secrets are completely inaccessible.",
-      "PERSISTENT MULTI-TERMINAL WORKFLOW (TOKEN OPTIMIZATION): Instead of repeating `cd ... && source venv && ...` in one-shot commands, open persistent named terminals with `terminal_open` (target='sandbox' strictly inside your sandbox, or target='pc' at any PC path via PC Bridge when PC is online) and reuse them with `terminal_exec` / `terminal_read` / `terminal_write` / `terminal_close`. Output is automatically ANSI-stripped, deduplicated, and read incrementally so you save tokens. You can run multiple terminals in parallel (e.g. a dev server in one terminal and tests/curl in another).",
-      activeTerminals.length > 0
-        ? `ACTIVE_SESSION_TERMINALS:\n${activeTerminals
-            .map((t) => `  - ${t.id} ("${t.name}", target=${t.target}, status=${t.status}, cwd=${t.cwd})`)
-            .join("\n")}`
-        : "",
-    ]
-      .filter(Boolean)
-      .join("\n")
 
     const localClientPlugins = this.sessionClientPlugins.get(session.id)
     const pluginCtx = this.plugins
@@ -3343,22 +3430,37 @@ export class AgentSessionRunner {
           .catch(() => ({ promptSection: "", skillCount: 0 }))
       : { promptSection: "", skillCount: 0 }
 
+    // Dynamic tail blocks placed AFTER the static prefix so KV prompt caches (Anthropic/DeepSeek/OpenAI)
+    // keep high prefix hit rates even when orchestrator roles, plans, or terminals change!
+    const dynamicTail = [
+      memoryContext,
+      activePlan ? `CURRENT_EXECUTION_PLAN:\n${this.formatPlanMarkdown(activePlan).trim()}` : "",
+      activeTerminals.length > 0
+        ? `ACTIVE_SESSION_TERMINALS:\n${activeTerminals
+            .map((t) => `  - ${t.id} ("${t.name}", target=${t.target}, status=${t.status}, cwd=${t.cwd})`)
+            .join("\n")}`
+        : "",
+      orchestratorStage
+        ? `ORCHESTRATOR_ACTIVE_ROLE: ${orchestratorStage.role.toUpperCase()} (${orchestratorStage.roleLabel})\n${orchestratorStage.instruction}`
+        : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n")
+
     const parts = [
       settings.customSystemPromptPrefix,
       project?.defaultSystemPrompt && project.defaultSystemPrompt !== session.systemPrompt
         ? project.defaultSystemPrompt
         : "",
       session.systemPrompt,
-      "You are an autonomous AI engineering agent running on Lessgravity Engine.",
-      orchestratorSection,
+      "You are an autonomous AI software engineering agent running on Lessgravity Engine.",
+      engineeringDiscipline,
       pluginCtx.promptSection,
-      planSection,
+      staticWorkflowRules,
       projectSection,
-      `SERVER_SANDBOX_WORKSPACE: ${session.sandboxPath}`,
-      terminalSection,
-      tempSection,
-      "Your session and files persist on the server even if the user shuts down their computer.",
+      `SERVER_SANDBOX_WORKSPACE: ${visibleSandboxPath}`,
       pcSection,
+      dynamicTail,
     ].filter(Boolean)
 
     return parts.join("\n\n")
@@ -3453,19 +3555,35 @@ export class AgentSessionRunner {
     return { messages: kept, summaryText: renderCompactionSystemMessage(compaction), compaction }
   }
 
-  private trimCanonicalContent(role: SessionMessageRecord["role"], content: CanonicalMessage["content"]): CanonicalMessage["content"] {
+  private trimCanonicalContent(
+    role: SessionMessageRecord["role"],
+    content: CanonicalMessage["content"],
+    toolRecencyIndex = 99
+  ): CanonicalMessage["content"] {
     if (typeof content !== "string") return content
     if (role === "tool") {
-      return trimForPrompt(content, CONTEXT_COMPACT_DEFAULTS.maxToolResultChars, "результат инструмента сокращён")
+      return trimToolResultForPrompt(content, toolRecencyIndex, "результат инструмента сокращён")
     }
     return trimForPrompt(content, CONTEXT_COMPACT_DEFAULTS.maxMessageChars, "сообщение сокращено")
   }
 
   private toCanonicalHistory(messages: SessionMessageRecord[]): CanonicalMessage[] {
     const sanitized = sanitizeKeptMessages(messages)
-    const mapped: CanonicalMessage[] = sanitized.map((m) => ({
+    // Pre-compute recency index from the end for every tool message (0 = newest tool result = 24KB budget)
+    const toolRecencyByIdx = new Map<number, number>()
+    let toolSeenFromEnd = 0
+    for (let i = sanitized.length - 1; i >= 0; i--) {
+      if (sanitized[i].role === "tool") {
+        toolRecencyByIdx.set(i, toolSeenFromEnd++)
+      }
+    }
+    const mapped: CanonicalMessage[] = sanitized.map((m, idx) => ({
       role: m.role,
-      content: this.trimCanonicalContent(m.role, this.buildCanonicalMessageContent(m)),
+      content: this.trimCanonicalContent(
+        m.role,
+        this.buildCanonicalMessageContent(m),
+        toolRecencyByIdx.get(idx) ?? 99
+      ),
       thinking: m.thinking || undefined,
       thinkingSignature:
         typeof m.usage?.thinkingSignature === "string" && m.usage.thinkingSignature
@@ -3549,15 +3667,19 @@ export class AgentSessionRunner {
     })
   }
 
-  /** Throttled live context snapshot: keeps the UI meter honest while the run is still going. */
+  /** Throttled live context snapshot: keeps the UI meter honest while avoiding redundant DB scans when parked. */
   private async maybePublishContextStatus(auth: AuthContext, sessionId: string, opts?: { force?: boolean }): Promise<void> {
+    if (!opts?.force && this.pendingQuestions.has(sessionId)) return
     const now = Date.now()
     const last = this.contextPublishAt.get(sessionId) || 0
-    if (!opts?.force && now - last < 2_000) return
+    if (!opts?.force && now - last < 4_000) return
     this.contextPublishAt.set(sessionId, now)
     try {
       const session = await this.getSession(sessionId)
       if (!session) return
+      if (!opts?.force && (session.status === "awaiting_user_input" || session.status === "awaiting_pc_approval")) {
+        return
+      }
       this.publishContextStatus(session.userId, sessionId, await this.getContextStatus(auth, session))
     } catch {
       // non-fatal: the meter just stays on the previous numbers
@@ -3794,12 +3916,18 @@ export class AgentSessionRunner {
 
     const settings = this.database.getSettings()
 
-    // Native Server-Side Autonomous Tool-Calling Loop (unlimited steps per run until natural completion or user stop)
-    const runStartedAt = Date.now()
-    let finishedNaturally = false
-    let toolStepsInRun = 0
-    let reviewedOnce = false
-    let forceRole: OrchestratorRoleId | undefined = undefined
+    // Active plugins + MCP tool discovery for this run (cached 60s inside mcpRuntime)
+    const localClientPlugins = this.sessionClientPlugins.get(sessionId)
+    const activePlugins = this.plugins
+      ? await this.plugins.getActivePluginsForUser(auth, localClientPlugins).catch(() => [])
+      : []
+    const mcpDiscovered =
+      activePlugins.some((p) => p.mcpServers && p.mcpServers.length > 0)
+        ? await this.mcpRuntime.discoverTools(activePlugins, session.sandboxPath, signal).catch(() => ({
+            definitions: [],
+            lookup: new Map(),
+          }))
+        : { definitions: [], lookup: new Map() }
 
     const initialMsgs = await this.listMessages(sessionId)
     const latestUserMsg = [...initialMsgs].reverse().find((m) => m.role === "user")
@@ -3808,17 +3936,77 @@ export class AgentSessionRunner {
       Boolean(latestUserMsg?.attachments && latestUserMsg.attachments.length > 0)
     )
 
+    // Fire SessionStart (on first user message) and UserPromptSubmit plugin hooks
+    const hookPromptFeedback: string[] = []
+    if (activePlugins.some((p) => p.hooks && p.hooks.length > 0)) {
+      if (initialMsgs.filter((m) => m.role === "user").length <= 1) {
+        const startOutcome = await executePluginHooks(activePlugins, {
+          event: "SessionStart",
+          sessionId,
+          workspaceDir: session.sandboxPath,
+          strictIsolation: settings.sandboxStrictIsolation !== false,
+          signal,
+        }).catch(() => ({ blocked: false, feedback: [] as string[] }))
+        hookPromptFeedback.push(...startOutcome.feedback)
+      }
+      const promptOutcome = await executePluginHooks(activePlugins, {
+        event: "UserPromptSubmit",
+        sessionId,
+        workspaceDir: session.sandboxPath,
+        strictIsolation: settings.sandboxStrictIsolation !== false,
+        userPrompt: latestUserMsg?.content || "",
+        signal,
+      }).catch(() => ({ blocked: false, feedback: [] as string[] }))
+      hookPromptFeedback.push(...promptOutcome.feedback)
+    }
+
+    // Native Server-Side Autonomous Tool-Calling Loop with safety guards (step cap, doom-loop, truncation & empty recovery)
+    const MAX_STEPS_PER_RUN = 60
+    const runStartedAt = Date.now()
+    let finishedNaturally = false
+    let toolStepsInRun = 0
+    let plannerSteps = 0
+    let reviewerSteps = 0
+    let reviewedOnce = false
+    let inReviewerPhase = false
+    let forceRole: OrchestratorRoleId | undefined = undefined
+    let emptyRetries = 0
+    let lengthContinues = 0
+    let consecutiveToolErrors = 0
+    let doomLoopNudges = 0
+    const recentCallSignatures: string[] = []
+    const appliedGlobRuleIds = new Set<string>()
+    const pendingInternalNudges: string[] = [...hookPromptFeedback]
+
     let autoCompactAttempts = 0
     // Prefix-cache stability: pin `messages[0]` per (orchestratorRole, pcOnline) within a run so
     // intermediate `session_update_plan` / `terminal_open` / `session_temp_write` mutations never
     // invalidate DeepSeek / Anthropic / OpenAI KV prompt caches across tool-calling steps.
-    // Cleared automatically whenever compaction rebuilds history.
     const pinnedSystemPrompts = new Map<string, string>()
 
     for (let step = 0; !signal.aborted; step++) {
       if (signal.aborted) break
       let currentSession = await this.getSession(sessionId)
       if (!currentSession) break
+
+      if (step >= MAX_STEPS_PER_RUN) {
+        const limitMsg = `Достигнут лимит шагов за один запуск (${MAX_STEPS_PER_RUN}). Напишите «Продолжай», чтобы продолжить с текущего состояния.`
+        await this.appendMessage({
+          sessionId,
+          userId: currentSession.userId,
+          role: "assistant",
+          content: limitMsg,
+          model: currentSession.model,
+        })
+        this.bus.publish({
+          type: "session.delta",
+          userId: currentSession.userId,
+          sessionId,
+          payload: { runId, delta: limitMsg },
+        })
+        finishedNaturally = true
+        break
+      }
 
       // Auto-compaction: keep every request inside the practical context budget instead of re-sending ~800K tokens.
       if (settings.autoCompactEnabled && autoCompactAttempts < 3) {
@@ -3853,13 +4041,8 @@ export class AgentSessionRunner {
         settings.allowPcBridge &&
         auth.quotas.canUsePcBridge
 
-      const tools: CanonicalToolDefinition[] = [...SESSION_TEMP_TOOLS]
-      if (auth.quotas.canUseSandbox) tools.push(...SANDBOX_TOOLS, ...TERMINAL_TOOLS)
-      else if (pcOnline) tools.push(...TERMINAL_TOOLS)
-      if (pcOnline) tools.push(...FOLLOWG_SYNC_TOOLS, ...PC_BRIDGE_TOOLS)
-
       const hasPlan = Boolean(this.extractSessionPlan(currentSession)?.steps?.length)
-      const activeForceRole = forceRole
+      const activeForceRole = inReviewerPhase ? "reviewer" : forceRole
       forceRole = undefined
 
       const orchResolved = await this.router.resolveOrchestratorStage(auth, currentSession.model, {
@@ -3868,12 +4051,26 @@ export class AgentSessionRunner {
         isSimpleChat,
         hasPlan,
         forceRole: activeForceRole,
+        plannerSteps,
+        reviewerSteps,
       })
       const isMultiRoleOrch = Boolean(
         orchResolved && orchResolved.route.orchestrator.mode !== "single_chain"
       )
       const activeStage = isMultiRoleOrch ? orchResolved!.stage : null
       const rolePrefix = activeStage ? `[${activeStage.roleLabel}] ` : ""
+      if (activeStage?.role === "planner") plannerSteps++
+      if (activeStage?.role === "reviewer") reviewerSteps++
+
+      // On trivial `fast` conversational turns, attach only light tools (~4.5K token savings per turn!)
+      const isFastChatTurn = activeStage?.role === "fast" || (isSimpleChat && !hasPlan && step === 0 && !activeStage)
+      const tools: CanonicalToolDefinition[] = isFastChatTurn ? [...LIGHT_CHAT_TOOLS] : [...SESSION_TEMP_TOOLS, ...WEB_TOOLS, ...DELEGATION_TOOLS]
+      if (!isFastChatTurn) {
+        if (auth.quotas.canUseSandbox) tools.push(...SANDBOX_TOOLS, ...TERMINAL_TOOLS)
+        else if (pcOnline) tools.push(...TERMINAL_TOOLS)
+        if (pcOnline) tools.push(...FOLLOWG_SYNC_TOOLS, ...PC_BRIDGE_TOOLS)
+        if (mcpDiscovered.definitions.length > 0) tools.push(...mcpDiscovered.definitions)
+      }
 
       const history = await this.listMessages(sessionId)
       const contextView = this.buildContextView(currentSession, history)
@@ -3891,11 +4088,12 @@ export class AgentSessionRunner {
         ...(contextView.summaryText ? [{ role: "system" as const, content: contextView.summaryText }] : []),
         ...this.toCanonicalHistory(contextView.messages),
       ]
-      if (activeForceRole === "reviewer") {
+      // Always inject internal handoff / recovery / hook nudges as synthetic `role: "user"` messages
+      // (NEVER trailing `role: "system"` after `assistant`, which breaks Anthropic thinking & Gemini!).
+      if (pendingInternalNudges.length > 0) {
         canonicalMessages.push({
-          role: "system",
-          content:
-            "REVIEW PASS: Critically inspect the work completed in this turn (correctness, missed requirements, broken code or tests). Use tools to inspect or fix any genuine issues, update the plan if needed, and then provide the concise final answer to the user.",
+          role: "user",
+          content: pendingInternalNudges.splice(0, pendingInternalNudges.length).join("\n\n"),
         })
       }
 
@@ -3908,6 +4106,7 @@ export class AgentSessionRunner {
       let accountLabel = ""
       let proxyName = ""
       let usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 }
+      let lastFinishReason: "stop" | "tool_calls" | "length" = "stop"
       const toolCallsByIdx = new Map<number, CanonicalToolCall>()
 
       const sessionEffort = currentSession.metadata?.reasoningEffort as EffortLevel | undefined
@@ -3918,9 +4117,19 @@ export class AgentSessionRunner {
 
       const maxStreamRetries = 2
       for (let streamAttempt = 0; streamAttempt <= maxStreamRetries; streamAttempt++) {
+        if (streamAttempt > 0) {
+          // Clear any partial live text from the failed stream attempt so UI never duplicates text
+          this.bus.publish({
+            type: "session.delta_reset",
+            userId: currentSession.userId,
+            sessionId,
+            payload: { runId, reason: "stream_retry" },
+          })
+        }
         textAcc = ""
         thinkingAcc = ""
         thinkingSignatureAcc = ""
+        lastFinishReason = "stop"
         toolCallsByIdx.clear()
         let currentStreamPhase = ""
         this.publishStage(
@@ -3930,15 +4139,12 @@ export class AgentSessionRunner {
           streamAttempt > 0 ? "retrying" : step > 0 ? "processing_tool" : "waiting_api",
           streamAttempt > 0
             ? `${rolePrefix}Обрыв потока, повторный запрос (${streamAttempt}/${maxStreamRetries})...`
-            : activeForceRole === "reviewer"
+            : activeStage?.role === "reviewer"
               ? `${rolePrefix}Проверка выполненной работы...`
               : step > 0
                 ? `${rolePrefix}Анализ результатов, ожидание ответа от API...`
                 : `${rolePrefix}Ожидание ответа от API...`
         )
-        // Stall guard: a provider stream can hang forever (no bytes, no timeout) — that is exactly what
-        // locked "Сессия №6" in "running" for 10+ minutes. If no chunk arrives for STREAM_STALL_MS we
-        // abort just this attempt so the run (and the Stop button) can always unwind.
         const STREAM_STALL_MS = 180_000
         const stallCtrl = new AbortController()
         let stallTimer: ReturnType<typeof setTimeout> = setTimeout(() => stallCtrl.abort(), STREAM_STALL_MS)
@@ -4044,6 +4250,8 @@ export class AgentSessionRunner {
               toolCallsByIdx.set(chunk.index, existing)
             } else if (chunk.type === "usage") {
               usage = chunk.usage
+            } else if (chunk.type === "done") {
+              lastFinishReason = chunk.finishReason
             }
           }
           break
@@ -4096,13 +4304,6 @@ export class AgentSessionRunner {
                   : []),
                 ...this.toCanonicalHistory(refreshedView.messages)
               )
-              if (activeForceRole === "reviewer") {
-                canonicalMessages.push({
-                  role: "system",
-                  content:
-                    "REVIEW PASS: Critically inspect the work completed in this turn (correctness, missed requirements, broken code or tests). Use tools to inspect or fix any genuine issues, update the plan if needed, and then provide the concise final answer to the user.",
-                })
-              }
               continue
             }
           }
@@ -4114,6 +4315,16 @@ export class AgentSessionRunner {
       if (signal.aborted) break
 
       const toolCalls = Array.from(toolCallsByIdx.values()).filter((t) => t.name)
+
+      // Silent empty-response guard: retry once cleanly instead of saving a blank message
+      if (!textAcc.trim() && toolCalls.length === 0 && emptyRetries < 1) {
+        emptyRetries++
+        pendingInternalNudges.push(
+          "[System Notice] Your previous turn produced an empty response. Continue executing the task or provide a concise final answer to the user."
+        )
+        continue
+      }
+
       const stepLatencyMs = Date.now() - stepStartedAt
       const usedAccount = accountId
         ? await this.database.queryOne<{ auth_type?: string; quota_json?: string }>(
@@ -4144,20 +4355,30 @@ export class AgentSessionRunner {
       const shouldContinueToWorkerAfterPlanner =
         toolCalls.length === 0 &&
         activeStage?.role === "planner" &&
-        orchResolved?.route.orchestrator.mode === "always_pipeline" &&
-        step === 0
+        (orchResolved?.route.orchestrator.mode === "always_pipeline" || !isSimpleChat)
 
       const shouldRunReviewerPass =
         toolCalls.length === 0 &&
         !shouldContinueToWorkerAfterPlanner &&
         Boolean(activeStage?.hasReviewer) &&
         !reviewedOnce &&
+        !inReviewerPhase &&
         toolStepsInRun > 0 &&
         activeStage?.role !== "reviewer" &&
         activeStage?.role !== "fast"
 
+      const shouldAutoContinueLength =
+        toolCalls.length === 0 &&
+        lastFinishReason === "length" &&
+        !shouldContinueToWorkerAfterPlanner &&
+        !shouldRunReviewerPass &&
+        lengthContinues < 2
+
       const isFinalStepOfRun =
-        toolCalls.length === 0 && !shouldContinueToWorkerAfterPlanner && !shouldRunReviewerPass
+        toolCalls.length === 0 &&
+        !shouldContinueToWorkerAfterPlanner &&
+        !shouldRunReviewerPass &&
+        !shouldAutoContinueLength
 
       await this.appendMessage({
         sessionId,
@@ -4171,8 +4392,10 @@ export class AgentSessionRunner {
         usage: {
           ...usage,
           latencyMs: stepLatencyMs,
+          finishReason: lastFinishReason,
           billingMode: provider && isSubscriptionBilling(provider) ? "subscription" : "per_token",
           ...(isFinalStepOfRun ? { turnDurationMs: Date.now() - runStartedAt } : {}),
+          ...(shouldRunReviewerPass ? { internalDraft: true } : {}),
           ...(thinkingSignatureAcc ? { thinkingSignature: thinkingSignatureAcc } : {}),
           ...(activeStage
             ? {
@@ -4190,82 +4413,217 @@ export class AgentSessionRunner {
         },
       })
 
-      // Live context meter: a step just landed, refresh the numbers shown in the composer.
       this.maybePublishContextStatus(auth, sessionId)
 
       if (shouldContinueToWorkerAfterPlanner) {
+        plannerSteps = 4 // exit planner stage cleanly so next step enters worker
+        forceRole = "worker"
+        pendingInternalNudges.push(
+          "[Handoff: Planner → Worker] Now execute the plan step by step using tools, verify your changes, and report the final result."
+        )
         continue
       }
 
       if (shouldRunReviewerPass) {
         reviewedOnce = true
-        forceRole = "reviewer"
+        inReviewerPhase = true
+        this.bus.publish({
+          type: "session.delta_reset",
+          userId: currentSession.userId,
+          sessionId,
+          payload: { runId, reason: "reviewer_handoff" },
+        })
+        pendingInternalNudges.push(
+          "[Handoff: Worker → Reviewer] Critically verify the work completed in this turn (correctness, edge cases, missed requirements, typechecks/tests). Use tools to inspect or fix any real issues, update the plan if needed, then write the single concise final answer for the user."
+        )
+        continue
+      }
+
+      if (shouldAutoContinueLength) {
+        lengthContinues++
+        pendingInternalNudges.push(
+          "[System Notice] Your previous message was cut off by max output tokens (finish_reason=length). Continue directly from where it ended without repeating earlier text."
+        )
         continue
       }
 
       if (toolCalls.length === 0) {
+        inReviewerPhase = false
         finishedNaturally = true
         break
       }
 
       toolStepsInRun += toolCalls.length
 
-      // Execute tool calls: run read-only batches in parallel, mutating/approval calls in exact order
-      const PARALLEL_SAFE_TOOLS = new Set([
-        "sandbox_read_file",
-        "sandbox_list_files",
-        "sandbox_search_files",
-        "session_temp_read",
-        "session_temp_list",
-        "followg_project_inspect",
-      ])
+      // Parse tool arguments strictly — never silently execute with `{}` on malformed JSON!
       const parsedCalls = toolCalls.map((tc) => {
-        let args: Record<string, unknown> = {}
+        const raw = (tc.arguments || "").trim()
+        if (!raw) return { tc, args: {} as Record<string, unknown>, parseError: null as string | null }
         try {
-          args = JSON.parse(tc.arguments || "{}")
-        } catch {
-          args = {}
+          const parsed = JSON.parse(raw)
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            return { tc, args: parsed as Record<string, unknown>, parseError: null as string | null }
+          }
+          return {
+            tc,
+            args: {} as Record<string, unknown>,
+            parseError: `Tool '${tc.name}' arguments must be a JSON object, got ${Array.isArray(parsed) ? "array" : typeof parsed}.`,
+          }
+        } catch (err) {
+          return {
+            tc,
+            args: {} as Record<string, unknown>,
+            parseError: `Invalid JSON arguments for tool '${tc.name}': ${err instanceof Error ? err.message : String(err)}. Re-call with valid JSON.`,
+          }
         }
-        return { tc, args }
       })
 
-      const canRunAllInParallel =
-        parsedCalls.length > 1 && parsedCalls.every((item) => PARALLEL_SAFE_TOOLS.has(item.tc.name))
+      // Segmented parallel execution: consecutive read-only calls run in parallel via Promise.all,
+      // while mutating / approval-gated calls execute sequentially in exact order as barriers.
+      const permMode = (currentSession.metadata?.permissionMode as PcPermissionMode | undefined) || "ask_always"
+      const isParallelSafeTool = (toolName: string): boolean => {
+        if (
+          toolName === "sandbox_read_file" ||
+          toolName === "sandbox_list_files" ||
+          toolName === "sandbox_search_files" ||
+          toolName === "sandbox_grep" ||
+          toolName === "sandbox_glob" ||
+          toolName === "sandbox_git_status" ||
+          toolName === "sandbox_git_diff" ||
+          toolName === "session_temp_read" ||
+          toolName === "session_temp_list" ||
+          toolName === "followg_project_inspect" ||
+          toolName === "skill_load" ||
+          toolName === "terminal_list" ||
+          toolName === "terminal_read" ||
+          toolName === "web_search" ||
+          toolName === "web_fetch"
+        ) {
+          return true
+        }
+        if (
+          permMode !== "ask_always" &&
+          (toolName === "pc_read_file" || toolName === "pc_list_dir" || toolName === "pc_grep" || toolName === "pc_glob")
+        ) {
+          return true
+        }
+        return false
+      }
 
-      if (canRunAllInParallel) {
-        if (!signal.aborted) {
+      type ParsedCallItem = (typeof parsedCalls)[number]
+      const segments: Array<{ parallel: boolean; items: ParsedCallItem[] }> = []
+      for (const item of parsedCalls) {
+        const canPar = !item.parseError && isParallelSafeTool(item.tc.name)
+        const lastSeg = segments[segments.length - 1]
+        if (canPar && lastSeg && lastSeg.parallel) {
+          lastSeg.items.push(item)
+        } else {
+          segments.push({ parallel: canPar, items: [item] })
+        }
+      }
+
+      const runOneTool = async (item: ParsedCallItem): Promise<{ tc: CanonicalToolCall; toolResult: unknown; hadError: boolean }> => {
+        const { tc, args, parseError } = item
+        this.bus.publish({
+          type: "session.tool_call",
+          userId: currentSession.userId,
+          sessionId,
+          payload: { runId, toolCallId: tc.id, name: tc.name, args },
+        })
+
+        let toolResult: unknown
+        let hadError = false
+        if (parseError) {
+          toolResult = { ok: false, error: parseError }
+          hadError = true
+        } else {
+          // PreToolUse plugin hooks
+          let blockedReason: string | null = null
+          if (activePlugins.some((p) => p.hooks && p.hooks.length > 0)) {
+            const preHook = await executePluginHooks(activePlugins, {
+              event: "PreToolUse",
+              sessionId,
+              workspaceDir: currentSession.sandboxPath,
+              strictIsolation: settings.sandboxStrictIsolation !== false,
+              toolName: tc.name,
+              toolArgs: args,
+              signal,
+            }).catch(() => ({ blocked: false, reason: undefined, feedback: [] as string[] }))
+            if (preHook.blocked) {
+              blockedReason = preHook.reason || "Blocked by PreToolUse plugin hook"
+            }
+          }
+
+          if (blockedReason) {
+            toolResult = { ok: false, blockedByHook: true, error: blockedReason }
+            hadError = true
+          } else {
+            try {
+              toolResult = await this.executeToolCall(
+                auth,
+                currentSession,
+                runId,
+                tc.id,
+                tc.name,
+                args,
+                signal,
+                { activePlugins, mcpLookup: mcpDiscovered.lookup, appliedGlobRuleIds }
+              )
+              if (
+                toolResult &&
+                typeof toolResult === "object" &&
+                (toolResult as { ok?: boolean }).ok === false
+              ) {
+                hadError = true
+              }
+            } catch (err) {
+              toolResult = { ok: false, error: err instanceof Error ? err.message : String(err) }
+              hadError = true
+            }
+
+            // PostToolUse plugin hooks
+            if (activePlugins.some((p) => p.hooks && p.hooks.length > 0)) {
+              const postHook = await executePluginHooks(activePlugins, {
+                event: "PostToolUse",
+                sessionId,
+                workspaceDir: currentSession.sandboxPath,
+                strictIsolation: settings.sandboxStrictIsolation !== false,
+                toolName: tc.name,
+                toolArgs: args,
+                toolResult,
+                signal,
+              }).catch(() => ({ blocked: false, feedback: [] as string[] }))
+              if (postHook.feedback.length > 0 && toolResult && typeof toolResult === "object") {
+                toolResult = { ...(toolResult as Record<string, unknown>), hookFeedback: postHook.feedback }
+              }
+            }
+          }
+        }
+
+        this.bus.publish({
+          type: "session.tool_result",
+          userId: currentSession.userId,
+          sessionId,
+          payload: { runId, toolCallId: tc.id, name: tc.name, result: toolResult },
+        })
+        return { tc, toolResult, hadError }
+      }
+
+      let stepAllErrored = true
+      for (const seg of segments) {
+        if (signal.aborted) break
+        if (seg.parallel && seg.items.length > 1) {
           this.publishStage(
             currentSession.userId,
             sessionId,
             runId,
             "tool_running",
-            `Параллельное выполнение (${parsedCalls.length})...`,
-            parsedCalls.map((p) => p.tc.name).slice(0, 3).join(", ")
+            `Параллельное выполнение (${seg.items.length})...`,
+            seg.items.map((p) => p.tc.name).slice(0, 3).join(", ")
           )
-          const results = await Promise.all(
-            parsedCalls.map(async ({ tc, args }) => {
-              this.bus.publish({
-                type: "session.tool_call",
-                userId: currentSession.userId,
-                sessionId,
-                payload: { runId, toolCallId: tc.id, name: tc.name, args },
-              })
-              let toolResult: unknown
-              try {
-                toolResult = await this.executeToolCall(auth, currentSession, runId, tc.id, tc.name, args, signal)
-              } catch (err) {
-                toolResult = { ok: false, error: err instanceof Error ? err.message : String(err) }
-              }
-              this.bus.publish({
-                type: "session.tool_result",
-                userId: currentSession.userId,
-                sessionId,
-                payload: { runId, toolCallId: tc.id, name: tc.name, result: toolResult },
-              })
-              return { tc, toolResult }
-            })
-          )
-          for (const { tc, toolResult } of results) {
+          const results = await Promise.all(seg.items.map((item) => runOneTool(item)))
+          for (const { tc, toolResult, hadError } of results) {
+            if (!hadError) stepAllErrored = false
             await this.appendMessage({
               sessionId,
               userId: currentSession.userId,
@@ -4275,67 +4633,92 @@ export class AgentSessionRunner {
               toolName: tc.name,
             })
           }
-          await this.maybePublishContextStatus(auth, sessionId)
-          this.publishStage(
-            currentSession.userId,
-            sessionId,
-            runId,
-            "processing_tool",
-            "Обработка результатов..."
-          )
-        }
-      } else {
-        for (const { tc, args } of parsedCalls) {
-          if (signal.aborted) break
-
-          this.bus.publish({
-            type: "session.tool_call",
-            userId: currentSession.userId,
-            sessionId,
-            payload: { runId, toolCallId: tc.id, name: tc.name, args },
-          })
-          const toolStage = describeToolStage(tc.name, args)
-          this.publishStage(
-            currentSession.userId,
-            sessionId,
-            runId,
-            "tool_running",
-            toolStage.label,
-            toolStage.detail
-          )
-
-          let toolResult: unknown
-          try {
-            toolResult = await this.executeToolCall(auth, currentSession, runId, tc.id, tc.name, args, signal)
-          } catch (err) {
-            toolResult = { ok: false, error: err instanceof Error ? err.message : String(err) }
+        } else {
+          for (const item of seg.items) {
+            if (signal.aborted) break
+            const toolStage = describeToolStage(item.tc.name, item.args)
+            this.publishStage(
+              currentSession.userId,
+              sessionId,
+              runId,
+              "tool_running",
+              toolStage.label,
+              toolStage.detail
+            )
+            const { tc, toolResult, hadError } = await runOneTool(item)
+            if (!hadError) stepAllErrored = false
+            await this.appendMessage({
+              sessionId,
+              userId: currentSession.userId,
+              role: "tool",
+              content: typeof toolResult === "string" ? toolResult : JSON.stringify(toolResult),
+              toolCallId: tc.id,
+              toolName: tc.name,
+            })
           }
+        }
+      }
 
-          this.bus.publish({
-            type: "session.tool_result",
-            userId: currentSession.userId,
-            sessionId,
-            payload: { runId, toolCallId: tc.id, name: tc.name, result: toolResult },
-          })
-          this.publishStage(
-            currentSession.userId,
-            sessionId,
-            runId,
-            "processing_tool",
-            "Обработка результата..."
-          )
+      await this.maybePublishContextStatus(auth, sessionId)
+      this.publishStage(
+        currentSession.userId,
+        sessionId,
+        runId,
+        "processing_tool",
+        "Обработка результатов..."
+      )
 
+      // Doom-loop & repeated-failure circuit breaker
+      if (stepAllErrored) consecutiveToolErrors++
+      else consecutiveToolErrors = 0
+
+      for (const item of parsedCalls) {
+        const sig = `${item.tc.name}:${JSON.stringify(item.args).slice(0, 200)}`
+        recentCallSignatures.push(sig)
+      }
+      if (recentCallSignatures.length > 12) {
+        recentCallSignatures.splice(0, recentCallSignatures.length - 12)
+      }
+      const latestSig = recentCallSignatures[recentCallSignatures.length - 1]
+      const repeatCount = latestSig ? recentCallSignatures.filter((s) => s === latestSig).length : 0
+
+      if (repeatCount >= 3 || consecutiveToolErrors >= 4) {
+        doomLoopNudges++
+        if (doomLoopNudges >= 3) {
+          const stopNote =
+            "Обнаружен повторяющийся цикл ошибок при выполнении инструментов — останавливаю попытки, чтобы не тратить квоту. Уточните задачу или исправьте блокер."
           await this.appendMessage({
             sessionId,
             userId: currentSession.userId,
-            role: "tool",
-            content: typeof toolResult === "string" ? toolResult : JSON.stringify(toolResult),
-            toolCallId: tc.id,
-            toolName: tc.name,
+            role: "assistant",
+            content: stopNote,
+            model: resolvedModel,
           })
-          await this.maybePublishContextStatus(auth, sessionId)
+          this.bus.publish({
+            type: "session.delta",
+            userId: currentSession.userId,
+            sessionId,
+            payload: { runId, delta: stopNote },
+          })
+          finishedNaturally = true
+          break
         }
+        consecutiveToolErrors = 0
+        recentCallSignatures.length = 0
+        pendingInternalNudges.push(
+          "[System Circuit Breaker] You repeated identical tool calls or hit multiple consecutive tool failures. Stop repeating the same call — inspect the exact error/file range, switch strategy, or report the blocker clearly to the user."
+        )
       }
+    }
+
+    // Fire SessionStop plugin hooks (best-effort)
+    if (activePlugins.some((p) => p.hooks && p.hooks.length > 0)) {
+      await executePluginHooks(activePlugins, {
+        event: "SessionStop",
+        sessionId,
+        workspaceDir: session.sandboxPath,
+        strictIsolation: settings.sandboxStrictIsolation !== false,
+      }).catch(() => {})
     }
 
     // Only the run that still owns this session may write the final state: a newer run
@@ -4374,16 +4757,22 @@ export class AgentSessionRunner {
     }
     this.releaseRun(sessionId, runId)
 
-    // Seamlessly start the next queued Pull Message turn if the previous run finished cleanly!
+    // Seamlessly start the next queued Pull Message turn (re-queuing safely if dispatch throws!)
     if (nextQueuedItem) {
-      const latest = (await this.getSession(sessionId)) || session
-      await this.dispatchPromptImmediately(auth, latest, {
-        content: nextQueuedItem.content,
-        storedAttachments: nextQueuedItem.attachments,
-        model: nextQueuedItem.model,
-        permissionMode: nextQueuedItem.permissionMode,
-        reasoningEffort: nextQueuedItem.reasoningEffort,
-      })
+      try {
+        const latest = (await this.getSession(sessionId)) || session
+        await this.dispatchPromptImmediately(auth, latest, {
+          content: nextQueuedItem.content,
+          storedAttachments: nextQueuedItem.attachments,
+          model: nextQueuedItem.model,
+          permissionMode: nextQueuedItem.permissionMode,
+          reasoningEffort: nextQueuedItem.reasoningEffort,
+        })
+      } catch {
+        const currentQueue = await this.getQueuedMessages(sessionId).catch(() => [])
+        await this.saveQueuedMessages(sessionId, [nextQueuedItem, ...currentQueue]).catch(() => {})
+        await this.setSessionStatus(sessionId, session.userId, "idle", null).catch(() => {})
+      }
     }
   }
 
@@ -4394,8 +4783,27 @@ export class AgentSessionRunner {
     toolCallId: string,
     name: string,
     args: Record<string, unknown>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    runCtx?: {
+      activePlugins?: InstalledPlugin[]
+      mcpLookup?: Map<string, Parameters<PluginMcpRuntime["invokeTool"]>[0]>
+      appliedGlobRuleIds?: Set<string>
+      isSubagent?: boolean
+    }
   ): Promise<unknown> {
+    const collectGlobRules = (touchedPath: string): string[] => {
+      if (!this.plugins || !runCtx?.activePlugins?.length || !touchedPath) return []
+      const hits = this.plugins.matchGlobRulesForFile(runCtx.activePlugins, touchedPath)
+      const fresh: string[] = []
+      for (const h of hits) {
+        const key = `${h.pluginName}:${h.rule.id}`
+        if (runCtx.appliedGlobRuleIds?.has(key)) continue
+        runCtx.appliedGlobRuleIds?.add(key)
+        fresh.push(`[${h.pluginName} / ${h.rule.title}]: ${h.rule.content.trim()}`)
+      }
+      return fresh
+    }
+
     // 0a. Session metadata tools (AI can rename default 'Сессия №N' to a meaningful title)
     if (name === "session_set_title") {
       const nextTitle = String(args.title || "").replace(/\s+/g, " ").trim().slice(0, 64)
@@ -4620,6 +5028,54 @@ export class AgentSessionRunner {
       return await this.plugins.loadSkillContent(auth, skillName, this.sessionClientPlugins.get(session.id))
     }
 
+    // 0b3. Public Web Research Tools (SSRF-protected)
+    if (name === "web_search") {
+      return await webSearchQuery(String(args.query || ""), {
+        maxResults: typeof args.max_results === "number" ? args.max_results : 6,
+        signal,
+      })
+    }
+    if (name === "web_fetch") {
+      try {
+        return await webFetchUrl(String(args.url || ""), {
+          maxChars: typeof args.max_chars === "number" ? args.max_chars : 14_000,
+          signal,
+        })
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    }
+
+    // 0b4. Isolated Subagent Delegation & Plugin `agents/*.md` Execution (depth-capped at 1)
+    if (name === "agent_delegate") {
+      if (runCtx?.isSubagent) {
+        return { ok: false, error: "Nested subagent delegation is disabled (max depth = 1)." }
+      }
+      return await this.runDelegatedSubagent(auth, session, runId, {
+        task: String(args.task || ""),
+        agentName: typeof args.agent_name === "string" ? args.agent_name : undefined,
+        readonly: args.readonly !== false,
+        contextFiles: Array.isArray(args.context_files) ? args.context_files.map(String) : undefined,
+        maxSteps: typeof args.max_steps === "number" ? args.max_steps : 10,
+        activePlugins: runCtx?.activePlugins || [],
+        signal,
+      })
+    }
+
+    // 0b5. Dynamic Plugin MCP Server Tools (`mcp__<server>__<tool>`)
+    if (name.startsWith("mcp__")) {
+      const mcpTool = runCtx?.mcpLookup?.get(name)
+      if (!mcpTool) {
+        return { ok: false, error: `MCP tool '${name}' is not registered in active plugins.` }
+      }
+      try {
+        const result = await this.mcpRuntime.invokeTool(mcpTool, args, session.sandboxPath, signal)
+        return { ok: true, server: mcpTool.serverName, tool: mcpTool.toolName, result }
+      } catch (err) {
+        return { ok: false, server: mcpTool.serverName, tool: mcpTool.toolName, error: err instanceof Error ? err.message : String(err) }
+      }
+    }
+
     // 0c. Persistent Multi-Terminal Tools (jailed server sandbox terminals OR local PC terminals via PC Bridge)
     if (name.startsWith("terminal_")) {
       const permMode = (session.metadata?.permissionMode as PcPermissionMode | undefined) || "ask_always"
@@ -4661,7 +5117,7 @@ export class AgentSessionRunner {
             })
             return { ok: true, terminal }
           } finally {
-            if (target === "pc") {
+            if (target === "pc" && this.isRunActive(session.id, runId) && !signal?.aborted) {
               await this.setSessionStatus(session.id, session.userId, "running", runId)
             }
           }
@@ -4690,7 +5146,7 @@ export class AgentSessionRunner {
               signal,
             })
           } finally {
-            if (info?.target === "pc") {
+            if (info?.target === "pc" && this.isRunActive(session.id, runId) && !signal?.aborted) {
               await this.setSessionStatus(session.id, session.userId, "running", runId)
             }
           }
@@ -4698,28 +5154,48 @@ export class AgentSessionRunner {
         case "terminal_read": {
           const terminalId = String(args.terminal_id || "").trim()
           if (!terminalId) return { ok: false, error: "terminal_id is required" }
-          return await this.terminals.readTerminal({
-            sessionId: session.id,
-            userId: session.userId,
-            terminalId,
-            fromOffset: typeof args.from_offset === "number" ? args.from_offset : undefined,
-            maxLines: typeof args.max_lines === "number" ? args.max_lines : undefined,
-            permissionMode: permMode,
-            signal,
-          })
+          const info = this.terminals.getInfo(session.id, terminalId)
+          if (info?.target === "pc" && permMode === "ask_always") {
+            await this.setSessionStatus(session.id, session.userId, "awaiting_pc_approval", runId)
+          }
+          try {
+            return await this.terminals.readTerminal({
+              sessionId: session.id,
+              userId: session.userId,
+              terminalId,
+              fromOffset: typeof args.from_offset === "number" ? args.from_offset : undefined,
+              maxLines: typeof args.max_lines === "number" ? args.max_lines : undefined,
+              permissionMode: permMode,
+              signal,
+            })
+          } finally {
+            if (info?.target === "pc" && permMode === "ask_always" && this.isRunActive(session.id, runId) && !signal?.aborted) {
+              await this.setSessionStatus(session.id, session.userId, "running", runId)
+            }
+          }
         }
         case "terminal_write": {
           const terminalId = String(args.terminal_id || "").trim()
           if (!terminalId) return { ok: false, error: "terminal_id is required" }
-          return await this.terminals.writeTerminal({
-            sessionId: session.id,
-            userId: session.userId,
-            terminalId,
-            input: typeof args.input === "string" ? args.input : undefined,
-            interrupt: Boolean(args.interrupt),
-            permissionMode: permMode,
-            signal,
-          })
+          const info = this.terminals.getInfo(session.id, terminalId)
+          if (info?.target === "pc" && permMode !== "full_access") {
+            await this.setSessionStatus(session.id, session.userId, "awaiting_pc_approval", runId)
+          }
+          try {
+            return await this.terminals.writeTerminal({
+              sessionId: session.id,
+              userId: session.userId,
+              terminalId,
+              input: typeof args.input === "string" ? args.input : undefined,
+              interrupt: Boolean(args.interrupt),
+              permissionMode: permMode,
+              signal,
+            })
+          } finally {
+            if (info?.target === "pc" && permMode !== "full_access" && this.isRunActive(session.id, runId) && !signal?.aborted) {
+              await this.setSessionStatus(session.id, session.userId, "running", runId)
+            }
+          }
         }
         case "terminal_close": {
           const terminalId = String(args.terminal_id || "").trim()
@@ -4743,7 +5219,10 @@ export class AgentSessionRunner {
         case "session_temp_read":
           return { ok: true, ...(await this.readTempFileUnified(session, String(args.filename || ""))) }
         case "session_temp_write":
-          return await this.writeTempFileMirrored(session, String(args.filename || ""), String(args.content || ""))
+          return await this.writeTempFileMirrored(session, String(args.filename || ""), String(args.content || ""), {
+            initiatedBy: "agent",
+            signal,
+          })
         case "session_temp_delete":
           return await this.deleteTempFileEverywhere(session, String(args.filename || ""))
         default:
@@ -4751,7 +5230,7 @@ export class AgentSessionRunner {
       }
     }
 
-    // 1. Server Sandbox Tools (autonomous, works while PC is off; auto-tracks project files in temp/.followg!)
+    // 1. Server Sandbox Tools (autonomous, works while PC is off; PC sync mutations respect session permissionMode)
     if (name.startsWith("sandbox_")) {
       if (!auth.quotas.canUseSandbox) {
         return { ok: false, error: "Sandbox execution is disabled for your user API key." }
@@ -4760,33 +5239,112 @@ export class AgentSessionRunner {
       switch (name) {
         case "sandbox_list_files":
           return { ok: true, files: this.sandbox.listFiles(session.sandboxPath, String(args.path || ".")) }
-        case "sandbox_read_file":
-          return { ok: true, ...this.sandbox.readFile(session.sandboxPath, String(args.path || "")) }
+        case "sandbox_read_file": {
+          const targetPath = String(args.path || "")
+          // Freshness check: if this file is tracked in .followg and PC is online, pull any newer PC edit first!
+          const normPath = targetPath.replace(/\\/g, "/").replace(/^\/+/, "")
+          const trackedState = this.getFollowgState(session)[normPath]
+          if (trackedState?.pcPath && this.canUsePcCapability(session, "followg_stat_read")) {
+            await this.refreshTrackedFileFromPcIfNewer(session, normPath, trackedState.pcPath, signal).catch(() => {})
+          }
+          const readRes = this.sandbox.readFile(session.sandboxPath, targetPath, {
+            startLine: typeof args.start_line === "number" ? args.start_line : undefined,
+            endLine: typeof args.end_line === "number" ? args.end_line : undefined,
+            numbered: true,
+          })
+          const globRules = collectGlobRules(readRes.path)
+          return { ok: true, ...readRes, ...(globRules.length > 0 ? { appliedPluginRules: globRules } : {}) }
+        }
         case "sandbox_write_file": {
           const wr = this.sandbox.writeFile(session.sandboxPath, String(args.path || ""), String(args.content || ""))
           if (rootPath) {
             await this.trackFileInFollowg(session, wr.path, join(rootPath, wr.path), {
               direction: "to_pc",
+              initiatedBy: "agent",
+              signal,
             })
           }
-          return { ok: true, ...wr }
+          const globRules = collectGlobRules(wr.path)
+          return { ok: true, ...wr, ...(globRules.length > 0 ? { appliedPluginRules: globRules } : {}) }
         }
         case "sandbox_edit_file": {
           const ed = this.sandbox.editFile(
             session.sandboxPath,
             String(args.path || ""),
             String(args.old_text || ""),
-            String(args.new_text || "")
+            String(args.new_text || ""),
+            { replaceAll: Boolean(args.replace_all) }
           )
           if (rootPath) {
             await this.trackFileInFollowg(session, ed.path, join(rootPath, ed.path), {
               direction: "to_pc",
+              initiatedBy: "agent",
+              signal,
             })
           }
-          return { ok: true, ...ed }
+          const globRules = collectGlobRules(ed.path)
+          return { ok: true, ...ed, ...(globRules.length > 0 ? { appliedPluginRules: globRules } : {}) }
         }
+        case "sandbox_apply_patch": {
+          const rawEdits = Array.isArray(args.edits) ? args.edits : []
+          const edits = rawEdits.map((e) => {
+            const obj = e && typeof e === "object" ? (e as Record<string, unknown>) : {}
+            return {
+              oldText: String(obj.old_text ?? obj.oldText ?? ""),
+              newText: String(obj.new_text ?? obj.newText ?? ""),
+              replaceAll: Boolean(obj.replace_all ?? obj.replaceAll),
+            }
+          })
+          const patched = this.sandbox.applyPatch(session.sandboxPath, String(args.path || ""), edits)
+          if (rootPath) {
+            await this.trackFileInFollowg(session, patched.path, join(rootPath, patched.path), {
+              direction: "to_pc",
+              initiatedBy: "agent",
+              signal,
+            })
+          }
+          const globRules = collectGlobRules(patched.path)
+          return { ok: true, ...patched, ...(globRules.length > 0 ? { appliedPluginRules: globRules } : {}) }
+        }
+        case "sandbox_grep":
+          return {
+            ok: true,
+            ...this.sandbox.grepFiles(session.sandboxPath, {
+              pattern: String(args.pattern || ""),
+              path: typeof args.path === "string" ? args.path : undefined,
+              glob: typeof args.glob === "string" ? args.glob : undefined,
+              caseInsensitive: Boolean(args.case_insensitive),
+              fixedStrings: Boolean(args.fixed_strings),
+              contextLines: typeof args.context_lines === "number" ? args.context_lines : undefined,
+              outputMode:
+                args.output_mode === "files" || args.output_mode === "count" ? args.output_mode : "content",
+              maxResults: typeof args.max_results === "number" ? args.max_results : undefined,
+            }),
+          }
+        case "sandbox_glob":
+          return {
+            ok: true,
+            ...this.sandbox.globFiles(session.sandboxPath, {
+              pattern: String(args.pattern || "**/*"),
+              path: typeof args.path === "string" ? args.path : undefined,
+              maxResults: typeof args.max_results === "number" ? args.max_results : undefined,
+            }),
+          }
+        case "sandbox_git_status":
+          return { ok: true, ...this.sandbox.getGitStatus(session.sandboxPath) }
+        case "sandbox_git_diff":
+          return {
+            ok: true,
+            ...this.sandbox.getGitDiff(session.sandboxPath, {
+              path: typeof args.path === "string" ? args.path : undefined,
+              staged: Boolean(args.staged),
+            }),
+          }
         case "sandbox_delete_file":
-          return await this.deleteFileEverywhere(session, String(args.path || ""))
+          return await this.deleteFileEverywhere(session, String(args.path || ""), {
+            initiatedBy: "agent",
+            signal,
+          })
         case "sandbox_search_files":
           return { ok: true, matches: this.sandbox.searchFiles(session.sandboxPath, String(args.query || "")) }
         case "sandbox_run_command":
@@ -4818,6 +5376,9 @@ export class AgentSessionRunner {
             name === "pc_read_file" ||
             name === "pc_write_file" ||
             name === "pc_edit_file" ||
+            name === "pc_apply_patch" ||
+            name === "pc_grep" ||
+            name === "pc_glob" ||
             name === "pc_delete_file" ||
             name === "pc_copy_to_sandbox") &&
           typeof effectiveArgs.path === "string"
@@ -4828,7 +5389,7 @@ export class AgentSessionRunner {
           } else if (!p.startsWith("/") && !/^[a-zA-Z]:[\\/]/.test(p) && !p.startsWith("~")) {
             effectiveArgs.path = join(rootPath, p)
           }
-        } else if (name === "pc_list_dir" && !effectiveArgs.path) {
+        } else if ((name === "pc_list_dir" || name === "pc_grep" || name === "pc_glob") && !effectiveArgs.path) {
           effectiveArgs.path = rootPath
         }
       }
@@ -4837,6 +5398,10 @@ export class AgentSessionRunner {
       if (permMode !== "full_access") {
         await this.setSessionStatus(session.id, session.userId, "awaiting_pc_approval", runId)
       }
+      const rpcTimeoutMs =
+        name === "pc_run_command" && typeof effectiveArgs.timeout_sec === "number"
+          ? Math.max(60_000, Math.min(240_000, Math.round(effectiveArgs.timeout_sec * 1000) + 15_000))
+          : undefined
       try {
         const res = await this.pcBridge.requestAndExecutePcTool({
           userId: session.userId,
@@ -4848,11 +5413,19 @@ export class AgentSessionRunner {
           reason: String(effectiveArgs.reason || `Agent requested ${name}`),
           permissionMode: permMode,
           signal,
+          timeoutMs: rpcTimeoutMs,
         })
 
-        // Auto-track accessed/modified PC files (ONLY files, never directories!) in temp/.followg
+        // Auto-track accessed/modified PC files (ONLY full raw files within project root) in temp/.followg
         if (res.ok && res.data && typeof res.data === "object") {
-          const d = res.data as { path?: string; content?: string; deleted?: boolean }
+          const d = res.data as {
+            path?: string
+            content?: string
+            rawContent?: string
+            numbered?: boolean
+            truncated?: boolean
+            deleted?: boolean
+          }
           const resolvedPcPath = d.path || (typeof effectiveArgs.path === "string" ? effectiveArgs.path : "")
 
           if (name === "pc_copy_to_sandbox" && typeof d.content === "string") {
@@ -4862,31 +5435,260 @@ export class AgentSessionRunner {
               await this.trackFileInFollowg(session, written.path, resolvedPcPath, {
                 direction: "from_pc",
                 knownContent: d.content,
+                initiatedBy: "agent",
+                signal,
               })
             }
             return { ok: true, copiedToSandbox: written }
           }
 
-          if ((name === "pc_read_file" || name === "pc_write_file" || name === "pc_edit_file") && resolvedPcPath) {
+          if ((name === "pc_read_file" || name === "pc_write_file" || name === "pc_edit_file" || name === "pc_apply_patch") && resolvedPcPath) {
             const sbRel = mapPcPathToSandboxPath(resolvedPcPath, rootPath)
+            const fullRaw =
+              typeof d.rawContent === "string"
+                ? d.rawContent
+                : !d.numbered && !d.truncated && typeof d.content === "string"
+                  ? d.content
+                  : undefined
             await this.trackFileInFollowg(session, sbRel, resolvedPcPath, {
               direction: "from_pc",
-              knownContent: typeof d.content === "string" ? d.content : undefined,
+              knownContent: fullRaw,
+              initiatedBy: "agent",
+              signal,
             })
+            const globRules = collectGlobRules(sbRel)
+            if (globRules.length > 0) {
+              return { ...res, appliedPluginRules: globRules }
+            }
           }
 
           if (name === "pc_delete_file" && resolvedPcPath) {
             const sbRel = mapPcPathToSandboxPath(resolvedPcPath, rootPath)
-            await this.deleteFileEverywhere(session, sbRel, { pcPathOverride: resolvedPcPath })
+            await this.deleteFileEverywhere(session, sbRel, {
+              pcPathOverride: resolvedPcPath,
+              initiatedBy: "agent",
+              signal,
+            })
           }
         }
         return res
       } finally {
-        await this.setSessionStatus(session.id, session.userId, "running", runId)
+        if (this.isRunActive(session.id, runId) && !signal?.aborted) {
+          await this.setSessionStatus(session.id, session.userId, "running", runId)
+        }
       }
     }
 
     return { ok: false, error: `Unknown tool: ${name}` }
+  }
+
+  /**
+   * Lightweight single-file staleness check before `sandbox_read_file`: if the user edited a
+   * `.followg`-tracked file on their PC since the last sync, pull the latest copy into sandbox first.
+   */
+  private async refreshTrackedFileFromPcIfNewer(
+    session: SessionRecord,
+    sandboxPath: string,
+    pcPath: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const pcRpc = await this.callPcSyncTool(
+      session,
+      "followg_stat_read",
+      { path: pcPath },
+      `Check freshness of ${sandboxPath}`,
+      "fgchk",
+      { initiatedBy: "agent", signal }
+    )
+    if (!pcRpc.ok || !pcRpc.data || typeof pcRpc.data !== "object") return
+    const pc = pcRpc.data as { exists?: boolean; isDir?: boolean; tooLarge?: boolean; sha256?: string; mtimeMs?: number; content?: string }
+    if (!pc.exists || pc.isDir || pc.tooLarge || typeof pc.content !== "string") return
+    const sb = this.sandbox.statAndReadFile(session.sandboxPath, sandboxPath)
+    const state = this.getFollowgState(session)
+    const prev = state[sandboxPath]
+    // Pull only when PC hash changed since last sync AND sandbox wasn't modified locally
+    const pcChanged = Boolean(pc.sha256 && (!prev?.lastHash || pc.sha256 !== prev.lastHash))
+    const sbUnchanged = !sb.exists || !prev?.lastHash || sb.sha256 === prev.lastHash
+    if (pcChanged && sbUnchanged) {
+      this.sandbox.writeFile(session.sandboxPath, sandboxPath, pc.content)
+      const afterSb = this.sandbox.statAndReadFile(session.sandboxPath, sandboxPath)
+      state[sandboxPath] = {
+        sandboxPath,
+        pcPath,
+        lastHash: pc.sha256 || afterSb.sha256 || "",
+        sandboxMtimeMs: afterSb.mtimeMs || Date.now(),
+        pcMtimeMs: pc.mtimeMs || Date.now(),
+        syncedAt: new Date().toISOString(),
+      }
+      await this.patchSessionMetadata(session.id, { followgState: state })
+    }
+  }
+
+  /**
+   * Runs an isolated subagent loop (own clean context window, max 15 steps, depth=1) to offload
+   * heavy exploration/analysis or invoke specialized plugin agents (`agents/*.md`).
+   */
+  private async runDelegatedSubagent(
+    auth: AuthContext,
+    session: SessionRecord,
+    parentRunId: string,
+    opts: {
+      task: string
+      agentName?: string
+      readonly: boolean
+      contextFiles?: string[]
+      maxSteps: number
+      activePlugins: InstalledPlugin[]
+      signal?: AbortSignal
+    }
+  ): Promise<{ ok: boolean; agent: string; steps: number; report: string; error?: string }> {
+    const task = opts.task.trim()
+    if (!task) return { ok: false, agent: "subagent", steps: 0, report: "", error: "task is required" }
+
+    const pluginAgentHit =
+      opts.agentName && this.plugins ? this.plugins.findActiveAgent(opts.activePlugins, opts.agentName) : null
+    const agentLabel = pluginAgentHit
+      ? `${pluginAgentHit.plugin.name}:${pluginAgentHit.agent.name}`
+      : opts.agentName || (opts.readonly ? "research-subagent" : "worker-subagent")
+
+    const maxSteps = Math.max(1, Math.min(15, Math.round(opts.maxSteps || 10)))
+    const allowedByPlugin =
+      pluginAgentHit?.agent.tools && pluginAgentHit.agent.tools.length > 0
+        ? new Set(pluginAgentHit.agent.tools.map((t) => t.toLowerCase()))
+        : null
+
+    const readonlyNames = new Set([
+      "sandbox_list_files",
+      "sandbox_read_file",
+      "sandbox_grep",
+      "sandbox_glob",
+      "sandbox_search_files",
+      "sandbox_git_status",
+      "sandbox_git_diff",
+      "session_temp_read",
+      "session_temp_list",
+      "web_search",
+      "web_fetch",
+    ])
+    const basePool: CanonicalToolDefinition[] = [
+      ...SANDBOX_TOOLS,
+      ...WEB_TOOLS,
+      ...SESSION_TEMP_TOOLS.filter((t) => t.name === "session_temp_read" || t.name === "session_temp_list"),
+    ]
+    const subTools = basePool.filter((t) => {
+      if (opts.readonly && !readonlyNames.has(t.name)) return false
+      if (allowedByPlugin && !allowedByPlugin.has(t.name.toLowerCase())) return false
+      return true
+    })
+
+    const subSystem = [
+      pluginAgentHit?.agent.systemPrompt ||
+        "You are a focused engineering subagent running inside Lessgravity Engine. Complete the assigned subtask thoroughly using the available tools, then return a concise, high-signal report with exact file paths and line numbers.",
+      opts.readonly
+        ? "MODE: READ-ONLY. Inspect and analyze; do not attempt to modify files."
+        : "MODE: WORKSPACE EXECUTION. Complete the focused edit/check cleanly inside the sandbox.",
+      opts.contextFiles && opts.contextFiles.length > 0
+        ? `PRIORITY_FILES_TO_INSPECT: ${opts.contextFiles.join(", ")}`
+        : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n")
+
+    const messages: CanonicalMessage[] = [
+      { role: "system", content: subSystem },
+      { role: "user", content: task },
+    ]
+    const subModel = pluginAgentHit?.agent.model || session.model
+    let finalReport = ""
+    let stepsDone = 0
+
+    for (let s = 0; s < maxSteps; s++) {
+      if (opts.signal?.aborted) {
+        return { ok: false, agent: agentLabel, steps: stepsDone, report: finalReport, error: "Subagent cancelled" }
+      }
+      stepsDone = s + 1
+      this.publishStage(
+        session.userId,
+        session.id,
+        parentRunId,
+        "tool_running",
+        `Субагент (${agentLabel}) · шаг ${stepsDone}/${maxSteps}...`
+      )
+      const res = await this.router.dispatchChat(
+        auth,
+        {
+          model: subModel,
+          messages,
+          tools: subTools.length > 0 ? subTools : undefined,
+          stream: false,
+          sessionId: session.id,
+        },
+        "agent_session",
+        opts.signal
+      )
+      finalReport = (res.content || "").trim()
+      const calls = res.toolCalls || []
+      messages.push({
+        role: "assistant",
+        content: res.content || "",
+        thinking: res.thinking,
+        thinkingSignature: res.thinkingSignature,
+        toolCalls: calls.length > 0 ? calls : undefined,
+      })
+      if (calls.length === 0) break
+
+      for (const tc of calls) {
+        let parsedArgs: Record<string, unknown> = {}
+        try {
+          parsedArgs = JSON.parse(tc.arguments || "{}") as Record<string, unknown>
+        } catch (err) {
+          messages.push({
+            role: "tool",
+            toolCallId: tc.id,
+            toolName: tc.name,
+            content: JSON.stringify({
+              ok: false,
+              error: `Invalid JSON arguments: ${err instanceof Error ? err.message : String(err)}`,
+            }),
+          })
+          continue
+        }
+        const allowed = subTools.some((t) => t.name === tc.name)
+        let toolOut: unknown
+        if (!allowed) {
+          toolOut = { ok: false, error: `Tool '${tc.name}' is not permitted in this subagent.` }
+        } else {
+          try {
+            toolOut = await this.executeToolCall(
+              auth,
+              session,
+              parentRunId,
+              tc.id,
+              tc.name,
+              parsedArgs,
+              opts.signal,
+              { activePlugins: opts.activePlugins, isSubagent: true }
+            )
+          } catch (err) {
+            toolOut = { ok: false, error: err instanceof Error ? err.message : String(err) }
+          }
+        }
+        const rawStr = typeof toolOut === "string" ? toolOut : JSON.stringify(toolOut)
+        messages.push({
+          role: "tool",
+          toolCallId: tc.id,
+          toolName: tc.name,
+          content: trimToolResultForPrompt(rawStr, 0),
+        })
+      }
+    }
+
+    return {
+      ok: true,
+      agent: agentLabel,
+      steps: stepsDone,
+      report: finalReport.slice(0, 16_000) || "(subagent completed without text summary)",
+    }
   }
 
   async enhancePrompt(
