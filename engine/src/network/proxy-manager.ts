@@ -234,6 +234,7 @@ export class ProxyManager {
   public readonly singbox: SingboxManager
   private canaryTimer: ReturnType<typeof setInterval> | null = null
   private readonly agentCache = new Map<string, http.Agent>()
+  private readonly tunnelRouteCache = new Map<string, { route: ResolvedRoute; expiresAt: number }>()
 
   private getOrCreateProxyAgent(proxyUrl: string): http.Agent {
     let cached = this.agentCache.get(proxyUrl)
@@ -300,6 +301,7 @@ export class ProxyManager {
       agent.destroy()
     }
     this.agentCache.clear()
+    this.tunnelRouteCache.clear()
     this.singbox.stop()
   }
 
@@ -623,6 +625,7 @@ export class ProxyManager {
 
     const settings = this.database.getSettings()
     await this.singbox.reload(singboxNodes, settings.dohServers)
+    this.tunnelRouteCache.clear()
   }
 
   getEffectiveProxyUrl(proxy: ProxyRecord): string | null {
@@ -1133,7 +1136,7 @@ export class ProxyManager {
       if (isFreshGoogleVerified(route.proxy)) {
         return { ...route, googleGeoVerified: true }
       }
-      const probe = await this.probeProxyGoogleGeo(route.proxy, 4000)
+      const probe = await this.probeProxyGoogleGeo(route.proxy, 2600)
       await markGoogleProbeOutcome(route.proxy.id, probe).catch(() => {})
       return {
         ...route,
@@ -1143,9 +1146,10 @@ export class ProxyManager {
       }
     }
 
-    // Auto / pool mode: probe candidate proxies in parallel batches of 6 until we find a Google-clean IP
+    // Auto / pool mode: race batches of 6 proxies and return IMMEDIATELY on the FIRST clean node
+    // (never wait 2.5-4s for dead proxies in the same batch to time out once a fast clean node responds!)
     const tried = new Set<string>(options?.excludeProxyIds || [])
-    const maxProbes = Math.max(6, Math.min(options?.maxProbes ?? 40, 60))
+    const maxProbes = Math.max(6, Math.min(options?.maxProbes ?? 36, 60))
     let firstFallback: ResolvedRoute | null = null
     let probesRun = 0
 
@@ -1168,22 +1172,37 @@ export class ProxyManager {
       }
 
       if (batch.length === 0) break
-
-      const probeResults = await Promise.all(
-        batch.map(async (cand) => ({
-          cand,
-          probe: await this.probeProxyGoogleGeo(cand.proxy!, 3800),
-        }))
-      )
       probesRun += batch.length
 
-      // Persist probe outcomes for all tested proxies in this batch
-      await Promise.all(
-        probeResults.map(({ cand, probe }) => markGoogleProbeOutcome(cand.proxy!.id, probe).catch(() => {}))
-      )
+      // Launch all probes in the batch concurrently and settle the moment ANY candidate succeeds
+      const finishedPersists: Promise<void>[] = []
+      const winner = await new Promise<{ cand: ResolvedRoute; probe: GoogleGeoProbeResult } | null>((resolveBatch) => {
+        let settled = false
+        let remaining = batch.length
+        for (const cand of batch) {
+          this.probeProxyGoogleGeo(cand.proxy!, 2500)
+            .then((probe) => {
+              if (probe.ok && !settled) {
+                settled = true
+                resolveBatch({ cand, probe })
+                return
+              }
+              finishedPersists.push(markGoogleProbeOutcome(cand.proxy!.id, probe).catch(() => {}))
+              remaining--
+              if (!settled && remaining <= 0) resolveBatch(null)
+            })
+            .catch(() => {
+              remaining--
+              if (!settled && remaining <= 0) resolveBatch(null)
+            })
+        }
+      })
 
-      const winner = probeResults.find((r) => r.probe.ok)
       if (winner) {
+        await Promise.all([
+          markGoogleProbeOutcome(winner.cand.proxy!.id, winner.probe).catch(() => {}),
+          ...finishedPersists,
+        ])
         return {
           ...winner.cand,
           googleHl: winner.probe.hl,
@@ -1191,7 +1210,11 @@ export class ProxyManager {
         }
       }
 
-      for (const { cand } of probeResults) {
+      if (finishedPersists.length > 0) {
+        await Promise.all(finishedPersists)
+      }
+
+      for (const cand of batch) {
         tried.add(cand.proxy!.id)
       }
     }
@@ -1233,20 +1256,34 @@ export class ProxyManager {
     const mode = params.proxyMode || (params.proxyId ? "specific" : "auto")
     const targetUrl = `${port === 443 ? "https" : "http"}://${host}:${port}/`
 
-    const route =
-      params.preferGoogleClean && mode !== "direct" && !params.proxyId
-        ? await this.resolveGoogleCleanRoute({
-            preferredProxyMode: mode,
-            preferredProxyId: params.proxyId ?? null,
-            stickyCountry: params.proxyCountry ?? null,
-            ownerUserId: params.ownerUserId ?? null,
-          })
-        : await this.resolveRoute(targetUrl, {
-            preferredProxyMode: mode,
-            preferredProxyId: params.proxyId ?? null,
-            stickyCountry: params.proxyCountry ?? null,
-            ownerUserId: params.ownerUserId ?? null,
-          })
+    // Fast 15s in-memory route cache so 25+ parallel HTTPS assets inside the login browser
+    // do NOT hit PostgreSQL or re-probe proxies on every single TCP socket!
+    const cacheKey = `${mode}|${params.proxyId || ""}|${params.proxyCountry || ""}|${params.ownerUserId || ""}|${params.preferGoogleClean ? "g" : "n"}`
+    const cached = this.tunnelRouteCache.get(cacheKey)
+    let route: ResolvedRoute
+    if (cached && cached.expiresAt > Date.now()) {
+      route = cached.route
+    } else {
+      route =
+        params.preferGoogleClean && mode !== "direct" && !params.proxyId
+          ? await this.resolveGoogleCleanRoute({
+              preferredProxyMode: mode,
+              preferredProxyId: params.proxyId ?? null,
+              stickyCountry: params.proxyCountry ?? null,
+              ownerUserId: params.ownerUserId ?? null,
+            })
+          : await this.resolveRoute(targetUrl, {
+              preferredProxyMode: mode,
+              preferredProxyId: params.proxyId ?? null,
+              stickyCountry: params.proxyCountry ?? null,
+              ownerUserId: params.ownerUserId ?? null,
+            })
+      this.tunnelRouteCache.set(cacheKey, { route, expiresAt: Date.now() + 15_000 })
+      if (this.tunnelRouteCache.size > 64) {
+        const oldestKey = this.tunnelRouteCache.keys().next().value
+        if (oldestKey) this.tunnelRouteCache.delete(oldestKey)
+      }
+    }
 
     if (route.mode === "direct" || !route.effectiveProxyUrl) {
       // Prevent DNS-rebinding SSRF when tunneling directly from Engine

@@ -479,7 +479,7 @@ export class OAuthManager {
             latencyMs: 0,
             blocked: true,
             domainOnly: true,
-            domainCooldownSec: 1800,
+            domainCooldownSec: 180,
             error: rawReason.slice(0, 220),
           }
           await this.proxies.recordProxyOutcome(extra.resolvedProxyId, GOOGLE_GEO_CACHE_KEY, outcome).catch(() => {})
@@ -489,8 +489,8 @@ export class OAuthManager {
         const proxyTag = extra.resolvedProxyName ? ` (прокси: ${extra.resolvedProxyName})` : ""
         const geoHint = isGeoBlock
           ? extra.resolvedProxyId
-            ? `${proxyTag} — этот прокси отмечен как недоступный для Google, попробуйте войти снова (подберётся другой чистый узел) или выберите другой узел вручную.`
-            : " — выберите рабочий прокси (например, Авто или другую страну) вместо «Нет (напрямую)» и попробуйте снова."
+            ? `${proxyTag}. Проверьте страну самого Google-аккаунта на policies.google.com/terms (если там «Россия», официальный agy --hub отказывает с любого VPN — нужен не-RU аккаунт или смена региона) либо попробуйте прокси другого провайдера.`
+            : " — выберите рабочий зарубежный прокси вместо «Нет (напрямую)» и проверьте, что страна Google-аккаунта не Россия (policies.google.com/terms)."
           : ""
         await this.database.execute("DELETE FROM oauth_states WHERE state = ?", [params.state]).catch(() => {})
         throw new Error(`${rawReason}${geoHint}`)
