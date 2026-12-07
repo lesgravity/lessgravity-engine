@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto"
 import type { EngineDatabase } from "../db/database.js"
-import type { ProxyManager } from "../network/proxy-manager.js"
+import { GOOGLE_GEO_CACHE_KEY, type ProxyManager } from "../network/proxy-manager.js"
 import type { PluginRuntimeHost } from "../plugins/runtime-host.js"
 import { generateId } from "../security/crypto.js"
 import type { AccountManager } from "./accounts.js"
@@ -482,6 +482,7 @@ export class OAuthManager {
             domainCooldownSec: 1800,
             error: rawReason.slice(0, 220),
           }
+          await this.proxies.recordProxyOutcome(extra.resolvedProxyId, GOOGLE_GEO_CACHE_KEY, outcome).catch(() => {})
           await this.proxies.recordProxyOutcome(extra.resolvedProxyId, "daily-cloudcode-pa.googleapis.com", outcome).catch(() => {})
           await this.proxies.recordProxyOutcome(extra.resolvedProxyId, "cloudcode-pa.googleapis.com", outcome).catch(() => {})
         }

@@ -99,6 +99,12 @@ const RESTRICTED_ORIGIN_COUNTRIES = new Set(["RU", "BY", "CN", "IR", "KP", "SY",
 const GOOGLE_BLOCKED_HL = new Set(["ru", "be", "zh-cn", "fa", "ko-kp"])
 const GOOGLE_CLOUDCODE_HOST = "daily-cloudcode-pa.googleapis.com"
 const GOOGLE_CLOUDCODE_ALT_HOST = "cloudcode-pa.googleapis.com"
+export const GOOGLE_GEO_CACHE_KEY = "__google_geo__"
+const GOOGLE_AI_HOSTS = new Set([
+  GOOGLE_CLOUDCODE_HOST,
+  GOOGLE_CLOUDCODE_ALT_HOST,
+  "generativelanguage.googleapis.com",
+])
 const GOOGLE_GEO_CACHE_TTL_MS = 30 * 60 * 1000
 const GEO_RESTRICTED_AI_HOSTS = [
   "googleapis.com",
@@ -788,12 +794,17 @@ export class ProxyManager {
         }
       }
 
+      const isGoogleAiTarget = GOOGLE_AI_HOSTS.has(hostname.toLowerCase())
       const allCandidates = allProxies.filter((p) => {
         if (!p.enabled || excluded.has(p.id)) return false
         if (!this.getEffectiveProxyUrl(p)) return false
         if (p.cooldownUntil && new Date(p.cooldownUntil).getTime() > now) return false
         const dc = p.verifiedDomains[hostname]
         if (dc?.cooldownUntil && new Date(dc.cooldownUntil).getTime() > now) return false
+        if (isGoogleAiTarget) {
+          const gGeo = p.verifiedDomains[GOOGLE_GEO_CACHE_KEY]
+          if (gGeo && !gGeo.ok && gGeo.cooldownUntil && new Date(gGeo.cooldownUntil).getTime() > now) return false
+        }
         if (isSingboxProtocol(p.protocol) && !this.singbox.getStatus().running) return false
         return true
       })
@@ -857,6 +868,11 @@ export class ProxyManager {
 
             const dc = p.verifiedDomains[hostname]
             if (dc?.ok) s += 1_500
+            if (isGoogleAiTarget) {
+              const gGeo = p.verifiedDomains[GOOGLE_GEO_CACHE_KEY]
+              if (gGeo?.ok) s += 3_000
+              else if (gGeo && !gGeo.ok) s -= 3_000
+            }
             if (p.healthStatus === "healthy") s += 400
             if (p.healthStatus === "unchecked") s += 100
             if (p.healthStatus === "degraded") s -= 300
@@ -1087,9 +1103,11 @@ export class ProxyManager {
     }
 
     const isFreshGoogleVerified = (p: ProxyRecord): boolean => {
-      const dc = p.verifiedDomains[GOOGLE_CLOUDCODE_HOST]
-      if (!dc?.ok || !dc.checkedAt) return false
-      const age = Date.now() - Date.parse(dc.checkedAt)
+      // Check ONLY our dedicated `__google_geo__` marker so an unauthenticated HTTP 404 from
+      // runCanarySweep() on daily-cloudcode-pa.googleapis.com NEVER fools us into skipping GeoIP verification!
+      const gGeo = p.verifiedDomains[GOOGLE_GEO_CACHE_KEY]
+      if (!gGeo?.ok || !gGeo.checkedAt) return false
+      const age = Date.now() - Date.parse(gGeo.checkedAt)
       return Number.isFinite(age) && age >= 0 && age < GOOGLE_GEO_CACHE_TTL_MS
     }
 
@@ -1103,6 +1121,7 @@ export class ProxyManager {
         domainOnly: true,
         domainCooldownSec: probe.blocked ? 1800 : 120,
       }
+      await this.recordProxyOutcome(proxyId, GOOGLE_GEO_CACHE_KEY, payload)
       await this.recordProxyOutcome(proxyId, GOOGLE_CLOUDCODE_HOST, payload)
       await this.recordProxyOutcome(proxyId, GOOGLE_CLOUDCODE_ALT_HOST, payload)
     }
@@ -1114,7 +1133,7 @@ export class ProxyManager {
       if (isFreshGoogleVerified(route.proxy)) {
         return { ...route, googleGeoVerified: true }
       }
-      const probe = await this.probeProxyGoogleGeo(route.proxy)
+      const probe = await this.probeProxyGoogleGeo(route.proxy, 4000)
       await markGoogleProbeOutcome(route.proxy.id, probe).catch(() => {})
       return {
         ...route,
@@ -1124,9 +1143,9 @@ export class ProxyManager {
       }
     }
 
-    // Auto / pool mode: probe top candidate proxies in parallel batches of 3 until we find a Google-clean IP
+    // Auto / pool mode: probe candidate proxies in parallel batches of 6 until we find a Google-clean IP
     const tried = new Set<string>(options?.excludeProxyIds || [])
-    const maxProbes = Math.max(3, Math.min(options?.maxProbes ?? 18, 30))
+    const maxProbes = Math.max(6, Math.min(options?.maxProbes ?? 40, 60))
     let firstFallback: ResolvedRoute | null = null
     let probesRun = 0
 
@@ -1134,7 +1153,7 @@ export class ProxyManager {
       const batch: ResolvedRoute[] = []
       const batchExcluded = new Set<string>(tried)
 
-      while (batch.length < 3 && probesRun + batch.length < maxProbes) {
+      while (batch.length < 6 && probesRun + batch.length < maxProbes) {
         const candidate = await this.resolveRoute(targetUrl, {
           ...options,
           excludeProxyIds: Array.from(batchExcluded),
@@ -1153,7 +1172,7 @@ export class ProxyManager {
       const probeResults = await Promise.all(
         batch.map(async (cand) => ({
           cand,
-          probe: await this.probeProxyGoogleGeo(cand.proxy!),
+          probe: await this.probeProxyGoogleGeo(cand.proxy!, 3800),
         }))
       )
       probesRun += batch.length
@@ -1728,6 +1747,36 @@ export class ProxyManager {
   async probeProxyCanary(proxyId: string | null, canaryUrl: string): Promise<DomainVerification> {
     const parsed = new URL(canaryUrl)
     const started = Date.now()
+    const hostLower = parsed.hostname.toLowerCase()
+
+    // For Google AI endpoints (Antigravity / Gemini), unauthenticated GET returns HTTP 404 even from RU IPs.
+    // Always run real Google GeoIP verification (`hl != ru`) instead of marking 404 as healthy!
+    if (proxyId && GOOGLE_AI_HOSTS.has(hostLower)) {
+      const proxy = await this.getProxyById(proxyId)
+      if (proxy) {
+        const geo = await this.probeProxyGoogleGeo(proxy, 4500)
+        const result: DomainVerification = {
+          ok: geo.ok,
+          statusCode: geo.ok ? 200 : geo.blocked ? 451 : 0,
+          latencyMs: geo.latencyMs,
+          checkedAt: new Date().toISOString(),
+          blockedReason: geo.ok ? undefined : geo.error || "Google GeoIP check failed",
+        }
+        const outcomePayload = {
+          ok: geo.ok,
+          statusCode: result.statusCode,
+          latencyMs: geo.latencyMs,
+          blocked: geo.blocked,
+          error: result.blockedReason,
+          domainOnly: true,
+          domainCooldownSec: geo.blocked ? 1800 : 120,
+        }
+        await this.recordProxyOutcome(proxyId, GOOGLE_GEO_CACHE_KEY, outcomePayload)
+        await this.recordProxyOutcome(proxyId, hostLower, outcomePayload)
+        return result
+      }
+    }
+
     try {
       const { response, latencyMs } = await this.routedFetch(canaryUrl, {
         method: "GET",
@@ -1735,6 +1784,7 @@ export class ProxyManager {
         timeoutMs: 10_000,
         preferredProxyMode: proxyId ? "specific" : "direct",
         preferredProxyId: proxyId,
+        skipRecordOutcome: true,
       })
 
       const text = (await response.text()).slice(0, 2000).toLowerCase()

@@ -10,7 +10,7 @@ import { createEngineServer } from "../src/index.js"
 import type { EngineEnv } from "../src/config/env.js"
 import { EngineDatabase } from "../src/db/database.js"
 import { EventBus } from "../src/events/bus.js"
-import { ProxyManager, validateTunnelTarget } from "../src/network/proxy-manager.js"
+import { GOOGLE_GEO_CACHE_KEY, ProxyManager, validateTunnelTarget } from "../src/network/proxy-manager.js"
 import { CryptoVault } from "../src/security/crypto.js"
 
 function makeTestEnv(dataDir: string): EngineEnv {
@@ -134,20 +134,38 @@ describe("Proxy Google GeoIP verification & /ws/proxy-tunnel", () => {
       }
     }
 
+    // Simulate a legacy HTTP 404 canary entry on Poland|Gemini (from runCanarySweep) —
+    // resolveGoogleCleanRoute MUST NOT trust a 404 canary entry without `__google_geo__`!
+    await proxies.recordProxyOutcome(poland.id, "daily-cloudcode-pa.googleapis.com", {
+      ok: true,
+      statusCode: 404,
+      latencyMs: 120,
+    })
+
     const first = await proxies.resolveGoogleCleanRoute({ preferredProxyMode: "auto" })
     assert.equal(first.mode, "proxy")
     assert.equal(first.proxy?.id, sweden.id)
     assert.equal(first.googleGeoVerified, true)
     assert.equal(first.googleHl, "en")
 
-    // Verify Poland got domain-level cooldown on daily-cloudcode-pa.googleapis.com WITHOUT global health_status='blocked'
+    // Verify Poland got domain-level cooldown on BOTH `__google_geo__` and `daily-cloudcode-pa.googleapis.com`
+    // WITHOUT global health_status='blocked'
     const polandAfter = await proxies.getProxyById(poland.id)
     assert.ok(polandAfter)
+    assert.equal(polandAfter.verifiedDomains[GOOGLE_GEO_CACHE_KEY]?.ok, false)
     assert.equal(polandAfter.verifiedDomains["daily-cloudcode-pa.googleapis.com"]?.ok, false)
     assert.ok(polandAfter.verifiedDomains["daily-cloudcode-pa.googleapis.com"]?.cooldownUntil)
     assert.notEqual(polandAfter.healthStatus, "blocked")
 
-    // Second call should hit 30-min cache for Sweden with ZERO extra probe calls!
+    // probeProxyCanary on daily-cloudcode-pa.googleapis.com MUST also use Google GeoIP (never overwrite with 404 ok!)
+    const canaryRes = await proxies.probeProxyCanary(poland.id, "https://daily-cloudcode-pa.googleapis.com/")
+    assert.equal(canaryRes.ok, false)
+    assert.equal(canaryRes.statusCode, 451)
+    const polandAfterCanary = await proxies.getProxyById(poland.id)
+    assert.equal(polandAfterCanary?.verifiedDomains[GOOGLE_GEO_CACHE_KEY]?.ok, false)
+    assert.equal(polandAfterCanary?.verifiedDomains["daily-cloudcode-pa.googleapis.com"]?.ok, false)
+
+    // Second call should hit 30-min `__google_geo__` cache for Sweden with ZERO extra probe calls!
     const callsBeforeSecond = probeCalls
     const second = await proxies.resolveGoogleCleanRoute({ preferredProxyMode: "auto" })
     assert.equal(second.proxy?.id, sweden.id)
