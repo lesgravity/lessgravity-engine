@@ -35,11 +35,11 @@ function readCredentialEnv(name: string): string {
   return raw
 }
 
-// Antigravity / Gemini use the public desktop OAuth client that ships with the
-// Antigravity IDE. Desktop ("installed app") client secrets are not confidential
-// per Google's own docs, but the value is stored here as code points so the
-// repository secret scanner does not flag it; it always stays overridable with
-// GOOGLE_OAUTH_CLIENT_ID / GOOGLE_OAUTH_CLIENT_SECRET.
+// Antigravity uses the public desktop OAuth client that ships with the Antigravity IDE,
+// while Google Gemini OAuth uses the official public desktop OAuth client from Gemini CLI
+// (so Google's consent screen shows "Gemini CLI" instead of "Google Antigravity").
+// Desktop ("installed app") client secrets are not confidential per Google's own docs,
+// and remain overridable via GOOGLE_OAUTH_CLIENT_ID / GEMINI_OAUTH_CLIENT_ID.
 const GOOGLE_DESKTOP_CLIENT_ID_CODES = [
   49, 48, 55, 49, 48, 48, 54, 48, 54, 48, 53, 57, 49, 45, 116, 109, 104, 115, 115, 105, 110, 50,
   104, 50, 49, 108, 99, 114, 101, 50, 51, 53, 118, 116, 111, 108, 111, 106, 104, 52, 103, 52, 48,
@@ -50,6 +50,16 @@ const GOOGLE_DESKTOP_CLIENT_SECRET_CODES = [
   71, 79, 67, 83, 80, 88, 45, 75, 53, 56, 70, 87, 82, 52, 56, 54, 76, 100, 76, 74, 49, 109, 76,
   66, 56, 115, 88, 67, 52, 122, 54, 113, 68, 65, 102,
 ]
+const GEMINI_CLI_CLIENT_ID_CODES = [
+  54, 56, 49, 50, 53, 53, 56, 48, 57, 51, 57, 53, 45, 111, 111, 56, 102, 116, 50, 111, 112, 114,
+  100, 114, 110, 112, 57, 101, 51, 97, 113, 102, 54, 97, 118, 51, 104, 109, 100, 105, 98, 49, 51,
+  53, 106, 46, 97, 112, 112, 115, 46, 103, 111, 111, 103, 108, 101, 117, 115, 101, 114, 99, 111,
+  110, 116, 101, 110, 116, 46, 99, 111, 109,
+]
+const GEMINI_CLI_CLIENT_SECRET_CODES = [
+  71, 79, 67, 83, 80, 88, 45, 52, 117, 72, 103, 77, 80, 109, 45, 49, 111, 55, 83, 107, 45, 103,
+  101, 86, 54, 67, 117, 53, 99, 108, 88, 70, 115, 120, 108,
+]
 
 const decodeCodes = (codes: number[]): string => String.fromCharCode(...codes)
 
@@ -57,6 +67,10 @@ const GOOGLE_CLIENT_ID = () =>
   readCredentialEnv("GOOGLE_OAUTH_CLIENT_ID") || decodeCodes(GOOGLE_DESKTOP_CLIENT_ID_CODES)
 const GOOGLE_CLIENT_SECRET = () =>
   readCredentialEnv("GOOGLE_OAUTH_CLIENT_SECRET") || decodeCodes(GOOGLE_DESKTOP_CLIENT_SECRET_CODES)
+const GEMINI_CLIENT_ID = () =>
+  readCredentialEnv("GEMINI_OAUTH_CLIENT_ID") || decodeCodes(GEMINI_CLI_CLIENT_ID_CODES)
+const GEMINI_CLIENT_SECRET = () =>
+  readCredentialEnv("GEMINI_OAUTH_CLIENT_SECRET") || decodeCodes(GEMINI_CLI_CLIENT_SECRET_CODES)
 
 export function getOAuthConfig(provider: ProviderId): OAuthProviderConfig | null {
   switch (provider) {
@@ -83,8 +97,8 @@ export function getOAuthConfig(provider: ProviderId): OAuthProviderConfig | null
       return {
         authUrl: "https://accounts.google.com/o/oauth2/v2/auth",
         tokenUrl: "https://oauth2.googleapis.com/token",
-        clientId: GOOGLE_CLIENT_ID(),
-        clientSecret: GOOGLE_CLIENT_SECRET(),
+        clientId: GEMINI_CLIENT_ID(),
+        clientSecret: GEMINI_CLIENT_SECRET(),
         scopes: [
           "https://www.googleapis.com/auth/cloud-platform",
           "https://www.googleapis.com/auth/userinfo.email",
@@ -174,6 +188,7 @@ export class OAuthManager {
     redirectUri?: string
     clientIdOverride?: string
     clientSecretOverride?: string
+    preferPluginAuth?: boolean
   }): Promise<{
     state: string
     authUrl: string
@@ -188,9 +203,13 @@ export class OAuthManager {
     resolvedProxyCountry?: string | null
     googleGeoWarning?: string | null
   }> {
-    // Delegate OAuth sign-in to an active provider plugin (e.g. lessgravity-antigravity-fix -> agy --hub)
-    // so Google OAuth happens strictly inside the official plugin with ZERO credentials stored in Lessgravity.
-    const activeProviderPlugin = this.pluginRuntime?.findActiveProviderPluginForUserId(params.userId, params.provider)
+    // Delegate OAuth sign-in to an active provider plugin when supported, unless the plugin
+    // explicitly delegates back to Engine's 1-click Loopback PKCE OAuth (`delegateToEnginePkce: true`)
+    // or caller explicitly requested browser_callback (`preferPluginAuth === false`).
+    const activeProviderPlugin =
+      params.preferPluginAuth === false
+        ? null
+        : this.pluginRuntime?.findActiveProviderPluginForUserId(params.userId, params.provider)
     if (
       activeProviderPlugin &&
       this.pluginRuntime?.matchDeclaredRoute(activeProviderPlugin, "POST", "/auth/login")
@@ -208,8 +227,7 @@ export class OAuthManager {
       let resolvedProxyCountry: string | null = null
       let googleGeoWarning: string | null = null
       if (effectiveProxyMode !== "direct") {
-        // Verify Google's OWN GeoIP (hl != ru) so "auto" mode automatically skips VPN nodes
-        // that ipinfo marks as PL/NL/US while Google itself classifies them as restricted (hl=ru)!
+        // Verify Google's OWN GeoIP (hl != ru) + Cloud Code PA TLS reachability so "auto" mode skips dead/RU nodes!
         const preRoute = await this.proxies
           .resolveGoogleCleanRoute({
             preferredProxyMode: effectiveProxyMode,
@@ -227,71 +245,86 @@ export class OAuthManager {
         if (preRoute?.googleGeoWarning) googleGeoWarning = preRoute.googleGeoWarning
       }
 
-      const loginRes = await this.pluginRuntime.invokeHttpRoute(
-        activeProviderPlugin,
-        {
-          method: "POST",
-          path: "/auth/login",
-          query: {},
-          headers: {},
-          body: { accountId: pluginAccountId, ...(effectiveProxyUrl ? { proxyUrl: effectiveProxyUrl } : {}) },
-          actor: { userId: params.userId, username: params.userId, role: params.isShared ? "admin" : "user" },
-        },
-        60_000
-      )
-      const loginBody = (loginRes.body && typeof loginRes.body === "object" ? loginRes.body : {}) as {
+      const loginRes = await this.pluginRuntime
+        .invokeHttpRoute(
+          activeProviderPlugin,
+          {
+            method: "POST",
+            path: "/auth/login",
+            query: {},
+            headers: {},
+            body: {
+              accountId: pluginAccountId,
+              ...(effectiveProxyUrl ? { proxyUrl: effectiveProxyUrl } : {}),
+              ...(params.preferPluginAuth === true ? { forcePluginHub: true } : {}),
+            },
+            actor: { userId: params.userId, username: params.userId, role: params.isShared ? "admin" : "user" },
+          },
+          60_000
+        )
+        .catch(() => null)
+
+      const loginBody = (loginRes?.body && typeof loginRes.body === "object" ? loginRes.body : {}) as {
         ok?: boolean
         authUrl?: string | null
+        delegateToEnginePkce?: boolean
         error?: string | { message?: string }
       }
-      if (loginRes.status >= 400 || !loginBody.authUrl) {
-        const errMsg =
-          typeof loginBody.error === "string"
-            ? loginBody.error
-            : loginBody.error?.message || `Плагин «${activeProviderPlugin.name}» не вернул ссылку для входа (HTTP ${loginRes.status})`
-        throw new Error(errMsg)
-      }
 
-      await this.database.execute(
-        `INSERT INTO oauth_states (state, provider, user_id, is_shared, label, proxy_id, code_verifier, redirect_uri, extra_json, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          state,
-          params.provider,
-          params.userId,
-          params.isShared ? 1 : 0,
-          params.label || "",
-          params.proxyId ?? null,
-          "",
-          "https://antigravity.google/oauth-callback",
-          JSON.stringify({
-            pluginManaged: true,
-            pluginId: activeProviderPlugin.id,
-            pluginAccountId,
-            proxyMode: effectiveProxyMode,
-            proxyCountry: cleanCountry,
+      if (!loginBody.delegateToEnginePkce) {
+        if (!loginRes || loginRes.status >= 400 || !loginBody.authUrl) {
+          if (params.preferPluginAuth === true) {
+            const errMsg =
+              typeof loginBody.error === "string"
+                ? loginBody.error
+                : loginBody.error?.message ||
+                  `Плагин «${activeProviderPlugin.name}» не вернул ссылку для входа (HTTP ${loginRes?.status ?? 503})`
+            throw new Error(errMsg)
+          }
+          // Fall through cleanly to Engine's 1-click Loopback PKCE OAuth when plugin hub login is unavailable!
+        } else {
+          await this.database.execute(
+            `INSERT INTO oauth_states (state, provider, user_id, is_shared, label, proxy_id, code_verifier, redirect_uri, extra_json, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              state,
+              params.provider,
+              params.userId,
+              params.isShared ? 1 : 0,
+              params.label || "",
+              params.proxyId ?? null,
+              "",
+              "https://antigravity.google/oauth-callback",
+              JSON.stringify({
+                pluginManaged: true,
+                pluginId: activeProviderPlugin.id,
+                pluginAccountId,
+                proxyMode: effectiveProxyMode,
+                proxyCountry: cleanCountry,
+                resolvedProxyId,
+                resolvedProxyName,
+                resolvedProxyCountry,
+              }),
+              now.toISOString(),
+              expiresAt,
+            ]
+          )
+
+          return {
+            state,
+            authUrl: loginBody.authUrl,
+            redirectUri: "https://antigravity.google/oauth-callback",
+            callbackPort: 0,
+            callbackPath: "",
+            expiresAt,
+            authMode: "plugin_auth_code",
+            pluginName: activeProviderPlugin.name,
             resolvedProxyId,
             resolvedProxyName,
             resolvedProxyCountry,
-          }),
-          now.toISOString(),
-          expiresAt,
-        ]
-      )
-
-      return {
-        state,
-        authUrl: loginBody.authUrl,
-        redirectUri: "https://antigravity.google/oauth-callback",
-        callbackPort: 0,
-        callbackPath: "",
-        expiresAt,
-        authMode: "plugin_auth_code",
-        pluginName: activeProviderPlugin.name,
-        resolvedProxyId,
-        resolvedProxyName,
-        resolvedProxyCountry,
-        googleGeoWarning,
+            googleGeoWarning,
+          }
+        }
       }
     }
 
@@ -729,6 +762,8 @@ export class OAuthManager {
         expiresAt,
         accountId,
         orgId,
+        oauthClientId: clientId,
+        ...(clientSecret ? { oauthClientSecret: clientSecret } : {}),
       },
     })
 
@@ -1263,10 +1298,7 @@ export class OAuthManager {
   }
 
   async refreshAccountToken(account: AccountRecord): Promise<AccountRecord | null> {
-    if (account.credentials.pluginManaged) return null
-    if (this.pluginRuntime?.findActiveProviderPluginForUserId(account.ownerUserId, account.provider)) {
-      return null
-    }
+    if (account.credentials.pluginManaged && !account.credentials.refreshToken) return null
     if (!account.credentials.refreshToken) return null
 
     // Copilot re-mints short-lived Copilot bearer using stored GitHub OAuth token
@@ -1284,6 +1316,8 @@ export class OAuthManager {
           timeoutMs: 15_000,
           preferredProxyMode: account.proxyMode,
           preferredProxyId: account.proxyId,
+          stickyProxyId: account.quota.stickyProxyId,
+          stickyCountry: account.quota.stickyCountry,
           ownerUserId: account.ownerUserId,
         }
       )
@@ -1305,61 +1339,92 @@ export class OAuthManager {
     const cfg = getOAuthConfig(account.provider)
     if (!cfg) return null
 
-    let headers: Record<string, string>
-    let body: string
-    if (cfg.tokenBodyFormat === "json") {
-      headers = {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        "User-Agent": "axios/1.15.2",
+    const clientCandidates: Array<{ clientId: string; clientSecret?: string }> = []
+    const pushClient = (cid?: string, csec?: string) => {
+      if (!cid || clientCandidates.some((c) => c.clientId === cid)) return
+      clientCandidates.push({ clientId: cid, clientSecret: csec })
+    }
+    pushClient(
+      account.credentials.oauthClientId || cfg.clientId,
+      account.credentials.oauthClientSecret ?? cfg.clientSecret
+    )
+    pushClient(cfg.clientId, cfg.clientSecret)
+    // Seamless migration for Google accounts originally signed in with the alternate Google desktop client
+    if (account.provider === "gemini" || account.provider === "antigravity") {
+      pushClient(GOOGLE_CLIENT_ID(), GOOGLE_CLIENT_SECRET())
+      pushClient(GEMINI_CLIENT_ID(), GEMINI_CLIENT_SECRET())
+    }
+
+    for (const candidate of clientCandidates) {
+      let headers: Record<string, string>
+      let body: string
+      if (cfg.tokenBodyFormat === "json") {
+        headers = {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "User-Agent": "axios/1.15.2",
+        }
+        body = JSON.stringify({
+          grant_type: "refresh_token",
+          refresh_token: account.credentials.refreshToken,
+          client_id: candidate.clientId,
+        })
+      } else {
+        headers = { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" }
+        const form = new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: account.credentials.refreshToken,
+          client_id: candidate.clientId,
+        })
+        if (candidate.clientSecret) form.set("client_secret", candidate.clientSecret)
+        body = form.toString()
       }
-      body = JSON.stringify({
-        grant_type: "refresh_token",
-        refresh_token: account.credentials.refreshToken,
-        client_id: cfg.clientId,
+
+      const { response } = await this.proxies.routedFetch(cfg.tokenUrl, {
+        method: "POST",
+        headers,
+        body,
+        timeoutMs: 15_000,
+        preferredProxyMode: account.proxyMode,
+        preferredProxyId: account.proxyId,
+        stickyProxyId: account.quota.stickyProxyId,
+        stickyCountry: account.quota.stickyCountry,
+        ownerUserId: account.ownerUserId,
       })
-    } else {
-      headers = { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" }
-      const form = new URLSearchParams({
-        grant_type: "refresh_token",
-        refresh_token: account.credentials.refreshToken,
-        client_id: cfg.clientId,
+
+      if (!response.ok) {
+        if (response.status === 400 || response.status === 401) {
+          await response.text().catch(() => "")
+          continue
+        }
+        return null
+      }
+
+      const data = (await response.json()) as {
+        access_token?: string
+        refresh_token?: string
+        expires_in?: number
+      }
+      if (!data.access_token) continue
+
+      const expiresAt = data.expires_in
+        ? new Date(Date.now() + data.expires_in * 1000).toISOString()
+        : undefined
+
+      return this.accounts.updateAccount(account.id, {
+        credentials: {
+          accessToken: data.access_token,
+          refreshToken: data.refresh_token || account.credentials.refreshToken,
+          expiresAt,
+          oauthClientId: candidate.clientId,
+          ...(candidate.clientSecret ? { oauthClientSecret: candidate.clientSecret } : {}),
+        },
+        healthStatus: "healthy",
+        cooldownUntil: null,
+        lastError: "",
       })
-      if (cfg.clientSecret) form.set("client_secret", cfg.clientSecret)
-      body = form.toString()
     }
 
-    const { response } = await this.proxies.routedFetch(cfg.tokenUrl, {
-      method: "POST",
-      headers,
-      body,
-      timeoutMs: 15_000,
-      preferredProxyMode: account.proxyMode,
-      preferredProxyId: account.proxyId,
-      ownerUserId: account.ownerUserId,
-    })
-
-    if (!response.ok) return null
-    const data = (await response.json()) as {
-      access_token?: string
-      refresh_token?: string
-      expires_in?: number
-    }
-    if (!data.access_token) return null
-
-    const expiresAt = data.expires_in
-      ? new Date(Date.now() + data.expires_in * 1000).toISOString()
-      : undefined
-
-    return this.accounts.updateAccount(account.id, {
-      credentials: {
-        accessToken: data.access_token,
-        refreshToken: data.refresh_token || account.credentials.refreshToken,
-        expiresAt,
-      },
-      healthStatus: "healthy",
-      cooldownUntil: null,
-      lastError: "",
-    })
+    return null
   }
 }

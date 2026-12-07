@@ -1,6 +1,12 @@
 import type { ProxyManager, ResolvedRoute } from "../network/proxy-manager.js"
 import { generateId } from "../security/crypto.js"
-import { getAntigravityHubUserAgent } from "./antigravity-client.js"
+import {
+  DEFAULT_CLOUDCODE_BASE_URL,
+  FALLBACK_CLOUDCODE_BASE_URL,
+  getAntigravityHubUserAgent,
+  isGoogleCloudCodeAccount,
+  resolveCloudCodeBaseUrl,
+} from "./antigravity-client.js"
 import { findModelDef, PROVIDER_META } from "./catalog.js"
 import type {
   AccountRateLimitSnapshot,
@@ -931,17 +937,18 @@ export function buildAnthropicBody(req: CanonicalChatRequest, upstreamModel: str
 function buildGeminiBody(
   req: CanonicalChatRequest,
   upstreamModel?: string,
-  accountProvider?: AccountRecord["provider"]
+  accountProvider?: AccountRecord["provider"],
+  isCloudCodeOAuth?: boolean
 ) {
   const normId = createToolIdNormalizer(64)
   const systemTexts: string[] = []
   const contents: Array<{ role: "user" | "model"; parts: Array<Record<string, unknown>> }> = []
   const isGeminiModel = !upstreamModel || /gemini/i.test(upstreamModel)
   const isClaudeModel = Boolean(upstreamModel && /claude/i.test(upstreamModel))
-  // Antigravity Hub / Vertex requires matching `id` on functionCall & functionResponse
+  // Antigravity Hub / Cloud Code PA requires matching `id` on functionCall & functionResponse
   // (mandatory for Claude & GPT-OSS models, and supported on Gemini 4 models too!).
-  // Direct Google AI Studio v1beta (`provider === "gemini"`) omits `id` for widest compatibility.
-  const includeFunctionCallIds = accountProvider === "antigravity" || !isGeminiModel
+  // Direct Google AI Studio v1beta (`provider === "gemini"` with API key) omits `id` for widest compatibility.
+  const includeFunctionCallIds = accountProvider === "antigravity" || Boolean(isCloudCodeOAuth) || !isGeminiModel
 
   const pushMerged = (role: "user" | "model", parts: Array<Record<string, unknown>>) => {
     if (parts.length === 0) return
@@ -1138,7 +1145,8 @@ function buildUpstreamRequest(
   }
 
   if (family === "gemini") {
-    const geminiPayload = buildGeminiBody(req, upstreamModel, account.provider)
+    const cloudCodeOAuth = isGoogleCloudCodeAccount(account)
+    const geminiPayload = buildGeminiBody(req, upstreamModel, account.provider, cloudCodeOAuth)
     const hasEffortSuffix = /-(minimal|extra-low|low|medium|high|xhigh|max)$/i.test(upstreamModel)
     const isClaudeOnVertex = /claude-(opus|sonnet)/i.test(upstreamModel)
     const isThinkingCapable =
@@ -1199,7 +1207,7 @@ function buildUpstreamRequest(
       genCfg.thinkingConfig = { includeThoughts: true }
       geminiPayload.generationConfig = genCfg
     }
-    if (account.provider === "antigravity") {
+    if (cloudCodeOAuth) {
       if (account.credentials.accessToken) {
         headers.Authorization = `Bearer ${account.credentials.accessToken}`
       }
@@ -1207,8 +1215,9 @@ function buildUpstreamRequest(
       // NEVER request gzip on SSE streams — gzip buffers 4-16KB blocks before flushing thinking/text deltas!
       headers["Accept-Encoding"] = stream ? "identity" : "gzip"
       const action = stream ? "streamGenerateContent?alt=sse" : "generateContent"
+      const ccBaseUrl = resolveCloudCodeBaseUrl(account.credentials.baseUrl)
       return {
-        url: `${baseUrl}/v1internal:${action}`,
+        url: `${ccBaseUrl}/v1internal:${action}`,
         headers,
         body: JSON.stringify({
           project: account.credentials.projectId || "",
@@ -1300,21 +1309,52 @@ export async function invokeUpstreamChat(params: {
     built = { ...built, ...(await params.transformBuiltRequest(built)) }
   }
   const directLoopback = isLoopbackHttpUrl(built.url)
+  const buildAlternateCloudCodeUrl = (rawUrl: string): string | null => {
+    if (directLoopback) return null
+    if (rawUrl.startsWith(DEFAULT_CLOUDCODE_BASE_URL)) {
+      return `${FALLBACK_CLOUDCODE_BASE_URL}${rawUrl.slice(DEFAULT_CLOUDCODE_BASE_URL.length)}`
+    }
+    if (rawUrl.startsWith(FALLBACK_CLOUDCODE_BASE_URL)) {
+      return `${DEFAULT_CLOUDCODE_BASE_URL}${rawUrl.slice(FALLBACK_CLOUDCODE_BASE_URL.length)}`
+    }
+    return null
+  }
 
-  const { response, route } = await params.proxies.routedFetch(built.url, {
-    method: "POST",
-    headers: built.headers,
-    body: built.body,
-    timeoutMs: 120_000,
-    signal: params.signal,
-    preferredProxyMode: directLoopback ? "direct" : params.account.proxyMode,
-    preferredProxyId: directLoopback ? null : params.account.proxyId,
-    stickyProxyId: directLoopback ? null : params.account.quota.stickyProxyId,
-    stickyCountry: directLoopback ? null : params.account.quota.stickyCountry,
-    avoidProxyIds: directLoopback ? [] : params.avoidProxyIds,
-    ownerUserId: params.account.ownerUserId,
-    excludeProxyIds: directLoopback ? [] : params.excludeProxyIds,
-  })
+  let fetchRes: Awaited<ReturnType<ProxyManager["routedFetch"]>>
+  try {
+    fetchRes = await params.proxies.routedFetch(built.url, {
+      method: "POST",
+      headers: built.headers,
+      body: built.body,
+      timeoutMs: 120_000,
+      signal: params.signal,
+      preferredProxyMode: directLoopback ? "direct" : params.account.proxyMode,
+      preferredProxyId: directLoopback ? null : params.account.proxyId,
+      stickyProxyId: directLoopback ? null : params.account.quota.stickyProxyId,
+      stickyCountry: directLoopback ? null : params.account.quota.stickyCountry,
+      avoidProxyIds: directLoopback ? [] : params.avoidProxyIds,
+      ownerUserId: params.account.ownerUserId,
+      excludeProxyIds: directLoopback ? [] : params.excludeProxyIds,
+    })
+  } catch (err) {
+    const altUrl = buildAlternateCloudCodeUrl(built.url)
+    if (!altUrl || params.signal?.aborted) throw err
+    fetchRes = await params.proxies.routedFetch(altUrl, {
+      method: "POST",
+      headers: built.headers,
+      body: built.body,
+      timeoutMs: 120_000,
+      signal: params.signal,
+      preferredProxyMode: params.account.proxyMode,
+      preferredProxyId: params.account.proxyId,
+      stickyProxyId: params.account.quota.stickyProxyId,
+      stickyCountry: params.account.quota.stickyCountry,
+      avoidProxyIds: params.avoidProxyIds,
+      ownerUserId: params.account.ownerUserId,
+      excludeProxyIds: params.excludeProxyIds,
+    })
+  }
+  const { response, route } = fetchRes
   if (params.onUpstreamResponse) {
     params.onUpstreamResponse({ status: response.status }).catch(() => {})
   }
@@ -1479,20 +1519,52 @@ export async function* streamUpstreamChat(params: {
     built = { ...built, ...(await params.transformBuiltRequest(built)) }
   }
   const directLoopback = isLoopbackHttpUrl(built.url)
-  const { response, route } = await params.proxies.routedFetch(built.url, {
-    method: "POST",
-    headers: built.headers,
-    body: built.body,
-    timeoutMs: 180_000,
-    signal: params.signal,
-    preferredProxyMode: directLoopback ? "direct" : params.account.proxyMode,
-    preferredProxyId: directLoopback ? null : params.account.proxyId,
-    stickyProxyId: directLoopback ? null : params.account.quota.stickyProxyId,
-    stickyCountry: directLoopback ? null : params.account.quota.stickyCountry,
-    avoidProxyIds: directLoopback ? [] : params.avoidProxyIds,
-    ownerUserId: params.account.ownerUserId,
-    excludeProxyIds: directLoopback ? [] : params.excludeProxyIds,
-  })
+  const buildAlternateCloudCodeUrl = (rawUrl: string): string | null => {
+    if (directLoopback) return null
+    if (rawUrl.startsWith(DEFAULT_CLOUDCODE_BASE_URL)) {
+      return `${FALLBACK_CLOUDCODE_BASE_URL}${rawUrl.slice(DEFAULT_CLOUDCODE_BASE_URL.length)}`
+    }
+    if (rawUrl.startsWith(FALLBACK_CLOUDCODE_BASE_URL)) {
+      return `${DEFAULT_CLOUDCODE_BASE_URL}${rawUrl.slice(FALLBACK_CLOUDCODE_BASE_URL.length)}`
+    }
+    return null
+  }
+
+  let fetchRes: Awaited<ReturnType<ProxyManager["routedFetch"]>>
+  try {
+    fetchRes = await params.proxies.routedFetch(built.url, {
+      method: "POST",
+      headers: built.headers,
+      body: built.body,
+      timeoutMs: 180_000,
+      signal: params.signal,
+      preferredProxyMode: directLoopback ? "direct" : params.account.proxyMode,
+      preferredProxyId: directLoopback ? null : params.account.proxyId,
+      stickyProxyId: directLoopback ? null : params.account.quota.stickyProxyId,
+      stickyCountry: directLoopback ? null : params.account.quota.stickyCountry,
+      avoidProxyIds: directLoopback ? [] : params.avoidProxyIds,
+      ownerUserId: params.account.ownerUserId,
+      excludeProxyIds: directLoopback ? [] : params.excludeProxyIds,
+    })
+  } catch (err) {
+    const altUrl = buildAlternateCloudCodeUrl(built.url)
+    if (!altUrl || params.signal?.aborted) throw err
+    fetchRes = await params.proxies.routedFetch(altUrl, {
+      method: "POST",
+      headers: built.headers,
+      body: built.body,
+      timeoutMs: 180_000,
+      signal: params.signal,
+      preferredProxyMode: params.account.proxyMode,
+      preferredProxyId: params.account.proxyId,
+      stickyProxyId: params.account.quota.stickyProxyId,
+      stickyCountry: params.account.quota.stickyCountry,
+      avoidProxyIds: params.avoidProxyIds,
+      ownerUserId: params.account.ownerUserId,
+      excludeProxyIds: params.excludeProxyIds,
+    })
+  }
+  const { response, route } = fetchRes
   if (params.onUpstreamResponse) {
     params.onUpstreamResponse({ status: response.status }).catch(() => {})
   }

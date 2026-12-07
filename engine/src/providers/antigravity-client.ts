@@ -5,9 +5,59 @@ import type { EffortLevel } from "./types.js"
  * Cloud Code PA gates newer frontier models (e.g. Gemini 4 Neon/Carbon) and
  * multi-window quota summaries on client versions >= 2.23.0.
  */
-const ANTIGRAVITY_FALLBACK_VERSION = "2.35.2"
+const ANTIGRAVITY_FALLBACK_VERSION = "2.38.0"
+export const DEFAULT_CLOUDCODE_BASE_URL = "https://daily-cloudcode-pa.googleapis.com"
+export const FALLBACK_CLOUDCODE_BASE_URL = "https://cloudcode-pa.googleapis.com"
 const ANTIGRAVITY_HUB_MANIFEST_URL =
   "https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/latest-arm64-mac.yml"
+
+export function isGoogleCloudCodeAccount(acc: {
+  provider: string
+  authType?: string
+  credentials?: {
+    apiKey?: string
+    accessToken?: string
+    refreshToken?: string
+    pluginManaged?: boolean
+  }
+}): boolean {
+  if (acc.provider === "antigravity") return true
+  if (
+    acc.provider === "gemini" &&
+    !acc.credentials?.apiKey &&
+    Boolean(acc.credentials?.accessToken || acc.credentials?.refreshToken || acc.authType === "oauth")
+  ) {
+    return true
+  }
+  return false
+}
+
+export function resolveCloudCodeBaseUrl(rawBaseUrl?: string | null): string {
+  const trimmed = (rawBaseUrl || "").trim().replace(/\/+$/, "")
+  if (!trimmed || trimmed.includes("generativelanguage.googleapis.com")) {
+    return DEFAULT_CLOUDCODE_BASE_URL
+  }
+  return trimmed
+}
+
+export function getCloudCodeCandidateBaseUrls(rawBaseUrl?: string | null): string[] {
+  const primary = resolveCloudCodeBaseUrl(rawBaseUrl)
+  const urls = [primary]
+  for (const cand of [DEFAULT_CLOUDCODE_BASE_URL, FALLBACK_CLOUDCODE_BASE_URL]) {
+    if (!urls.includes(cand)) urls.push(cand)
+  }
+  return urls
+}
+
+export function getGeminiCliLoadCodeAssistBody(): string {
+  return JSON.stringify({
+    metadata: {
+      ideType: "IDE_UNSPECIFIED",
+      platform: "PLATFORM_UNSPECIFIED",
+      pluginType: "GEMINI",
+    },
+  })
+}
 
 const KNOWN_HUB_CHANGELISTS: Record<string, string> = {
   "2.23.0": "998057262",

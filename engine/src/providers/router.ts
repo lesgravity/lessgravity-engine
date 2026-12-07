@@ -17,6 +17,7 @@ import {
   cleanBaseDisplayName,
   EFFORT_ORDER,
   isAntigravityNonChatModel,
+  isGoogleCloudCodeAccount,
   parseEffortVariant,
   pickDefaultEffort,
   sortEfforts,
@@ -400,7 +401,7 @@ export class GatewayRouter {
         if (/(?:^|[-_])disabled(?:[-_]|$)/i.test(rawModelId)) {
           continue
         }
-        if (acc.provider === "antigravity" && isAntigravityNonChatModel(rawModelId)) {
+        if (isGoogleCloudCodeAccount(acc) && isAntigravityNonChatModel(rawModelId)) {
           continue
         }
 
@@ -1280,7 +1281,7 @@ export class GatewayRouter {
                   let proxyUrl: string | null = null
                   if (account.proxyMode !== "direct") {
                     const preRoute =
-                      account.provider === "antigravity"
+                      isGoogleCloudCodeAccount(account)
                         ? await this.proxies
                             .resolveGoogleCleanRoute({
                               preferredProxyMode: account.proxyMode,
@@ -1310,6 +1311,7 @@ export class GatewayRouter {
                     provider: account.provider,
                     model: resolvedModel,
                     accountId: account.id,
+                    pluginManaged: Boolean(account.credentials.pluginManaged),
                     proxyUrl,
                     ...built,
                   })
@@ -1461,7 +1463,7 @@ export class GatewayRouter {
                   let proxyUrl: string | null = null
                   if (account.proxyMode !== "direct") {
                     const preRoute =
-                      account.provider === "antigravity"
+                      isGoogleCloudCodeAccount(account)
                         ? await this.proxies
                             .resolveGoogleCleanRoute({
                               preferredProxyMode: account.proxyMode,
@@ -1491,6 +1493,7 @@ export class GatewayRouter {
                     provider: account.provider,
                     model: resolvedModel,
                     accountId: account.id,
+                    pluginManaged: Boolean(account.credentials.pluginManaged),
                     proxyUrl,
                     ...built,
                   })

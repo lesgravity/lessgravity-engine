@@ -1061,7 +1061,43 @@ export class ProxyManager {
         }
 
         if (status >= 200 && status < 400) {
-          return { ok: true, blocked: false, hl: hl || "en", latencyMs }
+          // Verify actual TLS + HTTP reachability to Google Cloud Code PA (`daily-cloudcode-pa.googleapis.com`).
+          // Some VPN exit nodes pass `www.google.com` (`hl=en`) while actively resetting (`ECONNRESET`) or blackholing
+          // `daily-cloudcode-pa.googleapis.com`, which breaks Antigravity & Gemini OAuth if selected!
+          try {
+            const { response: ccRes } = await this.executeSingleRoutedFetch(
+              `https://${GOOGLE_CLOUDCODE_HOST}/`,
+              route,
+              {
+                method: "GET",
+                headers: {
+                  "User-Agent": "antigravity/hub/2.38.0 (aidev_client; os_type=darwin; arch=arm64)",
+                  Accept: "application/json, text/plain, */*",
+                },
+                timeoutMs: Math.max(2000, Math.min(timeoutMs, 3500)),
+                skipRecordOutcome: true,
+              }
+            )
+            await ccRes.text().catch(() => "")
+            if (ccRes.status === 451) {
+              return {
+                ok: false,
+                blocked: true,
+                hl,
+                latencyMs: Date.now() - started,
+                error: `Google Cloud Code API недоступен по региону через прокси «${proxy.name}» (HTTP 451)`,
+              }
+            }
+          } catch (ccErr) {
+            return {
+              ok: false,
+              blocked: false,
+              hl,
+              latencyMs: Date.now() - started,
+              error: `Прокси «${proxy.name}» сбрасывает соединение с Google Cloud Code API (${ccErr instanceof Error ? ccErr.message : String(ccErr)})`,
+            }
+          }
+          return { ok: true, blocked: false, hl: hl || "en", latencyMs: Date.now() - started }
         }
 
         return {

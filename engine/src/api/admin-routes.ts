@@ -1063,6 +1063,7 @@ export function registerAdminAndManagementRoutes(
         redirectUri: body.redirectUri ? String(body.redirectUri) : undefined,
         clientIdOverride: body.clientId ? String(body.clientId) : undefined,
         clientSecretOverride: body.clientSecret ? String(body.clientSecret) : undefined,
+        preferPluginAuth: typeof body.preferPluginAuth === "boolean" ? body.preferPluginAuth : undefined,
       })
       return result
     } catch (err) {

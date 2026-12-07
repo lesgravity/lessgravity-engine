@@ -11,6 +11,7 @@ import type { EngineEnv } from "../src/config/env.js"
 import { EngineDatabase } from "../src/db/database.js"
 import { EventBus } from "../src/events/bus.js"
 import { GOOGLE_GEO_CACHE_KEY, ProxyManager, validateTunnelTarget } from "../src/network/proxy-manager.js"
+import { getOAuthConfig } from "../src/providers/oauth.js"
 import { CryptoVault } from "../src/security/crypto.js"
 
 function makeTestEnv(dataDir: string): EngineEnv {
@@ -268,6 +269,178 @@ describe("Proxy Google GeoIP verification & /ws/proxy-tunnel", () => {
       await engine.close()
       mockProxy.close()
       echoServer.close()
+    }
+  })
+
+  it("uses Gemini CLI OAuth client for Gemini, routes Gemini OAuth via Cloud Code PA (avoiding 403 scopes error), and supports plugin PKCE delegation", async () => {
+    const agCfg = getOAuthConfig("antigravity")
+    const gemCfg = getOAuthConfig("gemini")
+    assert.ok(agCfg && gemCfg)
+    assert.notEqual(agCfg.clientId, gemCfg.clientId)
+    assert.ok(agCfg.clientId.startsWith("1071006060591-"))
+    assert.ok(gemCfg.clientId.startsWith("681255809395-"))
+
+    const dataDir = mkdtempSync(join(tmpdir(), "lg-gemini-cloudcode-"))
+    dirsToClean.push(dataDir)
+
+    const upstreamHits: string[] = []
+    const mockCloudCode = http.createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on("data", (c) => chunks.push(Buffer.from(c)))
+      req.on("end", () => {
+        upstreamHits.push(req.url || "")
+        res.writeHead(200, { "Content-Type": "application/json" })
+        if ((req.url || "").includes("loadCodeAssist")) {
+          res.end(
+            JSON.stringify({
+              cloudaicompanionProject: "aicode-consumers",
+              paidTier: { id: "g1-pro-tier", name: "Google AI Pro" },
+            })
+          )
+          return
+        }
+        if ((req.url || "").includes("fetchAvailableModels")) {
+          res.end(
+            JSON.stringify({
+              models: {
+                "gemini-4-hydrogen-medium": {
+                  displayName: "Gemini 4 Hydrogen (Medium)",
+                  modelProvider: "MODEL_PROVIDER_GOOGLE",
+                  quotaInfo: { remainingFraction: 0.98, resetTime: "2026-12-07T15:00:00Z" },
+                },
+                "claude-opus-5-5-high": {
+                  displayName: "Claude Opus 5.5 (High)",
+                  modelProvider: "MODEL_PROVIDER_ANTHROPIC",
+                  quotaInfo: { remainingFraction: 1, resetTime: "2026-12-07T15:00:00Z" },
+                },
+              },
+            })
+          )
+          return
+        }
+        if ((req.url || "").includes("retrieveUserQuotaSummary")) {
+          res.end(
+            JSON.stringify({
+              groups: [
+                {
+                  displayName: "Gemini Models",
+                  buckets: [{ window: "weekly", remainingFraction: 0.91, resetTime: "2026-12-14T00:00:00Z" }],
+                },
+                {
+                  displayName: "Claude & GPT Models",
+                  buckets: [{ window: "weekly", remainingFraction: 1, resetTime: "2026-12-14T00:00:00Z" }],
+                },
+              ],
+            })
+          )
+          return
+        }
+        res.end(
+          JSON.stringify({
+            response: {
+              candidates: [{ content: { role: "model", parts: [{ text: "gemini-oauth-ok" }] }, finishReason: "STOP" }],
+              usageMetadata: { promptTokenCount: 8, candidatesTokenCount: 3 },
+            },
+          })
+        )
+      })
+    })
+    await new Promise<void>((r) => mockCloudCode.listen(0, "127.0.0.1", r))
+    const ccPort = (mockCloudCode.address() as net.AddressInfo).port
+
+    const env = makeTestEnv(dataDir)
+    const engine = await createEngineServer(env)
+    try {
+      // 1) Create a Gemini OAuth account (no apiKey) pointed at mock Cloud Code PA
+      const acc = await engine.accounts.createAccount({
+        ownerUserId: null,
+        isShared: true,
+        provider: "gemini",
+        authType: "oauth",
+        label: "Gemini Pro OAuth",
+        email: "user@example.com",
+        tier: "pro",
+        proxyMode: "direct",
+        proxyId: null,
+        models: [],
+        credentials: {
+          accessToken: "ya29.mock_gemini_oauth_token",
+          refreshToken: "1//mock_refresh",
+          baseUrl: `http://127.0.0.1:${ccPort}`,
+        },
+      })
+
+      // Refresh must hit v1internal:fetchAvailableModels (NOT /v1beta/models!) and keep only Gemini models/groups
+      const refreshed = await engine.accounts.refreshAccountQuotaAndModels(acc.id)
+      assert.equal(refreshed.ok, true)
+      assert.deepEqual(refreshed.discoveredModels, ["gemini-4-hydrogen-medium"])
+      assert.equal(refreshed.account?.quota.subscriptionName, "Google AI Pro")
+      assert.equal(refreshed.account?.quota.groups?.length, 1)
+      assert.equal(refreshed.account?.quota.groups?.[0]?.id, "gemini")
+
+      // Chat must invoke /v1internal:generateContent and unwrap { response: { candidates } }
+      const chatRes = await engine.app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: { authorization: `Bearer ${env.adminApiKey}` },
+        payload: { model: "gemini-4-hydrogen-medium", messages: [{ role: "user", content: "ping" }] },
+      })
+      assert.equal(chatRes.statusCode, 200)
+      const chatJson = chatRes.json() as { choices: Array<{ message: { content: string } }> }
+      assert.equal(chatJson.choices[0].message.content, "gemini-oauth-ok")
+      assert.ok(upstreamHits.some((u) => u.includes("/v1internal:generateContent")))
+      assert.ok(!upstreamHits.some((u) => u.includes("/v1beta/models")))
+
+      // 2) Install a plugin that returns { delegateToEnginePkce: true } on /auth/login
+      const inst = await engine.app.inject({
+        method: "POST",
+        url: "/api/plugins",
+        headers: { authorization: `Bearer ${env.adminApiKey}` },
+        payload: {
+          name: "Hybrid Antigravity Plugin",
+          scope: "global",
+          files: {
+            "lessgravity-plugin.json": JSON.stringify({
+              name: "Hybrid Antigravity Plugin",
+              version: "1.0",
+              runtime: "server",
+              capabilities: ["service", "routes"],
+              permissions: ["routes:register"],
+              engine: {
+                entry: "server/index.mjs",
+                service: { autoStart: true },
+                routes: [{ method: "POST", path: "/auth/login", auth: "user" }],
+              },
+            }),
+            "server/index.mjs": `
+              export default {
+                async onHttpRequest(req) {
+                  if (req.path === "/auth/login") {
+                    return { status: 200, body: { ok: true, delegateToEnginePkce: true } }
+                  }
+                  return { status: 404, body: {} }
+                }
+              }
+            `,
+          },
+        },
+      })
+      assert.equal(inst.statusCode, 200)
+
+      const startAg = await engine.app.inject({
+        method: "POST",
+        url: "/api/accounts/oauth/start",
+        headers: { authorization: `Bearer ${env.adminApiKey}` },
+        payload: { provider: "antigravity", isShared: true, proxyMode: "direct" },
+      })
+      assert.equal(startAg.statusCode, 200)
+      const startAgJson = startAg.json() as { authUrl: string; callbackPort: number; authMode?: string }
+      assert.equal(startAgJson.callbackPort, 51121)
+      assert.notEqual(startAgJson.authMode, "plugin_auth_code")
+      assert.ok(startAgJson.authUrl.includes("localhost%3A51121%2Foauth-callback"))
+    } finally {
+      await engine.close()
+      mockCloudCode.close()
     }
   })
 })

@@ -10,7 +10,10 @@ import {
   canonicalModelKey,
   getAntigravityHeaders,
   getAntigravityLoadCodeAssistBody,
+  getCloudCodeCandidateBaseUrls,
+  getGeminiCliLoadCodeAssistBody,
   isAntigravityNonChatModel,
+  isGoogleCloudCodeAccount,
   mapAntigravityTierDisplayName,
   normalizeEffortToken,
   parseEffortVariant,
@@ -1212,89 +1215,117 @@ export class AccountManager {
       ownerUserId: acc.ownerUserId,
     }
 
-    // 1) Rich live discovery for Google Antigravity
-    // When an official Antigravity plugin (e.g. lessgravity-antigravity-fix) is running,
-    // delegate 100% of discovery/quotas through the plugin's `agy --hub` (/account/sync) — ZERO direct cloudcode-pa calls!
-    if (acc.provider === "antigravity") {
-      const agPlugin = this.pluginRuntime?.findActiveProviderPluginForUserId(acc.ownerUserId, "antigravity") || null
-      if (agPlugin && this.pluginRuntime?.matchDeclaredRoute(agPlugin, "GET", "/account/sync")) {
-        return await this.refreshAntigravityViaPlugin(acc, agPlugin, started)
+    // 1) Rich live discovery for Google Cloud Code PA (Google Antigravity & Google Gemini OAuth)
+    // - Plugin-managed Antigravity accounts sync via the active Antigravity plugin (`agy --hub`).
+    // - Direct PKCE OAuth accounts (both `antigravity` and `gemini` OAuth without API key) sync directly
+    //   against `daily-cloudcode-pa.googleapis.com` (with `cloudcode-pa.googleapis.com` failover) via ProxyManager.
+    if (isGoogleCloudCodeAccount(acc)) {
+      if (acc.provider === "antigravity") {
+        const agPlugin = this.pluginRuntime?.findActiveProviderPluginForUserId(acc.ownerUserId, "antigravity") || null
+        if (
+          agPlugin &&
+          this.pluginRuntime?.matchDeclaredRoute(agPlugin, "GET", "/account/sync") &&
+          (acc.credentials.pluginManaged || (!acc.credentials.accessToken && !acc.credentials.refreshToken))
+        ) {
+          const pluginSync = await this.refreshAntigravityViaPlugin(acc, agPlugin, started)
+          if (pluginSync.ok || (!acc.credentials.accessToken && !acc.credentials.refreshToken)) {
+            return pluginSync
+          }
+        }
       }
+
+      const isGeminiOnly = acc.provider === "gemini"
+      const ccCandidates = getCloudCodeCandidateBaseUrls(acc.credentials.baseUrl)
+      let activeCcBase = ccCandidates[0]
       await refreshAntigravityHubVersionIfStale()
       const makeAgHeaders = (desktop = false) => getAntigravityHeaders(acc!.credentials.accessToken || "", desktop)
+      const postCloudCode = async (pathSuffix: string, bodyStr: string, timeoutMs: number, desktop = false) => {
+        const orderedBases = [activeCcBase, ...ccCandidates.filter((u) => u !== activeCcBase)]
+        let lastErr: unknown = null
+        let lastRes: Awaited<ReturnType<ProxyManager["routedFetch"]>> | null = null
+        for (let idx = 0; idx < orderedBases.length; idx++) {
+          const candidateBase = orderedBases[idx]
+          try {
+            const res = await this.proxies.routedFetch(`${candidateBase}${pathSuffix}`, {
+              method: "POST",
+              headers: makeAgHeaders(desktop),
+              body: bodyStr,
+              timeoutMs,
+              ...proxyRouteOpts,
+            })
+            if (res.response.status >= 500 && idx < orderedBases.length - 1) {
+              await res.response.text().catch(() => "")
+              lastRes = res
+              continue
+            }
+            activeCcBase = candidateBase
+            return res
+          } catch (err) {
+            lastErr = err
+          }
+        }
+        if (lastRes) return lastRes
+        throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || "Cloud Code PA unreachable"))
+      }
+
       let projectId = acc.credentials.projectId || ""
       let tier: AccountTier = acc.tier
       let subscriptionName = acc.quota.subscriptionName || ""
 
       try {
-        // Step 1a: Load Code Assist metadata (discovers projectId & EXACT subscription plan name)
-        let loadRes = await this.proxies.routedFetch(`${baseUrl}/v1internal:loadCodeAssist`, {
-          method: "POST",
-          headers: makeAgHeaders(false),
-          body: getAntigravityLoadCodeAssistBody(true),
-          timeoutMs: 12_000,
-          ...proxyRouteOpts,
-        })
-        if (loadRes.response.status === 401 && acc.credentials.refreshToken && this.tokenRefresher) {
-          const refreshedAcc = await this.tokenRefresher(acc)
-          if (refreshedAcc) {
-            acc = refreshedAcc
-            loadRes = await this.proxies.routedFetch(`${baseUrl}/v1internal:loadCodeAssist`, {
-              method: "POST",
-              headers: makeAgHeaders(false),
-              body: getAntigravityLoadCodeAssistBody(true),
-              timeoutMs: 12_000,
-              ...proxyRouteOpts,
-            })
+        // Step 1a: Load Code Assist metadata (discovers projectId & EXACT subscription plan name).
+        // Non-fatal if a slow proxy times out on `loadCodeAssist`: `fetchAvailableModels` & `retrieveUserQuotaSummary`
+        // still succeed without `projectId`!
+        try {
+          let loadRes = await postCloudCode("/v1internal:loadCodeAssist", getAntigravityLoadCodeAssistBody(true), 15_000)
+          if (loadRes.response.status === 401 && acc.credentials.refreshToken && this.tokenRefresher) {
+            const refreshedAcc = await this.tokenRefresher(acc)
+            if (refreshedAcc) {
+              acc = refreshedAcc
+              loadRes = await postCloudCode("/v1internal:loadCodeAssist", getAntigravityLoadCodeAssistBody(true), 15_000)
+            }
           }
-        }
-        if (!loadRes.response.ok && loadRes.response.status !== 401 && loadRes.response.status !== 403) {
-          loadRes = await this.proxies.routedFetch(`${baseUrl}/v1internal:loadCodeAssist`, {
-            method: "POST",
-            headers: makeAgHeaders(false),
-            body: getAntigravityLoadCodeAssistBody(false),
-            timeoutMs: 12_000,
-            ...proxyRouteOpts,
-          })
-        }
+          if (!loadRes.response.ok && loadRes.response.status !== 401 && loadRes.response.status !== 403) {
+            const fallbackBody = isGeminiOnly ? getGeminiCliLoadCodeAssistBody() : getAntigravityLoadCodeAssistBody(false)
+            loadRes = await postCloudCode("/v1internal:loadCodeAssist", fallbackBody, 12_000)
+          }
 
-        if (loadRes.response.ok) {
-          if (loadRes.route.proxy) {
-            await this.pinStickyProxy(acc.id, loadRes.route.proxy)
-            proxyRouteOpts.stickyProxyId = loadRes.route.proxy.id
-            proxyRouteOpts.stickyCountry = loadRes.route.proxy.country || proxyRouteOpts.stickyCountry
+          if (loadRes.response.ok) {
+            if (loadRes.route.proxy) {
+              await this.pinStickyProxy(acc.id, loadRes.route.proxy)
+              proxyRouteOpts.stickyProxyId = loadRes.route.proxy.id
+              proxyRouteOpts.stickyCountry = loadRes.route.proxy.country || proxyRouteOpts.stickyCountry
+            }
+            const loadJson = (await loadRes.response.json()) as {
+              cloudaicompanionProject?: string
+              paidTier?: { id?: string; name?: string }
+              currentTier?: { id?: string; name?: string }
+            }
+            if (loadJson.cloudaicompanionProject) projectId = loadJson.cloudaicompanionProject
+            const chosenTier = loadJson.paidTier?.id || loadJson.paidTier?.name ? loadJson.paidTier : loadJson.currentTier
+            const mapped = mapAntigravityTierDisplayName(chosenTier?.name, chosenTier?.id)
+            tier = mapped.tier
+            subscriptionName = mapped.subscriptionName
           }
-          const loadJson = (await loadRes.response.json()) as {
-            cloudaicompanionProject?: string
-            paidTier?: { id?: string; name?: string }
-            currentTier?: { id?: string; name?: string }
-          }
-          if (loadJson.cloudaicompanionProject) projectId = loadJson.cloudaicompanionProject
-          const chosenTier = loadJson.paidTier?.id || loadJson.paidTier?.name ? loadJson.paidTier : loadJson.currentTier
-          const mapped = mapAntigravityTierDisplayName(chosenTier?.name, chosenTier?.id)
-          tier = mapped.tier
-          subscriptionName = mapped.subscriptionName
+        } catch {
+          // Non-fatal: proceed to fetchAvailableModels below
         }
 
         // Step 1b: Fetch live available models + display names + groupedModels + per-model quota!
-        let fetchRes = await this.proxies.routedFetch(`${baseUrl}/v1internal:fetchAvailableModels`, {
-          method: "POST",
-          headers: makeAgHeaders(false),
-          body: JSON.stringify(projectId ? { project: projectId } : {}),
-          timeoutMs: 15_000,
-          ...proxyRouteOpts,
-        })
+        let fetchRes = await postCloudCode(
+          "/v1internal:fetchAvailableModels",
+          JSON.stringify(projectId ? { project: projectId } : {}),
+          15_000
+        )
         if (fetchRes.response.status === 401 && acc.credentials.refreshToken && this.tokenRefresher) {
           const refreshedAcc = await this.tokenRefresher(acc)
           if (refreshedAcc) {
             acc = refreshedAcc
-            fetchRes = await this.proxies.routedFetch(`${baseUrl}/v1internal:fetchAvailableModels`, {
-              method: "POST",
-              headers: makeAgHeaders(false),
-              body: JSON.stringify(projectId ? { project: projectId } : {}),
-              timeoutMs: 15_000,
-              ...proxyRouteOpts,
-            })
+            fetchRes = await postCloudCode(
+              "/v1internal:fetchAvailableModels",
+              JSON.stringify(projectId ? { project: projectId } : {}),
+              15_000
+            )
           }
         }
         if (fetchRes.response.ok && fetchRes.route.proxy) {
@@ -1342,6 +1373,8 @@ export class AccountManager {
                 string,
                 {
                   displayName?: string
+                  modelProvider?: string
+                  apiProvider?: string
                   isInternal?: boolean
                   disabled?: boolean
                   isDisabled?: boolean
@@ -1360,8 +1393,17 @@ export class AccountManager {
               >
             }
             if (qJson.models && typeof qJson.models === "object") {
+              const matchesProviderFilter = (mId: string, info?: { modelProvider?: string; apiProvider?: string }) => {
+                if (!isGeminiOnly) return true
+                if (mId.toLowerCase().startsWith("gemini")) return true
+                if (info?.modelProvider === "MODEL_PROVIDER_GOOGLE") return true
+                if (info?.apiProvider === "API_PROVIDER_GOOGLE_GEMINI") return true
+                return false
+              }
+
               const liveIds: string[] = []
               for (const [mId, info] of Object.entries(qJson.models)) {
+                if (!matchesProviderFilter(mId, info)) continue
                 const isDisabledFlag =
                   info?.disabled === true ||
                   info?.isDisabled === true ||
@@ -1391,6 +1433,7 @@ export class AccountManager {
               // Parse Google's native groupedModels effort tiers when provided
               if (qJson.groupedModels && typeof qJson.groupedModels === "object") {
                 for (const [groupKey, groupInfo] of Object.entries(qJson.groupedModels)) {
+                  if (isGeminiOnly && !groupKey.toLowerCase().startsWith("gemini")) continue
                   if (groupInfo?.displayName) modelDisplayNames[groupKey] = groupInfo.displayName
                   const levels = groupInfo?.supportedThinkingLevels
                   if (!Array.isArray(levels)) continue
@@ -1418,29 +1461,23 @@ export class AccountManager {
         // Step 1c: Fetch multi-group & multi-window quota summary (Weekly + 5h for Gemini Models, Claude & GPT, Argon, etc.)
         let quotaGroups: QuotaGroup[] = []
         try {
-          const sumRes = await this.proxies.routedFetch(`${baseUrl}/v1internal:retrieveUserQuotaSummary`, {
-            method: "POST",
-            headers: makeAgHeaders(false),
-            body: JSON.stringify(projectId ? { project: projectId } : {}),
-            timeoutMs: 10_000,
-            preferredProxyMode: acc.proxyMode,
-            preferredProxyId: acc.proxyId,
-            ownerUserId: acc.ownerUserId,
-          })
+          const sumRes = await postCloudCode(
+            "/v1internal:retrieveUserQuotaSummary",
+            JSON.stringify(projectId ? { project: projectId } : {}),
+            10_000,
+            false
+          )
           if (sumRes.response.ok) {
             quotaGroups = parseAntigravityQuotaSummaryResponse(await sumRes.response.json())
           }
           // Desktop UA fallback if Hub UA omitted the Gemini Models group
           if (!quotaGroups.some((g) => g.id === "gemini" || g.displayName.toLowerCase().includes("gemini"))) {
-            const deskRes = await this.proxies.routedFetch(`${baseUrl}/v1internal:retrieveUserQuotaSummary`, {
-              method: "POST",
-              headers: makeAgHeaders(true),
-              body: JSON.stringify(projectId ? { project: projectId } : {}),
-              timeoutMs: 10_000,
-              preferredProxyMode: acc.proxyMode,
-              preferredProxyId: acc.proxyId,
-              ownerUserId: acc.ownerUserId,
-            })
+            const deskRes = await postCloudCode(
+              "/v1internal:retrieveUserQuotaSummary",
+              JSON.stringify(projectId ? { project: projectId } : {}),
+              10_000,
+              true
+            )
             if (deskRes.response.ok) {
               const deskGroups = parseAntigravityQuotaSummaryResponse(await deskRes.response.json())
               for (const dg of deskGroups) {
@@ -1449,6 +1486,12 @@ export class AccountManager {
                 }
               }
             }
+          }
+          if (isGeminiOnly && quotaGroups.length > 0) {
+            const geminiGroups = quotaGroups.filter(
+              (g) => g.id === "gemini" || g.id === "gemini_4_argon" || g.displayName.toLowerCase().includes("gemini")
+            )
+            if (geminiGroups.length > 0) quotaGroups = geminiGroups
           }
         } catch {
           // non-fatal; synthesize from perModelQuota below
