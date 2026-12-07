@@ -1,6 +1,6 @@
 import type { EngineDatabase } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
-import type { ProxyManager } from "../network/proxy-manager.js"
+import { GOOGLE_GEO_CACHE_KEY, type ProxyManager } from "../network/proxy-manager.js"
 import type { PluginRuntimeHost } from "../plugins/runtime-host.js"
 import type { InstalledPlugin } from "../plugins/types.js"
 import type { AuthContext } from "../security/auth.js"
@@ -1058,26 +1058,73 @@ export class AccountManager {
 
   async pinStickyProxy(
     accountId: string,
-    proxy: { id: string; name: string; country?: string } | null | undefined
+    proxy: { id: string; name: string; country?: string } | null | undefined,
+    options?: { provenByModel?: boolean }
   ): Promise<void> {
     if (!proxy?.id) return
     const acc = await this.getById(accountId)
     if (!acc) return
-    // Hard stickiness: never migrate the account to another proxy while the pinned node is alive.
-    // Otherwise every quota refresh / probe would re-pin to whatever node the pool picked,
-    // silently rotating the account's IP and country (a classic ToS/anti-abuse trigger).
+    const isGoogleAcc = isGoogleCloudCodeAccount(acc)
+    const isWesternGeoAcc =
+      isGoogleAcc ||
+      acc.provider === "claude" ||
+      acc.provider === "anthropic" ||
+      acc.provider === "openai" ||
+      acc.provider === "codex" ||
+      acc.provider === "copilot"
+    const restrictedCountries = new Set(["RU", "BY", "CN", "HK", "MO", "IR", "KP", "SY", "CU"])
+
+    // Hard stickiness: never migrate the account to another proxy while the pinned node is genuinely alive AND
+    // not geo-blocked/cooled-down for this provider. Conversely, when a live model call (`provenByModel`) had
+    // to fail over off `stickyProxyId` onto another proxy, migrate immediately so subsequent calls don't stall!
     if (acc.quota.stickyProxyId && acc.quota.stickyProxyId !== proxy.id) {
-      const row = await this.database.queryOne<{
-        enabled: number
-        health_status: string
-        cooldown_until: string | null
-      }>("SELECT enabled, health_status, cooldown_until FROM proxies WHERE id = ?", [acc.quota.stickyProxyId])
-      const pinnedAlive =
-        !!row &&
-        row.enabled === 1 &&
-        row.health_status !== "blocked" &&
-        !(row.cooldown_until && Date.parse(row.cooldown_until) > Date.now())
-      if (pinnedAlive) return
+      if (options?.provenByModel) {
+        // In auto mode, stickyProxyId has +100,000 priority and a fast-path short-circuit; the ONLY reason a real
+        // model response arrived via a different proxy is that stickyProxyId was dead, geo-blocked, or restricted!
+      } else {
+        const row = await this.database.queryOne<{
+          enabled: number
+          country: string | null
+          health_status: string
+          cooldown_until: string | null
+          verified_domains_json: string | null
+        }>("SELECT enabled, country, health_status, cooldown_until, verified_domains_json FROM proxies WHERE id = ?", [
+          acc.quota.stickyProxyId,
+        ])
+        const pinnedCountry = (row?.country || "").trim().toUpperCase()
+        const restrictedOrigin = Boolean(isWesternGeoAcc && pinnedCountry && restrictedCountries.has(pinnedCountry))
+        let domainBlockedOrCooled = false
+        if (row?.verified_domains_json) {
+          try {
+            const vd = JSON.parse(row.verified_domains_json) as Record<
+              string,
+              { ok?: boolean; cooldownUntil?: string | null }
+            >
+            const nowMs = Date.now()
+            if (isGoogleAcc) {
+              for (const k of [GOOGLE_GEO_CACHE_KEY, "daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com"]) {
+                const entry = vd[k]
+                if (entry && entry.ok === false && (!entry.cooldownUntil || Date.parse(entry.cooldownUntil) > nowMs)) {
+                  domainBlockedOrCooled = true
+                }
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
+        const pinnedAlive =
+          !!row &&
+          row.enabled === 1 &&
+          row.health_status !== "blocked" &&
+          row.health_status !== "degraded" &&
+          !restrictedOrigin &&
+          !domainBlockedOrCooled &&
+          !(row.cooldown_until && Date.parse(row.cooldown_until) > Date.now())
+        if (pinnedAlive) {
+          return
+        }
+      }
     }
     const nextCountry = (proxy.country || "").toUpperCase() || acc.quota.stickyCountry || null
     if (

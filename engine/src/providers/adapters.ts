@@ -272,7 +272,10 @@ export function parseUpstreamError(err: unknown): ParsedUpstreamError {
       ((st === 400 || st === 403) &&
         (lower.includes("location is not supported") ||
           lower.includes("user location is not supported") ||
+          lower.includes("unsupported_location") ||
           lower.includes("unsupported_country") ||
+          lower.includes("not currently available in your location") ||
+          lower.includes("not eligible for antigravity") ||
           lower.includes("country, region, or territory not supported") ||
           lower.includes("region is not supported") ||
           lower.includes("cloudflare")))
@@ -282,6 +285,22 @@ export function parseUpstreamError(err: unknown): ParsedUpstreamError {
         statusCode: st,
         isModelSpecific: false,
         shortReason: "Геоблокировка (прокси/регион не поддерживается)",
+        rawSummary,
+      }
+    }
+
+    if (st === 403 && lower.includes("validation_required")) {
+      const valUrl =
+        /"validation_?url"\s*:\s*"(https:\/\/[^"]+)"/i.exec(body)?.[1] ||
+        /https:\/\/accounts\.google\.com\/[^\s"\\]+/i.exec(body)?.[0] ||
+        null
+      return {
+        kind: "forbidden_403",
+        statusCode: st,
+        isModelSpecific: false,
+        shortReason: valUrl
+          ? `Google требует подтверждение аккаунта (VALIDATION_REQUIRED): ${valUrl}`
+          : "Google требует одноразовое подтверждение аккаунта (VALIDATION_REQUIRED)",
         rawSummary,
       }
     }

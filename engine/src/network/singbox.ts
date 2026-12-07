@@ -250,6 +250,17 @@ export function parseProxyUri(rawInput: string, fallbackName?: string): ParsedPr
         ...(params.get("mode") ? { mode: params.get("mode") } : {}),
       }
     }
+    const fmRaw = params.get("fm")
+    if (fmRaw) {
+      try {
+        const fmParsed = JSON.parse(fmRaw) as Record<string, unknown>
+        if (fmParsed && typeof fmParsed === "object" && !Array.isArray(fmParsed)) {
+          streamSettings.finalmask = fmParsed
+        }
+      } catch {
+        // ignore malformed finalmask JSON
+      }
+    }
     const xrayOutbound: Record<string, unknown> = {
       protocol: "vless",
       settings: {
@@ -412,6 +423,83 @@ export function parseProxyUri(rawInput: string, fallbackName?: string): ParsedPr
 
 export function parseSubscriptionPayload(rawBody: string): ParsedProxyUri[] {
   const trimmed = rawBody.trim()
+
+  // Support native Xray / Happ JSON array subscription payloads: `[{ remarks, outbounds: [...] }, ...]`
+  if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+    try {
+      const jsonData = JSON.parse(trimmed) as unknown
+      const configs = Array.isArray(jsonData) ? jsonData : [jsonData]
+      const fromJson: ParsedProxyUri[] = []
+      for (const item of configs) {
+        if (!item || typeof item !== "object") continue
+        const rec = item as Record<string, unknown>
+        const remarks = String(rec.remarks || rec.ps || "").trim()
+        const outbounds = Array.isArray(rec.outbounds) ? (rec.outbounds as Array<Record<string, unknown>>) : []
+        // Prefer fragment20 / primary vless outbound when present
+        const vlessOb =
+          outbounds.find((o) => o?.protocol === "vless" && o?.tag === "fragment20") ||
+          outbounds.find((o) => o?.protocol === "vless" && (o?.tag === "proxy" || !o?.tag)) ||
+          outbounds.find((o) => o?.protocol === "vless")
+        if (!vlessOb) continue
+        const vnext = ((vlessOb.settings as Record<string, unknown> | undefined)?.vnext as Array<Record<string, unknown>> | undefined)?.[0]
+        const user = (vnext?.users as Array<Record<string, unknown>> | undefined)?.[0]
+        const host = String(vnext?.address || "").trim()
+        const port = Number(vnext?.port || 443)
+        const uuid = String(user?.id || "").trim()
+        if (!host || !uuid) continue
+        const stream = (vlessOb.streamSettings as Record<string, unknown>) || {}
+        const q = new URLSearchParams()
+        const enc = String(user?.encryption || "none")
+        q.set("encryption", enc)
+        if (user?.flow) q.set("flow", String(user.flow))
+        const netType = String(stream.network || "tcp")
+        q.set("type", netType === "raw" ? "tcp" : netType)
+        const sec = String(stream.security || "none")
+        q.set("security", sec)
+        if (sec === "reality" && stream.realitySettings && typeof stream.realitySettings === "object") {
+          const rs = stream.realitySettings as Record<string, unknown>
+          if (rs.serverName) q.set("sni", String(rs.serverName))
+          if (rs.fingerprint) q.set("fp", String(rs.fingerprint))
+          if (rs.publicKey) q.set("pbk", String(rs.publicKey))
+          if (rs.shortId !== undefined) q.set("sid", String(rs.shortId))
+          if (rs.spiderX) q.set("spx", String(rs.spiderX))
+        } else if (sec === "tls" && stream.tlsSettings && typeof stream.tlsSettings === "object") {
+          const ts = stream.tlsSettings as Record<string, unknown>
+          if (ts.serverName) q.set("sni", String(ts.serverName))
+          if (ts.fingerprint) q.set("fp", String(ts.fingerprint))
+          if (Array.isArray(ts.alpn) && ts.alpn.length > 0) q.set("alpn", ts.alpn.join(","))
+        }
+        if (netType === "grpc" && stream.grpcSettings && typeof stream.grpcSettings === "object") {
+          const gs = stream.grpcSettings as Record<string, unknown>
+          if (gs.serviceName) q.set("serviceName", String(gs.serviceName))
+          q.set("mode", gs.multiMode ? "multi" : "gun")
+        } else if (netType === "ws" && stream.wsSettings && typeof stream.wsSettings === "object") {
+          const ws = stream.wsSettings as Record<string, unknown>
+          if (ws.path) q.set("path", String(ws.path))
+          if (ws.host) q.set("host", String(ws.host))
+        } else if (netType === "xhttp" && stream.xhttpSettings && typeof stream.xhttpSettings === "object") {
+          const xs = stream.xhttpSettings as Record<string, unknown>
+          if (xs.path) q.set("path", String(xs.path))
+          if (xs.host) q.set("host", String(xs.host))
+          if (xs.mode) q.set("mode", String(xs.mode))
+        }
+        if (stream.finalmask && typeof stream.finalmask === "object") {
+          q.set("fm", JSON.stringify(stream.finalmask))
+        }
+        const label = remarks || `vless-${host}:${port}`
+        const synthUri = `vless://${encodeURIComponent(uuid)}@${host}:${port}?${q.toString()}#${encodeURIComponent(label)}`
+        try {
+          fromJson.push(parseProxyUri(synthUri, label))
+        } catch {
+          // ignore invalid entry
+        }
+      }
+      if (fromJson.length > 0) return fromJson
+    } catch {
+      // fall through to URI / base64 parsing
+    }
+  }
+
   let text = trimmed
   const uriPrefixes = [
     "vless://",
@@ -572,8 +660,11 @@ export class SingboxManager {
           settings: { auth: "noauth", udp: true },
         })),
         outbounds: [
-          ...xrayNodes.map((n) => ({ ...n.xrayOutbound, tag: `out_${n.proxyId}` })),
-          { tag: "direct", protocol: "freedom" },
+          ...xrayNodes.map((n) => ({
+            ...n.xrayOutbound,
+            tag: `out_${n.proxyId}`,
+          })),
+          { tag: "direct", protocol: "freedom", settings: { domainStrategy: "UseIPv4" } },
         ],
         routing: {
           domainStrategy: "AsIs",

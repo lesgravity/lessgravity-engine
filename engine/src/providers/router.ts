@@ -1190,17 +1190,18 @@ export class GatewayRouter {
         return { retrySameAccount: false, parsed }
       }
 
-      // 4. Geo-block on proxy -> ban proxy for this request and retry same account on another proxy
+      // 4. Geo-block on proxy -> cut pooled tunnels, penalize proxy for this provider's gate host, and retry same account
       if (parsed.kind === "geo_block") {
         if (err.route.proxy) {
           excludeProxyIds.push(err.route.proxy.id)
-          await this.proxies.recordProxyOutcome(err.route.proxy.id, "upstream", {
-            ok: false,
-            statusCode: err.statusCode,
-            latencyMs: 0,
-            blocked: true,
-            error: "Geo-blocked on live request",
-          })
+          const gateHost = isGoogleCloudCodeAccount(account) ? "daily-cloudcode-pa.googleapis.com" : "upstream"
+          await this.proxies.penalizeProxyGeoBlock(
+            err.route.proxy.id,
+            gateHost,
+            err.statusCode,
+            0,
+            "Geo-blocked on live request"
+          )
           return { retrySameAccount: true, parsed }
         }
         return { retrySameAccount: false, parsed }
@@ -1281,7 +1282,7 @@ export class GatewayRouter {
                   let proxyUrl: string | null = null
                   if (account.proxyMode !== "direct") {
                     const preRoute =
-                      isGoogleCloudCodeAccount(account)
+                      account.credentials.pluginManaged && isGoogleCloudCodeAccount(account)
                         ? await this.proxies
                             .resolveGoogleCleanRoute({
                               preferredProxyMode: account.proxyMode,
@@ -1329,7 +1330,7 @@ export class GatewayRouter {
               : undefined,
           })
           if (route.proxy) {
-            await this.accounts.pinStickyProxy(account.id, route.proxy)
+            await this.accounts.pinStickyProxy(account.id, route.proxy, { provenByModel: true })
           }
           response.retries = retries
           const totalTokens = response.usage.inputTokens + response.usage.outputTokens
@@ -1388,6 +1389,8 @@ export class GatewayRouter {
     }
 
     const friendlyMessage = formatFriendlyFailureMessage(req.model, failedAttempts)
+    const lastFailedProxy = lastError instanceof UpstreamHttpError ? lastError.route.proxy : null
+    const lastFailedSmartIp = lastError instanceof UpstreamHttpError ? lastError.route.smartDnsIp : null
     await this.logRequest({
       userId: auth.userId,
       apiKeyId: auth.apiKeyId,
@@ -1397,8 +1400,8 @@ export class GatewayRouter {
       provider: candidates[0].account.provider,
       accountId: candidates[0].account.id,
       accountLabel: candidates[0].account.label,
-      proxyId: null,
-      proxyName: "none",
+      proxyId: lastFailedProxy?.id || null,
+      proxyName: lastFailedProxy?.name || (lastFailedSmartIp ? `smart-dns:${lastFailedSmartIp}` : "none"),
       statusCode: lastError instanceof UpstreamHttpError ? lastError.statusCode : 502,
       latencyMs: Date.now() - started,
       usage: { inputTokens: 0, outputTokens: 0, cachedTokens: 0 },
@@ -1463,7 +1466,7 @@ export class GatewayRouter {
                   let proxyUrl: string | null = null
                   if (account.proxyMode !== "direct") {
                     const preRoute =
-                      isGoogleCloudCodeAccount(account)
+                      account.credentials.pluginManaged && isGoogleCloudCodeAccount(account)
                         ? await this.proxies
                             .resolveGoogleCleanRoute({
                               preferredProxyMode: account.proxyMode,
@@ -1524,7 +1527,7 @@ export class GatewayRouter {
               proxyName = next.value.route.proxy?.name || "direct"
               rateLimit = next.value.rateLimit
               if (next.value.route.proxy) {
-                await this.accounts.pinStickyProxy(account.id, next.value.route.proxy)
+                await this.accounts.pinStickyProxy(account.id, next.value.route.proxy, { provenByModel: true })
               }
               break
             }
@@ -1612,6 +1615,8 @@ export class GatewayRouter {
     }
 
     const friendlyMessage = formatFriendlyFailureMessage(req.model, failedAttempts)
+    const lastFailedProxy = lastError instanceof UpstreamHttpError ? lastError.route.proxy : null
+    const lastFailedSmartIp = lastError instanceof UpstreamHttpError ? lastError.route.smartDnsIp : null
     await this.logRequest({
       userId: auth.userId,
       apiKeyId: auth.apiKeyId,
@@ -1621,8 +1626,8 @@ export class GatewayRouter {
       provider: candidates[0].account.provider,
       accountId: candidates[0].account.id,
       accountLabel: candidates[0].account.label,
-      proxyId: null,
-      proxyName: "none",
+      proxyId: lastFailedProxy?.id || null,
+      proxyName: lastFailedProxy?.name || (lastFailedSmartIp ? `smart-dns:${lastFailedSmartIp}` : "none"),
       statusCode: lastError instanceof UpstreamHttpError ? lastError.statusCode : 502,
       latencyMs: Date.now() - started,
       usage: { inputTokens: 0, outputTokens: 0, cachedTokens: 0 },
