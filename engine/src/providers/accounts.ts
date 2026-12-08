@@ -1269,12 +1269,32 @@ export class AccountManager {
       acc.quota.stickyCountryLocked && acc.quota.stickyCountry
         ? acc.quota.stickyCountry.trim().toUpperCase()
         : ""
+    const existingCountry = (acc.quota.stickyCountry || "").trim().toUpperCase()
     const incomingCountry = (proxy.country || "").trim().toUpperCase()
+    // NEVER pin a restricted-country proxy (e.g. RU/BY/CN) onto a Western geo-restricted AI account!
+    if (isWesternGeoAcc && incomingCountry && restrictedCountries.has(incomingCountry)) {
+      return
+    }
     // NEVER overwrite a user-locked country with a proxy from a different country!
     if (lockedCountry && incomingCountry && incomingCountry !== lockedCountry) {
       return
     }
-    const nextCountry = lockedCountry || incomingCountry || acc.quota.stickyCountry || null
+    // In "auto" ("🔒 1 страна · 1 прокси"), NEVER let background quota probes migrate an account
+    // out of its established non-restricted stickyCountry onto a random foreign country!
+    if (
+      !options?.provenByModel &&
+      acc.proxyMode === "auto" &&
+      existingCountry &&
+      !(isWesternGeoAcc && restrictedCountries.has(existingCountry)) &&
+      incomingCountry &&
+      incomingCountry !== existingCountry
+    ) {
+      return
+    }
+    const nextCountry =
+      lockedCountry ||
+      incomingCountry ||
+      (isWesternGeoAcc && existingCountry && restrictedCountries.has(existingCountry) ? null : existingCountry || null)
     if (
       acc.quota.stickyProxyId === proxy.id &&
       acc.quota.stickyProxyName === proxy.name &&

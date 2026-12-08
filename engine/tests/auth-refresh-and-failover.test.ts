@@ -480,7 +480,42 @@ describe("OAuth auto-refresh lifecycle & proxy failover regression suite", () =>
       )
       assert.equal(retryRoute.proxy?.id, pl2.id)
 
-      // 2) With strictCountry=true and ALL PL nodes excluded, resolveRoute MUST NOT jump silently to FR-1!
+      // 2) Even in regular "auto" ("🔒 1 страна · 1 прокси", strictCountry=false), once ALL PL nodes are
+      // excluded and FR is NOT model-proven, resolveRoute MUST NOT hop randomly to FR!
+      const exhaustedAuto = await proxies.resolveRoute(
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+        {
+          preferredProxyMode: "auto",
+          stickyProxyId: pl1.id,
+          stickyCountry: "PL",
+          excludeProxyIds: [pl1.id, pl2.id],
+        }
+      )
+      assert.notEqual(exhaustedAuto.proxy?.id, fr1.id)
+
+      // 2b) NEVER select a RU proxy for geo-restricted Google AI targets AND recover from corrupted stickyCountry="RU"!
+      const ru1 = await proxies.addProxy({ name: "RU Node 1", uri: "http://127.0.0.1:29924", country: "RU" })
+      await db.execute("UPDATE proxies SET health_status = 'healthy', latency_ms = 5 WHERE id = ?", [ru1.id])
+      const noRuRoute = await proxies.resolveRoute(
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+        {
+          preferredProxyMode: "pool",
+          excludeProxyIds: [pl1.id, pl2.id, fr1.id],
+        }
+      )
+      assert.notEqual(noRuRoute.proxy?.id, ru1.id)
+      const recoverFromRu = await proxies.resolveRoute(
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+        {
+          preferredProxyMode: "auto",
+          stickyProxyId: ru1.id,
+          stickyCountry: "RU",
+        }
+      )
+      assert.notEqual(recoverFromRu.proxy?.id, ru1.id)
+      assert.ok(recoverFromRu.proxy && recoverFromRu.proxy.country !== "RU")
+
+      // 2c) With strictCountry=true and ALL PL nodes excluded, resolveRoute MUST NOT jump silently to FR-1!
       const exhaustedLocked = await proxies.resolveRoute(
         "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
         {
@@ -493,7 +528,7 @@ describe("OAuth auto-refresh lifecycle & proxy failover regression suite", () =>
       )
       assert.notEqual(exhaustedLocked.proxy?.id, fr1.id)
 
-      // 3) pinStickyProxy MUST NOT overwrite a user-locked stickyCountry ("PL") with a foreign-country proxy ("FR")!
+      // 3) pinStickyProxy MUST refuse RU proxies and MUST NOT overwrite a locked stickyCountry ("PL") with "FR"!
       const acc = await accounts.createAccount({
         ownerUserId: null,
         isShared: true,
@@ -509,6 +544,8 @@ describe("OAuth auto-refresh lifecycle & proxy failover regression suite", () =>
       })
       assert.equal(acc.quota.stickyCountry, "PL")
       assert.equal(acc.quota.stickyCountryLocked, true)
+      await accounts.pinStickyProxy(acc.id, { id: ru1.id, name: ru1.name, country: "RU" }, { provenByModel: true })
+      assert.equal((await accounts.getById(acc.id))!.quota.stickyProxyId, null)
       await accounts.pinStickyProxy(acc.id, { id: fr1.id, name: fr1.name, country: "FR" }, { provenByModel: true })
       const afterForeignPin = (await accounts.getById(acc.id))!
       assert.equal(afterForeignPin.quota.stickyCountry, "PL")

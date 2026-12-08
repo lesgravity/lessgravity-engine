@@ -1194,9 +1194,14 @@ export class ProxyManager {
     const dohEnabled = matchedRule ? matchedRule.dohEnabled : settings.dohEnabled
     const excluded = new Set(options?.excludeProxyIds || [])
     const avoidIds = new Set(options?.avoidProxyIds || [])
-    const stickyCountry = (options?.stickyCountry || "").trim().toUpperCase()
-    const strictCountry = Boolean(options?.strictCountry && stickyCountry)
     const geoRestrictedTarget = isGeoRestrictedAiHost(hostname)
+    const rawStickyCountry = (options?.stickyCountry || "").trim().toUpperCase()
+    // Never trap a geo-restricted Western AI account inside a restricted origin country (e.g. RU) unless explicitly forced
+    const stickyCountry =
+      geoRestrictedTarget && rawStickyCountry && RESTRICTED_ORIGIN_COUNTRIES.has(rawStickyCountry) && !options?.strictCountry
+        ? ""
+        : rawStickyCountry
+    const strictCountry = Boolean(options?.strictCountry && stickyCountry)
 
     const isGoogleAiTarget = GOOGLE_AI_HOSTS.has(hostname.toLowerCase())
     const nowMs = Date.now()
@@ -1298,6 +1303,16 @@ export class ProxyManager {
         if (!p.enabled || excluded.has(p.id)) return false
         if (!this.getEffectiveProxyUrl(p)) return false
         if (p.cooldownUntil && new Date(p.cooldownUntil).getTime() > now) return false
+        const pCountry = (p.country || detectCountryFromName(p.name)).trim().toUpperCase()
+        // NEVER route Western geo-restricted AI targets (Google/Claude/OpenAI/Copilot) through RU/BY/CN/... proxies!
+        if (
+          geoRestrictedTarget &&
+          pCountry &&
+          RESTRICTED_ORIGIN_COUNTRIES.has(pCountry) &&
+          !(strictCountry && stickyCountry === pCountry)
+        ) {
+          return false
+        }
         const dc = p.verifiedDomains[hostname]
         if (dc?.cooldownUntil && new Date(dc.cooldownUntil).getTime() > now) return false
         if (isGoogleAiTarget) {
@@ -1359,22 +1374,34 @@ export class ProxyManager {
         }
       } else if (stickyCountry && allCandidates.length > 0) {
         // Stay strictly inside `stickyCountry` across ALL retry attempts (even when excluded.size > 0!)
-        // so fallback exhausts every node in the chosen country before ever considering another country!
+        // so fallback exhausts every node in the chosen country before ever considering leaving it!
         const sameCountryNodes = allCandidates.filter((p) => {
           const c = (p.country || detectCountryFromName(p.name)).trim().toUpperCase()
           return Boolean(c && c === stickyCountry)
         })
         if (strictCountry) {
-          // User explicitly locked this country (`country:XX`): NEVER silently jump to another country!
+          // User explicitly locked this country (`country:XX`): NEVER leave this country!
           candidates = sameCountryNodes
-        } else {
-          const anyProvenAnywhere =
-            isGoogleAiTarget && allCandidates.some((p) => Boolean(p.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]?.ok))
+        } else if (options?.preferredProxyMode === "auto") {
+          // Mode "auto" ("🔒 1 страна · 1 прокси"): NEVER hop randomly across US/JP/DE/FR!
+          // Stay inside `stickyCountry` (same-country fallback only). Only allow leaving `stickyCountry`
+          // when another country has an already Tier-0 model-proven route (`__google_proven__`).
+          const provenElsewhere = isGoogleAiTarget
+            ? allCandidates.filter((p) => Boolean(p.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]?.ok))
+            : []
           const sameCountryHasProven =
             !isGoogleAiTarget || sameCountryNodes.some((p) => Boolean(p.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]?.ok))
-          if (sameCountryNodes.length > 0 && (!anyProvenAnywhere || sameCountryHasProven)) {
+          if (sameCountryNodes.length > 0 && (provenElsewhere.length === 0 || sameCountryHasProven)) {
             candidates = sameCountryNodes
+          } else if (provenElsewhere.length > 0) {
+            candidates = provenElsewhere
+          } else {
+            // Zero remaining nodes in `stickyCountry` and zero proven nodes elsewhere -> DO NOT hop random countries!
+            candidates = []
           }
+        } else if (sameCountryNodes.length > 0) {
+          // Mode "pool": prefer same country first, then allow pool rotation
+          candidates = sameCountryNodes
         }
       }
 
@@ -2584,7 +2611,12 @@ export class ProxyManager {
 
       if (route.mode === "direct" && !route.smartDnsIp) {
         if (attempt > 0 && lastGeoBlockedResult) break
-        if (geoRestrictedTarget && (attempt > 0 || options.strictCountry) && (await this.isMachineExitBlocked())) {
+        const autoLockedToCountry = Boolean(mode === "auto" && options.stickyCountry)
+        if (
+          geoRestrictedTarget &&
+          (attempt > 0 || options.strictCountry || autoLockedToCountry) &&
+          (await this.isMachineExitBlocked())
+        ) {
           break
         }
         return this.executeSingleRoutedFetch(url, route, options)
@@ -2665,8 +2697,15 @@ export class ProxyManager {
     }
 
     // PHASE 2: Fast parallel liveness race for unchecked subscription nodes (<=3.2s instead of 27 × 15s!)
+    // In `auto` ("🔒 1 страна · 1 прокси") or `strictCountry` with a non-restricted stickyCountry,
+    // ONLY probe unchecked nodes inside that same country — never jump to random countries!
+    const rawStickyUpper = (options.stickyCountry || "").trim().toUpperCase()
     const lockedCountryUpper =
-      options.strictCountry && options.stickyCountry ? options.stickyCountry.trim().toUpperCase() : ""
+      rawStickyUpper &&
+      !(geoRestrictedTarget && RESTRICTED_ORIGIN_COUNTRIES.has(rawStickyUpper) && !options.strictCountry) &&
+      (options.strictCountry || mode === "auto")
+        ? rawStickyUpper
+        : ""
     const remainingUnchecked = uncheckedSingboxNodes.filter((p) => {
       if (triedProxyIds.has(p.id)) return false
       if (lockedCountryUpper) {
@@ -2796,8 +2835,8 @@ export class ProxyManager {
       }
     }
 
-    // Final fallback to direct connection ONLY when local machine exit is NOT in a blocked region!
-    if (mode === "auto" && !(geoRestrictedTarget && (await this.isMachineExitBlocked()))) {
+    // Final fallback to direct connection ONLY when NOT locked to a country AND local machine exit is NOT blocked!
+    if (mode === "auto" && !options.strictCountry && !(geoRestrictedTarget && (await this.isMachineExitBlocked()))) {
       const directRoute = await this.resolveRoute(url, {
         preferredProxyMode: "direct",
         ownerUserId: options.ownerUserId,
