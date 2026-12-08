@@ -79,6 +79,15 @@ export interface ResolvedRoute {
   dohEnabled: boolean
   matchedRule: BypassRuleRecord | null
   smartDnsIp?: string | null
+  carrierSni?: string | null
+}
+
+export interface RoutedFetchProgress {
+  phase: "proxy_failover" | "unchecked_probe" | "smart_dns" | "carrier_sni"
+  message: string
+  proxyName?: string
+  attempt: number
+  total?: number
 }
 
 export interface RoutedFetchOptions {
@@ -86,6 +95,7 @@ export interface RoutedFetchOptions {
   headers?: Record<string, string>
   body?: string | Buffer
   timeoutMs?: number
+  failoverBudgetMs?: number
   signal?: AbortSignal
   preferredProxyMode?: "auto" | "direct" | "specific" | "pool"
   preferredProxyId?: string | null
@@ -95,6 +105,7 @@ export interface RoutedFetchOptions {
   ownerUserId?: string | null
   excludeProxyIds?: string[]
   skipRecordOutcome?: boolean
+  onProgress?: (info: RoutedFetchProgress) => void
 }
 
 const RESTRICTED_ORIGIN_COUNTRIES = new Set(["RU", "BY", "CN", "HK", "MO", "IR", "KP", "SY", "CU"])
@@ -105,6 +116,8 @@ const GOOGLE_CLOUDCODE_ALT_HOST = "cloudcode-pa.googleapis.com"
 const GOOGLE_AICODE_HOST = "aicode.googleapis.com"
 export const GOOGLE_GEO_CACHE_KEY = "__google_geo__"
 export const GOOGLE_PROVEN_CACHE_KEY = "__google_proven__"
+const PROXY_EXIT_META_KEY = "__exit__"
+const GOOGLE_CARRIER_SNI_HOST = "generativelanguage.googleapis.com"
 const GOOGLE_AI_HOSTS = new Set([
   GOOGLE_CLOUDCODE_HOST,
   GOOGLE_CLOUDCODE_ALT_HOST,
@@ -242,6 +255,9 @@ export interface RoutedFetchResult {
   response: Response
   route: ResolvedRoute
   latencyMs: number
+  geoBlockExhausted?: boolean
+  geoBlockedProxyCount?: number
+  geoBlockedUniqueIps?: number
 }
 
 const GEO_BLOCK_SIGNATURES = [
@@ -271,6 +287,9 @@ export class ProxyManager {
   private machineExitInflight: Promise<{ country: string; ip: string } | null> | null = null
   private readonly agentCache = new Map<string, http.Agent>()
   private readonly tunnelRouteCache = new Map<string, { route: ResolvedRoute; expiresAt: number }>()
+  private readonly proxyExitIps = new Map<string, string>()
+  private poolWarmInflight: Promise<void> | null = null
+  private lastAutoSubRefreshAt = 0
 
   /**
    * Immediately closes and evicts pooled keep-alive sockets for a proxy that just returned
@@ -298,12 +317,35 @@ export class ProxyManager {
     }
   }
 
+  private resetAllProxyAgents(): void {
+    for (const agent of this.agentCache.values()) {
+      try {
+        agent.destroy()
+      } catch {
+        // ignore
+      }
+    }
+    this.agentCache.clear()
+    this.tunnelRouteCache.clear()
+  }
+
   private getOrCreateProxyAgent(proxyUrl: string): http.Agent {
     let cached = this.agentCache.get(proxyUrl)
     if (!cached) {
+      const agentOpts = { keepAlive: true, keepAliveMsecs: 10_000, maxFreeSockets: 4 }
       cached = proxyUrl.startsWith("socks")
-        ? new SocksProxyAgent(proxyUrl, { keepAlive: true, keepAliveMsecs: 15_000 })
-        : new HttpsProxyAgent(proxyUrl, { keepAlive: true, keepAliveMsecs: 15_000 })
+        ? new SocksProxyAgent(proxyUrl, agentOpts)
+        : new HttpsProxyAgent(proxyUrl, agentOpts)
+      // Evict idle free sockets after 25s so half-open NAT/VLESS tunnels can never silently blackhole later requests
+      cached.on("free", (sock: net.Socket) => {
+        sock.setTimeout(25_000, () => {
+          try {
+            sock.destroy()
+          } catch {
+            // ignore
+          }
+        })
+      })
       if (this.agentCache.size > 64) {
         const firstKey = this.agentCache.keys().next().value
         if (firstKey) {
@@ -314,6 +356,38 @@ export class ProxyManager {
       this.agentCache.set(proxyUrl, cached)
     }
     return cached
+  }
+
+  private noteProxyExitIp(proxyId: string, ip?: string | null): void {
+    const clean = String(ip || "").trim()
+    if (!clean) return
+    this.proxyExitIps.set(proxyId, clean)
+  }
+
+  private getKnownExitIp(proxy: ProxyRecord): string | null {
+    const mem = this.proxyExitIps.get(proxy.id)
+    if (mem) return mem
+    const persisted = proxy.verifiedDomains[PROXY_EXIT_META_KEY]?.blockedReason
+    if (persisted && persisted.startsWith("ip:")) {
+      const ip = persisted.slice(3).trim()
+      if (ip) {
+        this.proxyExitIps.set(proxy.id, ip)
+        return ip
+      }
+    }
+    return null
+  }
+
+  private async getSiblingProxyIdsByExitIp(proxyId: string, exitIp?: string | null): Promise<string[]> {
+    const ip = exitIp || this.proxyExitIps.get(proxyId)
+    if (!ip) return []
+    const all = await this.listProxies(undefined, true)
+    const siblings: string[] = []
+    for (const p of all) {
+      if (p.id === proxyId || !p.enabled) continue
+      if (this.getKnownExitIp(p) === ip) siblings.push(p.id)
+    }
+    return siblings
   }
 
   constructor(
@@ -369,8 +443,15 @@ export class ProxyManager {
 
     await this.syncSingbox()
 
-    // Non-blocking auto-sync of stale proxy subscriptions on startup & periodic interval
-    this.syncStaleSubscriptions().catch(() => {})
+    // Non-blocking auto-sync of stale proxy subscriptions + parallel liveness warmup on startup
+    // so dead/rotated subscription routers are detected & repaired BEFORE the user sends a chat request!
+    if (this.env.logLevel !== "silent") {
+      this.syncStaleSubscriptions()
+        .then(() => this.warmProxyPoolHealth({ onlyUnchecked: true }))
+        .catch(() => {})
+    } else {
+      this.syncStaleSubscriptions().catch(() => {})
+    }
     this.subSyncTimer = setInterval(() => {
       this.syncStaleSubscriptions().catch(() => {})
     }, 5 * 60 * 1000)
@@ -402,8 +483,15 @@ export class ProxyManager {
   }
 
   private mapProxyRow(row: Record<string, unknown>): ProxyRecord {
+    const id = String(row.id)
+    const verifiedDomains: Record<string, DomainVerification> = JSON.parse(String(row.verified_domains_json || "{}"))
+    const exitTag = verifiedDomains[PROXY_EXIT_META_KEY]?.blockedReason
+    if (exitTag && exitTag.startsWith("ip:")) {
+      const ip = exitTag.slice(3).trim()
+      if (ip) this.proxyExitIps.set(id, ip)
+    }
     return {
-      id: String(row.id),
+      id,
       ownerUserId: row.owner_user_id ? String(row.owner_user_id) : null,
       name: String(row.name),
       protocol: String(row.protocol) as ProxyProtocol,
@@ -417,7 +505,7 @@ export class ProxyManager {
       enabled: Boolean(row.enabled),
       healthStatus: String(row.health_status || "unchecked") as ProxyRecord["healthStatus"],
       latencyMs: row.latency_ms != null ? Number(row.latency_ms) : null,
-      verifiedDomains: JSON.parse(String(row.verified_domains_json || "{}")),
+      verifiedDomains,
       failCount: Number(row.fail_count || 0),
       cooldownUntil: row.cooldown_until ? String(row.cooldown_until) : null,
       lastCheckedAt: row.last_checked_at ? String(row.last_checked_at) : null,
@@ -593,7 +681,7 @@ export class ProxyManager {
     await this.database.execute(
       `INSERT INTO proxy_subscriptions (id, name, url_enc, auto_update_minutes, enabled, created_at)
        VALUES (?, ?, ?, ?, 1, ?)`,
-      [id, params.name, this.vault.encrypt(params.url), params.autoUpdateMinutes ?? 60, now]
+      [id, params.name, this.vault.encrypt(params.url), params.autoUpdateMinutes ?? 30, now]
     )
     const syncResult = await this.syncSubscription(id)
     return { subscriptionId: id, importedCount: syncResult.importedCount, error: syncResult.error }
@@ -619,6 +707,30 @@ export class ProxyManager {
     const res = await this.database.execute("DELETE FROM proxy_subscriptions WHERE id = ?", [id])
     await this.syncSingbox()
     return Number(res.changes) > 0
+  }
+
+  async updateSubscription(
+    id: string,
+    patch: { name?: string; autoUpdateMinutes?: number; enabled?: boolean }
+  ): Promise<ReturnType<ProxyManager["listSubscriptions"]> extends Promise<Array<infer T>> ? T | null : never> {
+    const existing = await this.database.queryOne<Record<string, unknown>>(
+      "SELECT * FROM proxy_subscriptions WHERE id = ?",
+      [id]
+    )
+    if (!existing) return null
+    const nextName = typeof patch.name === "string" && patch.name.trim() ? patch.name.trim() : String(existing.name)
+    const nextInterval =
+      typeof patch.autoUpdateMinutes === "number" && Number.isFinite(patch.autoUpdateMinutes)
+        ? Math.max(0, Math.min(10_080, Math.round(patch.autoUpdateMinutes)))
+        : Number(existing.auto_update_minutes)
+    const nextEnabled =
+      typeof patch.enabled === "boolean" ? (patch.enabled ? 1 : 0) : Number(existing.enabled ?? 1)
+    await this.database.execute(
+      "UPDATE proxy_subscriptions SET name = ?, auto_update_minutes = ?, enabled = ? WHERE id = ?",
+      [nextName, nextInterval, nextEnabled, id]
+    )
+    const list = await this.listSubscriptions()
+    return list.find((s) => s.id === id) || null
   }
 
   async syncStaleSubscriptions(): Promise<void> {
@@ -651,18 +763,42 @@ export class ProxyManager {
       }
     }
     try {
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), 15_000)
       let payload = ""
+      let directErr: unknown = null
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 12_000)
       try {
         const res = await fetch(url, {
-          headers: { "User-Agent": "Lessgravity-Engine/2.0" },
+          headers: { "User-Agent": "Lessgravity-Engine/2.16" },
           signal: controller.signal,
         })
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         payload = await res.text()
+      } catch (err) {
+        directErr = err
       } finally {
         clearTimeout(timer)
+      }
+
+      // If direct fetch of the VPN subscription URL failed (e.g. ISP blocks the provider's domain),
+      // try fetching the updated list through an existing alive proxy in the pool!
+      if (!payload && directErr) {
+        const anyAlive = (await this.listProxies(undefined, true)).some(
+          (p) => p.enabled && p.healthStatus !== "blocked" && Boolean(this.getEffectiveProxyUrl(p))
+        )
+        if (!anyAlive) throw directErr
+        const proxied = await this.routedFetch(url, {
+          method: "GET",
+          headers: { "User-Agent": "Lessgravity-Engine/2.16" },
+          preferredProxyMode: "auto",
+          timeoutMs: 12_000,
+          failoverBudgetMs: 12_000,
+          skipRecordOutcome: true,
+        })
+        if (!proxied.response.ok) {
+          throw new Error(`HTTP ${proxied.response.status}`)
+        }
+        payload = await proxied.response.text()
       }
 
       const nodes = parseSubscriptionPayload(payload)
@@ -700,7 +836,28 @@ export class ProxyManager {
         const country = node.country || detectCountryFromName(node.name) || match?.country || ""
         if (match) {
           claimedIds.add(match.id)
-          const endpointChanged = match.host !== node.host || match.port !== node.port
+          // Reset health/cooldown when host, port, OR transport/REALITY keys changed (ignoring `#fragment`
+          // label/traffic-counter updates) so repaired routers come back immediately while proven nodes stay intact!
+          const stripTransportFingerprint = (uri: string): string => {
+            if (uri.startsWith("vmess://")) {
+              try {
+                const decoded = JSON.parse(Buffer.from(uri.slice(8), "base64").toString("utf8")) as Record<string, unknown>
+                delete decoded.ps
+                return `vmess://${JSON.stringify(decoded)}`
+              } catch {
+                // fall through
+              }
+            }
+            const hashIdx = uri.indexOf("#")
+            return hashIdx >= 0 ? uri.slice(0, hashIdx) : uri
+          }
+          const configChanged =
+            match.host !== node.host ||
+            match.port !== node.port ||
+            stripTransportFingerprint(match.rawUri) !== stripTransportFingerprint(node.rawUri)
+          if (configChanged) {
+            this.proxyExitIps.delete(match.id)
+          }
           await this.database.execute(
             `UPDATE proxies SET
               name = ?, protocol = ?, raw_uri_enc = ?, host = ?, port = ?, country = ?,
@@ -714,11 +871,11 @@ export class ProxyManager {
               node.host,
               node.port,
               country,
-              endpointChanged ? "unchecked" : match.healthStatus,
-              endpointChanged ? "{}" : JSON.stringify(match.verifiedDomains),
-              endpointChanged ? 0 : match.failCount,
-              endpointChanged ? null : match.cooldownUntil,
-              endpointChanged ? "" : match.lastError,
+              configChanged ? "unchecked" : match.healthStatus,
+              configChanged ? "{}" : JSON.stringify(match.verifiedDomains),
+              configChanged ? 0 : match.failCount,
+              configChanged ? null : match.cooldownUntil,
+              configChanged ? "" : match.lastError,
               now,
               match.id,
             ]
@@ -759,6 +916,9 @@ export class ProxyManager {
       )
 
       await this.syncSingbox()
+      if (this.env.logLevel !== "silent") {
+        this.warmProxyPoolHealth({ onlyUnchecked: true, includeDegraded: true }).catch(() => {})
+      }
       return { importedCount: nodes.length }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -767,8 +927,138 @@ export class ProxyManager {
     }
   }
 
+  /**
+   * Automatically refreshes enabled VPN subscriptions (throttled to once per 5 min) when
+   * live traffic detects that subscription routers went stale/unreachable.
+   */
+  maybeRefreshDegradedSubscriptions(): void {
+    const now = Date.now()
+    if (now - this.lastAutoSubRefreshAt < 5 * 60_000) return
+    this.lastAutoSubRefreshAt = now
+    ;(async () => {
+      try {
+        const subs = await this.database.query<{ id: string }>(
+          "SELECT id FROM proxy_subscriptions WHERE enabled = 1"
+        )
+        for (const s of subs) {
+          await this.syncSubscription(String(s.id)).catch(() => {})
+        }
+      } catch {
+        // non-fatal
+      }
+    })()
+  }
+
+  /**
+   * Non-blocking parallel background liveness sweep (10 concurrent workers, 3.2s budget each)
+   * so dead subscription routers are benched and live nodes have exit IP + latency ready
+   * BEFORE the user sends a chat request!
+   */
+  async warmProxyPoolHealth(options?: {
+    onlyUnchecked?: boolean
+    includeDegraded?: boolean
+    maxNodes?: number
+  }): Promise<void> {
+    if (this.poolWarmInflight) return this.poolWarmInflight
+    this.poolWarmInflight = (async () => {
+      try {
+        const all = await this.listProxies(undefined, true)
+        const now = Date.now()
+        const targets = all
+          .filter((p) => {
+            if (!p.enabled || !this.getEffectiveProxyUrl(p)) return false
+            if (isSingboxProtocol(p.protocol) && !this.singbox.getStatus().running) return false
+            if (options?.onlyUnchecked) {
+              if (p.healthStatus === "unchecked" || !this.getKnownExitIp(p)) return true
+              if (options.includeDegraded && p.healthStatus === "degraded") return true
+              return false
+            }
+            const stale = !p.lastCheckedAt || now - Date.parse(p.lastCheckedAt) > 10 * 60_000
+            return p.healthStatus === "unchecked" || stale
+          })
+          .slice(0, options?.maxNodes ?? 60)
+
+        if (targets.length === 0) return
+
+        const concurrency = 10
+        let cursor = 0
+        let aliveCount = 0
+        let deadCount = 0
+        const worker = async () => {
+          while (cursor < targets.length) {
+            const p = targets[cursor++]
+            const effectiveProxyUrl = this.getEffectiveProxyUrl(p)
+            if (!effectiveProxyUrl) continue
+            const route: ResolvedRoute = {
+              mode: "proxy",
+              proxy: p,
+              effectiveProxyUrl,
+              forceIpv4: false,
+              dohEnabled: false,
+              matchedRule: null,
+            }
+            const trace = await this.probeExitTrace(route, 3200)
+            if (trace.ok && trace.loc) {
+              aliveCount++
+              await this.persistProxyTraceHealthy(p, trace.ip, trace.loc, trace.latencyMs).catch(() => {})
+            } else {
+              deadCount++
+              await this.recordProxyOutcome(p.id, "__liveness__", {
+                ok: false,
+                statusCode: 0,
+                latencyMs: trace.latencyMs,
+                error: trace.error || "Proxy liveness probe timeout",
+              }).catch(() => {})
+            }
+          }
+        }
+        await Promise.all(Array.from({ length: Math.min(concurrency, targets.length) }, () => worker()))
+
+        // If >60% of checked subscription nodes are dead, auto-refresh subscriptions in background
+        if (deadCount >= 4 && deadCount > aliveCount * 1.5 && targets.some((t) => Boolean(t.subscriptionId))) {
+          this.maybeRefreshDegradedSubscriptions()
+        }
+      } finally {
+        this.poolWarmInflight = null
+      }
+    })()
+    return this.poolWarmInflight
+  }
+
+  private async persistProxyTraceHealthy(
+    proxy: ProxyRecord,
+    ip: string | undefined,
+    loc: string,
+    latencyMs: number
+  ): Promise<void> {
+    const fresh = (await this.getProxyById(proxy.id)) || proxy
+    const nowIso = new Date().toISOString()
+    const verified = { ...fresh.verifiedDomains }
+    const country = loc.trim().toUpperCase()
+    if (ip) {
+      this.noteProxyExitIp(proxy.id, ip)
+      verified[PROXY_EXIT_META_KEY] = {
+        ok: true,
+        statusCode: 200,
+        latencyMs,
+        checkedAt: nowIso,
+        blockedReason: `ip:${ip}`,
+        cooldownUntil: null,
+      }
+    }
+    const nextCountry = fresh.country || (/^[A-Z]{2}$/.test(country) ? country : "")
+    await this.database.execute(
+      `UPDATE proxies SET
+        country = ?, health_status = 'healthy', latency_ms = ?, verified_domains_json = ?,
+        fail_count = 0, cooldown_until = NULL, last_checked_at = ?, last_error = '', updated_at = ?
+       WHERE id = ?`,
+      [nextCountry, latencyMs || fresh.latencyMs, JSON.stringify(verified), nowIso, nowIso, proxy.id]
+    )
+  }
+
   async syncSingbox(): Promise<void> {
-    const all = await this.listProxies(undefined, true)
+    // Deterministic ordering by id keeps local_port assignments stable across subscription syncs
+    const all = (await this.listProxies(undefined, true)).sort((a, b) => a.id.localeCompare(b.id))
     const singboxNodes: SingboxNodeBinding[] = []
     let portOffset = 0
 
@@ -796,6 +1086,8 @@ export class ProxyManager {
       }
     }
 
+    // Evict all pooled HTTP/SOCKS keep-alive sockets pointing at the old xray/sing-box instance!
+    this.resetAllProxyAgents()
     const settings = this.database.getSettings()
     await this.singbox.reload(singboxNodes, settings.dohServers)
     this.tunnelRouteCache.clear()
@@ -999,13 +1291,15 @@ export class ProxyManager {
       })
 
       // "Being last is the punishment; disappearing is not":
-      // When every proxy is temporarily on cooldown for a geo-restricted target, never wipe the
-      // foreign proxy pool out of existence (which would leak requests onto raw Russian direct IP).
-      // Offer non-restricted-country proxies ordered by soonest cooldown expiry instead.
+      // When every transport-alive proxy is temporarily on per-domain geo cooldown for a geo-restricted
+      // target, never wipe the foreign proxy pool out of existence (which would leak onto raw RU direct IP),
+      // AND NEVER resurrect TCP/TLS-dead `degraded`/`blocked` proxies (which wastes 15s+ dialing dead ports!).
       if (allCandidates.length === 0 && geoRestrictedTarget) {
         const benchedForeign = allProxies.filter((p) => {
           if (!p.enabled || excluded.has(p.id)) return false
           if (!this.getEffectiveProxyUrl(p)) return false
+          if (p.healthStatus === "degraded" || p.healthStatus === "blocked") return false
+          if (p.cooldownUntil && new Date(p.cooldownUntil).getTime() > now) return false
           if (isSingboxProtocol(p.protocol) && !this.singbox.getStatus().running) return false
           const pCountry = (p.country || detectCountryFromName(p.name)).trim().toUpperCase()
           if (pCountry && RESTRICTED_ORIGIN_COUNTRIES.has(pCountry)) return false
@@ -1171,12 +1465,18 @@ export class ProxyManager {
     let domainCooldown: string | null = null
 
     if (!outcome.ok) {
+      const isHardTransportFail = !outcome.domainOnly && outcome.statusCode === 0
+      const baseCooldown = isHardTransportFail
+        ? Math.max(60, Math.round(settings.proxyFailCooldownSec * 0.5))
+        : settings.proxyFailCooldownSec
       const backoffSec =
         outcome.domainCooldownSec ??
-        Math.min(3600, settings.proxyFailCooldownSec * Math.pow(2, Math.min(4, Math.max(0, failCount - 1))))
+        Math.min(3600, baseCooldown * Math.pow(2, Math.min(4, Math.max(0, failCount - 1))))
       const until = new Date(now.getTime() + backoffSec * 1000).toISOString()
       domainCooldown = until
-      if (!outcome.domainOnly && failCount >= 3) cooldownUntil = until
+      // Immediately cool down a dead/timed-out proxy on its FIRST hard transport failure (failCount >= 1)
+      // so subsequent chat requests never walk back into the exact same dead VPN routers!
+      if (!outcome.domainOnly && (isHardTransportFail || failCount >= 2)) cooldownUntil = until
     }
 
     verified[hostname] = {
@@ -1196,7 +1496,7 @@ export class ProxyManager {
         ? "healthy"
         : outcome.blocked
           ? "blocked"
-          : failCount >= 2
+          : outcome.statusCode === 0 || failCount >= 2
             ? "degraded"
             : proxy.healthStatus
 
@@ -1265,13 +1565,14 @@ export class ProxyManager {
   ): Promise<void> {
     const proxy = await this.getProxyById(proxyId)
     if (!proxy) return
-    this.cutProxyTunnels(proxy)
+    const exitIp = this.getKnownExitIp(proxy)
+    const siblingIds = exitIp ? await this.getSiblingProxyIdsByExitIp(proxyId, exitIp) : []
+    const targetIds = [proxyId, ...siblingIds]
 
     const now = new Date()
     const nowIso = now.toISOString()
     const untilIso = new Date(now.getTime() + GOOGLE_REGION_PENALTY_SEC * 1000).toISOString()
     const hostLower = hostname.toLowerCase()
-    const verified = { ...proxy.verifiedDomains }
     const errMsg = (reason || `Geo-blocked (HTTP ${statusCode})`).slice(0, 220)
     const entry: DomainVerification = {
       ok: false,
@@ -1281,20 +1582,27 @@ export class ProxyManager {
       blockedReason: errMsg,
       cooldownUntil: untilIso,
     }
-    verified[hostLower] = entry
-    if (GOOGLE_AI_HOSTS.has(hostLower) || hostLower === "upstream") {
-      delete verified[GOOGLE_PROVEN_CACHE_KEY]
-      verified[GOOGLE_GEO_CACHE_KEY] = entry
-      verified[GOOGLE_CLOUDCODE_HOST] = entry
-      verified[GOOGLE_CLOUDCODE_ALT_HOST] = entry
-      verified["generativelanguage.googleapis.com"] = entry
+
+    for (const pid of targetIds) {
+      const targetProxy = pid === proxyId ? proxy : await this.getProxyById(pid)
+      if (!targetProxy) continue
+      this.cutProxyTunnels(targetProxy)
+      const verified = { ...targetProxy.verifiedDomains }
+      verified[hostLower] = entry
+      if (GOOGLE_AI_HOSTS.has(hostLower) || hostLower === "upstream") {
+        delete verified[GOOGLE_PROVEN_CACHE_KEY]
+        verified[GOOGLE_GEO_CACHE_KEY] = entry
+        verified[GOOGLE_CLOUDCODE_HOST] = entry
+        verified[GOOGLE_CLOUDCODE_ALT_HOST] = entry
+        verified["generativelanguage.googleapis.com"] = entry
+      }
+      await this.database.execute(
+        `UPDATE proxies SET
+          verified_domains_json = ?, last_checked_at = ?, updated_at = ?
+         WHERE id = ?`,
+        [JSON.stringify(verified), nowIso, nowIso, pid]
+      )
     }
-    await this.database.execute(
-      `UPDATE proxies SET
-        verified_domains_json = ?, last_checked_at = ?, updated_at = ?
-       WHERE id = ?`,
-      [JSON.stringify(verified), nowIso, nowIso, proxyId]
-    )
   }
 
   /**
@@ -1419,6 +1727,24 @@ export class ProxyManager {
       }
 
       const exitCountry = trace.loc.toUpperCase()
+      if (trace.ip) {
+        this.noteProxyExitIp(proxy.id, trace.ip)
+        const freshP = (await this.getProxyById(proxy.id)) || proxy
+        const nextVd = {
+          ...freshP.verifiedDomains,
+          [PROXY_EXIT_META_KEY]: {
+            ok: true,
+            statusCode: 200,
+            latencyMs: trace.latencyMs,
+            checkedAt: new Date().toISOString(),
+            blockedReason: `ip:${trace.ip}`,
+            cooldownUntil: null,
+          },
+        }
+        this.database
+          .execute("UPDATE proxies SET verified_domains_json = ? WHERE id = ?", [JSON.stringify(nextVd), proxy.id])
+          .catch(() => {})
+      }
       if (!proxy.country && /^[A-Z]{2}$/.test(exitCountry)) {
         this.database
           .execute("UPDATE proxies SET country = ? WHERE id = ?", [exitCountry, proxy.id])
@@ -1964,6 +2290,60 @@ export class ProxyManager {
     })
   }
 
+  /**
+   * Probes up to `maxBatch` unchecked sing-box/xray proxies in parallel (fast 3.2s trace) so live
+   * failover discovers working nodes in <= 3.2s instead of crawling 20+ dead nodes sequentially.
+   */
+  private async raceUncheckedProxies(
+    candidates: ProxyRecord[],
+    triedExitIps: ReadonlySet<string>,
+    maxBatch = 10
+  ): Promise<ProxyRecord[]> {
+    const batch = candidates.slice(0, maxBatch)
+    if (batch.length === 0) return []
+    const live: Array<{ proxy: ProxyRecord; latencyMs: number; exitIp?: string }> = []
+
+    await Promise.allSettled(
+      batch.map(async (p) => {
+        const effectiveProxyUrl = this.getEffectiveProxyUrl(p)
+        if (!effectiveProxyUrl) return
+        const route: ResolvedRoute = {
+          mode: "proxy",
+          proxy: p,
+          effectiveProxyUrl,
+          forceIpv4: false,
+          dohEnabled: false,
+          matchedRule: null,
+        }
+        const trace = await this.probeExitTrace(route, 3_200)
+        if (trace.ok && trace.loc) {
+          await this.persistProxyTraceHealthy(p, trace.ip, trace.loc, trace.latencyMs).catch(() => {})
+          const exitCountry = trace.loc.toUpperCase()
+          if (!RESTRICTED_ORIGIN_COUNTRIES.has(exitCountry)) {
+            live.push({ proxy: { ...p, healthStatus: "healthy", latencyMs: trace.latencyMs, country: p.country || exitCountry }, latencyMs: trace.latencyMs, exitIp: trace.ip })
+          }
+        } else {
+          await this.recordProxyOutcome(p.id, "__liveness__", {
+            ok: false,
+            statusCode: 0,
+            latencyMs: trace.latencyMs,
+            error: trace.error || "Proxy liveness timeout",
+          }).catch(() => {})
+        }
+      })
+    )
+
+    live.sort((a, b) => a.latencyMs - b.latencyMs)
+    const seenIps = new Set<string>(triedExitIps)
+    const uniqueLive: ProxyRecord[] = []
+    for (const item of live) {
+      if (item.exitIp && seenIps.has(item.exitIp)) continue
+      if (item.exitIp) seenIps.add(item.exitIp)
+      uniqueLive.push(item.proxy)
+    }
+    return uniqueLive
+  }
+
   async routedFetch(url: string, options: RoutedFetchOptions = {}): Promise<RoutedFetchResult> {
     const mode = options.preferredProxyMode || "auto"
     if (mode === "specific" || mode === "direct") {
@@ -1979,18 +2359,112 @@ export class ProxyManager {
       return this.executeSingleRoutedFetch(url, route, options)
     }
 
-    // Automatic sticky-aware failover across proxy candidates & Smart-DNS routes (skipping dead & geo-blocked nodes!)
-    const hostname = new URL(url).hostname
+    // Automatic sticky-aware, exit-IP-deduplicated failover across healthy proxies, fast parallel
+    // unchecked discovery, carrier-SNI (for | Gemini nodes), and verified Smart-DNS routes!
+    const parsedUrl = new URL(url)
+    const hostname = parsedUrl.hostname
+    const hostLower = hostname.toLowerCase()
+    const isGoogleCloudCodeHost = hostLower === GOOGLE_CLOUDCODE_HOST || hostLower === GOOGLE_CLOUDCODE_ALT_HOST
     const geoRestrictedTarget = isGeoRestrictedAiHost(hostname)
     const isGenerationCall = isModelGenerationUrl(url)
     const triedProxyIds = new Set<string>(options.excludeProxyIds || [])
+    const triedExitIps = new Set<string>()
     const triedSmartDnsIps = new Set<string>()
+    const triedCarrierIps = new Set<string>()
+    const geoBlockedExitIps = new Set<string>()
+    let geoBlockedProxyCount = 0
+    let timeoutFailuresOnSub = 0
     let lastError: unknown = null
     let lastGeoBlockedResult: RoutedFetchResult | null = null
-    const enabledProxyCount = (await this.listProxies(options.ownerUserId, true)).filter((p) => p.enabled).length
-    const maxProxyAttempts = Math.min(Math.max(8, enabledProxyCount + 2), 40)
 
-    for (let attempt = 0; attempt < maxProxyAttempts; attempt++) {
+    const failoverStarted = Date.now()
+    const failoverBudgetMs = options.failoverBudgetMs ?? 15_000
+    const hasBudget = () => Date.now() - failoverStarted < failoverBudgetMs
+
+    const allEnabled = (await this.listProxies(options.ownerUserId, true)).filter((p) => p.enabled)
+    const markProxyAndSameExitTried = (proxy: ProxyRecord, isGeoBlock: boolean) => {
+      triedProxyIds.add(proxy.id)
+      const ip = this.getKnownExitIp(proxy)
+      if (ip) {
+        triedExitIps.add(ip)
+        if (isGeoBlock) geoBlockedExitIps.add(ip)
+        for (const other of allEnabled) {
+          if (other.id !== proxy.id && this.getKnownExitIp(other) === ip) {
+            triedProxyIds.add(other.id)
+          }
+        }
+      } else if (isGeoBlock) {
+        geoBlockedExitIps.add(proxy.id)
+      }
+    }
+
+    const runRouteAttempt = async (
+      route: ResolvedRoute,
+      attemptOpts: RoutedFetchOptions
+    ): Promise<{ ok: true; result: RoutedFetchResult } | { ok: false; geoBlocked: boolean }> => {
+      const res = await this.executeSingleRoutedFetch(url, route, attemptOpts)
+      const st = res.response.status
+      if (st === 451 || st === 400 || st === 403) {
+        const errText = await res.response.text()
+        const lower = errText.toLowerCase()
+        const isGeo = st === 451 || GEO_BLOCK_SIGNATURES.some((sig) => lower.includes(sig))
+        const rebuilt = new Response(errText, {
+          status: st,
+          statusText: res.response.statusText,
+          headers: res.response.headers,
+        })
+        if (isGeo && route.proxy) {
+          geoBlockedProxyCount++
+          await this.penalizeProxyGeoBlock(
+            route.proxy.id,
+            hostname,
+            st,
+            res.latencyMs,
+            `Geo-blocked (HTTP ${st})`
+          )
+          markProxyAndSameExitTried(route.proxy, true)
+          lastGeoBlockedResult = { ...res, response: rebuilt }
+          return { ok: false, geoBlocked: true }
+        }
+        if (isGeo && route.smartDnsIp) {
+          const fbKey = route.carrierSni ? `${hostLower}@carrier:${route.carrierSni}` : hostname
+          this.smartDns.feedback(fbKey, route.smartDnsIp, false)
+          if (route.carrierSni) triedCarrierIps.add(route.smartDnsIp)
+          else triedSmartDnsIps.add(route.smartDnsIp)
+          geoBlockedExitIps.add(route.smartDnsIp)
+          lastGeoBlockedResult = { ...res, response: rebuilt }
+          return { ok: false, geoBlocked: true }
+        }
+        return { ok: true, result: { ...res, response: rebuilt } }
+      }
+
+      if (st >= 200 && st < 300 && isGenerationCall && !options.skipRecordOutcome) {
+        if (route.proxy) {
+          this.markProxyProven(route.proxy.id, hostname, res.latencyMs).catch(() => {})
+        } else if (route.smartDnsIp) {
+          const fbKey = route.carrierSni ? `${hostLower}@carrier:${route.carrierSni}` : hostname
+          this.smartDns.feedback(fbKey, route.smartDnsIp, true)
+        }
+      }
+      return { ok: true, result: res }
+    }
+
+    // Count unchecked sing-box/xray subscription nodes so we decide when to use fast parallel pre-probing
+    const uncheckedSingboxNodes = allEnabled.filter(
+      (p) =>
+        p.healthStatus === "unchecked" &&
+        !triedProxyIds.has(p.id) &&
+        isSingboxProtocol(p.protocol) &&
+        Boolean(this.getEffectiveProxyUrl(p)) &&
+        !(geoRestrictedTarget && p.country && RESTRICTED_ORIGIN_COUNTRIES.has(p.country.toUpperCase()))
+    )
+    const shouldBatchUnchecked = uncheckedSingboxNodes.length > 3
+
+    // PHASE 1: Sticky / proven / known-healthy proxies (deduplicated by exit IP, bounded attempts + budget)
+    const maxPhase1Attempts = 8
+    let attemptCounter = 0
+    for (let attempt = 0; attempt < maxPhase1Attempts; attempt++) {
+      if (attempt > 0 && !hasBudget()) break
       let route = await this.resolveRoute(url, {
         preferredProxyMode: mode,
         preferredProxyId: options.preferredProxyId,
@@ -2008,74 +2482,78 @@ export class ProxyManager {
         route = { ...route, smartDnsIp: nextSmart[0] || null }
       }
 
-      // If no proxy candidate remained and resolveRoute returned direct:
-      // 1. If Smart-DNS supplied a verified substituted IPv4, try it!
-      // 2. If raw direct and machine itself is in a blocked region (RU/BY/etc.) after proxy attempts, never leak to raw direct!
       if (route.mode === "direct" && !route.smartDnsIp) {
-        if (attempt > 0 && lastGeoBlockedResult) {
-          return lastGeoBlockedResult
-        }
+        if (attempt > 0 && lastGeoBlockedResult) break
         if (geoRestrictedTarget && attempt > 0 && (await this.isMachineExitBlocked())) {
-          if (lastError) throw lastError
+          break
         }
-        const directRes = await this.executeSingleRoutedFetch(url, route, options)
-        return directRes
+        return this.executeSingleRoutedFetch(url, route, options)
+      }
+
+      // Skip crawling large pools of unchecked VLESS nodes sequentially — Phase 2 races them in parallel in <=3.2s!
+      if (
+        route.proxy &&
+        route.proxy.healthStatus === "unchecked" &&
+        shouldBatchUnchecked &&
+        isSingboxProtocol(route.proxy.protocol) &&
+        route.proxy.id !== options.stickyProxyId
+      ) {
+        break
+      }
+
+      attemptCounter++
+      if (attemptCounter > 1 && route.proxy) {
+        options.onProgress?.({
+          phase: "proxy_failover",
+          message: lastGeoBlockedResult
+            ? `Регион предыдущего узла отклонён — пробуем ${route.proxy.name}...`
+            : `Переключение маршрута на ${route.proxy.name}...`,
+          proxyName: route.proxy.name,
+          attempt: attemptCounter,
+        })
       }
 
       const attemptOpts: RoutedFetchOptions =
         attempt > 0 && route.proxy && route.proxy.healthStatus !== "healthy"
-          ? { ...options, timeoutMs: Math.min(options.timeoutMs ?? 60_000, 7_500) }
+          ? { ...options, timeoutMs: Math.min(options.timeoutMs ?? 60_000, 6_000) }
           : options
 
       try {
-        const res = await this.executeSingleRoutedFetch(url, route, attemptOpts)
-        const st = res.response.status
-        // Inspect non-2xx error bodies (400/403/451) for regional refusals so we cut tunnels & fail over immediately!
-        if (st === 451 || st === 400 || st === 403) {
-          const errText = await res.response.text()
-          const lower = errText.toLowerCase()
-          const isGeo = st === 451 || GEO_BLOCK_SIGNATURES.some((sig) => lower.includes(sig))
-          const rebuilt = new Response(errText, {
-            status: st,
-            statusText: res.response.statusText,
-            headers: res.response.headers,
-          })
-          if (isGeo && route.proxy) {
-            await this.penalizeProxyGeoBlock(
-              route.proxy.id,
-              hostname,
-              st,
-              res.latencyMs,
-              `Geo-blocked (HTTP ${st})`
-            )
-            triedProxyIds.add(route.proxy.id)
-            lastGeoBlockedResult = { ...res, response: rebuilt }
-            continue
-          }
-          if (isGeo && route.smartDnsIp) {
-            this.smartDns.feedback(hostname, route.smartDnsIp, false)
-            triedSmartDnsIps.add(route.smartDnsIp)
-            lastGeoBlockedResult = { ...res, response: rebuilt }
-            continue
-          }
-          return { ...res, response: rebuilt }
-        }
+        const outcome = await runRouteAttempt(route, attemptOpts)
+        if (outcome.ok) return outcome.result
 
-        // Credit real model generation answers (`200..299`) as Tier-0 proven routes!
-        if (st >= 200 && st < 300 && isGenerationCall && !options.skipRecordOutcome) {
-          if (route.proxy) {
-            this.markProxyProven(route.proxy.id, hostname, res.latencyMs).catch(() => {})
-          } else if (route.smartDnsIp) {
-            this.smartDns.feedback(hostname, route.smartDnsIp, true)
+        // On "| Gemini" tagged routers that only whitelist `generativelanguage.googleapis.com` SNI,
+        // try a single carrier-SNI hop (`generativelanguage.googleapis.com` + `Host: daily-cloudcode-pa.googleapis.com`)!
+        if (
+          outcome.geoBlocked &&
+          route.proxy &&
+          isGoogleCloudCodeHost &&
+          /gemini/i.test(route.proxy.name) &&
+          hasBudget()
+        ) {
+          options.onProgress?.({
+            phase: "carrier_sni",
+            message: `Пробуем carrier-SNI через ${route.proxy.name}...`,
+            proxyName: route.proxy.name,
+            attempt: attemptCounter,
+          })
+          try {
+            const carrierOutcome = await runRouteAttempt(
+              { ...route, carrierSni: GOOGLE_CARRIER_SNI_HOST },
+              { ...options, timeoutMs: Math.min(options.timeoutMs ?? 60_000, 8_000), skipRecordOutcome: true }
+            )
+            if (carrierOutcome.ok) return carrierOutcome.result
+          } catch {
+            // carrier-SNI failed on this router; proceed to next route
           }
         }
-        return res
       } catch (err) {
         lastError = err
         if (options.signal?.aborted) throw err
         if (route.proxy) {
           this.cutProxyTunnels(route.proxy)
           triedProxyIds.add(route.proxy.id)
+          if (route.proxy.subscriptionId) timeoutFailuresOnSub++
           continue
         }
         if (route.smartDnsIp) {
@@ -2086,12 +2564,67 @@ export class ProxyManager {
       }
     }
 
-    // Try Smart-DNS geo-unblocking route if all proxy tunnels failed or were geo-blocked
-    if (geoRestrictedTarget && new URL(url).protocol === "https:") {
+    // PHASE 2: Fast parallel liveness race for unchecked subscription nodes (<=3.2s instead of 27 × 15s!)
+    const remainingUnchecked = uncheckedSingboxNodes.filter((p) => !triedProxyIds.has(p.id))
+    if (shouldBatchUnchecked && remainingUnchecked.length > 0 && hasBudget() && !options.signal?.aborted) {
+      options.onProgress?.({
+        phase: "unchecked_probe",
+        message: `Параллельная проверка ${Math.min(10, remainingUnchecked.length)} резервных узлов...`,
+        attempt: attemptCounter + 1,
+      })
+      const liveBatch = await this.raceUncheckedProxies(remainingUnchecked, triedExitIps, 10)
+      if (liveBatch.length === 0) {
+        timeoutFailuresOnSub += Math.min(10, remainingUnchecked.length)
+      }
+      for (const liveProxy of liveBatch.slice(0, 3)) {
+        if (!hasBudget() || options.signal?.aborted) break
+        const effectiveProxyUrl = this.getEffectiveProxyUrl(liveProxy)
+        if (!effectiveProxyUrl) continue
+        attemptCounter++
+        options.onProgress?.({
+          phase: "proxy_failover",
+          message: `Проверка нового узла ${liveProxy.name}...`,
+          proxyName: liveProxy.name,
+          attempt: attemptCounter,
+        })
+        const route: ResolvedRoute = {
+          mode: "proxy",
+          proxy: liveProxy,
+          effectiveProxyUrl,
+          forceIpv4: false,
+          dohEnabled: false,
+          matchedRule: null,
+        }
+        try {
+          const outcome = await runRouteAttempt(route, options)
+          if (outcome.ok) return outcome.result
+        } catch (err) {
+          lastError = err
+          if (options.signal?.aborted) throw err
+          this.cutProxyTunnels(liveProxy)
+          triedProxyIds.add(liveProxy.id)
+          if (liveProxy.subscriptionId) timeoutFailuresOnSub++
+        }
+      }
+    }
+
+    // Trigger non-blocking automatic VPN subscription refresh if many subscription routers timed out!
+    if (timeoutFailuresOnSub >= 3) {
+      this.maybeRefreshDegradedSubscriptions()
+    }
+
+    // PHASE 3: Smart-DNS geo-unblocking fallback (direct substituted IPv4 + carrier-SNI substituted IPv4!)
+    if (geoRestrictedTarget && parsedUrl.protocol === "https:" && !options.signal?.aborted) {
+      options.onProgress?.({
+        phase: "smart_dns",
+        message: "Поиск маршрута через Smart-DNS...",
+        attempt: attemptCounter + 1,
+      })
       const smartIps = await this.smartDns
         .resolveSubstitutedAddresses(hostname, triedSmartDnsIps)
         .catch(() => [] as string[])
-      for (const ip of smartIps) {
+      for (const ip of smartIps.slice(0, 3)) {
+        if (options.signal?.aborted) break
         try {
           const smartRoute: ResolvedRoute = {
             mode: "direct",
@@ -2102,34 +2635,55 @@ export class ProxyManager {
             matchedRule: null,
             smartDnsIp: ip,
           }
-          const res = await this.executeSingleRoutedFetch(url, smartRoute, options)
-          const st = res.response.status
-          if (st === 451 || st === 400 || st === 403) {
-            const errText = await res.response.text()
-            const isGeo = st === 451 || GEO_BLOCK_SIGNATURES.some((sig) => errText.toLowerCase().includes(sig))
-            const rebuilt = new Response(errText, {
-              status: st,
-              statusText: res.response.statusText,
-              headers: res.response.headers,
-            })
-            if (isGeo) {
-              this.smartDns.feedback(hostname, ip, false)
-              lastGeoBlockedResult = { ...res, response: rebuilt }
-              continue
-            }
-            return { ...res, response: rebuilt }
-          }
-          if (st >= 200 && st < 300 && isGenerationCall) {
-            this.smartDns.feedback(hostname, ip, true)
-          }
-          return res
+          const outcome = await runRouteAttempt(smartRoute, {
+            ...options,
+            timeoutMs: Math.min(options.timeoutMs ?? 60_000, 12_000),
+          })
+          if (outcome.ok) return outcome.result
         } catch (err) {
           lastError = err
         }
       }
+
+      // Carrier-SNI Smart-DNS fallback (`generativelanguage.googleapis.com` -> `Host: daily-cloudcode-pa.googleapis.com`)
+      if (isGoogleCloudCodeHost && !options.signal?.aborted) {
+        const carrierIps = await this.smartDns
+          .resolveCarrierSniAddresses(hostname, GOOGLE_CARRIER_SNI_HOST, triedCarrierIps)
+          .catch(() => [] as string[])
+        for (const ip of carrierIps.slice(0, 2)) {
+          if (options.signal?.aborted) break
+          try {
+            const carrierRoute: ResolvedRoute = {
+              mode: "direct",
+              proxy: null,
+              effectiveProxyUrl: null,
+              forceIpv4: true,
+              dohEnabled: false,
+              matchedRule: null,
+              smartDnsIp: ip,
+              carrierSni: GOOGLE_CARRIER_SNI_HOST,
+            }
+            const outcome = await runRouteAttempt(carrierRoute, {
+              ...options,
+              timeoutMs: Math.min(options.timeoutMs ?? 60_000, 12_000),
+            })
+            if (outcome.ok) return outcome.result
+          } catch (err) {
+            lastError = err
+          }
+        }
+      }
     }
 
-    if (lastGeoBlockedResult) return lastGeoBlockedResult
+    const finalGeoBlocked = lastGeoBlockedResult as RoutedFetchResult | null
+    if (finalGeoBlocked) {
+      return {
+        ...finalGeoBlocked,
+        geoBlockExhausted: true,
+        geoBlockedProxyCount,
+        geoBlockedUniqueIps: geoBlockedExitIps.size,
+      }
+    }
 
     // Final fallback to direct connection ONLY when local machine exit is NOT in a blocked region!
     if (mode === "auto" && !(geoRestrictedTarget && (await this.isMachineExitBlocked()))) {
@@ -2185,18 +2739,56 @@ export class ProxyManager {
             })
           : undefined
 
+    // Support Google ESF carrier-SNI routing (`servername = generativelanguage.googleapis.com`
+    // while keeping `Host: daily-cloudcode-pa.googleapis.com` over verified Google `*.googleapis.com` TLS).
+    const useCarrierSni = Boolean(isHttps && route.carrierSni)
+    const requestTargetUrl =
+      useCarrierSni && route.mode === "proxy"
+        ? new URL(`${parsedUrl.protocol}//${route.carrierSni}${parsedUrl.pathname}${parsedUrl.search}`)
+        : parsedUrl
+    const requestHeaders: Record<string, string> = { ...(options.headers || {}) }
+    if (useCarrierSni) {
+      requestHeaders.Host = parsedUrl.host
+    }
+
     const timeoutMs = options.timeoutMs ?? 60_000
-    // Bound initial TCP/proxy/TLS handshake so a blackholed VLESS/proxy node fails over in <=7.5s
-    // instead of spending the entire 120s-180s LLM generation budget before any bytes leave!
-    const connectBudgetMs = Math.min(timeoutMs, route.mode === "proxy" ? 7_500 : 10_000)
+    // Exact single-stage wall-clock timers (NO `timeout` passed into HttpsProxyAgent, which doubled every timeout 2x!):
+    // - `connectTimer` bounds TCP + Proxy CONNECT + real TLS handshake (4.5s proxy / 7s direct).
+    // - `headersTimer` bounds waiting for HTTP response headers to exact `timeoutMs`.
+    const connectBudgetMs = Math.min(timeoutMs, route.mode === "proxy" ? 4_500 : 7_000)
 
     return new Promise<RoutedFetchResult>((resolvePromise, reject) => {
+      let settled = false
       let handshakeCompleted = false
+      let attachedSocket: net.Socket | null = null
+
+      const destroyReqAndSocket = (err: Error) => {
+        try {
+          req.destroy(err)
+        } catch {
+          // ignore
+        }
+        if (attachedSocket && !attachedSocket.destroyed) {
+          try {
+            attachedSocket.destroy(err)
+          } catch {
+            // ignore
+          }
+        }
+      }
+
       let connectTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-        if (!handshakeCompleted) {
-          req.destroy(new Error(`Proxy/TLS handshake timeout after ${connectBudgetMs}ms`))
+        if (!handshakeCompleted && !settled) {
+          destroyReqAndSocket(new Error(`Proxy/TLS handshake timeout after ${connectBudgetMs}ms`))
         }
       }, connectBudgetMs)
+
+      let headersTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+        if (!settled) {
+          destroyReqAndSocket(new Error(`Upstream timeout after ${timeoutMs}ms`))
+        }
+      }, timeoutMs)
+
       const clearConnectTimer = () => {
         handshakeCompleted = true
         if (connectTimer) {
@@ -2204,92 +2796,105 @@ export class ProxyManager {
           connectTimer = null
         }
       }
-      const onAbort = () => req.destroy(new Error("Request aborted"))
-      const cleanupAbort = () => {
+      const clearHeadersTimer = () => {
+        if (headersTimer) {
+          clearTimeout(headersTimer)
+          headersTimer = null
+        }
+      }
+      const onAbort = () => destroyReqAndSocket(new Error("Request aborted"))
+      const cleanupAll = () => {
         clearConnectTimer()
+        clearHeadersTimer()
         if (options.signal) options.signal.removeEventListener("abort", onAbort)
       }
 
       const transport = isHttps ? https : http
-      const req = transport.request(
-        parsedUrl,
-        {
-          method: options.method || "GET",
-          headers: options.headers,
-          agent,
-          lookup: customLookup as never,
-          family: route.mode === "direct" && route.forceIpv4 ? 4 : undefined,
-          timeout: timeoutMs,
-        },
-        (res) => {
-          clearConnectTimer()
-          // Keep streaming connections alive cleanly and clean up abort listener on finish
-          res.once("close", cleanupAbort)
-          res.once("end", cleanupAbort)
-          const headers = new Headers()
-          for (const [key, val] of Object.entries(res.headers)) {
-            if (val === undefined) continue
-            if (Array.isArray(val)) for (const v of val) headers.append(key, v)
-            else headers.set(key, val)
-          }
+      const reqOpts: https.RequestOptions = {
+        method: options.method || "GET",
+        headers: requestHeaders,
+        agent,
+        lookup: customLookup as never,
+        family: route.mode === "direct" && route.forceIpv4 ? 4 : undefined,
+        ...(useCarrierSni && route.mode === "direct" ? { servername: route.carrierSni! } : {}),
+      }
 
-          const encoding = String(res.headers["content-encoding"] || "").toLowerCase().trim()
-          let bodyStream: Readable = res
-          if (encoding === "gzip" || encoding === "x-gzip") {
-            const gunzip = createGunzip({ flush: zlibConstants.Z_SYNC_FLUSH })
-            res.pipe(gunzip)
-            bodyStream = gunzip
-            headers.delete("content-encoding")
-            headers.delete("content-length")
-          } else if (encoding === "deflate") {
-            const inflate = createInflate({ flush: zlibConstants.Z_SYNC_FLUSH })
-            res.pipe(inflate)
-            bodyStream = inflate
-            headers.delete("content-encoding")
-            headers.delete("content-length")
-          } else if (encoding === "br") {
-            const brotli = createBrotliDecompress({ flush: zlibConstants.BROTLI_OPERATION_FLUSH })
-            res.pipe(brotli)
-            bodyStream = brotli
-            headers.delete("content-encoding")
-            headers.delete("content-length")
-          }
-
-          const webStream = Readable.toWeb(bodyStream) as ReadableStream<Uint8Array>
-          const status = res.statusCode || 502
-          const bodyAllowed = status !== 204 && status !== 304
-          const response = new Response(bodyAllowed ? webStream : null, {
-            status,
-            statusText: res.statusMessage || "",
-            headers,
-          })
-
-          const latencyMs = Date.now() - started
-          if (!options.skipRecordOutcome && route.proxy && status < 500 && status !== 400 && status !== 403 && status !== 451) {
-            this.recordProxyOutcome(route.proxy.id, parsedUrl.hostname, {
-              ok: true,
-              statusCode: status,
-              latencyMs,
-            }).catch(() => {})
-          }
-          resolvePromise({ response, route, latencyMs })
+      const req = transport.request(requestTargetUrl, reqOpts, (res) => {
+        settled = true
+        clearConnectTimer()
+        clearHeadersTimer()
+        // Keep streaming connections alive cleanly and clean up abort listener on finish
+        res.once("close", cleanupAll)
+        res.once("end", cleanupAll)
+        const headers = new Headers()
+        for (const [key, val] of Object.entries(res.headers)) {
+          if (val === undefined) continue
+          if (Array.isArray(val)) for (const v of val) headers.append(key, v)
+          else headers.set(key, val)
         }
-      )
+
+        const encoding = String(res.headers["content-encoding"] || "").toLowerCase().trim()
+        let bodyStream: Readable = res
+        if (encoding === "gzip" || encoding === "x-gzip") {
+          const gunzip = createGunzip({ flush: zlibConstants.Z_SYNC_FLUSH })
+          res.pipe(gunzip)
+          bodyStream = gunzip
+          headers.delete("content-encoding")
+          headers.delete("content-length")
+        } else if (encoding === "deflate") {
+          const inflate = createInflate({ flush: zlibConstants.Z_SYNC_FLUSH })
+          res.pipe(inflate)
+          bodyStream = inflate
+          headers.delete("content-encoding")
+          headers.delete("content-length")
+        } else if (encoding === "br") {
+          const brotli = createBrotliDecompress({ flush: zlibConstants.BROTLI_OPERATION_FLUSH })
+          res.pipe(brotli)
+          bodyStream = brotli
+          headers.delete("content-encoding")
+          headers.delete("content-length")
+        }
+
+        const webStream = Readable.toWeb(bodyStream) as ReadableStream<Uint8Array>
+        const status = res.statusCode || 502
+        const bodyAllowed = status !== 204 && status !== 304
+        const response = new Response(bodyAllowed ? webStream : null, {
+          status,
+          statusText: res.statusMessage || "",
+          headers,
+        })
+
+        const latencyMs = Date.now() - started
+        if (!options.skipRecordOutcome && route.proxy && status < 500 && status !== 400 && status !== 403 && status !== 451) {
+          this.recordProxyOutcome(route.proxy.id, parsedUrl.hostname, {
+            ok: true,
+            statusCode: status,
+            latencyMs,
+          }).catch(() => {})
+        }
+        resolvePromise({ response, route, latencyMs })
+      })
 
       if (options.signal) {
         if (options.signal.aborted) {
-          req.destroy(new Error("Request aborted"))
+          destroyReqAndSocket(new Error("Request aborted"))
           return
         }
         options.signal.addEventListener("abort", onAbort, { once: true })
       }
 
       req.on("socket", (sock) => {
+        attachedSocket = sock
         if (isHttps) {
-          if ((sock as tls.TLSSocket).authorized !== undefined && !(sock as tls.TLSSocket).connecting) {
+          // CRITICAL FIX: On HttpsProxyAgent wrapping a local 127.0.0.1 xray socket, `sock.connecting`
+          // is ALREADY `false` and `sock.authorized` is ALREADY defined (`false`) BEFORE the remote TLS
+          // handshake even starts! Only `getCipher()?.name` proves TLS handshake actually completed!
+          const tlsSock = sock as tls.TLSSocket
+          const cipherActive = typeof tlsSock.getCipher === "function" && Boolean(tlsSock.getCipher()?.name)
+          if (cipherActive) {
             clearConnectTimer()
           } else {
-            sock.once("secureConnect", clearConnectTimer)
+            tlsSock.once("secureConnect", clearConnectTimer)
           }
         } else if (!sock.connecting) {
           clearConnectTimer()
@@ -2298,16 +2903,20 @@ export class ProxyManager {
         }
       })
 
-      req.on("timeout", () => req.destroy(new Error(`Upstream timeout after ${timeoutMs}ms`)))
       req.on("error", (err) => {
-        cleanupAbort()
+        if (settled) return
+        settled = true
+        cleanupAll()
         if (!options.skipRecordOutcome && route.proxy) {
           this.recordProxyOutcome(route.proxy.id, parsedUrl.hostname, {
             ok: false,
             statusCode: 0,
             latencyMs: Date.now() - started,
             error: err.message,
-          }).catch(() => {})
+          })
+            .catch(() => {})
+            .finally(() => reject(err))
+          return
         }
         reject(err)
       })

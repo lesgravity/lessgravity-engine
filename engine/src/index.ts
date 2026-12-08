@@ -56,6 +56,7 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
   const accounts = new AccountManager(database, vault, proxies, bus)
   const oauth = new OAuthManager(database, proxies, accounts)
   accounts.setTokenRefresher((acc) => oauth.refreshAccountToken(acc))
+  accounts.setTokenLifecycle((acc, opts) => oauth.ensureFreshAccountToken(acc, opts))
   const router = new GatewayRouter(database, accounts, oauth, proxies, bus)
   const sandbox = new SandboxManager(env, database)
   await sandbox.hydrateScopeCache()

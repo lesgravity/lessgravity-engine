@@ -138,12 +138,24 @@ function parseAntigravityQuotaSummaryResponse(summaryJson: unknown): QuotaGroup[
   return groups
 }
 
+export interface AccountTokenLifecycleResult {
+  status: "fresh" | "refreshed" | "permanent_revoked" | "transient_error" | "not_refreshable"
+  account: AccountRecord | null
+  error?: string
+}
+
 export class AccountManager {
   private tokenRefresher: ((account: AccountRecord) => Promise<AccountRecord | null>) | null = null
+  private tokenLifecycle:
+    | ((account: AccountRecord, opts?: { minTtlMs?: number; force?: boolean }) => Promise<AccountTokenLifecycleResult>)
+    | null = null
   private pluginRuntime: PluginRuntimeHost | null = null
   private readonly dirtyQuotaAccountIds = new Set<string>()
   private readonly refreshingQuotaIds = new Set<string>()
+  private readonly revokedRefreshBackoff = new Map<string, { updatedAt: string; nextTryAt: number }>()
   private activeQuotaTimer: ReturnType<typeof setInterval> | null = null
+  private tokenKeepaliveRunning = false
+  private tokenKeepaliveNextAt = 0
   /** Last full auto-refresh sweep over every account (ISO) — powers the "обновлено N минут назад" UI. */
   private quotaSweepLastAt: string | null = null
   private quotaSweepRunning = false
@@ -162,8 +174,116 @@ export class AccountManager {
     this.tokenRefresher = fn
   }
 
+  setTokenLifecycle(
+    fn: (account: AccountRecord, opts?: { minTtlMs?: number; force?: boolean }) => Promise<AccountTokenLifecycleResult>
+  ): void {
+    this.tokenLifecycle = fn
+  }
+
+  private async ensureFreshOAuthToken(
+    account: AccountRecord,
+    opts?: { minTtlMs?: number; force?: boolean }
+  ): Promise<AccountTokenLifecycleResult> {
+    if (!account.credentials.refreshToken) {
+      return { status: "not_refreshable", account }
+    }
+    if (this.tokenLifecycle) {
+      return this.tokenLifecycle(account, opts)
+    }
+    if (this.tokenRefresher) {
+      const marginMs = opts?.minTtlMs ?? 5 * 60_000
+      const expMs = account.credentials.expiresAt ? Date.parse(account.credentials.expiresAt) : NaN
+      const needsRefresh =
+        Boolean(opts?.force) ||
+        !account.credentials.accessToken ||
+        account.healthStatus === "expired_401" ||
+        (Number.isFinite(expMs) && expMs <= Date.now() + marginMs)
+      if (!needsRefresh) return { status: "fresh", account }
+      try {
+        const refreshed = await this.tokenRefresher(account)
+        if (refreshed) return { status: "refreshed", account: refreshed }
+        return { status: "transient_error", account: null, error: "Token refresh returned null" }
+      } catch (err) {
+        return {
+          status: "transient_error",
+          account: null,
+          error: err instanceof Error ? err.message : String(err),
+        }
+      }
+    }
+    return { status: "not_refreshable", account }
+  }
+
   setPluginRuntime(runtime: PluginRuntimeHost): void {
     this.pluginRuntime = runtime
+  }
+
+  /**
+   * Proactively keeps OAuth access tokens fresh in the background (10-minute safety window before expiry,
+   * matching Antigravity IDE's continuous token source) regardless of whether quota polling is enabled.
+   */
+  async maintainOAuthTokens(marginMs = 10 * 60_000): Promise<{ refreshedIds: string[]; failedIds: string[] }> {
+    if (this.tokenKeepaliveRunning || (!this.tokenLifecycle && !this.tokenRefresher)) {
+      return { refreshedIds: [], failedIds: [] }
+    }
+    this.tokenKeepaliveRunning = true
+    const refreshedIds: string[] = []
+    const failedIds: string[] = []
+    try {
+      const rows = await this.database.query<Record<string, unknown>>(
+        "SELECT * FROM accounts WHERE enabled = 1 AND auth_type = 'oauth'"
+      )
+      const now = Date.now()
+      for (const row of rows) {
+        const acc = this.mapRow(row)
+        if (!acc.credentials.refreshToken) continue
+        if (this.isTosBanned(acc)) continue
+
+        const backoff = this.revokedRefreshBackoff.get(acc.id)
+        if (backoff) {
+          if (backoff.updatedAt !== acc.updatedAt) {
+            // Account was reconnected/edited — clear revoked backoff immediately!
+            this.revokedRefreshBackoff.delete(acc.id)
+          } else if (now < backoff.nextTryAt) {
+            continue
+          }
+        }
+
+        const expMs = acc.credentials.expiresAt ? Date.parse(acc.credentials.expiresAt) : NaN
+        const needsProactiveRefresh =
+          !acc.credentials.accessToken ||
+          acc.healthStatus === "expired_401" ||
+          (Number.isFinite(expMs) && expMs <= now + marginMs)
+        if (!needsProactiveRefresh) continue
+
+        try {
+          const res = await this.ensureFreshOAuthToken(acc, { minTtlMs: marginMs })
+          if (res.status === "refreshed" && res.account) {
+            this.revokedRefreshBackoff.delete(acc.id)
+            refreshedIds.push(acc.id)
+          } else if (res.status === "permanent_revoked") {
+            failedIds.push(acc.id)
+            await this.markAccountIssue(
+              acc.id,
+              "expired_401",
+              `Сессия отозвана провайдером (${res.error || "invalid_grant"}) — переподключите аккаунт`
+            )
+            const latestAfterMark = (await this.getById(acc.id)) || acc
+            this.revokedRefreshBackoff.set(acc.id, {
+              updatedAt: latestAfterMark.updatedAt,
+              nextTryAt: Date.now() + 6 * 3600 * 1000,
+            })
+          } else if (res.status === "transient_error") {
+            failedIds.push(acc.id)
+          }
+        } catch {
+          failedIds.push(acc.id)
+        }
+      }
+    } finally {
+      this.tokenKeepaliveRunning = false
+    }
+    return { refreshedIds, failedIds }
   }
 
   /**
@@ -187,6 +307,16 @@ export class AccountManager {
   private async runQuotaTick(
     getConfig?: () => { enabled: boolean; intervalMs: number }
   ): Promise<void> {
+    // Always keep OAuth tokens alive every 60s independent of quota polling settings!
+    const tickNow = Date.now()
+    if (tickNow >= this.tokenKeepaliveNextAt) {
+      this.tokenKeepaliveNextAt = tickNow + 60_000
+      try {
+        await this.maintainOAuthTokens(10 * 60_000)
+      } catch {
+        // non-fatal
+      }
+    }
     try {
       await this.refreshDirtyAccountQuotas()
     } catch {
@@ -1233,17 +1363,23 @@ export class AccountManager {
       }
     }
 
-    // Proactively refresh expired (or near-expiry) OAuth tokens before probing upstream
-    if (
-      acc.authType === "oauth" &&
-      acc.credentials.refreshToken &&
-      this.tokenRefresher &&
-      (!acc.credentials.accessToken ||
-        (acc.credentials.expiresAt && new Date(acc.credentials.expiresAt).getTime() < Date.now() + 90_000))
-    ) {
+    // Proactively refresh expired (or near-expiry within 5m) OAuth tokens before probing upstream
+    if (acc.authType === "oauth" && acc.credentials.refreshToken) {
       try {
-        const refreshedAcc = await this.tokenRefresher(acc)
-        if (refreshedAcc) acc = refreshedAcc
+        const preRefresh = await this.ensureFreshOAuthToken(acc, { minTtlMs: 5 * 60_000 })
+        if (preRefresh.account) acc = preRefresh.account
+        else if (preRefresh.status === "permanent_revoked") {
+          const msg = `Сессия отозвана провайдером (${preRefresh.error || "invalid_grant"}) — переподключите аккаунт`
+          await this.markAccountIssue(acc.id, "expired_401", msg)
+          return {
+            ok: false,
+            account: await this.sanitize((await this.getById(acc.id))!),
+            discoveredModels: acc.models,
+            statusCode: 401,
+            latencyMs: 0,
+            error: msg,
+          }
+        }
       } catch {
         // continue with existing token; 401 retry below may still catch it
       }
@@ -1325,10 +1461,10 @@ export class AccountManager {
         // still succeed without `projectId`!
         try {
           let loadRes = await postCloudCode("/v1internal:loadCodeAssist", getAntigravityLoadCodeAssistBody(true), 15_000)
-          if (loadRes.response.status === 401 && acc.credentials.refreshToken && this.tokenRefresher) {
-            const refreshedAcc = await this.tokenRefresher(acc)
-            if (refreshedAcc) {
-              acc = refreshedAcc
+          if (loadRes.response.status === 401 && acc.credentials.refreshToken) {
+            const refreshed = await this.ensureFreshOAuthToken(acc, { force: true })
+            if (refreshed.account) {
+              acc = refreshed.account
               loadRes = await postCloudCode("/v1internal:loadCodeAssist", getAntigravityLoadCodeAssistBody(true), 15_000)
             }
           }
@@ -1338,15 +1474,19 @@ export class AccountManager {
           }
 
           if (loadRes.response.ok) {
-            if (loadRes.route.proxy) {
-              await this.pinStickyProxy(acc.id, loadRes.route.proxy)
-              proxyRouteOpts.stickyProxyId = loadRes.route.proxy.id
-              proxyRouteOpts.stickyCountry = loadRes.route.proxy.country || proxyRouteOpts.stickyCountry
-            }
             const loadJson = (await loadRes.response.json()) as {
               cloudaicompanionProject?: string
               paidTier?: { id?: string; name?: string }
               currentTier?: { id?: string; name?: string }
+              ineligibleTiers?: Array<{ reasonCode?: string }>
+            }
+            const locationIneligible = Array.isArray(loadJson.ineligibleTiers)
+              ? loadJson.ineligibleTiers.some((t) => String(t?.reasonCode || "").toUpperCase() === "UNSUPPORTED_LOCATION")
+              : false
+            if (loadRes.route.proxy && !locationIneligible) {
+              await this.pinStickyProxy(acc.id, loadRes.route.proxy)
+              proxyRouteOpts.stickyProxyId = loadRes.route.proxy.id
+              proxyRouteOpts.stickyCountry = loadRes.route.proxy.country || proxyRouteOpts.stickyCountry
             }
             if (loadJson.cloudaicompanionProject) projectId = loadJson.cloudaicompanionProject
             const chosenTier = loadJson.paidTier?.id || loadJson.paidTier?.name ? loadJson.paidTier : loadJson.currentTier
@@ -1364,15 +1504,18 @@ export class AccountManager {
           JSON.stringify(projectId ? { project: projectId } : {}),
           15_000
         )
-        if (fetchRes.response.status === 401 && acc.credentials.refreshToken && this.tokenRefresher) {
-          const refreshedAcc = await this.tokenRefresher(acc)
-          if (refreshedAcc) {
-            acc = refreshedAcc
+        let cloudRefreshTransientErr: string | null = null
+        if (fetchRes.response.status === 401 && acc.credentials.refreshToken) {
+          const refreshed = await this.ensureFreshOAuthToken(acc, { force: true })
+          if (refreshed.account) {
+            acc = refreshed.account
             fetchRes = await postCloudCode(
               "/v1internal:fetchAvailableModels",
               JSON.stringify(projectId ? { project: projectId } : {}),
               15_000
             )
+          } else if (refreshed.status === "transient_error") {
+            cloudRefreshTransientErr = refreshed.error || "Временная ошибка обновления токена"
           }
         }
         if (fetchRes.response.ok && fetchRes.route.proxy) {
@@ -1395,6 +1538,10 @@ export class AccountManager {
           return { ok: false, account: await this.sanitize((await this.getById(acc.id))!), discoveredModels: acc.models, statusCode: 403, latencyMs: fetchRes.latencyMs, error: "HTTP 403 Forbidden" }
         }
         if (status === 401) {
+          if (cloudRefreshTransientErr) {
+            // Do NOT corrupt a valid OAuth account to `expired_401` when refresh failed due to a proxy/network blip
+            return { ok: false, account: await this.sanitize((await this.getById(acc.id))!), discoveredModels: acc.models, statusCode: 502, latencyMs: fetchRes.latencyMs, error: cloudRefreshTransientErr }
+          }
           await this.markAccountIssue(acc.id, "expired_401", "HTTP 401 Unauthorized / Token expired")
           return { ok: false, account: await this.sanitize((await this.getById(acc.id))!), discoveredModels: acc.models, statusCode: 401, latencyMs: fetchRes.latencyMs, error: "HTTP 401 Unauthorized" }
         }
@@ -1990,15 +2137,15 @@ export class AccountManager {
       })
 
       // Auto-refresh expired OAuth/Copilot JWT on 401 (or Copilot's 403 'forbidden: access denied' on expired JWT)
+      let probeRefreshTransientErr: string | null = null
       if (
         (probeRes.response.status === 401 ||
           (acc.provider === "copilot" && probeRes.response.status === 403)) &&
-        acc.credentials.refreshToken &&
-        this.tokenRefresher
+        acc.credentials.refreshToken
       ) {
-        const refreshedAcc = await this.tokenRefresher(acc)
-        if (refreshedAcc) {
-          acc = refreshedAcc
+        const refreshed = await this.ensureFreshOAuthToken(acc, { force: true })
+        if (refreshed.account) {
+          acc = refreshed.account
           probeReq = buildProbeRequest(acc)
           probeRes = await this.proxies.routedFetch(probeReq.url, {
             method: "GET",
@@ -2006,6 +2153,8 @@ export class AccountManager {
             timeoutMs: 12_000,
             ...proxyRouteOpts,
           })
+        } else if (refreshed.status === "transient_error") {
+          probeRefreshTransientErr = refreshed.error || "Временная ошибка обновления токена"
         }
       }
 
@@ -2016,6 +2165,16 @@ export class AccountManager {
 
       const bodyText = await response.text()
       if (response.status === 403) {
+        if (probeRefreshTransientErr && acc.provider === "copilot") {
+          return {
+            ok: false,
+            account: await this.sanitize((await this.getById(acc.id))!),
+            discoveredModels: acc.models,
+            statusCode: 502,
+            latencyMs,
+            error: probeRefreshTransientErr,
+          }
+        }
         await this.markAccountIssue(acc.id, "forbidden_403", `HTTP 403 Forbidden: ${bodyText.slice(0, 180)}`, 1800)
         return {
           ok: false,
@@ -2027,6 +2186,16 @@ export class AccountManager {
         }
       }
       if (response.status === 401) {
+        if (probeRefreshTransientErr) {
+          return {
+            ok: false,
+            account: await this.sanitize((await this.getById(acc.id))!),
+            discoveredModels: acc.models,
+            statusCode: 502,
+            latencyMs,
+            error: probeRefreshTransientErr,
+          }
+        }
         await this.markAccountIssue(acc.id, "expired_401", "HTTP 401 Unauthorized / Token expired")
         return {
           ok: false,

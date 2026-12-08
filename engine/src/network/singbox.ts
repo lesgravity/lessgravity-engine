@@ -629,7 +629,7 @@ export class SingboxManager {
   }
 
   async reload(nodes: SingboxNodeBinding[], dohServers: string[]): Promise<SingboxStatus> {
-    this.stop()
+    await this.stopAndWait()
     this.lastReloadAt = new Date().toISOString()
     this.lastError = null
     void dohServers
@@ -771,6 +771,35 @@ export class SingboxManager {
     }
 
     return this.getStatus()
+  }
+
+  private async waitChildExit(child: ChildProcess | null, timeoutMs = 1500): Promise<void> {
+    if (!child || child.exitCode !== null) return
+    await new Promise<void>((resolveWait) => {
+      let settled = false
+      const done = () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolveWait()
+      }
+      child.once("exit", done)
+      const timer = setTimeout(() => {
+        try {
+          if (child.exitCode === null) child.kill("SIGKILL")
+        } catch {
+          // ignore
+        }
+        setTimeout(done, 120)
+      }, timeoutMs)
+    })
+  }
+
+  async stopAndWait(): Promise<void> {
+    const prevXray = this.xrayProc
+    const prevSb = this.proc
+    this.stop()
+    await Promise.all([this.waitChildExit(prevXray), this.waitChildExit(prevSb)])
   }
 
   stop(): void {

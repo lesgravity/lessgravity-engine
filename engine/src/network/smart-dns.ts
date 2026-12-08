@@ -28,7 +28,30 @@ const DNS_AI_REFRESH_MS = 24 * 60 * 60 * 1000
 const DNS_AI_RETRY_MS = 10 * 60 * 1000
 
 const REFERENCE_UDP_SERVERS = ["8.8.8.8", "1.1.1.1"]
+const REFERENCE_DOH_URLS = [
+  "https://dns.google/dns-query",
+  "https://cloudflare-dns.com/dns-query",
+  "https://1.1.1.1/dns-query",
+]
 const REFERENCE_STUB_IPS = new Set(["8.6.112.0", "8.47.69.0", "0.0.0.0", "127.0.0.1"])
+
+// Well-known Google authoritative /16 prefixes ALWAYS merged into reference IPs on Google hosts
+// so passthrough Google IPs in sibling Google /16 blocks (e.g. 142.251.x vs 172.217.x) are NEVER
+// misclassified as Smart-DNS substituted proxies, AND substituted IPs still classify cleanly when
+// external reference DNS servers are unreachable inside a restricted network/container.
+const GOOGLE_AUTHORITATIVE_REF_IPS = [
+  "142.250.0.1",
+  "142.251.0.1",
+  "172.217.0.1",
+  "172.253.0.1",
+  "216.58.0.1",
+  "74.125.0.1",
+  "64.233.0.1",
+  "209.85.0.1",
+  "108.177.0.1",
+  "192.178.0.1",
+]
+const XBOX_DNS_UDP_SERVERS = ["176.99.11.77", "80.78.247.254"]
 
 const CONTROL_NAMES = [
   "chatgpt.com",
@@ -49,6 +72,7 @@ const BENCH_FIRST_MS = 30_000
 const BENCH_MAX_MS = 15 * 60 * 1000
 const ENDPOINT_FRESH_MS = 25 * 60 * 1000
 const PROXY_SET_TTL_MS = 30 * 60 * 1000
+const NEGATIVE_DISCOVERY_TTL_MS = 2 * 60 * 1000
 
 export type SmartDnsVerdict = "substituted" | "sibling" | "passthrough" | "unknown"
 
@@ -262,6 +286,7 @@ export class SmartDnsUnlocker {
   private readonly learnedProxyIps = new Map<string, { ips: Set<string>; updatedAt: number }>()
   private readonly hostEndpoints = new Map<string, Map<string, VerifiedSmartDnsEndpoint>>()
   private readonly inflightChecks = new Map<string, Promise<string[]>>()
+  private readonly negativeCheckMemo = new Map<string, number>()
   private customServers: CustomSmartDnsServer[] = []
   private rotationIdx = 0
 
@@ -296,6 +321,7 @@ export class SmartDnsUnlocker {
       }
     }
     this.customServers = parsed
+    this.negativeCheckMemo.clear()
   }
 
   private getProviders(): ProviderSlot[] {
@@ -303,6 +329,10 @@ export class SmartDnsUnlocker {
       {
         name: "dns-ai.ru",
         server: { kind: "doh", host: "dns.dns-ai.ru", path: "/dns-query", addrs: this.dnsAiAddrs },
+      },
+      {
+        name: "malw.link",
+        server: { kind: "doh", host: "dns.malw.link", path: "/dns-query" },
       },
       {
         name: "comss.one",
@@ -371,15 +401,19 @@ export class SmartDnsUnlocker {
     })()
   }
 
-  private async resolveResolverHostIps(host: string, seedAddrs?: string[]): Promise<string[]> {
+  private async resolveResolverHostIps(host: string, seedAddrs?: string[], timeoutMs = 1000): Promise<string[]> {
     if (net.isIP(host) === 4) return [host]
     const now = Date.now()
     const cached = this.hostAddrMemo.get(host)
     if (cached && cached.expiresAt > now && cached.ips.length > 0) {
       return cached.ips
     }
-    const resolved = await dns.resolve4(host).catch(() => [] as string[])
-    const combined = Array.from(new Set([...resolved.filter(isPublicUnicastIpv4), ...(seedAddrs || []).filter(isPublicUnicastIpv4)]))
+    const cleanSeeds = (seedAddrs || []).filter(isPublicUnicastIpv4)
+    const resolved = await Promise.race([
+      dns.resolve4(host).catch(() => [] as string[]),
+      new Promise<string[]>((resolve) => setTimeout(() => resolve([]), cleanSeeds.length > 0 ? Math.min(700, timeoutMs) : timeoutMs)),
+    ])
+    const combined = Array.from(new Set([...resolved.filter(isPublicUnicastIpv4), ...cleanSeeds]))
     if (combined.length > 0) {
       this.hostAddrMemo.set(host, { ips: combined, expiresAt: now + 10 * 60 * 1000 })
       return combined
@@ -518,6 +552,20 @@ export class SmartDnsUnlocker {
     })
   }
 
+  private async queryDohHttpsFetch(host: string, path: string, domain: string, timeoutMs: number): Promise<string[]> {
+    const txId = Math.floor(Math.random() * 0xfffe) + 1
+    const wire = buildDnsWireQuery(domain, txId, 1)
+    const b64url = wire.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
+    const res = await fetch(`https://${host}${path}?dns=${b64url}`, {
+      method: "GET",
+      headers: { Accept: "application/dns-message" },
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!res.ok) throw new Error(`DoH HTTP ${res.status} from ${host}`)
+    const buf = Buffer.from(await res.arrayBuffer())
+    return parseDnsWireARecords(buf)
+  }
+
   private async askProvider(slot: ProviderSlot, domain: string, budgetMs = 2600): Promise<string[]> {
     if (slot.name === "dns-ai.ru") {
       this.maybeRefreshDnsAiEndpoints()
@@ -527,48 +575,105 @@ export class SmartDnsUnlocker {
       return await this.queryUdp(s.ip, domain, budgetMs)
     }
 
-    const ips = await this.resolveResolverHostIps(s.host, s.kind === "doh" ? s.addrs : undefined)
-    if (ips.length === 0) return []
-
+    const started = Date.now()
+    const deadline = started + budgetMs
+    const ips = await this.resolveResolverHostIps(
+      s.host,
+      s.kind === "doh" ? s.addrs : undefined,
+      Math.min(1000, Math.max(400, Math.floor(budgetMs * 0.4)))
+    )
     const now = Date.now()
-    const start = this.rotationIdx++
-    const ordered: string[] = []
-    for (let step = 0; step < ips.length; step++) {
-      const cand = ips[(start + step) % ips.length]
-      if (!this.isBenched(cand, now)) ordered.push(cand)
-    }
-    const plan = ordered.length > 0 ? ordered : ips
-    const deadline = now + budgetMs
 
-    for (const ip of plan) {
+    if (ips.length > 0) {
+      const start = this.rotationIdx++
+      const ordered: string[] = []
+      for (let step = 0; step < ips.length; step++) {
+        const cand = ips[(start + step) % ips.length]
+        if (!this.isBenched(cand, now)) ordered.push(cand)
+      }
+      const plan = ordered.length > 0 ? ordered : ips
+
+      // Race up to 3 candidate IPs in parallel when a multi-A-record DoH host (e.g. geohide.ru) has
+      // multiple IPs so one dead IP never consumes the entire query budget.
       const left = deadline - Date.now()
-      if (left <= 150) break
-      const slice = Math.min(2000, left)
+      if (left > 250) {
+        const slice = Math.min(1600, left)
+        const batch = plan.slice(0, Math.min(3, plan.length))
+        try {
+          const winner = await Promise.any(
+            batch.map(async (ip) => {
+              try {
+                const res =
+                  s.kind === "doh"
+                    ? await this.queryDohH2SingleIp(s.host, s.path, ip, domain, slice)
+                    : await this.queryDot(s.host, s.port, ip, domain, slice)
+                this.unbenchAddr(ip)
+                if (res.length === 0) throw new Error("Empty DNS answer")
+                return res
+              } catch (err) {
+                if (slice >= 900) this.benchAddr(ip)
+                throw err
+              }
+            })
+          )
+          if (winner.length > 0) return winner
+        } catch {
+          // All IPs in first parallel batch failed; fall through to HTTPS fetch fallback below
+        }
+      }
+    }
+
+    // Fallback to standard HTTPS/1.1+H2 wire DoH via fetch (handles geohide.ru & custom DoH endpoints cleanly)
+    const left = deadline - Date.now()
+    if (s.kind === "doh" && s.host !== "dns.dns-ai.ru" && left > 400) {
       try {
-        const res =
-          s.kind === "doh"
-            ? await this.queryDohH2SingleIp(s.host, s.path, ip, domain, slice)
-            : await this.queryDot(s.host, s.port, ip, domain, slice)
-        this.unbenchAddr(ip)
+        const res = await this.queryDohHttpsFetch(s.host, s.path, domain, Math.min(2000, left))
         if (res.length > 0) return res
       } catch {
-        if (slice >= 1000) this.benchAddr(ip)
+        // non-fatal
       }
     }
     return []
   }
 
   private async queryReferenceIps(domain: string, timeoutMs = 1800): Promise<string[]> {
-    const settled = await Promise.allSettled(
-      REFERENCE_UDP_SERVERS.map((srv) => this.queryUdp(srv, domain, timeoutMs))
-    )
     const out: string[] = []
-    for (const r of settled) {
-      if (r.status === "fulfilled") {
-        for (const ip of r.value) {
-          if (isPublicUnicastIpv4(ip) && !out.includes(ip)) out.push(ip)
-        }
+    const pushAll = (ips: string[]) => {
+      for (const ip of ips) {
+        if (isPublicUnicastIpv4(ip) && !out.includes(ip)) out.push(ip)
       }
+    }
+
+    // 1. Race honest UDP:53 resolvers, system resolver (filtering DPI stubs!), and public DoH wire resolvers!
+    // Fixes Docker / VPN networks where raw UDP:53 to 8.8.8.8/1.1.1.1 is dropped or blocked.
+    const wire = buildDnsWireQuery(domain, 0x5151, 1)
+    const b64url = wire.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
+
+    const tasks: Array<Promise<string[]>> = [
+      ...REFERENCE_UDP_SERVERS.map((srv) => this.queryUdp(srv, domain, timeoutMs)),
+      dns.resolve4(domain).then((ips) => ips.filter(isPublicUnicastIpv4)),
+      ...REFERENCE_DOH_URLS.map(async (dohUrl) => {
+        const res = await fetch(`${dohUrl}?dns=${b64url}`, {
+          headers: { Accept: "application/dns-message" },
+          signal: AbortSignal.timeout(timeoutMs),
+        })
+        if (!res.ok) return []
+        return parseDnsWireARecords(Buffer.from(await res.arrayBuffer()))
+      }),
+    ]
+
+    const settled = await Promise.allSettled(tasks)
+    for (const r of settled) {
+      if (r.status === "fulfilled") pushAll(r.value)
+    }
+
+    // 2. Always union authoritative Google /16 prefixes on Google hosts so passthrough IPs from
+    // a sibling Google /16 (e.g. 142.251.x vs 172.217.x) are NEVER misclassified as substituted,
+    // while substituted proxy IPs (e.g. dns-ai.ru / malw.link / geohide.ru) still classify cleanly
+    // even when external reference DNS servers are blocked!
+    const lower = domain.toLowerCase()
+    if (lower.endsWith(".googleapis.com") || lower.endsWith(".google.com") || lower.endsWith(".google.dev")) {
+      pushAll(GOOGLE_AUTHORITATIVE_REF_IPS)
     }
     return out
   }
@@ -598,13 +703,16 @@ export class SmartDnsUnlocker {
   }
 
   /**
-   * Probes a candidate substituted IPv4 over direct TLS (strict CA + SNI validation for `hostname`,
-   * zero MITM) and sends a lightweight HTTP gate probe to ensure transport works and is not geo-refused.
+   * Probes a candidate substituted IPv4 over direct TLS (strict CA + SNI validation, zero MITM)
+   * and sends a lightweight HTTP gate probe to ensure transport works and is not geo-refused.
+   * Optionally accepts `carrierSni` (e.g. `generativelanguage.googleapis.com` for Google's ESF
+   * wildcard `*.googleapis.com` cert while keeping `Host: daily-cloudcode-pa.googleapis.com`).
    */
   async probeSubstitutedEndpoint(
     hostname: string,
     ip: string,
-    timeoutMs = 3200
+    timeoutMs = 3200,
+    carrierSni?: string
   ): Promise<{ reachable: boolean; refused: boolean; latencyMs: number; error?: string }> {
     const started = Date.now()
     const isCloudCode =
@@ -617,7 +725,7 @@ export class SmartDnsUnlocker {
       const sock = tls.connect({
         host: ip,
         port: 443,
-        servername: hostname,
+        servername: carrierSni || hostname,
         rejectUnauthorized: true,
         ALPNProtocols: ["http/1.1"],
       })
@@ -745,27 +853,131 @@ export class SmartDnsUnlocker {
     const excluded = new Set(excludeIps || [])
     const cached = this.getCachedAddresses(hostKey).filter((ip) => !excluded.has(ip))
     if (cached.length > 0) return cached
+    const negUntil = this.negativeCheckMemo.get(hostKey)
+    if (negUntil && negUntil > Date.now()) return []
 
     let inflight = this.inflightChecks.get(hostKey)
     if (!inflight) {
-      inflight = this.discoverAndVerifyHost(hostKey).finally(() => {
-        this.inflightChecks.delete(hostKey)
-      })
+      inflight = this.discoverAndVerifyHost(hostKey)
+        .then((res) => {
+          if (res.length === 0) {
+            this.negativeCheckMemo.set(hostKey, Date.now() + NEGATIVE_DISCOVERY_TTL_MS)
+          } else {
+            this.negativeCheckMemo.delete(hostKey)
+          }
+          return res
+        })
+        .finally(() => {
+          this.inflightChecks.delete(hostKey)
+        })
       this.inflightChecks.set(hostKey, inflight)
     }
     const discovered = await inflight
     return discovered.filter((ip) => !excluded.has(ip))
   }
 
+  /**
+   * Resolves substituted Smart-DNS IPv4 addresses for a carrier SNI (`generativelanguage.googleapis.com`),
+   * including resolvers like `xbox-dns.ru` that dropped `cloudcode-pa` while keeping `generativelanguage`.
+   * Because Google's ESF frontend routes `*.googleapis.com` on the HTTP `Host` header inside a verified
+   * `*.googleapis.com` TLS connection (zero MITM), a carrier SNI reaches `daily-cloudcode-pa.googleapis.com`.
+   */
+  async resolveCarrierSniAddresses(
+    targetHostname: string,
+    carrierHost = "generativelanguage.googleapis.com",
+    excludeIps?: Iterable<string>
+  ): Promise<string[]> {
+    const cacheKey = `${targetHostname.toLowerCase()}@carrier:${carrierHost.toLowerCase()}`
+    const excluded = new Set(excludeIps || [])
+    const cached = this.getCachedAddresses(cacheKey).filter((ip) => !excluded.has(ip))
+    if (cached.length > 0) return cached
+    const negUntil = this.negativeCheckMemo.get(cacheKey)
+    if (negUntil && negUntil > Date.now()) return []
+
+    let inflight = this.inflightChecks.get(cacheKey)
+    if (!inflight) {
+      inflight = this.discoverCarrierEndpoints(targetHostname.toLowerCase(), carrierHost.toLowerCase(), cacheKey)
+        .then((res) => {
+          if (res.length === 0) {
+            this.negativeCheckMemo.set(cacheKey, Date.now() + NEGATIVE_DISCOVERY_TTL_MS)
+          } else {
+            this.negativeCheckMemo.delete(cacheKey)
+          }
+          return res
+        })
+        .finally(() => {
+          this.inflightChecks.delete(cacheKey)
+        })
+      this.inflightChecks.set(cacheKey, inflight)
+    }
+    const discovered = await inflight
+    return discovered.filter((ip) => !excluded.has(ip))
+  }
+
+  private async discoverCarrierEndpoints(
+    targetHost: string,
+    carrierHost: string,
+    cacheKey: string
+  ): Promise<string[]> {
+    const providers: ProviderSlot[] = [
+      ...this.getProviders(),
+      ...XBOX_DNS_UDP_SERVERS.map((ip, idx) => ({
+        name: `xbox-dns-${idx + 1}`,
+        server: { kind: "udp" as const, ip },
+      })),
+    ]
+    const refIps = await this.queryReferenceIps(carrierHost, 1600)
+    const candidates = new Map<string, string>()
+
+    await Promise.allSettled(
+      providers.map(async (p) => {
+        const ans = await this.askProvider(p, carrierHost, 2000)
+        const known = Array.from(this.learnedProxyIps.get(p.name)?.ips || [])
+        const verdict = classifyDnsAnswer(ans, refIps, known)
+        if (verdict === "substituted") {
+          for (const ip of ans.filter(isPublicUnicastIpv4)) {
+            if (!candidates.has(ip)) candidates.set(ip, p.name)
+          }
+        }
+      })
+    )
+
+    if (candidates.size === 0) return []
+    let epMap = this.hostEndpoints.get(cacheKey)
+    if (!epMap) {
+      epMap = new Map()
+      this.hostEndpoints.set(cacheKey, epMap)
+    }
+    await Promise.allSettled(
+      Array.from(candidates.entries()).map(async ([ip, providerName]) => {
+        const existing = epMap!.get(ip)
+        if (existing?.refused && Date.now() - existing.checkedAt < ENDPOINT_FRESH_MS) return
+        const probe = await this.probeSubstitutedEndpoint(targetHost, ip, 2600, carrierHost)
+        epMap!.set(ip, {
+          ip,
+          provider: providerName,
+          checkedAt: Date.now(),
+          latencyMs: probe.latencyMs,
+          reachable: probe.reachable,
+          refused: existing?.refused || probe.refused,
+          proven: probe.refused ? false : Boolean(existing?.proven),
+        })
+      })
+    )
+    return this.getCachedAddresses(cacheKey)
+  }
+
   private async discoverAndVerifyHost(hostKey: string): Promise<string[]> {
     const providers = this.getProviders()
-    await this.ensureLearnedProxySets(providers)
-    const refIps = await this.queryReferenceIps(hostKey, 1800)
+    const [refIps] = await Promise.all([
+      this.queryReferenceIps(hostKey, 1600),
+      this.ensureLearnedProxySets(providers).catch(() => {}),
+    ])
 
     const candidates = new Map<string, string>() // ip -> providerName
     await Promise.allSettled(
       providers.map(async (p) => {
-        const ans = await this.askProvider(p, hostKey, 2500)
+        const ans = await this.askProvider(p, hostKey, 2200)
         const known = Array.from(this.learnedProxyIps.get(p.name)?.ips || [])
         const verdict = classifyDnsAnswer(ans, refIps, known)
         if (verdict === "substituted") {
@@ -802,7 +1014,7 @@ export class SmartDnsUnlocker {
         if (existing?.refused && Date.now() - existing.checkedAt < ENDPOINT_FRESH_MS) {
           return
         }
-        const probe = await this.probeSubstitutedEndpoint(hostKey, ip, 3000)
+        const probe = await this.probeSubstitutedEndpoint(hostKey, ip, 2600)
         epMap!.set(ip, {
           ip,
           provider: providerName,

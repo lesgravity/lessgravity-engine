@@ -1307,6 +1307,14 @@ export function registerAdminAndManagementRoutes(
     return await proxies.syncSubscription(id)
   })
 
+  app.patch("/api/proxy-subscriptions/:id", { preHandler: authService.requireAdmin }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = (req.body || {}) as { name?: string; autoUpdateMinutes?: number; enabled?: boolean }
+    const updated = await proxies.updateSubscription(id, body)
+    if (!updated) return reply.code(404).send({ error: { message: "Subscription not found" } })
+    return { subscription: updated }
+  })
+
   app.delete("/api/proxy-subscriptions/:id", { preHandler: authService.requireAdmin }, async (req) => {
     const { id } = req.params as { id: string }
     return { ok: await proxies.deleteSubscription(id) }

@@ -164,8 +164,71 @@ function decodeJwtPayload(jwt?: string): Record<string, unknown> {
   }
 }
 
+export type TokenRefreshStatus =
+  | "fresh"
+  | "refreshed"
+  | "permanent_revoked"
+  | "transient_error"
+  | "not_refreshable"
+
+export interface TokenRefreshResult {
+  status: TokenRefreshStatus
+  account: AccountRecord | null
+  error?: string
+}
+
+const DEFAULT_PROACTIVE_REFRESH_MARGIN_MS = 5 * 60_000
+
+const PERMANENT_OAUTH_ERROR_CODES = new Set([
+  "invalid_grant",
+  "unauthorized_client",
+  "invalid_client",
+  "access_denied",
+])
+
+export function parseOAuthTokenError(rawBody: string): { code: string; description: string; isPermanent: boolean } {
+  const trimmed = (rawBody || "").trim()
+  if (!trimmed) return { code: "", description: "", isPermanent: false }
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      error?: string | { code?: string; message?: string; status?: string }
+      error_description?: string
+      message?: string
+    }
+    const rawCode =
+      typeof parsed.error === "string"
+        ? parsed.error
+        : parsed.error && typeof parsed.error === "object"
+          ? String(parsed.error.status || parsed.error.code || "")
+          : ""
+    const code = rawCode.trim().toLowerCase()
+    const desc = String(
+      parsed.error_description ||
+        (parsed.error && typeof parsed.error === "object" ? parsed.error.message : "") ||
+        parsed.message ||
+        ""
+    ).trim()
+    const descLower = desc.toLowerCase()
+    const isPermanent =
+      PERMANENT_OAUTH_ERROR_CODES.has(code) ||
+      descLower.includes("token has been expired or revoked") ||
+      descLower.includes("token has been revoked") ||
+      descLower.includes("refresh token is invalid") ||
+      descLower.includes("invalid_grant")
+    return { code, description: desc || trimmed.slice(0, 200), isPermanent }
+  } catch {
+    const lower = trimmed.toLowerCase()
+    const isPermanent =
+      lower.includes("invalid_grant") ||
+      lower.includes("token has been expired or revoked") ||
+      lower.includes("token has been revoked")
+    return { code: "", description: trimmed.slice(0, 200), isPermanent }
+  }
+}
+
 export class OAuthManager {
   private pluginRuntime: PluginRuntimeHost | null = null
+  private readonly refreshInflight = new Map<string, Promise<TokenRefreshResult>>()
 
   constructor(
     private readonly database: EngineDatabase,
@@ -175,6 +238,41 @@ export class OAuthManager {
 
   setPluginRuntime(runtime: PluginRuntimeHost): void {
     this.pluginRuntime = runtime
+  }
+
+  /**
+   * Returns true when an OAuth account's access token is missing, expired, expiring within `marginMs`,
+   * or previously flagged `expired_401` despite still holding a refresh token (allowing transparent auto-heal).
+   */
+  isTokenExpiringSoon(account: AccountRecord, marginMs = DEFAULT_PROACTIVE_REFRESH_MARGIN_MS): boolean {
+    if (!account.credentials.refreshToken) return false
+    if (!account.credentials.accessToken) return true
+    if (account.healthStatus === "expired_401") return true
+    if (!account.credentials.expiresAt) return false
+    const expMs = Date.parse(account.credentials.expiresAt)
+    if (!Number.isFinite(expMs)) return false
+    return expMs <= Date.now() + marginMs
+  }
+
+  /**
+   * Guarantees a fresh access token before dispatching requests (matching Antigravity IDE's
+   * `ReuseTokenSourceWithExpiry` proactive 5-minute refresh window + singleflight mutex).
+   */
+  async ensureFreshAccountToken(
+    account: AccountRecord,
+    options?: { minTtlMs?: number; force?: boolean }
+  ): Promise<TokenRefreshResult> {
+    if (account.credentials.pluginManaged && !account.credentials.refreshToken) {
+      return { status: "not_refreshable", account }
+    }
+    if (!account.credentials.refreshToken) {
+      return { status: "not_refreshable", account }
+    }
+    const minTtlMs = options?.minTtlMs ?? DEFAULT_PROACTIVE_REFRESH_MARGIN_MS
+    if (!options?.force && !this.isTokenExpiringSoon(account, minTtlMs)) {
+      return { status: "fresh", account }
+    }
+    return this.refreshAccountTokenDetailed(account, { force: Boolean(options?.force) })
   }
 
   async startFlow(params: {
@@ -1298,46 +1396,153 @@ export class OAuthManager {
   }
 
   async refreshAccountToken(account: AccountRecord): Promise<AccountRecord | null> {
-    if (account.credentials.pluginManaged && !account.credentials.refreshToken) return null
-    if (!account.credentials.refreshToken) return null
+    const res = await this.refreshAccountTokenDetailed(account, { force: true })
+    return res.account
+  }
+
+  /**
+   * Singleflight-deduplicated OAuth token refresh that distinguishes permanent token revocation
+   * (`invalid_grant`) from transient proxy/network/5xx failures, so a brief proxy blip never
+   * permanently invalidates a valid OAuth session.
+   */
+  async refreshAccountTokenDetailed(
+    account: AccountRecord,
+    options?: { force?: boolean }
+  ): Promise<TokenRefreshResult> {
+    if (account.credentials.pluginManaged && !account.credentials.refreshToken) {
+      return { status: "not_refreshable", account: null }
+    }
+    if (!account.credentials.refreshToken) {
+      return { status: "not_refreshable", account: null }
+    }
+
+    const existingFlight = this.refreshInflight.get(account.id)
+    if (existingFlight) {
+      return existingFlight
+    }
+
+    const flight = this.executeAccountTokenRefresh(account, options).finally(() => {
+      if (this.refreshInflight.get(account.id) === flight) {
+        this.refreshInflight.delete(account.id)
+      }
+    })
+    this.refreshInflight.set(account.id, flight)
+    return flight
+  }
+
+  private async fetchTokenEndpointWithFallback(
+    url: string,
+    account: AccountRecord,
+    reqInit: { method: "GET" | "POST"; headers: Record<string, string>; body?: string; timeoutMs: number },
+    allowDirectFallback: boolean
+  ): Promise<Response> {
+    try {
+      const { response } = await this.proxies.routedFetch(url, {
+        ...reqInit,
+        preferredProxyMode: account.proxyMode,
+        preferredProxyId: account.proxyId,
+        stickyProxyId: account.quota.stickyProxyId,
+        stickyCountry: account.quota.stickyCountry,
+        ownerUserId: account.ownerUserId,
+        failoverBudgetMs: 12_000,
+      })
+      return response
+    } catch (proxyErr) {
+      // Token endpoints like oauth2.googleapis.com / api.github.com are not geo-blocked;
+      // if all proxies timed out and account isn't locked to a specific proxy, fall back to direct
+      // so a dead VPN node never kills a valid refresh_token!
+      if (!allowDirectFallback || account.proxyMode === "specific" || account.proxyMode === "direct") {
+        throw proxyErr
+      }
+      const { response } = await this.proxies.routedFetch(url, {
+        ...reqInit,
+        preferredProxyMode: "direct",
+        ownerUserId: account.ownerUserId,
+      })
+      return response
+    }
+  }
+
+  private async executeAccountTokenRefresh(
+    initialAccount: AccountRecord,
+    options?: { force?: boolean }
+  ): Promise<TokenRefreshResult> {
+    // Re-read from DB inside the singleflight lock in case another worker just rotated the token
+    const latest = (await this.accounts.getById(initialAccount.id)) || initialAccount
+    if (!latest.credentials.refreshToken) {
+      return { status: "not_refreshable", account: null }
+    }
+    if (
+      latest.credentials.accessToken &&
+      latest.credentials.accessToken !== initialAccount.credentials.accessToken &&
+      !this.isTokenExpiringSoon(latest, 4 * 60_000)
+    ) {
+      return { status: "refreshed", account: latest }
+    }
+    if (!options?.force && !this.isTokenExpiringSoon(latest, DEFAULT_PROACTIVE_REFRESH_MARGIN_MS)) {
+      return { status: "fresh", account: latest }
+    }
+    const account = latest
 
     // Copilot re-mints short-lived Copilot bearer using stored GitHub OAuth token
     if (account.provider === "copilot") {
-      const { response } = await this.proxies.routedFetch(
-        "https://api.github.com/copilot_internal/v2/token",
-        {
-          method: "GET",
-          headers: {
-            Authorization: `token ${account.credentials.refreshToken}`,
-            Accept: "application/json",
-            "User-Agent": "GithubCopilot/1.250.0",
-            "Editor-Version": "vscode/1.99.0",
+      try {
+        const response = await this.fetchTokenEndpointWithFallback(
+          "https://api.github.com/copilot_internal/v2/token",
+          account,
+          {
+            method: "GET",
+            headers: {
+              Authorization: `token ${account.credentials.refreshToken}`,
+              Accept: "application/json",
+              "User-Agent": "GithubCopilot/1.250.0",
+              "Editor-Version": "vscode/1.100.0",
+            },
+            timeoutMs: 12_000,
           },
-          timeoutMs: 15_000,
-          preferredProxyMode: account.proxyMode,
-          preferredProxyId: account.proxyId,
-          stickyProxyId: account.quota.stickyProxyId,
-          stickyCountry: account.quota.stickyCountry,
-          ownerUserId: account.ownerUserId,
+          true
+        )
+        if (!response.ok) {
+          const errText = await response.text().catch(() => "")
+          if (response.status === 401 || response.status === 403) {
+            return {
+              status: "permanent_revoked",
+              account: null,
+              error: `GitHub Copilot token rejected (HTTP ${response.status}): ${errText.slice(0, 160)}`,
+            }
+          }
+          return {
+            status: "transient_error",
+            account: null,
+            error: `GitHub Copilot token refresh temporary error (HTTP ${response.status})`,
+          }
         }
-      )
-      if (!response.ok) return null
-      const cp = (await response.json()) as { token?: string; expires_at?: number; endpoints?: { api?: string } }
-      if (!cp.token) return null
-      return this.accounts.updateAccount(account.id, {
-        credentials: {
-          accessToken: cp.token,
-          baseUrl: cp.endpoints?.api || account.credentials.baseUrl,
-          expiresAt: cp.expires_at ? new Date(cp.expires_at * 1000).toISOString() : undefined,
-        },
-        healthStatus: "healthy",
-        cooldownUntil: null,
-        lastError: "",
-      })
+        const cp = (await response.json()) as { token?: string; expires_at?: number; endpoints?: { api?: string } }
+        if (!cp.token) {
+          return { status: "transient_error", account: null, error: "Copilot token endpoint returned empty token" }
+        }
+        const updated = await this.accounts.updateAccount(account.id, {
+          credentials: {
+            accessToken: cp.token,
+            baseUrl: cp.endpoints?.api || account.credentials.baseUrl,
+            expiresAt: cp.expires_at ? new Date(cp.expires_at * 1000).toISOString() : undefined,
+          },
+          healthStatus: "healthy",
+          cooldownUntil: null,
+          lastError: "",
+        })
+        return { status: "refreshed", account: updated }
+      } catch (err) {
+        return {
+          status: "transient_error",
+          account: null,
+          error: err instanceof Error ? err.message : String(err),
+        }
+      }
     }
 
     const cfg = getOAuthConfig(account.provider)
-    if (!cfg) return null
+    if (!cfg) return { status: "not_refreshable", account: null }
 
     const clientCandidates: Array<{ clientId: string; clientSecret?: string }> = []
     const pushClient = (cid?: string, csec?: string) => {
@@ -1355,6 +1560,16 @@ export class OAuthManager {
       pushClient(GEMINI_CLIENT_ID(), GEMINI_CLIENT_SECRET())
     }
 
+    const refreshToken = account.credentials.refreshToken
+    if (!refreshToken) {
+      return { status: "not_refreshable", account: null, error: "Account has no refresh token" }
+    }
+
+    const allowDirectFallback = account.provider === "antigravity" || account.provider === "gemini"
+    let sawPermanentRevocation = false
+    let sawTransientError = false
+    let lastError = ""
+
     for (const candidate of clientCandidates) {
       let headers: Record<string, string>
       let body: string
@@ -1366,38 +1581,44 @@ export class OAuthManager {
         }
         body = JSON.stringify({
           grant_type: "refresh_token",
-          refresh_token: account.credentials.refreshToken,
+          refresh_token: refreshToken,
           client_id: candidate.clientId,
         })
       } else {
         headers = { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" }
         const form = new URLSearchParams({
           grant_type: "refresh_token",
-          refresh_token: account.credentials.refreshToken,
+          refresh_token: refreshToken,
           client_id: candidate.clientId,
         })
         if (candidate.clientSecret) form.set("client_secret", candidate.clientSecret)
         body = form.toString()
       }
 
-      const { response } = await this.proxies.routedFetch(cfg.tokenUrl, {
-        method: "POST",
-        headers,
-        body,
-        timeoutMs: 15_000,
-        preferredProxyMode: account.proxyMode,
-        preferredProxyId: account.proxyId,
-        stickyProxyId: account.quota.stickyProxyId,
-        stickyCountry: account.quota.stickyCountry,
-        ownerUserId: account.ownerUserId,
-      })
+      let response: Response
+      try {
+        response = await this.fetchTokenEndpointWithFallback(
+          cfg.tokenUrl,
+          account,
+          { method: "POST", headers, body, timeoutMs: 12_000 },
+          allowDirectFallback
+        )
+      } catch (err) {
+        sawTransientError = true
+        lastError = err instanceof Error ? err.message : String(err)
+        continue
+      }
 
       if (!response.ok) {
+        const rawErr = await response.text().catch(() => "")
+        const parsed = parseOAuthTokenError(rawErr)
+        lastError = parsed.description || `HTTP ${response.status}`
         if (response.status === 400 || response.status === 401) {
-          await response.text().catch(() => "")
+          if (parsed.isPermanent) sawPermanentRevocation = true
           continue
         }
-        return null
+        sawTransientError = true
+        continue
       }
 
       const data = (await response.json()) as {
@@ -1405,13 +1626,17 @@ export class OAuthManager {
         refresh_token?: string
         expires_in?: number
       }
-      if (!data.access_token) continue
+      if (!data.access_token) {
+        sawTransientError = true
+        lastError = "OAuth token endpoint returned empty access_token"
+        continue
+      }
 
       const expiresAt = data.expires_in
         ? new Date(Date.now() + data.expires_in * 1000).toISOString()
         : undefined
 
-      return this.accounts.updateAccount(account.id, {
+      const updated = await this.accounts.updateAccount(account.id, {
         credentials: {
           accessToken: data.access_token,
           refreshToken: data.refresh_token || account.credentials.refreshToken,
@@ -1423,8 +1648,20 @@ export class OAuthManager {
         cooldownUntil: null,
         lastError: "",
       })
+      return { status: "refreshed", account: updated }
     }
 
-    return null
+    if (sawPermanentRevocation && !sawTransientError) {
+      return {
+        status: "permanent_revoked",
+        account: null,
+        error: lastError || "invalid_grant",
+      }
+    }
+    return {
+      status: "transient_error",
+      account: null,
+      error: lastError || "Temporary OAuth token refresh failure",
+    }
   }
 }

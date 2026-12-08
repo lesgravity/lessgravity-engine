@@ -86,12 +86,15 @@ export interface ParsedUpstreamError {
 export class UpstreamHttpError extends Error {
   public readonly retryAfterHeader: string | null
   public readonly resetHeader: string | null
+  public readonly geoBlockExhausted: boolean
+  public readonly geoBlockedUniqueIps: number
 
   constructor(
     public readonly statusCode: number,
     public readonly bodyText: string,
     public readonly route: ResolvedRoute,
-    headers?: Headers
+    headers?: Headers,
+    opts?: { geoBlockExhausted?: boolean; geoBlockedUniqueIps?: number }
   ) {
     super(`Upstream HTTP ${statusCode}: ${bodyText.slice(0, 300)}`)
     this.retryAfterHeader = headers?.get("retry-after") || headers?.get("retry-after-ms") || null
@@ -101,6 +104,8 @@ export class UpstreamHttpError extends Error {
       headers?.get("x-ratelimit-reset-tokens") ||
       headers?.get("x-ratelimit-reset") ||
       null
+    this.geoBlockExhausted = Boolean(opts?.geoBlockExhausted)
+    this.geoBlockedUniqueIps = opts?.geoBlockedUniqueIps ?? 0
   }
 }
 
@@ -527,6 +532,15 @@ export function formatFriendlyFailureMessage(
 
   if (allAuthFailed) {
     return `Ошибка авторизации (401/403) при обращении к модели «${requestedModel}». Переподключите аккаунт или проверьте подписку во вкладке «Аккаунты».\n${summaryLines.join("\n")}`
+  }
+
+  const allGeoBlocked = attempts.every((a) => a.parsed.kind === "geo_block")
+  if (allGeoBlocked) {
+    return [
+      `Google отклонил регион всех проверенных прокси/маршрутов для модели «${requestedModel}» (User location is not supported).`,
+      `Текущие выходные IP VPN/прокси попали в региональный фильтр Google. Обновите подписку прокси, выберите прокси другого провайдера/страны или переключитесь на другую модель (например, Claude).`,
+      ...summaryLines,
+    ].join("\n")
   }
 
   const last = attempts[attempts.length - 1]
@@ -1311,6 +1325,7 @@ export async function invokeUpstreamChat(params: {
   avoidProxyIds?: string[]
   excludeProxyIds?: string[]
   signal?: AbortSignal
+  onRouteProgress?: (info: { phase: string; message: string; proxyName?: string; attempt: number; total?: number }) => void
   transformBuiltRequest?: (built: {
     url: string
     headers: Record<string, string>
@@ -1354,15 +1369,19 @@ export async function invokeUpstreamChat(params: {
       avoidProxyIds: directLoopback ? [] : params.avoidProxyIds,
       ownerUserId: params.account.ownerUserId,
       excludeProxyIds: directLoopback ? [] : params.excludeProxyIds,
+      onProgress: params.onRouteProgress,
     })
   } catch (err) {
     const altUrl = buildAlternateCloudCodeUrl(built.url)
-    if (!altUrl || params.signal?.aborted) throw err
+    const msgLower = err instanceof Error ? err.message.toLowerCase() : ""
+    const isProxyPoolExhausted = msgLower.includes("all proxy") || msgLower.includes("failover budget")
+    if (!altUrl || params.signal?.aborted || isProxyPoolExhausted) throw err
     fetchRes = await params.proxies.routedFetch(altUrl, {
       method: "POST",
       headers: built.headers,
       body: built.body,
       timeoutMs: 120_000,
+      failoverBudgetMs: 10_000,
       signal: params.signal,
       preferredProxyMode: params.account.proxyMode,
       preferredProxyId: params.account.proxyId,
@@ -1371,6 +1390,7 @@ export async function invokeUpstreamChat(params: {
       avoidProxyIds: params.avoidProxyIds,
       ownerUserId: params.account.ownerUserId,
       excludeProxyIds: params.excludeProxyIds,
+      onProgress: params.onRouteProgress,
     })
   }
   const { response, route } = fetchRes
@@ -1380,7 +1400,10 @@ export async function invokeUpstreamChat(params: {
 
   const rawText = await response.text()
   if (!response.ok) {
-    throw new UpstreamHttpError(response.status, rawText, route, response.headers)
+    throw new UpstreamHttpError(response.status, rawText, route, response.headers, {
+      geoBlockExhausted: fetchRes.geoBlockExhausted,
+      geoBlockedUniqueIps: fetchRes.geoBlockedUniqueIps,
+    })
   }
   const rateLimit = extractRateLimitSnapshot(response.headers)
 
@@ -1522,6 +1545,7 @@ export async function* streamUpstreamChat(params: {
   avoidProxyIds?: string[]
   excludeProxyIds?: string[]
   signal?: AbortSignal
+  onRouteProgress?: (info: { phase: string; message: string; proxyName?: string; attempt: number; total?: number }) => void
   transformBuiltRequest?: (built: {
     url: string
     headers: Record<string, string>
@@ -1564,15 +1588,19 @@ export async function* streamUpstreamChat(params: {
       avoidProxyIds: directLoopback ? [] : params.avoidProxyIds,
       ownerUserId: params.account.ownerUserId,
       excludeProxyIds: directLoopback ? [] : params.excludeProxyIds,
+      onProgress: params.onRouteProgress,
     })
   } catch (err) {
     const altUrl = buildAlternateCloudCodeUrl(built.url)
-    if (!altUrl || params.signal?.aborted) throw err
+    const msgLower = err instanceof Error ? err.message.toLowerCase() : ""
+    const isProxyPoolExhausted = msgLower.includes("all proxy") || msgLower.includes("failover budget")
+    if (!altUrl || params.signal?.aborted || isProxyPoolExhausted) throw err
     fetchRes = await params.proxies.routedFetch(altUrl, {
       method: "POST",
       headers: built.headers,
       body: built.body,
       timeoutMs: 180_000,
+      failoverBudgetMs: 10_000,
       signal: params.signal,
       preferredProxyMode: params.account.proxyMode,
       preferredProxyId: params.account.proxyId,
@@ -1581,6 +1609,7 @@ export async function* streamUpstreamChat(params: {
       avoidProxyIds: params.avoidProxyIds,
       ownerUserId: params.account.ownerUserId,
       excludeProxyIds: params.excludeProxyIds,
+      onProgress: params.onRouteProgress,
     })
   }
   const { response, route } = fetchRes
@@ -1590,7 +1619,10 @@ export async function* streamUpstreamChat(params: {
 
   if (!response.ok) {
     const errText = await response.text()
-    throw new UpstreamHttpError(response.status, errText, route, response.headers)
+    throw new UpstreamHttpError(response.status, errText, route, response.headers, {
+      geoBlockExhausted: fetchRes.geoBlockExhausted,
+      geoBlockedUniqueIps: fetchRes.geoBlockedUniqueIps,
+    })
   }
   const rateLimit = extractRateLimitSnapshot(response.headers)
 

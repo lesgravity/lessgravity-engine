@@ -1172,10 +1172,10 @@ export class GatewayRouter {
 
     if (err instanceof UpstreamHttpError) {
       // 1. OAuth token expiry (401, or Copilot's 403 'forbidden: access denied' when 30m JWT expires)
-      // Never call Lessgravity's direct OAuth refresh for plugin-managed accounts (the plugin refreshes natively).
+      // Only treat an account as plugin-managed when it explicitly belongs to the plugin AND lacks a direct
+      // Engine refreshToken! Never skip OAuth refresh just because an optional provider plugin is installed.
       const isPluginManaged =
-        Boolean(account.credentials.pluginManaged) ||
-        Boolean(this.pluginRuntime?.findActiveProviderPluginForUserId(userId ?? account.ownerUserId, account.provider))
+        Boolean(account.credentials.pluginManaged) && !account.credentials.refreshToken
       const isRefreshableAuth =
         !isPluginManaged &&
         (parsed.kind === "auth_401" ||
@@ -1184,9 +1184,44 @@ export class GatewayRouter {
         Boolean(account.credentials.refreshToken)
 
       if (isRefreshableAuth) {
-        const refreshed = await this.oauth.refreshAccountToken(account)
-        if (refreshed) {
-          return { retrySameAccount: true, refreshedAccount: refreshed, parsed }
+        const refreshRes = await this.oauth.ensureFreshAccountToken(account, { force: true })
+        if (refreshRes.account) {
+          return { retrySameAccount: true, refreshedAccount: refreshRes.account, parsed }
+        }
+        if (refreshRes.status === "transient_error") {
+          // Transient proxy/network failure during OAuth refresh — DO NOT corrupt account to `expired_401`!
+          return {
+            retrySameAccount: false,
+            parsed: {
+              ...parsed,
+              kind: "network",
+              shortReason: `Не удалось обновить токен из-за временной сетевой ошибки (${(refreshRes.error || "network").slice(0, 100)})`,
+            },
+          }
+        }
+        const reason =
+          refreshRes.status === "permanent_revoked"
+            ? `Сессия отозвана провайдером (${refreshRes.error || "invalid_grant"}) — переподключите аккаунт`
+            : parsed.shortReason
+        await this.accounts.markAccountIssue(account.id, "expired_401", reason)
+        return { retrySameAccount: false, parsed: { ...parsed, shortReason: reason } }
+      }
+
+      if (isPluginManaged && parsed.kind === "auth_401") {
+        // Ask the provider plugin once to re-verify/refresh its native session before giving up
+        const plugin = this.pluginRuntime?.findActiveProviderPluginForUserId(userId ?? account.ownerUserId, account.provider)
+        if (plugin && this.pluginRuntime?.matchDeclaredRoute(plugin, "GET", "/auth/status")) {
+          const st = await this.pluginRuntime
+            .invokeHttpRoute(
+              plugin,
+              { method: "GET", path: "/auth/status", query: { accountId: account.id }, headers: {}, body: undefined, actor: null },
+              8_000
+            )
+            .catch(() => null)
+          const stBody = (st?.body && typeof st.body === "object" ? st.body : {}) as { signedIn?: boolean }
+          if (stBody.signedIn === true) {
+            return { retrySameAccount: true, parsed }
+          }
         }
         await this.accounts.markAccountIssue(account.id, "expired_401", parsed.shortReason)
         return { retrySameAccount: false, parsed }
@@ -1220,6 +1255,7 @@ export class GatewayRouter {
       }
 
       // 4. Geo-block on proxy -> cut pooled tunnels, penalize proxy for this provider's gate host, and retry same account
+      // ONLY if routedFetch hasn't ALREADY exhausted all distinct proxy exits & Smart-DNS!
       if (parsed.kind === "geo_block") {
         if (err.route.proxy) {
           excludeProxyIds.push(err.route.proxy.id)
@@ -1231,6 +1267,9 @@ export class GatewayRouter {
             0,
             "Geo-blocked on live request"
           )
+          if (err.geoBlockExhausted) {
+            return { retrySameAccount: false, parsed }
+          }
           return { retrySameAccount: true, parsed }
         }
         return { retrySameAccount: false, parsed }
@@ -1295,6 +1334,30 @@ export class GatewayRouter {
       let { account, resolvedModel } = candidates[i]
       let stopAll = false
 
+      // Proactive pre-flight OAuth refresh (5m window before expiry, identical to Antigravity IDE)
+      if (account.authType === "oauth" && account.credentials.refreshToken) {
+        const tokenCheck = await this.oauth.ensureFreshAccountToken(account, { minTtlMs: 5 * 60_000 })
+        if (tokenCheck.account) {
+          account = tokenCheck.account
+        } else if (tokenCheck.status === "permanent_revoked") {
+          const reason = `Сессия отозвана провайдером (${tokenCheck.error || "invalid_grant"}) — переподключите аккаунт`
+          await this.accounts.markAccountIssue(account.id, "expired_401", reason)
+          failedAttempts.push({
+            accountLabel: account.label,
+            provider: account.provider,
+            resolvedModel,
+            parsed: {
+              kind: "auth_401",
+              statusCode: 401,
+              isModelSpecific: false,
+              shortReason: reason,
+              rawSummary: reason,
+            },
+          })
+          continue
+        }
+      }
+
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           const avoidProxyIds = await this.accounts.getSameServiceUsedProxyIds(account.provider, account.id)
@@ -1309,9 +1372,9 @@ export class GatewayRouter {
             transformBuiltRequest: this.pluginRuntime
               ? async (built) => {
                   let proxyUrl: string | null = null
-                  if (account.proxyMode !== "direct") {
+                  if (account.proxyMode !== "direct" && account.credentials.pluginManaged) {
                     const preRoute =
-                      account.credentials.pluginManaged && isGoogleCloudCodeAccount(account)
+                      isGoogleCloudCodeAccount(account)
                         ? await this.proxies
                             .resolveGoogleCleanRoute({
                               preferredProxyMode: account.proxyMode,
@@ -1468,6 +1531,37 @@ export class GatewayRouter {
       let emittedAny = false
       let stopAll = false
 
+      // Proactive pre-flight OAuth refresh (5m safety window, matching Antigravity IDE)
+      if (account.authType === "oauth" && account.credentials.refreshToken) {
+        if (this.oauth.isTokenExpiringSoon(account, 5 * 60_000)) {
+          onStage?.({
+            phase: "waiting_api",
+            label: `Обновление токена авторизации (${account.label})...`,
+            detail: `${resolvedModel} · ${account.label}`,
+          })
+        }
+        const tokenCheck = await this.oauth.ensureFreshAccountToken(account, { minTtlMs: 5 * 60_000 })
+        if (tokenCheck.account) {
+          account = tokenCheck.account
+        } else if (tokenCheck.status === "permanent_revoked") {
+          const reason = `Сессия отозвана провайдером (${tokenCheck.error || "invalid_grant"}) — переподключите аккаунт`
+          await this.accounts.markAccountIssue(account.id, "expired_401", reason)
+          failedAttempts.push({
+            accountLabel: account.label,
+            provider: account.provider,
+            resolvedModel,
+            parsed: {
+              kind: "auth_401",
+              statusCode: 401,
+              isModelSpecific: false,
+              shortReason: reason,
+              rawSummary: reason,
+            },
+          })
+          continue
+        }
+      }
+
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           const prevFail = failedAttempts[failedAttempts.length - 1]
@@ -1490,12 +1584,19 @@ export class GatewayRouter {
             avoidProxyIds,
             excludeProxyIds,
             signal,
+            onRouteProgress: (info) => {
+              onStage?.({
+                phase: "retrying",
+                label: info.message,
+                detail: `${resolvedModel} · ${account.label}${info.proxyName ? ` · ${info.proxyName}` : ""}`,
+              })
+            },
             transformBuiltRequest: this.pluginRuntime
               ? async (built) => {
                   let proxyUrl: string | null = null
-                  if (account.proxyMode !== "direct") {
+                  if (account.proxyMode !== "direct" && account.credentials.pluginManaged) {
                     const preRoute =
-                      account.credentials.pluginManaged && isGoogleCloudCodeAccount(account)
+                      isGoogleCloudCodeAccount(account)
                         ? await this.proxies
                             .resolveGoogleCleanRoute({
                               preferredProxyMode: account.proxyMode,
