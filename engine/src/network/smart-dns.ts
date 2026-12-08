@@ -572,7 +572,7 @@ export class SmartDnsUnlocker {
     }
     const s = slot.server
     if (s.kind === "udp") {
-      return await this.queryUdp(s.ip, domain, budgetMs)
+      return await this.queryUdp(s.ip, domain, budgetMs).catch(() => [] as string[])
     }
 
     const started = Date.now()

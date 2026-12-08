@@ -941,7 +941,10 @@ export function registerAdminAndManagementRoutes(
       credentials: (body.credentials as Record<string, never>) || {},
       quota:
         body.proxyCountry && body.proxyMode !== "direct"
-          ? { stickyCountry: String(body.proxyCountry).trim().toUpperCase() }
+          ? {
+              stickyCountry: String(body.proxyCountry).trim().toUpperCase(),
+              stickyCountryLocked: true,
+            }
           : undefined,
       proxyMode: (body.proxyMode as never) || "auto",
       proxyId: body.proxyId ? String(body.proxyId) : null,

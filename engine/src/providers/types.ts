@@ -267,6 +267,8 @@ export interface AccountQuotaState {
   stickyProxyId?: string | null
   stickyProxyName?: string | null
   stickyCountry?: string | null
+  /** True when the user explicitly pinned this account to `stickyCountry` (never jump to other countries silently). */
+  stickyCountryLocked?: boolean
   groups?: QuotaGroup[]
   billing?: AccountBillingState
   perModel?: Record<string, ModelQuotaBucket>

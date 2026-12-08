@@ -481,6 +481,7 @@ export class AccountManager {
         stickyProxyId: quota.stickyProxyId ?? null,
         stickyProxyName: quota.stickyProxyName ?? null,
         stickyCountry: quota.stickyCountry ?? null,
+        stickyCountryLocked: Boolean(quota.stickyCountryLocked),
         groups: Array.isArray(quota.groups) ? quota.groups : undefined,
         billing: quota.billing,
         perModel: quota.perModel ?? {},
@@ -597,6 +598,7 @@ export class AccountManager {
       stickyProxyId: acc.quota.stickyProxyId || null,
       stickyProxyName: acc.quota.stickyProxyName || null,
       stickyCountry: acc.quota.stickyCountry || null,
+      stickyCountryLocked: Boolean(acc.quota.stickyCountryLocked),
       credentialSummary: {
         hasApiKey: Boolean(credentials.apiKey),
         hasAccessToken: Boolean(credentials.accessToken),
@@ -673,6 +675,10 @@ export class AccountManager {
       weeklyRemainingPct: params.quota?.weeklyRemainingPct ?? 100,
       resetAt: params.quota?.resetAt ?? null,
       subscriptionName: params.quota?.subscriptionName,
+      stickyProxyId: params.quota?.stickyProxyId ?? null,
+      stickyProxyName: params.quota?.stickyProxyName ?? null,
+      stickyCountry: params.quota?.stickyCountry ?? null,
+      stickyCountryLocked: Boolean(params.quota?.stickyCountryLocked),
       groups: params.quota?.groups,
       perModel: params.quota?.perModel ?? {},
       modelDisplayNames: params.quota?.modelDisplayNames,
@@ -788,7 +794,10 @@ export class AccountManager {
     ) {
       mergedQuota.stickyProxyId = null
       mergedQuota.stickyProxyName = null
-      mergedQuota.stickyCountry = null
+      if (!patch.quota?.stickyCountry) {
+        mergedQuota.stickyCountry = null
+        mergedQuota.stickyCountryLocked = false
+      }
     }
 
     const nextOwnerUserId =
@@ -1256,7 +1265,16 @@ export class AccountManager {
         }
       }
     }
-    const nextCountry = (proxy.country || "").toUpperCase() || acc.quota.stickyCountry || null
+    const lockedCountry =
+      acc.quota.stickyCountryLocked && acc.quota.stickyCountry
+        ? acc.quota.stickyCountry.trim().toUpperCase()
+        : ""
+    const incomingCountry = (proxy.country || "").trim().toUpperCase()
+    // NEVER overwrite a user-locked country with a proxy from a different country!
+    if (lockedCountry && incomingCountry && incomingCountry !== lockedCountry) {
+      return
+    }
+    const nextCountry = lockedCountry || incomingCountry || acc.quota.stickyCountry || null
     if (
       acc.quota.stickyProxyId === proxy.id &&
       acc.quota.stickyProxyName === proxy.name &&
@@ -1269,6 +1287,7 @@ export class AccountManager {
         stickyProxyId: proxy.id,
         stickyProxyName: proxy.name,
         stickyCountry: nextCountry,
+        stickyCountryLocked: Boolean(acc.quota.stickyCountryLocked),
       },
     })
   }
@@ -1394,6 +1413,7 @@ export class AccountManager {
       preferredProxyId: acc.proxyId,
       stickyProxyId: acc.quota.stickyProxyId,
       stickyCountry: acc.quota.stickyCountry,
+      strictCountry: Boolean(acc.quota.stickyCountryLocked),
       avoidProxyIds,
       ownerUserId: acc.ownerUserId,
     }
@@ -1486,7 +1506,9 @@ export class AccountManager {
             if (loadRes.route.proxy && !locationIneligible) {
               await this.pinStickyProxy(acc.id, loadRes.route.proxy)
               proxyRouteOpts.stickyProxyId = loadRes.route.proxy.id
-              proxyRouteOpts.stickyCountry = loadRes.route.proxy.country || proxyRouteOpts.stickyCountry
+              if (!acc.quota.stickyCountryLocked) {
+                proxyRouteOpts.stickyCountry = loadRes.route.proxy.country || proxyRouteOpts.stickyCountry
+              }
             }
             if (loadJson.cloudaicompanionProject) projectId = loadJson.cloudaicompanionProject
             const chosenTier = loadJson.paidTier?.id || loadJson.paidTier?.name ? loadJson.paidTier : loadJson.currentTier
@@ -1521,7 +1543,9 @@ export class AccountManager {
         if (fetchRes.response.ok && fetchRes.route.proxy) {
           await this.pinStickyProxy(acc.id, fetchRes.route.proxy)
           proxyRouteOpts.stickyProxyId = fetchRes.route.proxy.id
-          proxyRouteOpts.stickyCountry = fetchRes.route.proxy.country || proxyRouteOpts.stickyCountry
+          if (!acc.quota.stickyCountryLocked) {
+            proxyRouteOpts.stickyCountry = fetchRes.route.proxy.country || proxyRouteOpts.stickyCountry
+          }
         }
 
         const bodyText = await fetchRes.response.text()
@@ -2869,6 +2893,7 @@ export class AccountManager {
             preferredProxyId: acc.proxyId,
             stickyProxyId: acc.quota.stickyProxyId,
             stickyCountry: acc.quota.stickyCountry,
+            strictCountry: Boolean(acc.quota.stickyCountryLocked),
             ownerUserId: acc.ownerUserId,
           })
           .catch(() => null)

@@ -1,6 +1,6 @@
 {
   "name": "lessgravity-engine-core",
-  "version": "2.16.0",
+  "version": "2.17.0",
   "description": "Lessgravity Engine Core — Multi-Account AI Gateway, Proxy/sing-box Bypass Router, Persistent Agent Sandbox & Local PC Bridge",
   "type": "module",
   "main": "dist/index.js",

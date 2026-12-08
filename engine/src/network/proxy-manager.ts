@@ -101,6 +101,7 @@ export interface RoutedFetchOptions {
   preferredProxyId?: string | null
   stickyProxyId?: string | null
   stickyCountry?: string | null
+  strictCountry?: boolean
   avoidProxyIds?: string[]
   ownerUserId?: string | null
   excludeProxyIds?: string[]
@@ -1179,6 +1180,7 @@ export class ProxyManager {
       preferredProxyId?: string | null
       stickyProxyId?: string | null
       stickyCountry?: string | null
+      strictCountry?: boolean
       avoidProxyIds?: string[]
       ownerUserId?: string | null
       excludeProxyIds?: string[]
@@ -1193,13 +1195,27 @@ export class ProxyManager {
     const excluded = new Set(options?.excludeProxyIds || [])
     const avoidIds = new Set(options?.avoidProxyIds || [])
     const stickyCountry = (options?.stickyCountry || "").trim().toUpperCase()
+    const strictCountry = Boolean(options?.strictCountry && stickyCountry)
     const geoRestrictedTarget = isGeoRestrictedAiHost(hostname)
 
     const isGoogleAiTarget = GOOGLE_AI_HOSTS.has(hostname.toLowerCase())
     const nowMs = Date.now()
 
     if (options?.preferredProxyMode === "direct") {
-      return { mode: "direct", proxy: null, effectiveProxyUrl: null, forceIpv4, dohEnabled, matchedRule }
+      // Software regional bypass works even in "direct" (no-VPN) mode when a verified Smart-DNS route is cached!
+      const cachedSmart =
+        geoRestrictedTarget && parsed.protocol === "https:"
+          ? this.smartDns.getCachedAddresses(hostname)
+          : []
+      return {
+        mode: "direct",
+        proxy: null,
+        effectiveProxyUrl: null,
+        forceIpv4,
+        dohEnabled,
+        matchedRule,
+        ...(cachedSmart.length > 0 ? { smartDnsIp: cachedSmart[0] } : {}),
+      }
     }
 
     if (options?.preferredProxyMode === "specific" && options.preferredProxyId) {
@@ -1213,6 +1229,7 @@ export class ProxyManager {
     if (options?.preferredProxyMode === "auto" && options.stickyProxyId && !excluded.has(options.stickyProxyId)) {
       const pinned = await this.getProxyById(options.stickyProxyId)
       const pinnedCountry = pinned ? (pinned.country || detectCountryFromName(pinned.name)).trim().toUpperCase() : ""
+      const wrongLockedCountry = Boolean(strictCountry && pinnedCountry && pinnedCountry !== stickyCountry)
       const restrictedSticky = Boolean(geoRestrictedTarget && pinnedCountry && RESTRICTED_ORIGIN_COUNTRIES.has(pinnedCountry))
       const dc = pinned?.verifiedDomains[hostname]
       const gGeo = isGoogleAiTarget ? pinned?.verifiedDomains[GOOGLE_GEO_CACHE_KEY] : undefined
@@ -1224,6 +1241,7 @@ export class ProxyManager {
         pinned &&
         pinned.enabled &&
         pinned.healthStatus !== "blocked" &&
+        !wrongLockedCountry &&
         !restrictedSticky &&
         !domainCooled &&
         !googleGeoCooled &&
@@ -1339,19 +1357,24 @@ export class ProxyManager {
           })
           candidates = sameCountryFallback.length > 0 ? sameCountryFallback : allCandidates
         }
-      } else if (stickyCountry && allCandidates.length > 0 && excluded.size === 0) {
-        // Default pool mode: prefer same country on first attempt, EXCEPT when another country already
-        // has a model-proven Google route and the sticky country has none.
-        const anyProvenAnywhere =
-          isGoogleAiTarget && allCandidates.some((p) => Boolean(p.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]?.ok))
+      } else if (stickyCountry && allCandidates.length > 0) {
+        // Stay strictly inside `stickyCountry` across ALL retry attempts (even when excluded.size > 0!)
+        // so fallback exhausts every node in the chosen country before ever considering another country!
         const sameCountryNodes = allCandidates.filter((p) => {
           const c = (p.country || detectCountryFromName(p.name)).trim().toUpperCase()
           return Boolean(c && c === stickyCountry)
         })
-        const sameCountryHasProven =
-          !isGoogleAiTarget || sameCountryNodes.some((p) => Boolean(p.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]?.ok))
-        if (sameCountryNodes.length > 0 && (!anyProvenAnywhere || sameCountryHasProven)) {
+        if (strictCountry) {
+          // User explicitly locked this country (`country:XX`): NEVER silently jump to another country!
           candidates = sameCountryNodes
+        } else {
+          const anyProvenAnywhere =
+            isGoogleAiTarget && allCandidates.some((p) => Boolean(p.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]?.ok))
+          const sameCountryHasProven =
+            !isGoogleAiTarget || sameCountryNodes.some((p) => Boolean(p.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]?.ok))
+          if (sameCountryNodes.length > 0 && (!anyProvenAnywhere || sameCountryHasProven)) {
+            candidates = sameCountryNodes
+          }
         }
       }
 
@@ -1828,6 +1851,7 @@ export class ProxyManager {
     preferredProxyId?: string | null
     stickyProxyId?: string | null
     stickyCountry?: string | null
+    strictCountry?: boolean
     avoidProxyIds?: string[]
     ownerUserId?: string | null
     excludeProxyIds?: string[]
@@ -2346,12 +2370,20 @@ export class ProxyManager {
 
   async routedFetch(url: string, options: RoutedFetchOptions = {}): Promise<RoutedFetchResult> {
     const mode = options.preferredProxyMode || "auto"
-    if (mode === "specific" || mode === "direct") {
+    const parsedUrl = new URL(url)
+    const hostname = parsedUrl.hostname
+    const hostLower = hostname.toLowerCase()
+    const isGoogleCloudCodeHost = hostLower === GOOGLE_CLOUDCODE_HOST || hostLower === GOOGLE_CLOUDCODE_ALT_HOST
+    const geoRestrictedTarget = isGeoRestrictedAiHost(hostname)
+    const isGenerationCall = isModelGenerationUrl(url)
+
+    if (mode === "specific") {
       const route = await this.resolveRoute(url, {
         preferredProxyMode: mode,
         preferredProxyId: options.preferredProxyId,
         stickyProxyId: options.stickyProxyId,
         stickyCountry: options.stickyCountry,
+        strictCountry: options.strictCountry,
         avoidProxyIds: options.avoidProxyIds,
         ownerUserId: options.ownerUserId,
         excludeProxyIds: options.excludeProxyIds,
@@ -2359,14 +2391,81 @@ export class ProxyManager {
       return this.executeSingleRoutedFetch(url, route, options)
     }
 
-    // Automatic sticky-aware, exit-IP-deduplicated failover across healthy proxies, fast parallel
-    // unchecked discovery, carrier-SNI (for | Gemini nodes), and verified Smart-DNS routes!
-    const parsedUrl = new URL(url)
-    const hostname = parsedUrl.hostname
-    const hostLower = hostname.toLowerCase()
-    const isGoogleCloudCodeHost = hostLower === GOOGLE_CLOUDCODE_HOST || hostLower === GOOGLE_CLOUDCODE_ALT_HOST
-    const geoRestrictedTarget = isGeoRestrictedAiHost(hostname)
-    const isGenerationCall = isModelGenerationUrl(url)
+    // Software Smart-DNS regional bypass works EVEN IN "direct" (no-VPN) mode!
+    if (mode === "direct") {
+      const route = await this.resolveRoute(url, {
+        preferredProxyMode: "direct",
+        ownerUserId: options.ownerUserId,
+      })
+      const directRes = await this.executeSingleRoutedFetch(url, route, options)
+      const st = directRes.response.status
+      if (
+        geoRestrictedTarget &&
+        parsedUrl.protocol === "https:" &&
+        !options.signal?.aborted &&
+        (st === 451 || st === 400 || st === 403)
+      ) {
+        const errText = await directRes.response.text()
+        const lower = errText.toLowerCase()
+        const isGeo = st === 451 || GEO_BLOCK_SIGNATURES.some((sig) => lower.includes(sig))
+        const rebuilt = new Response(errText, {
+          status: st,
+          statusText: directRes.response.statusText,
+          headers: directRes.response.headers,
+        })
+        if (!isGeo) return { ...directRes, response: rebuilt }
+
+        // Direct IP was geo-blocked -> automatically try software Smart-DNS + carrier-SNI in parallel (<= 3.5s)
+        const excludeSmart = route.smartDnsIp ? [route.smartDnsIp] : []
+        if (route.smartDnsIp) this.smartDns.feedback(hostname, route.smartDnsIp, false)
+        const [smartIps, carrierIps] = await Promise.race([
+          Promise.all([
+            this.smartDns.resolveSubstitutedAddresses(hostname, excludeSmart).catch(() => [] as string[]),
+            isGoogleCloudCodeHost
+              ? this.smartDns.resolveCarrierSniAddresses(hostname, GOOGLE_CARRIER_SNI_HOST).catch(() => [] as string[])
+              : Promise.resolve([] as string[]),
+          ]),
+          new Promise<[string[], string[]]>((resolve) => setTimeout(() => resolve([[], []]), 3_500)),
+        ])
+        for (const ip of smartIps.slice(0, 2)) {
+          if (options.signal?.aborted) break
+          try {
+            const sr: ResolvedRoute = { ...route, smartDnsIp: ip, carrierSni: null }
+            const res = await this.executeSingleRoutedFetch(url, sr, {
+              ...options,
+              timeoutMs: Math.min(options.timeoutMs ?? 60_000, 10_000),
+            })
+            if (res.response.status >= 200 && res.response.status < 300) {
+              if (isGenerationCall) this.smartDns.feedback(hostname, ip, true)
+              return res
+            }
+          } catch {
+            // try next Smart-DNS IP
+          }
+        }
+        for (const ip of carrierIps.slice(0, 2)) {
+          if (options.signal?.aborted) break
+          try {
+            const cr: ResolvedRoute = { ...route, smartDnsIp: ip, carrierSni: GOOGLE_CARRIER_SNI_HOST }
+            const res = await this.executeSingleRoutedFetch(url, cr, {
+              ...options,
+              timeoutMs: Math.min(options.timeoutMs ?? 60_000, 10_000),
+            })
+            if (res.response.status >= 200 && res.response.status < 300) {
+              if (isGenerationCall) this.smartDns.feedback(`${hostLower}@carrier:${GOOGLE_CARRIER_SNI_HOST}`, ip, true)
+              return res
+            }
+          } catch {
+            // try next carrier IP
+          }
+        }
+        return { ...directRes, response: rebuilt, geoBlockExhausted: true }
+      }
+      return directRes
+    }
+
+    // Automatic sticky-aware, country-respecting, exit-IP-deduplicated failover across healthy proxies,
+    // fast parallel unchecked discovery, carrier-SNI (for | Gemini nodes), and parallel Smart-DNS bypass!
     const triedProxyIds = new Set<string>(options.excludeProxyIds || [])
     const triedExitIps = new Set<string>()
     const triedSmartDnsIps = new Set<string>()
@@ -2378,7 +2477,7 @@ export class ProxyManager {
     let lastGeoBlockedResult: RoutedFetchResult | null = null
 
     const failoverStarted = Date.now()
-    const failoverBudgetMs = options.failoverBudgetMs ?? 15_000
+    const failoverBudgetMs = options.failoverBudgetMs ?? 10_000
     const hasBudget = () => Date.now() - failoverStarted < failoverBudgetMs
 
     const allEnabled = (await this.listProxies(options.ownerUserId, true)).filter((p) => p.enabled)
@@ -2470,6 +2569,7 @@ export class ProxyManager {
         preferredProxyId: options.preferredProxyId,
         stickyProxyId: options.stickyProxyId,
         stickyCountry: options.stickyCountry,
+        strictCountry: options.strictCountry,
         avoidProxyIds: options.avoidProxyIds,
         ownerUserId: options.ownerUserId,
         excludeProxyIds: Array.from(triedProxyIds),
@@ -2484,7 +2584,7 @@ export class ProxyManager {
 
       if (route.mode === "direct" && !route.smartDnsIp) {
         if (attempt > 0 && lastGeoBlockedResult) break
-        if (geoRestrictedTarget && attempt > 0 && (await this.isMachineExitBlocked())) {
+        if (geoRestrictedTarget && (attempt > 0 || options.strictCountry) && (await this.isMachineExitBlocked())) {
           break
         }
         return this.executeSingleRoutedFetch(url, route, options)
@@ -2565,7 +2665,16 @@ export class ProxyManager {
     }
 
     // PHASE 2: Fast parallel liveness race for unchecked subscription nodes (<=3.2s instead of 27 × 15s!)
-    const remainingUnchecked = uncheckedSingboxNodes.filter((p) => !triedProxyIds.has(p.id))
+    const lockedCountryUpper =
+      options.strictCountry && options.stickyCountry ? options.stickyCountry.trim().toUpperCase() : ""
+    const remainingUnchecked = uncheckedSingboxNodes.filter((p) => {
+      if (triedProxyIds.has(p.id)) return false
+      if (lockedCountryUpper) {
+        const c = (p.country || detectCountryFromName(p.name)).trim().toUpperCase()
+        if (c !== lockedCountryUpper) return false
+      }
+      return true
+    })
     if (shouldBatchUnchecked && remainingUnchecked.length > 0 && hasBudget() && !options.signal?.aborted) {
       options.onProgress?.({
         phase: "unchecked_probe",
@@ -2613,17 +2722,25 @@ export class ProxyManager {
       this.maybeRefreshDegradedSubscriptions()
     }
 
-    // PHASE 3: Smart-DNS geo-unblocking fallback (direct substituted IPv4 + carrier-SNI substituted IPv4!)
+    // PHASE 3: Parallel bounded software Smart-DNS bypass (direct substituted IPv4 + carrier-SNI in <= 3.5s!)
     if (geoRestrictedTarget && parsedUrl.protocol === "https:" && !options.signal?.aborted) {
       options.onProgress?.({
         phase: "smart_dns",
-        message: "Поиск маршрута через Smart-DNS...",
+        message: "Программный обход через Smart-DNS...",
         attempt: attemptCounter + 1,
       })
-      const smartIps = await this.smartDns
-        .resolveSubstitutedAddresses(hostname, triedSmartDnsIps)
-        .catch(() => [] as string[])
-      for (const ip of smartIps.slice(0, 3)) {
+      const [smartIps, carrierIps] = await Promise.race([
+        Promise.all([
+          this.smartDns.resolveSubstitutedAddresses(hostname, triedSmartDnsIps).catch(() => [] as string[]),
+          isGoogleCloudCodeHost
+            ? this.smartDns
+                .resolveCarrierSniAddresses(hostname, GOOGLE_CARRIER_SNI_HOST, triedCarrierIps)
+                .catch(() => [] as string[])
+            : Promise.resolve([] as string[]),
+        ]),
+        new Promise<[string[], string[]]>((resolve) => setTimeout(() => resolve([[], []]), 3_500)),
+      ])
+      for (const ip of smartIps.slice(0, 2)) {
         if (options.signal?.aborted) break
         try {
           const smartRoute: ResolvedRoute = {
@@ -2637,7 +2754,7 @@ export class ProxyManager {
           }
           const outcome = await runRouteAttempt(smartRoute, {
             ...options,
-            timeoutMs: Math.min(options.timeoutMs ?? 60_000, 12_000),
+            timeoutMs: Math.min(options.timeoutMs ?? 60_000, 10_000),
           })
           if (outcome.ok) return outcome.result
         } catch (err) {
@@ -2645,32 +2762,26 @@ export class ProxyManager {
         }
       }
 
-      // Carrier-SNI Smart-DNS fallback (`generativelanguage.googleapis.com` -> `Host: daily-cloudcode-pa.googleapis.com`)
-      if (isGoogleCloudCodeHost && !options.signal?.aborted) {
-        const carrierIps = await this.smartDns
-          .resolveCarrierSniAddresses(hostname, GOOGLE_CARRIER_SNI_HOST, triedCarrierIps)
-          .catch(() => [] as string[])
-        for (const ip of carrierIps.slice(0, 2)) {
-          if (options.signal?.aborted) break
-          try {
-            const carrierRoute: ResolvedRoute = {
-              mode: "direct",
-              proxy: null,
-              effectiveProxyUrl: null,
-              forceIpv4: true,
-              dohEnabled: false,
-              matchedRule: null,
-              smartDnsIp: ip,
-              carrierSni: GOOGLE_CARRIER_SNI_HOST,
-            }
-            const outcome = await runRouteAttempt(carrierRoute, {
-              ...options,
-              timeoutMs: Math.min(options.timeoutMs ?? 60_000, 12_000),
-            })
-            if (outcome.ok) return outcome.result
-          } catch (err) {
-            lastError = err
+      for (const ip of carrierIps.slice(0, 2)) {
+        if (options.signal?.aborted) break
+        try {
+          const carrierRoute: ResolvedRoute = {
+            mode: "direct",
+            proxy: null,
+            effectiveProxyUrl: null,
+            forceIpv4: true,
+            dohEnabled: false,
+            matchedRule: null,
+            smartDnsIp: ip,
+            carrierSni: GOOGLE_CARRIER_SNI_HOST,
           }
+          const outcome = await runRouteAttempt(carrierRoute, {
+            ...options,
+            timeoutMs: Math.min(options.timeoutMs ?? 60_000, 10_000),
+          })
+          if (outcome.ok) return outcome.result
+        } catch (err) {
+          lastError = err
         }
       }
     }

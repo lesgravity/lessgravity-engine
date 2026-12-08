@@ -448,4 +448,91 @@ describe("OAuth auto-refresh lifecycle & proxy failover regression suite", () =>
       subServer.close()
     }
   })
+
+  it("stays strictly inside stickyCountry across retries, respects strictCountry lock in resolveRoute & pinStickyProxy, and enables direct Smart-DNS bypass", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "lg-country-sticky-"))
+    dirsToClean.push(dataDir)
+    const env = makeTestEnv(dataDir)
+    const db = await EngineDatabase.create(env)
+    const vault = new CryptoVault(env.encryptionSecret)
+    const bus = new EventBus()
+    const proxies = new ProxyManager(env, db, vault, bus)
+    const accounts = new AccountManager(db, vault, proxies, bus)
+    await db.updateSettings({ autoProxyEnabled: true })
+
+    try {
+      const pl1 = await proxies.addProxy({ name: "PL Node 1", uri: "http://127.0.0.1:29921", country: "PL" })
+      const pl2 = await proxies.addProxy({ name: "PL Node 2", uri: "http://127.0.0.1:29922", country: "PL" })
+      const fr1 = await proxies.addProxy({ name: "FR Node 1", uri: "http://127.0.0.1:29923", country: "FR" })
+      // Make FR look healthier/faster than PL-2 to verify country-sticky fallback still chooses PL-2 first!
+      await db.execute("UPDATE proxies SET health_status = 'healthy', latency_ms = 20 WHERE id = ?", [fr1.id])
+      await db.execute("UPDATE proxies SET health_status = 'healthy', latency_ms = 250 WHERE id IN (?, ?)", [pl1.id, pl2.id])
+
+      // 1) Even with excluded.size === 1 (PL-1 failed), stickyCountry="PL" MUST pick PL-2 instead of jumping to FR-1!
+      const retryRoute = await proxies.resolveRoute(
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+        {
+          preferredProxyMode: "auto",
+          stickyProxyId: pl1.id,
+          stickyCountry: "PL",
+          excludeProxyIds: [pl1.id],
+        }
+      )
+      assert.equal(retryRoute.proxy?.id, pl2.id)
+
+      // 2) With strictCountry=true and ALL PL nodes excluded, resolveRoute MUST NOT jump silently to FR-1!
+      const exhaustedLocked = await proxies.resolveRoute(
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+        {
+          preferredProxyMode: "auto",
+          stickyProxyId: pl1.id,
+          stickyCountry: "PL",
+          strictCountry: true,
+          excludeProxyIds: [pl1.id, pl2.id],
+        }
+      )
+      assert.notEqual(exhaustedLocked.proxy?.id, fr1.id)
+
+      // 3) pinStickyProxy MUST NOT overwrite a user-locked stickyCountry ("PL") with a foreign-country proxy ("FR")!
+      const acc = await accounts.createAccount({
+        ownerUserId: null,
+        isShared: true,
+        provider: "antigravity",
+        authType: "oauth",
+        label: "Country Locked Account",
+        email: "locked@example.com",
+        credentials: { accessToken: "ya29.test" },
+        quota: {
+          stickyCountry: "PL",
+          stickyCountryLocked: true,
+        },
+      })
+      assert.equal(acc.quota.stickyCountry, "PL")
+      assert.equal(acc.quota.stickyCountryLocked, true)
+      await accounts.pinStickyProxy(acc.id, { id: fr1.id, name: fr1.name, country: "FR" }, { provenByModel: true })
+      const afterForeignPin = (await accounts.getById(acc.id))!
+      assert.equal(afterForeignPin.quota.stickyCountry, "PL")
+      assert.equal(afterForeignPin.quota.stickyProxyId, null)
+
+      // Pinning a proxy from the SAME locked country ("PL") works cleanly
+      await accounts.pinStickyProxy(acc.id, { id: pl2.id, name: pl2.name, country: "PL" }, { provenByModel: true })
+      const afterSameCountryPin = (await accounts.getById(acc.id))!
+      assert.equal(afterSameCountryPin.quota.stickyCountry, "PL")
+      assert.equal(afterSameCountryPin.quota.stickyProxyId, pl2.id)
+
+      // 4) Direct mode ("Нет — напрямую без прокси") MUST pick up verified Smart-DNS substituted IPv4!
+      const smart = (proxies as unknown as { smartDns: SmartDnsUnlocker }).smartDns
+      smart.getCachedAddresses = (host: string) =>
+        host.toLowerCase() === "daily-cloudcode-pa.googleapis.com" ? ["45.15.184.29"] : []
+      const directRoute = await proxies.resolveRoute(
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+        { preferredProxyMode: "direct" }
+      )
+      assert.equal(directRoute.mode, "direct")
+      assert.equal(directRoute.smartDnsIp, "45.15.184.29")
+    } finally {
+      proxies.shutdown()
+      await db.close()
+    }
+  })
 })

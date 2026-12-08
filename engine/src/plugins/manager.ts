@@ -1211,7 +1211,7 @@ export class PluginManager {
     const ghToken = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || ""
     const ghHeaders: Record<string, string> = {
       Accept: "application/vnd.github+json",
-      "User-Agent": "Lessgravity-Engine/2.16",
+      "User-Agent": "Lessgravity-Engine/2.17",
     }
     if (ghToken) ghHeaders.Authorization = `Bearer ${ghToken}`
 
@@ -1269,7 +1269,7 @@ export class PluginManager {
           `https://raw.githubusercontent.com/${spec.owner}/${spec.repo}/${encodeURIComponent(defaultBranch)}/${candidate}`,
           {
             headers: {
-              "User-Agent": "Lessgravity-Engine/2.16",
+              "User-Agent": "Lessgravity-Engine/2.17",
               ...(ghToken ? { Authorization: `Bearer ${ghToken}` } : {}),
             },
             signal: AbortSignal.timeout(7_000),
