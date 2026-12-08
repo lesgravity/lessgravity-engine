@@ -33,89 +33,228 @@ interface ReleaseCacheEntry {
   desktopReleases: ReleaseDescriptor[]
   engineReleases: ReleaseDescriptor[]
   error?: string
+  partialFailure?: boolean
 }
 
 let releaseCache: ReleaseCacheEntry | null = null
-const CACHE_TTL_MS = 15 * 60_000
+const repoEtagCache = new Map<string, { etag: string; releases: ReleaseDescriptor[] }>()
+const CACHE_TTL_MS = 3 * 60_000
+const ERROR_RETRY_TTL_MS = 60_000
+const SERVER_AUTO_UPDATE_INITIAL_DELAY_MS = 45_000
+const SERVER_AUTO_UPDATE_POLL_MS = 5 * 60_000
+const SERVER_AUTO_UPDATE_FAIL_BACKOFF_MS = 10 * 60_000
 
-async function fetchRepoReleases(repo: string): Promise<ReleaseDescriptor[]> {
-  const res = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=25`, {
-    headers: {
-      Accept: "application/vnd.github+json",
-      "User-Agent": `Lessgravity-Engine/${ENGINE_VERSION}`,
-    },
-    signal: AbortSignal.timeout(10_000),
-  })
-  if (!res.ok) {
-    throw new Error(`GitHub API ${repo} returned HTTP ${res.status}`)
-  }
-  const items = (await res.json()) as Array<{
-    tag_name?: string
-    html_url?: string
-    published_at?: string
-    draft?: boolean
-    prerelease?: boolean
-    body?: string
-    assets?: Array<{ name?: string; browser_download_url?: string; size?: number }>
-  }>
+/**
+ * Parses GitHub's public Atom releases feed (`https://github.com/<owner>/<repo>/releases.atom`).
+ * Unlike `api.github.com` (60 unauthenticated requests/hour per IP), the Atom feed has no REST API
+ * rate-limit cap and works reliably even when an IP's unauthenticated API quota is exhausted.
+ */
+export function parseGitHubReleasesAtom(xml: string, repo: string): ReleaseDescriptor[] {
   const out: ReleaseDescriptor[] = []
-  for (const r of items) {
-    if (r.draft || r.prerelease || !r.tag_name) continue
-    const parsed = parseTwoDigitVersion(r.tag_name)
-    if (parsed.major <= 0) continue
+  const seenVersions = new Set<string>()
+  const entryRe = /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi
+  let m: RegExpExecArray | null
+  while ((m = entryRe.exec(xml)) !== null) {
+    const block = m[1]
+    const tagMatch = /href=["'][^"']*\/releases\/tag\/([^"'?#\s]+)["']/i.exec(block)
+    if (!tagMatch?.[1]) continue
+    let tag = tagMatch[1]
+    try {
+      tag = decodeURIComponent(tag)
+    } catch {
+      // keep raw tag
+    }
+    if (/(?:alpha|beta|rc|dev|nightly|canary|pre)/i.test(tag)) continue
+    const parsed = parseTwoDigitVersion(tag)
+    if (parsed.major <= 0 || seenVersions.has(parsed.display)) continue
+    seenVersions.add(parsed.display)
+    const updatedMatch = /<updated>([^<]+)<\/updated>/i.exec(block)
     out.push({
-      tag: r.tag_name,
+      tag,
       version: parsed.display,
       major: parsed.major,
       minor: parsed.minor,
-      publishedAt: r.published_at || "",
-      url: r.html_url || `https://github.com/${repo}/releases/tag/${r.tag_name}`,
-      notes: (r.body || "").slice(0, 1200),
-      assets: (r.assets || []).map((a) => ({
-        name: String(a.name || ""),
-        downloadUrl: String(a.browser_download_url || ""),
-        size: Number(a.size || 0),
-      })),
+      publishedAt: updatedMatch?.[1]?.trim() || "",
+      url: `https://github.com/${repo}/releases/tag/${encodeURIComponent(tag)}`,
     })
   }
   return out.sort((a, b) => compareTwoDigitVersions(b.version, a.version))
 }
 
-async function getCachedReleases(force = false): Promise<ReleaseCacheEntry> {
-  if (!force && releaseCache && Date.now() - releaseCache.fetchedAt < CACHE_TTL_MS) {
-    return releaseCache
+async function fetchRepoReleasesViaAtom(repo: string): Promise<ReleaseDescriptor[]> {
+  const res = await fetch(`https://github.com/${repo}/releases.atom`, {
+    headers: {
+      Accept: "application/atom+xml, application/xml, text/xml",
+      "User-Agent": `Lessgravity-Engine/${ENGINE_VERSION}`,
+    },
+    signal: AbortSignal.timeout(10_000),
+  })
+  if (!res.ok) {
+    throw new Error(`GitHub Atom ${repo} returned HTTP ${res.status}`)
   }
+  const xml = await res.text()
+  const parsed = parseGitHubReleasesAtom(xml, repo)
+  if (parsed.length === 0) {
+    throw new Error(`GitHub Atom ${repo} returned no parseable releases`)
+  }
+  return parsed
+}
+
+async function fetchRepoLatestRedirect(repo: string): Promise<ReleaseDescriptor[]> {
+  const res = await fetch(`https://github.com/${repo}/releases/latest`, {
+    method: "HEAD",
+    redirect: "manual",
+    headers: { "User-Agent": `Lessgravity-Engine/${ENGINE_VERSION}` },
+    signal: AbortSignal.timeout(8_000),
+  })
+  const loc = res.headers.get("location") || ""
+  const m = /\/releases\/tag\/([^/?#\s]+)/i.exec(loc)
+  if (!m?.[1]) {
+    throw new Error(`GitHub latest redirect ${repo} missing tag (HTTP ${res.status})`)
+  }
+  const tag = decodeURIComponent(m[1])
+  const parsed = parseTwoDigitVersion(tag)
+  if (parsed.major <= 0) {
+    throw new Error(`GitHub latest redirect ${repo} returned unparseable tag ${tag}`)
+  }
+  return [
+    {
+      tag,
+      version: parsed.display,
+      major: parsed.major,
+      minor: parsed.minor,
+      publishedAt: "",
+      url: `https://github.com/${repo}/releases/tag/${encodeURIComponent(tag)}`,
+    },
+  ]
+}
+
+async function fetchRepoReleases(repo: string): Promise<ReleaseDescriptor[]> {
+  const ghToken = (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || "").trim()
+  const etagEntry = repoEtagCache.get(repo)
+  const headers: Record<string, string> = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": `Lessgravity-Engine/${ENGINE_VERSION}`,
+  }
+  if (ghToken) headers.Authorization = `Bearer ${ghToken}`
+  if (etagEntry?.etag) headers["If-None-Match"] = etagEntry.etag
+
+  let apiErr: Error | null = null
   try {
-    const [desktopReleases, engineReleases] = await Promise.all([
-      fetchRepoReleases(DESKTOP_REPO).catch((): ReleaseDescriptor[] => []),
-      fetchRepoReleases(ENGINE_REPO).catch((): ReleaseDescriptor[] => []),
-    ])
-    // Ensure current engine version is always visible in the engine release catalog
-    const curParsed = parseTwoDigitVersion(ENGINE_VERSION)!
-    if (!engineReleases.some((r) => r.version === ENGINE_VERSION)) {
-      engineReleases.unshift({
-        tag: `v${ENGINE_VERSION}`,
-        version: ENGINE_VERSION,
-        major: curParsed.major,
-        minor: curParsed.minor,
-        publishedAt: new Date().toISOString(),
-        url: `https://github.com/${ENGINE_REPO}/releases`,
+    const res = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=25`, {
+      headers,
+      signal: AbortSignal.timeout(10_000),
+    })
+    if (res.status === 304 && etagEntry) {
+      return etagEntry.releases
+    }
+    if (!res.ok) {
+      throw new Error(`GitHub API ${repo} returned HTTP ${res.status}`)
+    }
+    const items = (await res.json()) as Array<{
+      tag_name?: string
+      html_url?: string
+      published_at?: string
+      draft?: boolean
+      prerelease?: boolean
+      body?: string
+      assets?: Array<{ name?: string; browser_download_url?: string; size?: number }>
+    }>
+    const out: ReleaseDescriptor[] = []
+    for (const r of items) {
+      if (r.draft || r.prerelease || !r.tag_name) continue
+      const parsed = parseTwoDigitVersion(r.tag_name)
+      if (parsed.major <= 0) continue
+      out.push({
+        tag: r.tag_name,
+        version: parsed.display,
+        major: parsed.major,
+        minor: parsed.minor,
+        publishedAt: r.published_at || "",
+        url: r.html_url || `https://github.com/${repo}/releases/tag/${r.tag_name}`,
+        notes: (r.body || "").slice(0, 1200),
+        assets: (r.assets || []).map((a) => ({
+          name: String(a.name || ""),
+          downloadUrl: String(a.browser_download_url || ""),
+          size: Number(a.size || 0),
+        })),
       })
     }
-    releaseCache = {
-      fetchedAt: Date.now(),
-      desktopReleases,
-      engineReleases,
+    const sorted = out.sort((a, b) => compareTwoDigitVersions(b.version, a.version))
+    const newEtag = res.headers.get("etag")
+    if (newEtag) {
+      repoEtagCache.set(repo, { etag: newEtag, releases: sorted })
     }
-    return releaseCache
+    return sorted
   } catch (err) {
-    return {
-      fetchedAt: Date.now(),
-      desktopReleases: releaseCache?.desktopReleases || [],
-      engineReleases: releaseCache?.engineReleases || [],
-      error: err instanceof Error ? err.message : String(err),
+    apiErr = err instanceof Error ? err : new Error(String(err))
+  }
+
+  // Fallback 1: GitHub public Atom feed (not subject to api.github.com 60/hr unauthenticated rate limits!)
+  try {
+    return await fetchRepoReleasesViaAtom(repo)
+  } catch {
+    // Fallback 2: /releases/latest redirect header
+    try {
+      return await fetchRepoLatestRedirect(repo)
+    } catch {
+      throw apiErr
     }
   }
+}
+
+async function getCachedReleases(force = false): Promise<ReleaseCacheEntry> {
+  if (!force && releaseCache) {
+    const ttl = releaseCache.partialFailure ? ERROR_RETRY_TTL_MS : CACHE_TTL_MS
+    if (Date.now() - releaseCache.fetchedAt < ttl) {
+      return releaseCache
+    }
+  }
+
+  const errors: string[] = []
+  const [desktopRes, engineRes] = await Promise.allSettled([
+    fetchRepoReleases(DESKTOP_REPO),
+    fetchRepoReleases(ENGINE_REPO),
+  ])
+
+  const desktopReleases =
+    desktopRes.status === "fulfilled" ? desktopRes.value : releaseCache?.desktopReleases || []
+  const engineReleases =
+    engineRes.status === "fulfilled" ? [...engineRes.value] : [...(releaseCache?.engineReleases || [])]
+
+  if (desktopRes.status === "rejected") {
+    errors.push(desktopRes.reason instanceof Error ? desktopRes.reason.message : String(desktopRes.reason))
+  }
+  if (engineRes.status === "rejected") {
+    errors.push(engineRes.reason instanceof Error ? engineRes.reason.message : String(engineRes.reason))
+  }
+
+  // Ensure current engine version is always visible in the engine release catalog
+  const curParsed = parseTwoDigitVersion(ENGINE_VERSION)!
+  if (!engineReleases.some((r) => r.version === ENGINE_VERSION)) {
+    engineReleases.push({
+      tag: `v${ENGINE_VERSION}`,
+      version: ENGINE_VERSION,
+      major: curParsed.major,
+      minor: curParsed.minor,
+      publishedAt: new Date().toISOString(),
+      url: `https://github.com/${ENGINE_REPO}/releases`,
+    })
+    engineReleases.sort((a, b) => compareTwoDigitVersions(b.version, a.version))
+  }
+
+  releaseCache = {
+    fetchedAt: Date.now(),
+    desktopReleases,
+    engineReleases,
+    ...(errors.length > 0 ? { error: errors.join("; "), partialFailure: true } : {}),
+  }
+  return releaseCache
+}
+
+export interface UpdateRoutesHandle {
+  stopAutoUpdateLoop: () => void
+  runAutoUpdateCheck: () => Promise<{ triggered: boolean; reason: string; targetVersion?: string }>
 }
 
 export function registerUpdateRoutes(
@@ -125,11 +264,124 @@ export function registerUpdateRoutes(
     database: EngineDatabase
     authService: AuthService
     bus: EventBus
+    getActiveRunCount?: () => number
+    selfUpdaterOverride?: ServerSelfUpdater
+    fetchReleasesOverride?: (force?: boolean) => Promise<ReleaseCacheEntry>
   }
-): void {
+): UpdateRoutesHandle {
   const { env, database, authService, bus } = deps
-  const selfUpdater = new ServerSelfUpdater(env.port)
+  const selfUpdater = deps.selfUpdaterOverride || new ServerSelfUpdater(env.port)
+  const fetchCatalog = deps.fetchReleasesOverride || getCachedReleases
   const bootId = randomUUID()
+  const failedTargets = new Map<string, number>()
+  let autoCheckInflight: Promise<{ triggered: boolean; reason: string; targetVersion?: string }> | null = null
+  let autoInitialTimer: ReturnType<typeof setTimeout> | null = null
+  let autoIntervalTimer: ReturnType<typeof setInterval> | null = null
+
+  /**
+   * Server-side autonomous auto-update check (runs on the Engine itself, independent of any open Admin UI!).
+   * When `serverAutoUpdatePolicy === "always"`, automatically pulls & swaps to the latest Engine Docker
+   * release once no agent turns are actively streaming and no version pin is set.
+   */
+  const runAutoUpdateCheck = async (): Promise<{ triggered: boolean; reason: string; targetVersion?: string }> => {
+    if (autoCheckInflight) return autoCheckInflight
+    const runPromise = (async () => {
+      const settings = database.getSettings()
+      const policy =
+        settings.serverAutoUpdatePolicy ||
+        (settings.serverAutoUpdateEnabled === false ? "manual" : "incompatible_only")
+      if (policy !== "always") {
+        return { triggered: false, reason: `policy=${policy}` }
+      }
+      if (settings.pinnedServerVersion && settings.pinnedServerVersion.trim()) {
+        return { triggered: false, reason: `pinned=${settings.pinnedServerVersion}` }
+      }
+      const curProgress = selfUpdater.getProgress()
+      if (["pulling", "preparing", "restarting"].includes(curProgress.status)) {
+        return { triggered: false, reason: `already_${curProgress.status}` }
+      }
+      if (!(await selfUpdater.isSupported())) {
+        return { triggered: false, reason: "self_update_unsupported" }
+      }
+      const activeRuns = deps.getActiveRunCount ? deps.getActiveRunCount() : 0
+      if (activeRuns > 0) {
+        return { triggered: false, reason: `active_runs=${activeRuns}` }
+      }
+
+      const catalog = await fetchCatalog(true)
+      const latestEngine = catalog.engineReleases[0] || null
+      if (!latestEngine || compareTwoDigitVersions(latestEngine.version, ENGINE_VERSION) <= 0) {
+        return { triggered: false, reason: "up_to_date" }
+      }
+
+      const targetVersion = latestEngine.version
+      const lastFailAt = failedTargets.get(targetVersion)
+      if (lastFailAt && Date.now() - lastFailAt < SERVER_AUTO_UPDATE_FAIL_BACKOFF_MS) {
+        return { triggered: false, reason: "failure_backoff", targetVersion }
+      }
+
+      console.log(
+        `[updates] Autonomous server auto-update triggered: v${ENGINE_VERSION} -> v${targetVersion} (policy=always)`
+      )
+      await database
+        .addAuditLog({
+          actorUserId: "system",
+          action: "updates.auto_apply_server",
+          targetType: "server",
+          details: { fromVersion: ENGINE_VERSION, targetVersion, policy },
+          ipAddress: "127.0.0.1",
+        })
+        .catch(() => {})
+
+      // Fire-and-forget applyUpdate with backoff tracking if GHCR image is still building in CI
+      selfUpdater
+        .applyUpdate(targetVersion)
+        .then((res) => {
+          if (!res.ok) {
+            failedTargets.set(targetVersion, Date.now())
+            console.warn(`[updates] Autonomous auto-update to v${targetVersion} deferred: ${res.error || res.message}`)
+          }
+        })
+        .catch((err) => {
+          failedTargets.set(targetVersion, Date.now())
+          console.warn(
+            `[updates] Autonomous auto-update to v${targetVersion} failed:`,
+            err instanceof Error ? err.message : err
+          )
+        })
+
+      return { triggered: true, reason: "started", targetVersion }
+    })()
+    autoCheckInflight = runPromise
+    runPromise.finally(() => {
+      if (autoCheckInflight === runPromise) autoCheckInflight = null
+    })
+    return runPromise
+  }
+
+  if (env.logLevel !== "silent") {
+    autoInitialTimer = setTimeout(() => {
+      autoInitialTimer = null
+      runAutoUpdateCheck().catch(() => {})
+    }, SERVER_AUTO_UPDATE_INITIAL_DELAY_MS)
+    autoInitialTimer.unref()
+
+    autoIntervalTimer = setInterval(() => {
+      runAutoUpdateCheck().catch(() => {})
+    }, SERVER_AUTO_UPDATE_POLL_MS)
+    autoIntervalTimer.unref()
+  }
+
+  const stopAutoUpdateLoop = () => {
+    if (autoInitialTimer) {
+      clearTimeout(autoInitialTimer)
+      autoInitialTimer = null
+    }
+    if (autoIntervalTimer) {
+      clearInterval(autoIntervalTimer)
+      autoIntervalTimer = null
+    }
+  }
 
   app.get("/api/updates/status", { preHandler: authService.requireAuth }, async (req) => {
     const q = req.query as { clientVersion?: string; force?: string }
@@ -141,7 +393,7 @@ export function registerUpdateRoutes(
 
     const compatible = clientVersion ? areVersionsCompatible(clientVersion, ENGINE_VERSION) : true
 
-    const catalog = await getCachedReleases(q.force === "1" || q.force === "true")
+    const catalog = await fetchCatalog(q.force === "1" || q.force === "true")
     const common = findLatestCommonRelease(
       catalog.desktopReleases.map((r) => r.version),
       catalog.engineReleases.map((r) => r.version)
@@ -278,6 +530,11 @@ export function registerUpdateRoutes(
       userId: null,
       payload: { settings: updated },
     })
+    if (updated.serverAutoUpdatePolicy === "always" && env.logLevel !== "silent") {
+      setTimeout(() => {
+        runAutoUpdateCheck().catch(() => {})
+      }, 1500).unref()
+    }
     return {
       ok: true,
       serverAutoUpdateEnabled: updated.serverAutoUpdateEnabled,
@@ -304,4 +561,9 @@ export function registerUpdateRoutes(
       standaloneCommand: `docker pull ${imageRef} && docker stop lessgravity-engine && docker rm lessgravity-engine`,
     }
   })
+
+  return {
+    stopAutoUpdateLoop,
+    runAutoUpdateCheck,
+  }
 }

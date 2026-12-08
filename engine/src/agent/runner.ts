@@ -303,6 +303,10 @@ export class AgentSessionRunner {
     return Number(res.changes) > 0
   }
 
+  getActiveRunCount(): number {
+    return this.activeRunIds.size
+  }
+
   async getRuntimeTelemetry(): Promise<{
     engine: string
     activeRuns: number

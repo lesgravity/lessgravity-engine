@@ -175,11 +175,12 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     pluginRuntime,
     database,
   })
-  registerUpdateRoutes(app, {
+  const updateRoutes = registerUpdateRoutes(app, {
     env,
     database,
     authService,
     bus,
+    getActiveRunCount: () => sessions.getActiveRunCount(),
   })
 
   // Serve built Lessgravity Web UI / Admin Console if bundled into webDistDir
@@ -210,6 +211,7 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     pluginRuntime,
     sessions,
     close: async () => {
+      updateRoutes.stopAutoUpdateLoop()
       plugins.stopAutoUpdateLoop()
       await pluginRuntime.shutdownAll()
       pricingRegistry.stopBackgroundRefresh()

@@ -3,7 +3,13 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, it } from "node:test"
+import Fastify from "fastify"
+import { parseGitHubReleasesAtom, registerUpdateRoutes } from "../src/api/update-routes.js"
+import { loadEnv } from "../src/config/env.js"
+import { EngineDatabase } from "../src/db/database.js"
+import { EventBus } from "../src/events/bus.js"
 import { createEngineServer } from "../src/index.js"
+import { AuthService } from "../src/security/auth.js"
 import { createPullProgressTracker, type DockerPullStreamEvent } from "../src/updater/docker-socket.js"
 
 describe("Server Self-Updater — Docker 29 containerd Pull Progress & bootId", () => {
@@ -130,6 +136,126 @@ describe("Server Self-Updater — Docker 29 containerd Pull Progress & bootId", 
       assert.equal(j1.bootId, j2.bootId)
     } finally {
       await bundle.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("3. Parses GitHub releases.atom feed cleanly (rate-limit-free fallback) and filters prereleases", () => {
+    const atomXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <entry>
+          <updated>2026-12-08T22:07:10Z</updated>
+          <link rel="alternate" type="text/html" href="https://github.com/lesgravity/lessgravity-engine/releases/tag/v2.21"/>
+          <title>Lessgravity Engine v2.21</title>
+        </entry>
+        <entry>
+          <updated>2026-12-08T22:00:00Z</updated>
+          <link rel="alternate" type="text/html" href="https://github.com/lesgravity/lessgravity-engine/releases/tag/v2.22-rc1"/>
+          <title>Prerelease</title>
+        </entry>
+        <entry>
+          <updated>2026-12-08T21:00:00Z</updated>
+          <link rel="alternate" type="text/html" href="https://github.com/lesgravity/lessgravity-engine/releases/tag/v2.19"/>
+          <title>Lessgravity Engine v2.19</title>
+        </entry>
+      </feed>`
+    const parsed = parseGitHubReleasesAtom(atomXml, "lesgravity/lessgravity-engine")
+    assert.equal(parsed.length, 2)
+    assert.equal(parsed[0].version, "2.21")
+    assert.equal(parsed[0].tag, "v2.21")
+    assert.equal(parsed[0].publishedAt, "2026-12-08T22:07:10Z")
+    assert.equal(parsed[1].version, "2.19")
+  })
+
+  it("4. Runs autonomous server-side auto-update loop when policy=always, respects pins & active runs, and backs off on failure", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lg-autoupd-"))
+    const env = loadEnv({
+      host: "127.0.0.1",
+      port: 0,
+      dataDir: dir,
+      sandboxRoot: join(dir, "workspaces"),
+      adminApiKey: "lg_admin_autoupd_test_key",
+      encryptionSecret: "autoupd-test-enc-key",
+      logLevel: "silent",
+      singboxBin: "nonexistent-singbox-test",
+    })
+    const db = await EngineDatabase.create(env)
+    const bus = new EventBus()
+    const authService = new AuthService(env, db)
+    const app = Fastify({ logger: false })
+
+    let activeRuns = 0
+    const appliedTargets: string[] = []
+    let nextApplyOk = true
+    const fakeSelfUpdater = {
+      isSupported: async () => true,
+      getProgress: () => ({ status: "idle", targetTag: "", image: "", percent: 0, message: "", updatedAt: "" }),
+      applyUpdate: async (tag: string) => {
+        appliedTargets.push(tag)
+        return {
+          ok: nextApplyOk,
+          status: nextApplyOk ? "restarting" : "error",
+          image: `ghcr.io/lesgravity/lessgravity-engine:${tag}`,
+          message: nextApplyOk ? "ok" : "image building",
+          ...(nextApplyOk ? {} : { error: "manifest unknown" }),
+        }
+      },
+    }
+
+    const handle = registerUpdateRoutes(app, {
+      env,
+      database: db,
+      authService,
+      bus,
+      getActiveRunCount: () => activeRuns,
+      selfUpdaterOverride: fakeSelfUpdater as never,
+      fetchReleasesOverride: async () => ({
+        fetchedAt: Date.now(),
+        desktopReleases: [],
+        engineReleases: [
+          { tag: "v9.99", version: "9.99", major: 9, minor: 99, publishedAt: "", url: "https://example.com/v9.99" },
+        ],
+      }),
+    })
+
+    try {
+      // Default policy is incompatible_only -> headless server must NOT auto-apply
+      const rDefault = await handle.runAutoUpdateCheck()
+      assert.equal(rDefault.triggered, false)
+      assert.equal(rDefault.reason, "policy=incompatible_only")
+
+      // Switch to policy=always, but pin version -> must respect pin
+      await db.updateSettings({ serverAutoUpdatePolicy: "always", pinnedServerVersion: "2.20" })
+      const rPinned = await handle.runAutoUpdateCheck()
+      assert.equal(rPinned.triggered, false)
+      assert.equal(rPinned.reason, "pinned=2.20")
+
+      // Clear pin, simulate active streaming chat -> must defer without killing live turn!
+      await db.updateSettings({ pinnedServerVersion: "" })
+      activeRuns = 2
+      const rBusy = await handle.runAutoUpdateCheck()
+      assert.equal(rBusy.triggered, false)
+      assert.equal(rBusy.reason, "active_runs=2")
+
+      // Idle server + policy=always -> triggers autonomous update immediately!
+      activeRuns = 0
+      const rGo = await handle.runAutoUpdateCheck()
+      assert.equal(rGo.triggered, true)
+      assert.equal(rGo.targetVersion, "9.99")
+      assert.deepEqual(appliedTargets, ["9.99"])
+
+      // If GHCR pull fails (e.g. CI still building), subsequent check backs off cleanly
+      nextApplyOk = false
+      const rFail = await handle.runAutoUpdateCheck()
+      assert.equal(rFail.triggered, true)
+      await new Promise((r) => setTimeout(r, 20))
+      const rBackoff = await handle.runAutoUpdateCheck()
+      assert.equal(rBackoff.triggered, false)
+      assert.equal(rBackoff.reason, "failure_backoff")
+    } finally {
+      handle.stopAutoUpdateLoop()
+      await app.close()
+      await db.close()
       rmSync(dir, { recursive: true, force: true })
     }
   })
