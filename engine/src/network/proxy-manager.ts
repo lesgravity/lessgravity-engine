@@ -2471,7 +2471,58 @@ export class ProxyManager {
         ownerUserId: options.ownerUserId,
         excludeProxyIds: options.excludeProxyIds,
       })
-      return this.executeSingleRoutedFetch(url, route, options)
+      const useStoredCarrier = Boolean(
+        route.proxy && isGoogleCloudCodeHost && this.proxyRequiresCarrierSni.has(route.proxy.id)
+      )
+      const firstRoute: ResolvedRoute = useStoredCarrier
+        ? { ...route, carrierSni: GOOGLE_CARRIER_SNI_HOST }
+        : route
+      const firstRes = await this.executeSingleRoutedFetch(url, firstRoute, options)
+      const st = firstRes.response.status
+      if (
+        !useStoredCarrier &&
+        route.proxy &&
+        isGoogleCloudCodeHost &&
+        parsedUrl.protocol === "https:" &&
+        !options.signal?.aborted &&
+        (st === 451 || st === 400 || st === 403)
+      ) {
+        const errText = await firstRes.response.text()
+        const lower = errText.toLowerCase()
+        const isGeo = st === 451 || GEO_BLOCK_SIGNATURES.some((sig) => lower.includes(sig))
+        const rebuilt = new Response(errText, {
+          status: st,
+          statusText: firstRes.response.statusText,
+          headers: firstRes.response.headers,
+        })
+        if (!isGeo) return { ...firstRes, response: rebuilt }
+
+        // Retry ONCE on the exact same user-selected proxy with Google ESF carrier-SNI (ZERO proxy switching!)
+        try {
+          this.cutProxyTunnels(route.proxy)
+          const carrierRes = await this.executeSingleRoutedFetch(
+            url,
+            { ...route, carrierSni: GOOGLE_CARRIER_SNI_HOST },
+            { ...options, skipRecordOutcome: true }
+          )
+          if (carrierRes.response.status >= 200 && carrierRes.response.status < 300) {
+            this.proxyRequiresCarrierSni.add(route.proxy.id)
+            if (!options.skipRecordOutcome) {
+              await this.markProxyProven(route.proxy.id, hostname, carrierRes.latencyMs, {
+                carrierSni: GOOGLE_CARRIER_SNI_HOST,
+              }).catch(() => {})
+            }
+            return carrierRes
+          }
+          if (carrierRes.response.status !== 400 && carrierRes.response.status !== 403 && carrierRes.response.status !== 451) {
+            return carrierRes
+          }
+        } catch {
+          // keep original response below
+        }
+        return { ...firstRes, response: rebuilt }
+      }
+      return firstRes
     }
 
     // Software Smart-DNS regional bypass works EVEN IN "direct" (no-VPN) mode!
@@ -2723,9 +2774,9 @@ export class ProxyManager {
           this.proxyRequiresCarrierSni.delete(route.proxy.id)
         }
 
-        // On Google Cloud Code PA geo-refusal, try Google ESF carrier-SNI (`generativelanguage.googleapis.com`
-        // + `Host: daily-cloudcode-pa.googleapis.com`, strictly verified against Google's `*.googleapis.com` cert):
-        // always on "| Gemini" tagged routers, and once per unique exit IP on generation calls!
+        // On Google Cloud Code PA geo-refusal, retry on the EXACT SAME proxy with Google ESF carrier-SNI
+        // (`servername: generativelanguage.googleapis.com` + `Host: daily-cloudcode-pa.googleapis.com`, strictly
+        // verified against Google's `*.googleapis.com` cert) BEFORE switching to another proxy!
         const carrierKey = route.proxy ? this.getKnownExitIp(route.proxy) || route.proxy.id : ""
         const shouldTryCarrierSni = Boolean(
           !preAppliedCarrierSni &&
@@ -2733,7 +2784,7 @@ export class ProxyManager {
             route.proxy &&
             isGoogleCloudCodeHost &&
             hasBudget() &&
-            (/gemini/i.test(route.proxy.name) || (isGenerationCall && !triedCarrierProxyKeys.has(carrierKey)))
+            (/gemini/i.test(route.proxy.name) || !triedCarrierProxyKeys.has(carrierKey))
         )
         if (shouldTryCarrierSni && route.proxy) {
           triedCarrierProxyKeys.add(carrierKey)
@@ -2746,7 +2797,7 @@ export class ProxyManager {
           try {
             const carrierOutcome = await runRouteAttempt(
               { ...route, carrierSni: GOOGLE_CARRIER_SNI_HOST },
-              { ...options, timeoutMs: Math.min(options.timeoutMs ?? 60_000, 8_000), skipRecordOutcome: true }
+              { ...options, skipRecordOutcome: true }
             )
             if (carrierOutcome.ok) {
               if (carrierOutcome.result.response.status >= 200 && carrierOutcome.result.response.status < 300) {
@@ -3052,7 +3103,9 @@ export class ProxyManager {
         agent,
         lookup: customLookup as never,
         family: route.mode === "direct" && route.forceIpv4 ? 4 : undefined,
-        ...(useCarrierSni && route.mode === "direct" ? { servername: route.carrierSni! } : {}),
+        // CRITICAL: Always pass explicit `servername` when carrier-SNI is active (for BOTH proxy & direct!),
+        // otherwise Node.js https.request overrides TLS SNI with `headers.Host` (`daily-cloudcode-pa.googleapis.com`)!
+        ...(useCarrierSni ? { servername: route.carrierSni! } : {}),
       }
 
       const req = transport.request(requestTargetUrl, reqOpts, (res) => {

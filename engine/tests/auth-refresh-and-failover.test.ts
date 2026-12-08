@@ -773,6 +773,68 @@ describe("OAuth auto-refresh lifecycle & proxy failover regression suite", () =>
         promoted.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]?.blockedReason,
         "carrier_sni:generativelanguage.googleapis.com"
       )
+
+      // 5) Wire-level TLS ClientHello SNI verification: when carrierSni is set on a PROXY route,
+      // Node.js MUST send TLS SNI = generativelanguage.googleapis.com (NOT headers.Host = daily-cloudcode-pa.googleapis.com!)
+      let observedConnectTarget = ""
+      let observedTlsSni = ""
+      const sniInspectProxy = net.createServer((socket) => {
+        let phase: "connect" | "tls" = "connect"
+        let buf = Buffer.alloc(0)
+        socket.on("data", (chunk) => {
+          buf = Buffer.concat([buf, chunk])
+          if (phase === "connect") {
+            const idx = buf.indexOf("\r\n\r\n")
+            if (idx === -1) return
+            const firstLine = buf.subarray(0, idx).toString("latin1").split("\r\n")[0] || ""
+            observedConnectTarget = firstLine.split(" ")[1] || ""
+            buf = buf.subarray(idx + 4)
+            phase = "tls"
+            socket.write("HTTP/1.1 200 Connection Established\r\n\r\n")
+          }
+          if (phase === "tls" && buf.length > 45) {
+            const ascii = buf.toString("latin1")
+            if (ascii.includes("generativelanguage.googleapis.com")) {
+              observedTlsSni = "generativelanguage.googleapis.com"
+            } else if (ascii.includes("daily-cloudcode-pa.googleapis.com")) {
+              observedTlsSni = "daily-cloudcode-pa.googleapis.com"
+            }
+            socket.destroy()
+          }
+        })
+      })
+      await new Promise<void>((r) => sniInspectProxy.listen(0, "127.0.0.1", r))
+      const sniPort = (sniInspectProxy.address() as net.AddressInfo).port
+      try {
+        const sniProxy = await proxies.addProxy({ name: "PL SNI Inspect", uri: `http://127.0.0.1:${sniPort}`, country: "PL" })
+        await (
+          proxies as unknown as {
+            executeSingleRoutedFetch: (
+              url: string,
+              route: unknown,
+              opts: unknown
+            ) => Promise<unknown>
+          }
+        )
+          .executeSingleRoutedFetch(
+            "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+            {
+              mode: "proxy",
+              proxy: sniProxy,
+              effectiveProxyUrl: `http://127.0.0.1:${sniPort}`,
+              forceIpv4: true,
+              dohEnabled: false,
+              matchedRule: null,
+              carrierSni: "generativelanguage.googleapis.com",
+            },
+            { method: "POST", body: "{}", timeoutMs: 2500, skipRecordOutcome: true }
+          )
+          .catch(() => {})
+        assert.equal(observedConnectTarget, "generativelanguage.googleapis.com:443")
+        assert.equal(observedTlsSni, "generativelanguage.googleapis.com")
+      } finally {
+        sniInspectProxy.close()
+      }
     } finally {
       proxies.shutdown()
       await db.close()
