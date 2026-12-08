@@ -20,6 +20,7 @@ import {
   parseProxyUri,
   parseSubscriptionPayload,
   SingboxManager,
+  type ParsedProxyUri,
   type ProxyProtocol,
   type SingboxNodeBinding,
 } from "./singbox.js"
@@ -289,6 +290,7 @@ export class ProxyManager {
   private readonly agentCache = new Map<string, http.Agent>()
   private readonly tunnelRouteCache = new Map<string, { route: ResolvedRoute; expiresAt: number }>()
   private readonly proxyExitIps = new Map<string, string>()
+  private readonly proxyRequiresCarrierSni = new Set<string>()
   private poolWarmInflight: Promise<void> | null = null
   private lastAutoSubRefreshAt = 0
 
@@ -491,6 +493,10 @@ export class ProxyManager {
       const ip = exitTag.slice(3).trim()
       if (ip) this.proxyExitIps.set(id, ip)
     }
+    const provenTag = verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]?.blockedReason
+    if (provenTag && provenTag.startsWith("carrier_sni:")) {
+      this.proxyRequiresCarrierSni.add(id)
+    }
     return {
       id,
       ownerUserId: row.owner_user_id ? String(row.owner_user_id) : null,
@@ -518,7 +524,9 @@ export class ProxyManager {
 
   sanitizeProxy(p: ProxyRecord): Omit<ProxyRecord, "rawUri"> & { maskedUri: string } {
     const { rawUri, ...rest } = p
-    const maskedUri = rawUri.replace(/(:\/\/)([^@/?#]+)(@)/, "$1***$3")
+    const maskedUri = rawUri
+      .replace(/(:\/\/)([^@/?#]+)(@)/, "$1***$3")
+      .replace(/([?&](?:xalt|pbk|sid|password)=)[^&#]*/gi, "$1***")
     return { ...rest, maskedUri }
   }
 
@@ -764,46 +772,66 @@ export class ProxyManager {
       }
     }
     try {
-      let payload = ""
-      let directErr: unknown = null
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), 12_000)
-      try {
-        const res = await fetch(url, {
-          headers: { "User-Agent": "Lessgravity-Engine/2.16" },
-          signal: controller.signal,
-        })
-        if (!res.ok) throw new Error(`HTTP ${res.status}`)
-        payload = await res.text()
-      } catch (err) {
-        directErr = err
-      } finally {
-        clearTimeout(timer)
-      }
-
-      // If direct fetch of the VPN subscription URL failed (e.g. ISP blocks the provider's domain),
-      // try fetching the updated list through an existing alive proxy in the pool!
-      if (!payload && directErr) {
-        const anyAlive = (await this.listProxies(undefined, true)).some(
-          (p) => p.enabled && p.healthStatus !== "blocked" && Boolean(this.getEffectiveProxyUrl(p))
-        )
-        if (!anyAlive) throw directErr
-        const proxied = await this.routedFetch(url, {
-          method: "GET",
-          headers: { "User-Agent": "Lessgravity-Engine/2.16" },
-          preferredProxyMode: "auto",
-          timeoutMs: 12_000,
-          failoverBudgetMs: 12_000,
-          skipRecordOutcome: true,
-        })
-        if (!proxied.response.ok) {
-          throw new Error(`HTTP ${proxied.response.status}`)
+      // Prefer Happ/3.0 UA so modern Xray/Happ subscriptions deliver full multi-outbound configs
+      // (`proxy`, `reserve-1`, `reserve-2`, `fragment20` + `finalmask` + balancers) instead of a single-IP fallback.
+      const subUserAgents = ["Happ/3.0", "Lessgravity-Engine/2.19"]
+      const fetchPayloadWithUa = async (ua: string): Promise<string> => {
+        let payload = ""
+        let directErr: unknown = null
+        const controller = new AbortController()
+        const timer = setTimeout(() => controller.abort(), 12_000)
+        try {
+          const res = await fetch(url, {
+            headers: { "User-Agent": ua },
+            signal: controller.signal,
+          })
+          if (!res.ok) throw new Error(`HTTP ${res.status}`)
+          payload = await res.text()
+        } catch (err) {
+          directErr = err
+        } finally {
+          clearTimeout(timer)
         }
-        payload = await proxied.response.text()
+
+        // If direct fetch of the VPN subscription URL failed (e.g. ISP blocks the provider's domain),
+        // try fetching the updated list through an existing alive proxy in the pool!
+        if (!payload && directErr) {
+          const anyAlive = (await this.listProxies(undefined, true)).some(
+            (p) => p.enabled && p.healthStatus !== "blocked" && Boolean(this.getEffectiveProxyUrl(p))
+          )
+          if (!anyAlive) throw directErr
+          const proxied = await this.routedFetch(url, {
+            method: "GET",
+            headers: { "User-Agent": ua },
+            preferredProxyMode: "auto",
+            timeoutMs: 12_000,
+            failoverBudgetMs: 12_000,
+            skipRecordOutcome: true,
+          })
+          if (!proxied.response.ok) {
+            throw new Error(`HTTP ${proxied.response.status}`)
+          }
+          payload = await proxied.response.text()
+        }
+        return payload
       }
 
-      const nodes = parseSubscriptionPayload(payload)
+      let nodes: ParsedProxyUri[] = []
+      let lastFetchErr: unknown = null
+      for (const ua of subUserAgents) {
+        try {
+          const payload = await fetchPayloadWithUa(ua)
+          const parsed = parseSubscriptionPayload(payload)
+          if (parsed.length > 0) {
+            nodes = parsed
+            break
+          }
+        } catch (err) {
+          lastFetchErr = err
+        }
+      }
       if (nodes.length === 0) {
+        if (lastFetchErr) throw lastFetchErr
         throw new Error("Подписка вернула пустой список узлов")
       }
 
@@ -1072,7 +1100,7 @@ export class ProxyManager {
       }
       try {
         const parsed = parseProxyUri(proxy.rawUri, proxy.name)
-        if (!parsed.singboxOutbound && !parsed.xrayOutbound) continue
+        if (!parsed.singboxOutbound && !parsed.xrayOutbound && !(parsed.xrayOutbounds && parsed.xrayOutbounds.length > 0)) continue
         const localPort = this.env.singboxBasePort + portOffset++
         await this.database.execute("UPDATE proxies SET local_port = ? WHERE id = ?", [localPort, proxy.id])
         singboxNodes.push({
@@ -1081,6 +1109,7 @@ export class ProxyManager {
           localPort,
           outbound: parsed.singboxOutbound || {},
           xrayOutbound: parsed.xrayOutbound,
+          xrayOutbounds: parsed.xrayOutbounds,
         })
       } catch {
         // skip malformed
@@ -1324,21 +1353,23 @@ export class ProxyManager {
       })
 
       // "Being last is the punishment; disappearing is not":
-      // When every transport-alive proxy is temporarily on per-domain geo cooldown for a geo-restricted
-      // target, never wipe the foreign proxy pool out of existence (which would leak onto raw RU direct IP),
-      // AND NEVER resurrect TCP/TLS-dead `degraded`/`blocked` proxies (which wastes 15s+ dialing dead ports!).
-      if (allCandidates.length === 0 && geoRestrictedTarget) {
-        const benchedForeign = allProxies.filter((p) => {
+      // Recover transport-alive proxies whose ONLY cooldown is per-domain geo cooldown (never resurrect
+      // TCP/TLS-dead `degraded`/`blocked` proxies or active transport `cooldownUntil`!).
+      const findBenchedAliveProxies = (countryFilter?: string): ProxyRecord[] => {
+        const list = allProxies.filter((p) => {
           if (!p.enabled || excluded.has(p.id)) return false
           if (!this.getEffectiveProxyUrl(p)) return false
           if (p.healthStatus === "degraded" || p.healthStatus === "blocked") return false
           if (p.cooldownUntil && new Date(p.cooldownUntil).getTime() > now) return false
           if (isSingboxProtocol(p.protocol) && !this.singbox.getStatus().running) return false
           const pCountry = (p.country || detectCountryFromName(p.name)).trim().toUpperCase()
-          if (pCountry && RESTRICTED_ORIGIN_COUNTRIES.has(pCountry)) return false
+          if (countryFilter) {
+            return Boolean(pCountry && pCountry === countryFilter)
+          }
+          if (geoRestrictedTarget && pCountry && RESTRICTED_ORIGIN_COUNTRIES.has(pCountry)) return false
           return true
         })
-        if (benchedForeign.length > 0) {
+        if (list.length > 1) {
           const earliestExpiry = (p: ProxyRecord): number => {
             const times: number[] = []
             if (p.cooldownUntil) times.push(Date.parse(p.cooldownUntil))
@@ -1351,7 +1382,14 @@ export class ProxyManager {
             const valid = times.filter(Number.isFinite)
             return valid.length > 0 ? Math.max(...valid) : 0
           }
-          benchedForeign.sort((a, b) => earliestExpiry(a) - earliestExpiry(b))
+          list.sort((a, b) => earliestExpiry(a) - earliestExpiry(b))
+        }
+        return list
+      }
+
+      if (allCandidates.length === 0 && geoRestrictedTarget) {
+        const benchedForeign = findBenchedAliveProxies()
+        if (benchedForeign.length > 0) {
           allCandidates = benchedForeign
         }
       }
@@ -1372,7 +1410,7 @@ export class ProxyManager {
           })
           candidates = sameCountryFallback.length > 0 ? sameCountryFallback : allCandidates
         }
-      } else if (stickyCountry && allCandidates.length > 0) {
+      } else if (stickyCountry) {
         // Stay strictly inside `stickyCountry` across ALL retry attempts (even when excluded.size > 0!)
         // so fallback exhausts every node in the chosen country before ever considering leaving it!
         const sameCountryNodes = allCandidates.filter((p) => {
@@ -1381,7 +1419,15 @@ export class ProxyManager {
         })
         if (strictCountry) {
           // User explicitly locked this country (`country:XX`): NEVER leave this country!
-          candidates = sameCountryNodes
+          // If all nodes in this country are only on per-domain geo cooldown (while other countries are
+          // unbenched), still retry transport-alive nodes in `stickyCountry` instead of throwing
+          // "All proxy candidates failed"!
+          candidates =
+            sameCountryNodes.length > 0
+              ? sameCountryNodes
+              : geoRestrictedTarget
+                ? findBenchedAliveProxies(stickyCountry)
+                : []
         } else if (options?.preferredProxyMode === "auto") {
           // Mode "auto" ("🔒 1 страна · 1 прокси"): NEVER hop randomly across US/JP/DE/FR!
           // Stay inside `stickyCountry` (same-country fallback only). Only allow leaving `stickyCountry`
@@ -1395,8 +1441,12 @@ export class ProxyManager {
             candidates = sameCountryNodes
           } else if (provenElsewhere.length > 0) {
             candidates = provenElsewhere
+          } else if (geoRestrictedTarget) {
+            // Even when `stickyCountry` nodes are on per-domain `__google_geo__` cooldown (while other
+            // countries remain unbenched), retry transport-alive `stickyCountry` nodes instead of
+            // collapsing to `candidates = []` ("All proxy candidates failed")!
+            candidates = findBenchedAliveProxies(stickyCountry)
           } else {
-            // Zero remaining nodes in `stickyCountry` and zero proven nodes elsewhere -> DO NOT hop random countries!
             candidates = []
           }
         } else if (sameCountryNodes.length > 0) {
@@ -1436,7 +1486,7 @@ export class ProxyManager {
             }
             // 5. Prefer service-tagged nodes on initial selection (e.g. "Poland | Gemini" for googleapis.com)
             const lowerName = p.name.toLowerCase()
-            if (hostname.includes("googleapis.com") && lowerName.includes("gemini")) s += 450
+            if (hostname.includes("googleapis.com") && lowerName.includes("gemini")) s += 1_200
             if (hostname.includes("anthropic.com") && lowerName.includes("claude")) s += 450
             if ((hostname.includes("openai.com") || hostname.includes("chatgpt.com")) && (lowerName.includes("openai") || lowerName.includes("chatgpt"))) s += 450
 
@@ -1573,7 +1623,12 @@ export class ProxyManager {
    * Credits a proxy as Tier-0 model-proven (`__google_proven__`) when it delivers a real 200 OK
    * model generation response (`generateContent` / `streamGenerateContent` / `/chat/completions` / `/v1/messages`).
    */
-  async markProxyProven(proxyId: string, hostname: string, latencyMs: number): Promise<void> {
+  async markProxyProven(
+    proxyId: string,
+    hostname: string,
+    latencyMs: number,
+    opts?: { carrierSni?: string }
+  ): Promise<void> {
     const proxy = await this.getProxyById(proxyId)
     if (!proxy) return
     const nowIso = new Date().toISOString()
@@ -1584,6 +1639,7 @@ export class ProxyManager {
       statusCode: 200,
       latencyMs,
       checkedAt: nowIso,
+      ...(opts?.carrierSni ? { blockedReason: `carrier_sni:${opts.carrierSni}` } : {}),
       cooldownUntil: null,
     }
     verified[hostLower] = entry
@@ -2497,6 +2553,7 @@ export class ProxyManager {
     const triedExitIps = new Set<string>()
     const triedSmartDnsIps = new Set<string>()
     const triedCarrierIps = new Set<string>()
+    const triedCarrierProxyKeys = new Set<string>()
     const geoBlockedExitIps = new Set<string>()
     let geoBlockedProxyCount = 0
     let timeoutFailuresOnSub = 0
@@ -2650,19 +2707,36 @@ export class ProxyManager {
           ? { ...options, timeoutMs: Math.min(options.timeoutMs ?? 60_000, 6_000) }
           : options
 
-      try {
-        const outcome = await runRouteAttempt(route, attemptOpts)
-        if (outcome.ok) return outcome.result
+      // Fast-path: if this proxy previously needed Google ESF carrier-SNI (`generativelanguage.googleapis.com`),
+      // apply it immediately on the first attempt instead of burning a 400 roundtrip!
+      const preAppliedCarrierSni = Boolean(
+        route.proxy && isGoogleCloudCodeHost && this.proxyRequiresCarrierSni.has(route.proxy.id)
+      )
+      const activeRoute: ResolvedRoute = preAppliedCarrierSni
+        ? { ...route, carrierSni: GOOGLE_CARRIER_SNI_HOST }
+        : route
 
-        // On "| Gemini" tagged routers that only whitelist `generativelanguage.googleapis.com` SNI,
-        // try a single carrier-SNI hop (`generativelanguage.googleapis.com` + `Host: daily-cloudcode-pa.googleapis.com`)!
-        if (
-          outcome.geoBlocked &&
-          route.proxy &&
-          isGoogleCloudCodeHost &&
-          /gemini/i.test(route.proxy.name) &&
-          hasBudget()
-        ) {
+      try {
+        const outcome = await runRouteAttempt(activeRoute, attemptOpts)
+        if (outcome.ok) return outcome.result
+        if (preAppliedCarrierSni && route.proxy) {
+          this.proxyRequiresCarrierSni.delete(route.proxy.id)
+        }
+
+        // On Google Cloud Code PA geo-refusal, try Google ESF carrier-SNI (`generativelanguage.googleapis.com`
+        // + `Host: daily-cloudcode-pa.googleapis.com`, strictly verified against Google's `*.googleapis.com` cert):
+        // always on "| Gemini" tagged routers, and once per unique exit IP on generation calls!
+        const carrierKey = route.proxy ? this.getKnownExitIp(route.proxy) || route.proxy.id : ""
+        const shouldTryCarrierSni = Boolean(
+          !preAppliedCarrierSni &&
+            outcome.geoBlocked &&
+            route.proxy &&
+            isGoogleCloudCodeHost &&
+            hasBudget() &&
+            (/gemini/i.test(route.proxy.name) || (isGenerationCall && !triedCarrierProxyKeys.has(carrierKey)))
+        )
+        if (shouldTryCarrierSni && route.proxy) {
+          triedCarrierProxyKeys.add(carrierKey)
           options.onProgress?.({
             phase: "carrier_sni",
             message: `Пробуем carrier-SNI через ${route.proxy.name}...`,
@@ -2674,7 +2748,19 @@ export class ProxyManager {
               { ...route, carrierSni: GOOGLE_CARRIER_SNI_HOST },
               { ...options, timeoutMs: Math.min(options.timeoutMs ?? 60_000, 8_000), skipRecordOutcome: true }
             )
-            if (carrierOutcome.ok) return carrierOutcome.result
+            if (carrierOutcome.ok) {
+              if (carrierOutcome.result.response.status >= 200 && carrierOutcome.result.response.status < 300) {
+                this.proxyRequiresCarrierSni.add(route.proxy.id)
+                // Clear the geo-block penalty recorded by the pre-carrier-SNI attempt so this working
+                // proxy stays pinned and promoted to Tier-0 proven instead of getting benched for 30m!
+                if (!options.skipRecordOutcome) {
+                  await this.markProxyProven(route.proxy.id, hostname, carrierOutcome.result.latencyMs, {
+                    carrierSni: GOOGLE_CARRIER_SNI_HOST,
+                  }).catch(() => {})
+                }
+              }
+              return carrierOutcome.result
+            }
           } catch {
             // carrier-SNI failed on this router; proceed to next route
           }

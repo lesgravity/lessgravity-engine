@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "lessgravity-engine",
-  "version": "2.18.0",
+  "version": "2.19.0",
   "private": true,
   "type": "module",
   "description": "Lessgravity Engine — self-hosted PostgreSQL AI gateway, anti-block router, Claude-compatible plugins and isolated agent sandbox in Docker",

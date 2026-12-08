@@ -8,7 +8,8 @@ import { after, describe, it } from "node:test"
 import type { EngineEnv } from "../src/config/env.js"
 import { EngineDatabase } from "../src/db/database.js"
 import { EventBus } from "../src/events/bus.js"
-import { ProxyManager } from "../src/network/proxy-manager.js"
+import { GOOGLE_GEO_CACHE_KEY, GOOGLE_PROVEN_CACHE_KEY, ProxyManager } from "../src/network/proxy-manager.js"
+import { buildXrayConfig, parseProxyUri, parseSubscriptionPayload } from "../src/network/singbox.js"
 import { classifyDnsAnswer, SmartDnsUnlocker } from "../src/network/smart-dns.js"
 import { AccountManager } from "../src/providers/accounts.js"
 import { UpstreamHttpError } from "../src/providers/adapters.js"
@@ -570,6 +571,212 @@ describe("OAuth auto-refresh lifecycle & proxy failover regression suite", () =>
     } finally {
       proxies.shutdown()
       await db.close()
+    }
+  })
+
+  it("recovers benched same-country proxies instead of collapsing to 'All proxy candidates failed', masks multi-outbound Happ/3.0 configs, builds Xray leastPing balancers, and promotes carrier-SNI proven proxies", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "lg-happ-benched-"))
+    dirsToClean.push(dataDir)
+
+    const seenUserAgents: string[] = []
+    const happPayload = JSON.stringify([
+      {
+        remarks: "🇵🇱 Польша 2 | Gemini",
+        outbounds: [
+          {
+            tag: "proxy",
+            protocol: "vless",
+            settings: {
+              vnext: [
+                {
+                  address: "31.59.81.162",
+                  port: 443,
+                  users: [{ id: "11111111-2222-3333-4444-555555555555", encryption: "none", flow: "xtls-rprx-vision" }],
+                },
+              ],
+            },
+            streamSettings: {
+              network: "tcp",
+              security: "reality",
+              realitySettings: { serverName: "pl2.example.org", publicKey: "secretPubKey1", shortId: "aa11", fingerprint: "firefox" },
+            },
+          },
+          {
+            tag: "reserve-1",
+            protocol: "vless",
+            settings: {
+              vnext: [
+                {
+                  address: "187.54.1.105",
+                  port: 443,
+                  users: [{ id: "11111111-2222-3333-4444-555555555555", encryption: "none", flow: "xtls-rprx-vision" }],
+                },
+              ],
+            },
+            streamSettings: {
+              network: "tcp",
+              security: "reality",
+              realitySettings: { serverName: "pl2.example.org", publicKey: "secretPubKey1", shortId: "aa11", fingerprint: "firefox" },
+            },
+          },
+          {
+            tag: "fragment20",
+            protocol: "vless",
+            settings: {
+              vnext: [
+                {
+                  address: "31.59.81.36",
+                  port: 443,
+                  users: [{ id: "11111111-2222-3333-4444-555555555555", encryption: "none", flow: "xtls-rprx-vision" }],
+                },
+              ],
+            },
+            streamSettings: {
+              network: "tcp",
+              security: "reality",
+              realitySettings: { serverName: "pl2.example.org", publicKey: "secretPubKey1", shortId: "aa11", fingerprint: "firefox" },
+              finalmask: { tcp: [{ type: "fragment", settings: { length: "10-20", packets: "tlshello" } }] },
+            },
+          },
+          // Duplicate of reserve-1 must be deduplicated cleanly
+          {
+            tag: "reserve-2",
+            protocol: "vless",
+            settings: {
+              vnext: [
+                {
+                  address: "187.54.1.105",
+                  port: 443,
+                  users: [{ id: "11111111-2222-3333-4444-555555555555", encryption: "none", flow: "xtls-rprx-vision" }],
+                },
+              ],
+            },
+            streamSettings: {
+              network: "tcp",
+              security: "reality",
+              realitySettings: { serverName: "pl2.example.org", publicKey: "secretPubKey1", shortId: "aa11", fingerprint: "firefox" },
+            },
+          },
+        ],
+      },
+    ])
+
+    const subServer = http.createServer((req, res) => {
+      const ua = String(req.headers["user-agent"] || "")
+      seenUserAgents.push(ua)
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(happPayload)
+    })
+    await new Promise<void>((r) => subServer.listen(0, "127.0.0.1", r))
+    const subPort = (subServer.address() as net.AddressInfo).port
+
+    const env = makeTestEnv(dataDir)
+    const db = await EngineDatabase.create(env)
+    const vault = new CryptoVault(env.encryptionSecret)
+    const bus = new EventBus()
+    const proxies = new ProxyManager(env, db, vault, bus)
+    await db.updateSettings({ autoProxyEnabled: true })
+
+    try {
+      // 1) Happ/3.0 multi-outbound parsing, deduplication, balancer config & secret masking
+      const parsedNodes = parseSubscriptionPayload(happPayload)
+      assert.equal(parsedNodes.length, 1)
+      assert.equal(parsedNodes[0].host, "31.59.81.36")
+      assert.equal(parsedNodes[0].xrayOutbounds?.length, 3)
+
+      const reparsed = parseProxyUri(parsedNodes[0].rawUri, parsedNodes[0].name)
+      assert.equal(reparsed.xrayOutbounds?.length, 3)
+
+      const xrayCfg = buildXrayConfig([
+        {
+          proxyId: "prx_pl2",
+          name: reparsed.name,
+          localPort: 20101,
+          outbound: reparsed.singboxOutbound || {},
+          xrayOutbound: reparsed.xrayOutbound,
+          xrayOutbounds: reparsed.xrayOutbounds,
+        },
+      ]) as {
+        outbounds: Array<{ tag: string }>
+        routing: { balancers?: Array<{ tag: string; selector: string[]; fallbackTag: string }>; rules: Array<{ balancerTag?: string }> }
+        burstObservatory?: { subjectSelector: string[] }
+      }
+      assert.ok(xrayCfg.burstObservatory)
+      assert.deepEqual(xrayCfg.burstObservatory?.subjectSelector, ["mp_"])
+      assert.equal(xrayCfg.routing.balancers?.length, 1)
+      assert.equal(xrayCfg.routing.balancers?.[0].tag, "bal_prx_pl2")
+      assert.deepEqual(xrayCfg.routing.balancers?.[0].selector, ["mp_prx_pl2_"])
+      assert.equal(xrayCfg.routing.balancers?.[0].fallbackTag, "mp_prx_pl2_0")
+      assert.equal(xrayCfg.routing.rules[0].balancerTag, "bal_prx_pl2")
+      assert.deepEqual(
+        xrayCfg.outbounds.filter((o) => o.tag.startsWith("mp_prx_pl2_")).map((o) => o.tag),
+        ["mp_prx_pl2_0", "mp_prx_pl2_1", "mp_prx_pl2_2"]
+      )
+
+      const subRes = await proxies.addSubscription({
+        name: "duckvpn-happ",
+        url: `http://127.0.0.1:${subPort}/sub`,
+        autoUpdateMinutes: 30,
+      })
+      assert.equal(subRes.importedCount, 1)
+      assert.equal(seenUserAgents[0], "Happ/3.0")
+
+      const stored = (await proxies.listProxies()).find((p) => p.name.includes("Польша 2"))!
+      const masked = proxies.sanitizeProxy(stored).maskedUri
+      assert.ok(!masked.includes("secretPubKey1"), "pbk must be masked")
+      assert.ok(!masked.includes("11111111-2222"), "uuid must be masked")
+      assert.ok(!masked.includes("187.54.1.105") && masked.includes("xalt=***"), "xalt must be masked")
+
+      // 2) benchedSameCountry recovery: when PL nodes are on __google_geo__ cooldown while DE is unbenched,
+      // resolveRoute in auto / strictCountry MUST recover transport-alive PL nodes (NOT jump to DE, NOT return direct/fail!)
+      const plAlive = await proxies.addProxy({ name: "PL Alive", uri: "http://127.0.0.1:29931", country: "PL" })
+      const plDead = await proxies.addProxy({ name: "PL Dead", uri: "http://127.0.0.1:29932", country: "PL" })
+      const deOther = await proxies.addProxy({ name: "DE Other", uri: "http://127.0.0.1:29933", country: "DE" })
+      await db.execute("UPDATE proxies SET health_status = 'healthy', latency_ms = 50 WHERE id IN (?, ?)", [plAlive.id, deOther.id])
+      await db.execute(
+        "UPDATE proxies SET health_status = 'degraded', fail_count = 3, cooldown_until = ? WHERE id = ?",
+        [new Date(Date.now() + 600_000).toISOString(), plDead.id]
+      )
+
+      await proxies.penalizeProxyGeoBlock(plAlive.id, "daily-cloudcode-pa.googleapis.com", 400, 90, "User location is not supported")
+
+      const recoveredAuto = await proxies.resolveRoute(
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+        { preferredProxyMode: "auto", stickyProxyId: plAlive.id, stickyCountry: "PL" }
+      )
+      assert.equal(recoveredAuto.mode, "proxy")
+      assert.equal(recoveredAuto.proxy?.id, plAlive.id)
+
+      const recoveredStrict = await proxies.resolveRoute(
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+        { preferredProxyMode: "auto", stickyProxyId: plAlive.id, stickyCountry: "PL", strictCountry: true }
+      )
+      assert.equal(recoveredStrict.mode, "proxy")
+      assert.equal(recoveredStrict.proxy?.id, plAlive.id)
+
+      // 3) SmartDnsUnlocker MUST treat Google's 173.194.220.100 Moscow GGC IP as passthrough (NOT substituted)
+      const smart = new SmartDnsUnlocker()
+      const refIps = await (
+        smart as unknown as { queryReferenceIps: (domain: string, timeoutMs?: number) => Promise<string[]> }
+      ).queryReferenceIps("daily-cloudcode-pa.googleapis.com", 300)
+      assert.equal(classifyDnsAnswer(["173.194.220.100"], refIps, []), "passthrough")
+
+      // 4) markProxyProven with carrierSni clears __google_geo__ penalty and persists carrier_sni across reloads
+      await proxies.markProxyProven(plAlive.id, "daily-cloudcode-pa.googleapis.com", 120, {
+        carrierSni: "generativelanguage.googleapis.com",
+      })
+      const promoted = (await proxies.getProxyById(plAlive.id))!
+      assert.equal(promoted.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]?.ok, true)
+      assert.equal(promoted.verifiedDomains[GOOGLE_GEO_CACHE_KEY]?.ok, true)
+      assert.equal(promoted.verifiedDomains[GOOGLE_GEO_CACHE_KEY]?.cooldownUntil, null)
+      assert.equal(
+        promoted.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]?.blockedReason,
+        "carrier_sni:generativelanguage.googleapis.com"
+      )
+    } finally {
+      proxies.shutdown()
+      await db.close()
+      subServer.close()
     }
   })
 })

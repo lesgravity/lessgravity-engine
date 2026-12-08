@@ -22,6 +22,7 @@ export interface ParsedProxyUri {
   rawUri: string
   singboxOutbound?: Record<string, unknown>
   xrayOutbound?: Record<string, unknown>
+  xrayOutbounds?: Array<Record<string, unknown>>
 }
 
 export function isSingboxProtocol(protocol: string): boolean {
@@ -86,6 +87,86 @@ function decodeBase64Flexible(input: string): string {
   const cleaned = input.trim().replace(/-/g, "+").replace(/_/g, "/")
   const padded = cleaned + "=".repeat((4 - (cleaned.length % 4)) % 4)
   return Buffer.from(padded, "base64").toString("utf8")
+}
+
+function encodeBase64Url(input: string): string {
+  return Buffer.from(input, "utf8").toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
+}
+
+const SUPPORTED_XRAY_PROXY_PROTOCOLS = new Set(["vless", "vmess", "trojan", "shadowsocks"])
+
+function sanitizeXrayProxyOutbound(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
+  const rec = raw as Record<string, unknown>
+  const protocol = String(rec.protocol || "").toLowerCase()
+  if (!SUPPORTED_XRAY_PROXY_PROTOCOLS.has(protocol)) return null
+  const settings = rec.settings as Record<string, unknown> | undefined
+  if (!settings || typeof settings !== "object") return null
+
+  if (protocol === "vless" || protocol === "vmess") {
+    const vnext = Array.isArray(settings.vnext) ? (settings.vnext[0] as Record<string, unknown> | undefined) : undefined
+    if (!vnext || !String(vnext.address || "").trim() || !Number(vnext.port)) return null
+  } else {
+    const server = Array.isArray(settings.servers)
+      ? (settings.servers[0] as Record<string, unknown> | undefined)
+      : undefined
+    if (!server || !String(server.address || "").trim() || !Number(server.port)) return null
+  }
+
+  const streamSettings = rec.streamSettings as Record<string, unknown> | undefined
+  const sockopt = streamSettings?.sockopt as Record<string, unknown> | undefined
+  // Skip dialerProxy chained outbounds that reference external tags not guaranteed to exist in isolated balancers
+  if (sockopt && typeof sockopt.dialerProxy === "string" && sockopt.dialerProxy.trim()) {
+    return null
+  }
+
+  const cloned = JSON.parse(JSON.stringify(rec)) as Record<string, unknown>
+  delete cloned.tag
+  if (!cloned.mux || typeof cloned.mux !== "object") {
+    cloned.mux = { enabled: false }
+  }
+  return cloned
+}
+
+function xrayOutboundSignature(ob: Record<string, unknown>): string {
+  return JSON.stringify({
+    protocol: ob.protocol,
+    settings: ob.settings,
+    streamSettings: ob.streamSettings,
+  })
+}
+
+function xrayOutboundPriority(rawTag: unknown): number {
+  const tag = String(rawTag || "").toLowerCase()
+  if (tag === "fragment20") return 0
+  if (tag === "proxy") return 1
+  if (tag === "reserve-1") return 2
+  if (tag === "reserve-2") return 3
+  return 4
+}
+
+function extractDistinctXrayOutbounds(rawOutbounds: Array<Record<string, unknown>>, maxOutbounds = 6): Array<Record<string, unknown>> {
+  const indexed = rawOutbounds
+    .map((ob, idx) => ({ raw: ob, idx, sanitized: sanitizeXrayProxyOutbound(ob) }))
+    .filter((entry): entry is { raw: Record<string, unknown>; idx: number; sanitized: Record<string, unknown> } =>
+      Boolean(entry.sanitized)
+    )
+    .sort((a, b) => {
+      const pa = xrayOutboundPriority(a.raw.tag)
+      const pb = xrayOutboundPriority(b.raw.tag)
+      return pa !== pb ? pa - pb : a.idx - b.idx
+    })
+
+  const seen = new Set<string>()
+  const distinct: Array<Record<string, unknown>> = []
+  for (const entry of indexed) {
+    const sig = xrayOutboundSignature(entry.sanitized)
+    if (seen.has(sig)) continue
+    seen.add(sig)
+    distinct.push(entry.sanitized)
+    if (distinct.length >= maxOutbounds) break
+  }
+  return distinct
 }
 
 export function parseProxyUri(rawInput: string, fallbackName?: string): ParsedProxyUri {
@@ -279,6 +360,33 @@ export function parseProxyUri(rawInput: string, fallbackName?: string): ParsedPr
         ],
       },
       streamSettings,
+      mux: { enabled: false },
+    }
+
+    let xrayOutbounds: Array<Record<string, unknown>> | undefined
+    const xaltRaw = params.get("xalt")
+    if (xaltRaw) {
+      try {
+        const decodedAlts = JSON.parse(decodeBase64Flexible(xaltRaw)) as unknown
+        if (Array.isArray(decodedAlts) && decodedAlts.length > 0) {
+          const seen = new Set<string>([xrayOutboundSignature(xrayOutbound)])
+          const combined: Array<Record<string, unknown>> = [xrayOutbound]
+          for (const item of decodedAlts) {
+            const clean = sanitizeXrayProxyOutbound(item)
+            if (!clean) continue
+            const sig = xrayOutboundSignature(clean)
+            if (seen.has(sig)) continue
+            seen.add(sig)
+            combined.push(clean)
+            if (combined.length >= 6) break
+          }
+          if (combined.length > 1) {
+            xrayOutbounds = combined
+          }
+        }
+      } catch {
+        // ignore malformed xalt alternates
+      }
     }
 
     return {
@@ -290,6 +398,7 @@ export function parseProxyUri(rawInput: string, fallbackName?: string): ParsedPr
       rawUri,
       singboxOutbound: outbound,
       xrayOutbound,
+      ...(xrayOutbounds ? { xrayOutbounds } : {}),
     }
   }
 
@@ -435,10 +544,11 @@ export function parseSubscriptionPayload(rawBody: string): ParsedProxyUri[] {
         const rec = item as Record<string, unknown>
         const remarks = String(rec.remarks || rec.ps || "").trim()
         const outbounds = Array.isArray(rec.outbounds) ? (rec.outbounds as Array<Record<string, unknown>>) : []
-        // Prefer fragment20 / primary vless outbound when present
+        // Preserve ALL distinct Happ/Xray proxy outbounds (proxy, reserve-1, reserve-2, fragment20, bounded-auto-*)
+        // so Xray's native burstObservatory + leastPing balancer automatically fails over past ISP DPI blocks!
+        const distinctOutbounds = extractDistinctXrayOutbounds(outbounds, 6)
         const vlessOb =
-          outbounds.find((o) => o?.protocol === "vless" && o?.tag === "fragment20") ||
-          outbounds.find((o) => o?.protocol === "vless" && (o?.tag === "proxy" || !o?.tag)) ||
+          distinctOutbounds.find((o) => o?.protocol === "vless") ||
           outbounds.find((o) => o?.protocol === "vless")
         if (!vlessOb) continue
         const vnext = ((vlessOb.settings as Record<string, unknown> | undefined)?.vnext as Array<Record<string, unknown>> | undefined)?.[0]
@@ -467,6 +577,7 @@ export function parseSubscriptionPayload(rawBody: string): ParsedProxyUri[] {
           const ts = stream.tlsSettings as Record<string, unknown>
           if (ts.serverName) q.set("sni", String(ts.serverName))
           if (ts.fingerprint) q.set("fp", String(ts.fingerprint))
+          if (ts.allowInsecure) q.set("allowInsecure", "1")
           if (Array.isArray(ts.alpn) && ts.alpn.length > 0) q.set("alpn", ts.alpn.join(","))
         }
         if (netType === "grpc" && stream.grpcSettings && typeof stream.grpcSettings === "object") {
@@ -485,6 +596,11 @@ export function parseSubscriptionPayload(rawBody: string): ParsedProxyUri[] {
         }
         if (stream.finalmask && typeof stream.finalmask === "object") {
           q.set("fm", JSON.stringify(stream.finalmask))
+        }
+        const primarySig = xrayOutboundSignature(vlessOb)
+        const alternates = distinctOutbounds.filter((o) => xrayOutboundSignature(o) !== primarySig)
+        if (alternates.length > 0) {
+          q.set("xalt", encodeBase64Url(JSON.stringify(alternates)))
         }
         const label = remarks || `vless-${host}:${port}`
         const synthUri = `vless://${encodeURIComponent(uuid)}@${host}:${port}?${q.toString()}#${encodeURIComponent(label)}`
@@ -541,6 +657,99 @@ export interface SingboxNodeBinding {
   localPort: number
   outbound: Record<string, unknown>
   xrayOutbound?: Record<string, unknown>
+  xrayOutbounds?: Array<Record<string, unknown>>
+}
+
+/**
+ * Builds an Xray-core v26+ config with isolated per-node loopback inbounds.
+ * Nodes imported from Happ/Xray multi-outbound subscriptions (`proxy`, `reserve-1`, `reserve-2`, `fragment20`)
+ * automatically receive a per-node `leastPing` balancer backed by `burstObservatory` so DPI-blocked
+ * primary IPs fail over transparently inside Xray just like the Happ client.
+ */
+export function buildXrayConfig(xrayNodes: SingboxNodeBinding[]): Record<string, unknown> {
+  const inbounds: Array<Record<string, unknown>> = []
+  const outbounds: Array<Record<string, unknown>> = []
+  const rules: Array<Record<string, unknown>> = []
+  const balancers: Array<Record<string, unknown>> = []
+
+  for (const n of xrayNodes) {
+    const inTag = `in_${n.proxyId}`
+    inbounds.push({
+      tag: inTag,
+      listen: "127.0.0.1",
+      port: n.localPort,
+      protocol: "socks",
+      settings: { auth: "noauth", udp: true },
+    })
+
+    const multiOuts =
+      Array.isArray(n.xrayOutbounds) && n.xrayOutbounds.length > 1
+        ? n.xrayOutbounds
+        : n.xrayOutbound
+          ? [n.xrayOutbound]
+          : []
+
+    if (multiOuts.length > 1) {
+      const prefix = `mp_${n.proxyId}_`
+      const balTag = `bal_${n.proxyId}`
+      multiOuts.forEach((ob, idx) => {
+        outbounds.push({
+          ...ob,
+          tag: `${prefix}${idx}`,
+        })
+      })
+      balancers.push({
+        tag: balTag,
+        selector: [prefix],
+        strategy: { type: "leastPing" },
+        fallbackTag: `${prefix}0`,
+      })
+      rules.push({
+        type: "field",
+        inboundTag: [inTag],
+        balancerTag: balTag,
+      })
+    } else if (multiOuts.length === 1) {
+      const outTag = `out_${n.proxyId}`
+      outbounds.push({
+        ...multiOuts[0],
+        tag: outTag,
+      })
+      rules.push({
+        type: "field",
+        inboundTag: [inTag],
+        outboundTag: outTag,
+      })
+    }
+  }
+
+  outbounds.push({ tag: "direct", protocol: "freedom", settings: { domainStrategy: "UseIPv4" } })
+
+  const cfg: Record<string, unknown> = {
+    log: { loglevel: "warning" },
+    inbounds,
+    outbounds,
+    routing: {
+      domainStrategy: "AsIs",
+      ...(balancers.length > 0 ? { balancers } : {}),
+      rules,
+    },
+  }
+
+  if (balancers.length > 0) {
+    cfg.burstObservatory = {
+      subjectSelector: ["mp_"],
+      pingConfig: {
+        destination: "https://www.gstatic.com/generate_204",
+        connectivity: "https://www.gstatic.com/generate_204",
+        interval: "90s",
+        sampling: 2,
+        timeout: "4s",
+      },
+    }
+  }
+
+  return cfg
 }
 
 export interface SingboxStatus {
@@ -640,41 +849,21 @@ export class SingboxManager {
       return this.getStatus()
     }
 
-    // Route VLESS (Xray v26 REALITY + ML-KEM + gRPC/WS/XHTTP) through Xray-core when available,
+    // Route VLESS (Xray v26 REALITY + ML-KEM + gRPC/WS/XHTTP + Happ multi-outbound balancers) through Xray-core when available,
     // and Hysteria2 / non-Xray protocols (or fallback) through sing-box!
-    const xrayNodes = this.xrayAvailable ? nodes.filter((n) => Boolean(n.xrayOutbound)) : []
-    const sbNodes = this.xrayAvailable ? nodes.filter((n) => !n.xrayOutbound) : nodes
+    const xrayNodes = this.xrayAvailable
+      ? nodes.filter((n) => Boolean(n.xrayOutbound || (n.xrayOutbounds && n.xrayOutbounds.length > 0)))
+      : []
+    const sbNodes = this.xrayAvailable
+      ? nodes.filter((n) => !n.xrayOutbound && !(n.xrayOutbounds && n.xrayOutbounds.length > 0))
+      : nodes
     this.activeNodes = [
       ...xrayNodes.map((n) => ({ ...n, core: "xray" as const })),
       ...sbNodes.map((n) => ({ ...n, core: "sing-box" as const })),
     ]
 
     if (xrayNodes.length > 0 && this.xrayAvailable) {
-      const xrayConfig = {
-        log: { loglevel: "warning" },
-        inbounds: xrayNodes.map((n) => ({
-          tag: `in_${n.proxyId}`,
-          listen: "127.0.0.1",
-          port: n.localPort,
-          protocol: "socks",
-          settings: { auth: "noauth", udp: true },
-        })),
-        outbounds: [
-          ...xrayNodes.map((n) => ({
-            ...n.xrayOutbound,
-            tag: `out_${n.proxyId}`,
-          })),
-          { tag: "direct", protocol: "freedom", settings: { domainStrategy: "UseIPv4" } },
-        ],
-        routing: {
-          domainStrategy: "AsIs",
-          rules: xrayNodes.map((n) => ({
-            type: "field",
-            inboundTag: [`in_${n.proxyId}`],
-            outboundTag: `out_${n.proxyId}`,
-          })),
-        },
-      }
+      const xrayConfig = buildXrayConfig(xrayNodes)
       writeFileSync(this.xrayConfigPath, JSON.stringify(xrayConfig, null, 2), { mode: 0o600 })
       try {
         const child = spawn(this.env.xrayBin, ["run", "-c", this.xrayConfigPath], {
