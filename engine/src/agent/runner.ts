@@ -18,6 +18,7 @@ import type {
   CanonicalToolCall,
   CanonicalToolDefinition,
   ChatAttachment,
+  CustomSubagentDef,
   EffortLevel,
   OrchestratorRoleId,
   ProviderId,
@@ -25,6 +26,7 @@ import type {
   SessionPlan,
   SessionPlanStep,
   SessionPlanStepStatus,
+  SubagentToolPreset,
 } from "../providers/types.js"
 import type { AuthContext } from "../security/auth.js"
 import { generateId } from "../security/crypto.js"
@@ -3385,7 +3387,7 @@ export class AgentSessionRunner {
       "2. Surgical minimal diffs: prefer `sandbox_edit_file` / `sandbox_apply_patch` (or `pc_edit_file` / `pc_apply_patch`) with unique surrounding context instead of rewriting entire files. Never leave dead code, placeholders, or hardcoded hacks.",
       "3. Verify after editing: run real typecheck, lint, build, or unit tests in a persistent terminal (`terminal_open` + `terminal_exec`) and report actual observed results. Never fabricate file paths, command outputs, or passing tests.",
       "4. Anti-thrashing: if an edit or command fails twice with the same error, stop and diagnose the root cause (re-read the failing lines, inspect diff/status, or ask via `session_ask_user`) rather than retrying identically.",
-      "5. Workspace workflow matrix: use `sandbox_*` for fast autonomous work on synced/sandbox files; use `followg_project_inspect` + `followg_sync_paths` to pull only relevant project folders from PC; use `pc_*` or `terminal_open(target='pc')` for direct local PC execution/verification; use `agent_delegate` to offload broad multi-file exploration without polluting main context.",
+      "5. Workspace workflow matrix: use `sandbox_*` for fast autonomous work on synced/sandbox files; use `followg_project_inspect` + `followg_sync_paths` to pull only relevant project folders from PC; use `pc_*` or `terminal_open(target='pc')` for direct local PC execution/verification; use `subagent_create`, `agent_delegate`, and `agent_delegate_parallel` to create specialized subagents (with custom system prompt, role, model, and tool preset) and run independent research/coding/review tasks in isolated contexts without bloating your main window.",
       "6. Safety & scope: never run destructive commands (`rm -rf`, force pushes, dropping data) without explicit user intent. Always match the user's language in explanations and plans.",
     ].join("\n")
 
@@ -3422,6 +3424,7 @@ export class AgentSessionRunner {
         ].join("\n")
 
     const activeTerminals = this.terminals.listForSession(session.id).filter((t) => t.status !== "closed")
+    const customSubagents = this.extractCustomSubagents(session)
 
     const localClientPlugins = this.sessionClientPlugins.get(session.id)
     const pluginCtx = this.plugins
@@ -3435,6 +3438,14 @@ export class AgentSessionRunner {
     const dynamicTail = [
       memoryContext,
       activePlan ? `CURRENT_EXECUTION_PLAN:\n${this.formatPlanMarkdown(activePlan).trim()}` : "",
+      customSubagents.length > 0
+        ? `SESSION_CUSTOM_SUBAGENTS (invoke via \`agent_delegate\` or \`agent_delegate_parallel\` with agent_name):\n${customSubagents
+            .map(
+              (sa) =>
+                `  - ${sa.name} (${sa.role}, preset=${sa.toolPreset}${sa.model ? `, model=${sa.model}` : ""}): ${sa.description || sa.systemPrompt.slice(0, 120)}`
+            )
+            .join("\n")}`
+        : "",
       activeTerminals.length > 0
         ? `ACTIVE_SESSION_TERMINALS:\n${activeTerminals
             .map((t) => `  - ${t.id} ("${t.name}", target=${t.target}, status=${t.status}, cwd=${t.cwd})`)
@@ -3978,6 +3989,9 @@ export class AgentSessionRunner {
     let reviewedOnce = false
     let inReviewerPhase = false
     let forceRole: OrchestratorRoleId | undefined = undefined
+    let graphStageIndex = 0
+    const graphRunDispatchSeq = Math.floor(Date.now() / 1000) + Math.floor(Math.random() * 1000)
+    const executedParallelStages = new Set<string>()
     let emptyRetries = 0
     let lengthContinues = 0
     let consecutiveToolErrors = 0
@@ -4062,7 +4076,11 @@ export class AgentSessionRunner {
         forceRole: activeForceRole,
         plannerSteps,
         reviewerSteps,
+        userPrompt: latestUserMsg?.content || "",
+        graphStageIndex,
+        dispatchSequence: graphRunDispatchSeq,
       })
+      const isGraphOrch = orchResolved?.route.orchestrator.mode === "graph"
       const isMultiRoleOrch = Boolean(
         orchResolved && orchResolved.route.orchestrator.mode !== "single_chain"
       )
@@ -4070,6 +4088,54 @@ export class AgentSessionRunner {
       const rolePrefix = activeStage ? `[${activeStage.roleLabel}] ` : ""
       if (activeStage?.role === "planner") plannerSteps++
       if (activeStage?.role === "reviewer") reviewerSteps++
+
+      // Graph Parallel Fan-out + Synthesizer: if this graph stage defines parallel specialist branches,
+      // execute them concurrently once before invoking the synthesizer block!
+      if (
+        isGraphOrch &&
+        activeStage?.parallelBranches &&
+        activeStage.parallelBranches.length >= 2 &&
+        activeStage.nodeId &&
+        !executedParallelStages.has(activeStage.nodeId)
+      ) {
+        executedParallelStages.add(activeStage.nodeId)
+        this.publishStage(
+          currentSession.userId,
+          sessionId,
+          runId,
+          "waiting_api",
+          `Параллельный запуск блоков (${activeStage.parallelBranches.map((b) => b.label).join(" + ")})...`
+        )
+        const branchOutputs = await Promise.all(
+          activeStage.parallelBranches.map(async (branch) => {
+            try {
+              const bRes = await this.router.dispatchChat(
+                auth,
+                {
+                  model: branch.model,
+                  overrideProvider: branch.provider,
+                  overrideFallbackModels: branch.fallbackModels,
+                  reasoningEffort: branch.effort || (currentSession.metadata?.reasoningEffort as EffortLevel | undefined),
+                  messages: [
+                    { role: "system", content: branch.taskPrompt },
+                    { role: "user", content: latestUserMsg?.content || "" },
+                  ],
+                  stream: false,
+                  sessionId,
+                },
+                "agent_session",
+                signal
+              )
+              return `### [${branch.label} · ${bRes.resolvedModel}]\n${(bRes.content || "").trim().slice(0, 6000)}`
+            } catch (err) {
+              return `### [${branch.label} · error]\nFailed: ${err instanceof Error ? err.message : String(err)}`
+            }
+          })
+        )
+        pendingInternalNudges.push(
+          `[Orchestrator Parallel Branches Completed]\nSynthesize, cross-check, and combine these specialist block outputs into the best unified answer:\n\n${branchOutputs.join("\n\n")}`
+        )
+      }
 
       // On trivial `fast` conversational turns, attach only light tools (~4.5K token savings per turn!)
       const isFastChatTurn = activeStage?.role === "fast" || (isSimpleChat && !hasPlan && step === 0 && !activeStage)
@@ -4083,7 +4149,7 @@ export class AgentSessionRunner {
 
       const history = await this.listMessages(sessionId)
       const contextView = this.buildContextView(currentSession, history)
-      const promptCacheKey = `${activeStage?.role || "default"}:${pcOnline ? 1 : 0}`
+      const promptCacheKey = `${activeStage?.nodeId || activeStage?.role || "default"}:${pcOnline ? 1 : 0}`
       let systemPromptContent = pinnedSystemPrompts.get(promptCacheKey)
       if (!systemPromptContent) {
         systemPromptContent = await this.buildEnvironmentSystemPrompt(auth, currentSession, activeStage)
@@ -4121,6 +4187,7 @@ export class AgentSessionRunner {
       const sessionEffort = currentSession.metadata?.reasoningEffort as EffortLevel | undefined
       const effectiveEffort = orchResolved?.stage.effort || sessionEffort
       const dispatchModel = orchResolved ? orchResolved.stage.model : currentSession.model
+      const dispatchProvider = orchResolved?.stage.provider
       const dispatchFallbacks = orchResolved ? orchResolved.stage.fallbackModels : undefined
       const dispatchStrategy = orchResolved ? orchResolved.strategy : undefined
 
@@ -4170,6 +4237,7 @@ export class AgentSessionRunner {
               messages: canonicalMessages,
               tools: tools.length > 0 ? tools : undefined,
               reasoningEffort: effectiveEffort,
+              overrideProvider: dispatchProvider,
               overrideFallbackModels: dispatchFallbacks,
               overrideStrategy: dispatchStrategy,
               stream: true,
@@ -4361,12 +4429,23 @@ export class AgentSessionRunner {
         : { costUsd: 0, costNative: 0, costCurrency: "USD", costSource: "estimated" as const }
       const stepCostUsd = stepResolvedCost.costUsd
 
+      const shouldAdvanceGraphStage =
+        toolCalls.length === 0 &&
+        isGraphOrch &&
+        typeof activeStage?.graphStageIndex === "number" &&
+        typeof activeStage?.graphTotalStages === "number" &&
+        activeStage.graphStageIndex + 1 < activeStage.graphTotalStages
+
       const shouldContinueToWorkerAfterPlanner =
+        !shouldAdvanceGraphStage &&
+        !isGraphOrch &&
         toolCalls.length === 0 &&
         activeStage?.role === "planner" &&
         (orchResolved?.route.orchestrator.mode === "always_pipeline" || !isSimpleChat)
 
       const shouldRunReviewerPass =
+        !shouldAdvanceGraphStage &&
+        !isGraphOrch &&
         toolCalls.length === 0 &&
         !shouldContinueToWorkerAfterPlanner &&
         Boolean(activeStage?.hasReviewer) &&
@@ -4379,12 +4458,14 @@ export class AgentSessionRunner {
       const shouldAutoContinueLength =
         toolCalls.length === 0 &&
         lastFinishReason === "length" &&
+        !shouldAdvanceGraphStage &&
         !shouldContinueToWorkerAfterPlanner &&
         !shouldRunReviewerPass &&
         lengthContinues < 2
 
       const isFinalStepOfRun =
         toolCalls.length === 0 &&
+        !shouldAdvanceGraphStage &&
         !shouldContinueToWorkerAfterPlanner &&
         !shouldRunReviewerPass &&
         !shouldAutoContinueLength
@@ -4404,7 +4485,7 @@ export class AgentSessionRunner {
           finishReason: lastFinishReason,
           billingMode: provider && isSubscriptionBilling(provider) ? "subscription" : "per_token",
           ...(isFinalStepOfRun ? { turnDurationMs: Date.now() - runStartedAt } : {}),
-          ...(shouldRunReviewerPass ? { internalDraft: true } : {}),
+          ...(shouldRunReviewerPass || shouldAdvanceGraphStage ? { internalDraft: true } : {}),
           ...(thinkingSignatureAcc ? { thinkingSignature: thinkingSignatureAcc } : {}),
           ...(activeStage
             ? {
@@ -4423,6 +4504,22 @@ export class AgentSessionRunner {
       })
 
       this.maybePublishContextStatus(auth, sessionId)
+
+      if (shouldAdvanceGraphStage) {
+        const fromLabel = activeStage?.roleLabel || `Stage ${graphStageIndex + 1}`
+        const toLabel = activeStage?.nextGraphStageLabel || `Stage ${graphStageIndex + 2}`
+        graphStageIndex++
+        this.bus.publish({
+          type: "session.delta_reset",
+          userId: currentSession.userId,
+          sessionId,
+          payload: { runId, reason: "graph_stage_handoff" },
+        })
+        pendingInternalNudges.push(
+          `[Handoff: ${fromLabel} → ${toLabel}] Continue from the previous block's output according to your assigned block instructions.`
+        )
+        continue
+      }
 
       if (shouldContinueToWorkerAfterPlanner) {
         plannerSteps = 4 // exit planner stage cleanly so next step enters worker
@@ -5055,20 +5152,151 @@ export class AgentSessionRunner {
       }
     }
 
-    // 0b4. Isolated Subagent Delegation & Plugin `agents/*.md` Execution (depth-capped at 1)
+    // 0b4. Dynamic Model-Created Subagents + Isolated Delegation (depth-capped at 1)
+    if (name === "subagent_create") {
+      if (runCtx?.isSubagent) {
+        return { ok: false, error: "Subagents cannot create nested subagents (max depth = 1)." }
+      }
+      const rawName = String(args.name || "").trim()
+      const role = String(args.role || rawName).trim()
+      const systemPrompt = String(args.system_prompt || "").trim()
+      if (!rawName || !systemPrompt) {
+        return { ok: false, error: "Both 'name' and 'system_prompt' are required." }
+      }
+      const slug = rawName
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 48) || generateId("sub")
+      const rawPreset = String(args.tool_preset || "research").toLowerCase()
+      const toolPreset: SubagentToolPreset = (
+        ["read_only", "research", "coding", "full"].includes(rawPreset) ? rawPreset : "research"
+      ) as SubagentToolPreset
+      const effortRaw = typeof args.effort === "string" ? args.effort.trim().toLowerCase() : ""
+      const effort = (
+        ["minimal", "low", "medium", "high", "xhigh", "max"].includes(effortRaw) ? effortRaw : ""
+      ) as EffortLevel | ""
+      const created: CustomSubagentDef = {
+        id: generateId("sa"),
+        name: slug,
+        role: role.slice(0, 80),
+        description: typeof args.description === "string" ? args.description.trim().slice(0, 300) : "",
+        systemPrompt: systemPrompt.slice(0, 8000),
+        ...(typeof args.model === "string" && args.model.trim() ? { model: args.model.trim().slice(0, 140) } : {}),
+        ...(effort ? { effort } : {}),
+        toolPreset,
+        ...(Array.isArray(args.allowed_tools)
+          ? { allowedTools: args.allowed_tools.map(String).map((s) => s.trim()).filter(Boolean).slice(0, 40) }
+          : {}),
+        maxSteps:
+          typeof args.max_steps === "number" && Number.isFinite(args.max_steps)
+            ? Math.max(1, Math.min(15, Math.round(args.max_steps)))
+            : 10,
+        createdAt: new Date().toISOString(),
+      }
+      const latestSess = (await this.getSession(session.id)) || session
+      const existingList = this.extractCustomSubagents(latestSess)
+      const nextList = [
+        ...existingList.filter((s) => s.name.toLowerCase() !== slug.toLowerCase()),
+        created,
+      ].slice(-16)
+      await this.patchSessionMetadata(session.id, { customSubagents: nextList })
+      this.bus.publish({
+        type: "session.updated",
+        userId: session.userId,
+        sessionId: session.id,
+        payload: { action: "subagent_created", subagent: created },
+      })
+      return {
+        ok: true,
+        subagent: created,
+        totalCustomSubagents: nextList.length,
+        hint: `Invoke this subagent via agent_delegate(agent_name="${created.name}", task="...") or agent_delegate_parallel.`,
+      }
+    }
+
+    if (name === "subagent_list") {
+      const latestSess = (await this.getSession(session.id)) || session
+      const custom = this.extractCustomSubagents(latestSess)
+      const pluginAgents = (runCtx?.activePlugins || [])
+        .filter((p) => p.enabled)
+        .flatMap((p) =>
+          p.agents.map((a) => ({
+            ref: `${p.slug}:${a.id}`,
+            name: a.name,
+            plugin: p.name,
+            description: a.description,
+            model: a.model || null,
+          }))
+        )
+      return { ok: true, customSubagents: custom, pluginSubagents: pluginAgents }
+    }
+
     if (name === "agent_delegate") {
       if (runCtx?.isSubagent) {
         return { ok: false, error: "Nested subagent delegation is disabled (max depth = 1)." }
       }
+      const rawPreset = typeof args.tool_preset === "string" ? args.tool_preset.toLowerCase() : undefined
+      const toolPreset =
+        rawPreset && ["read_only", "research", "coding", "full"].includes(rawPreset)
+          ? (rawPreset as SubagentToolPreset)
+          : undefined
       return await this.runDelegatedSubagent(auth, session, runId, {
         task: String(args.task || ""),
         agentName: typeof args.agent_name === "string" ? args.agent_name : undefined,
-        readonly: args.readonly !== false,
+        role: typeof args.role === "string" ? args.role : undefined,
+        systemPrompt: typeof args.system_prompt === "string" ? args.system_prompt : undefined,
+        model: typeof args.model === "string" ? args.model : undefined,
+        effort: typeof args.effort === "string" ? (args.effort as EffortLevel) : undefined,
+        toolPreset,
+        allowedTools: Array.isArray(args.allowed_tools) ? args.allowed_tools.map(String) : undefined,
+        readonly: toolPreset ? toolPreset === "read_only" || toolPreset === "research" : args.readonly !== false,
         contextFiles: Array.isArray(args.context_files) ? args.context_files.map(String) : undefined,
         maxSteps: typeof args.max_steps === "number" ? args.max_steps : 10,
         activePlugins: runCtx?.activePlugins || [],
         signal,
       })
+    }
+
+    if (name === "agent_delegate_parallel") {
+      if (runCtx?.isSubagent) {
+        return { ok: false, error: "Nested subagent delegation is disabled (max depth = 1)." }
+      }
+      const rawTasks = Array.isArray(args.tasks) ? (args.tasks as Array<Record<string, unknown>>) : []
+      if (rawTasks.length === 0) {
+        return { ok: false, error: "tasks array with 1-5 subagent task objects is required." }
+      }
+      const sliced = rawTasks.slice(0, 5)
+      const results = await Promise.all(
+        sliced.map((item, idx) => {
+          const rawPreset = typeof item.tool_preset === "string" ? item.tool_preset.toLowerCase() : undefined
+          const toolPreset =
+            rawPreset && ["read_only", "research", "coding", "full"].includes(rawPreset)
+              ? (rawPreset as SubagentToolPreset)
+              : undefined
+          return this.runDelegatedSubagent(auth, session, runId, {
+            task: String(item.task || ""),
+            agentName: typeof item.agent_name === "string" ? item.agent_name : undefined,
+            role: typeof item.role === "string" ? item.role : `Subagent #${idx + 1}`,
+            systemPrompt: typeof item.system_prompt === "string" ? item.system_prompt : undefined,
+            model: typeof item.model === "string" ? item.model : undefined,
+            effort: typeof item.effort === "string" ? (item.effort as EffortLevel) : undefined,
+            toolPreset,
+            allowedTools: Array.isArray(item.allowed_tools) ? item.allowed_tools.map(String) : undefined,
+            readonly: toolPreset ? toolPreset === "read_only" || toolPreset === "research" : item.readonly !== false,
+            contextFiles: Array.isArray(item.context_files) ? item.context_files.map(String) : undefined,
+            maxSteps: typeof item.max_steps === "number" ? item.max_steps : 10,
+            activePlugins: runCtx?.activePlugins || [],
+            signal,
+          })
+        })
+      )
+      return {
+        ok: results.every((r) => r.ok),
+        count: results.length,
+        succeeded: results.filter((r) => r.ok).length,
+        results,
+      }
     }
 
     // 0b5. Dynamic Plugin MCP Server Tools (`mcp__<server>__<tool>`)
@@ -5533,9 +5761,19 @@ export class AgentSessionRunner {
     }
   }
 
+  private extractCustomSubagents(session: SessionRecord): CustomSubagentDef[] {
+    const raw = session.metadata?.customSubagents
+    if (!Array.isArray(raw)) return []
+    return raw.filter(
+      (item): item is CustomSubagentDef =>
+        Boolean(item && typeof item === "object" && typeof (item as CustomSubagentDef).name === "string")
+    )
+  }
+
   /**
    * Runs an isolated subagent loop (own clean context window, max 15 steps, depth=1) to offload
-   * heavy exploration/analysis or invoke specialized plugin agents (`agents/*.md`).
+   * heavy exploration/analysis, invoke model-created custom subagents (`subagent_create` or inline),
+   * or invoke specialized plugin agents (`agents/*.md`).
    */
   private async runDelegatedSubagent(
     auth: AuthContext,
@@ -5544,29 +5782,86 @@ export class AgentSessionRunner {
     opts: {
       task: string
       agentName?: string
+      role?: string
+      systemPrompt?: string
+      model?: string
+      effort?: EffortLevel
+      toolPreset?: SubagentToolPreset
+      allowedTools?: string[]
       readonly: boolean
       contextFiles?: string[]
       maxSteps: number
       activePlugins: InstalledPlugin[]
       signal?: AbortSignal
     }
-  ): Promise<{ ok: boolean; agent: string; steps: number; report: string; error?: string }> {
+  ): Promise<{
+    ok: boolean
+    subagentId: string
+    agent: string
+    role: string
+    model: string
+    toolPreset: SubagentToolPreset
+    steps: number
+    durationMs: number
+    report: string
+    error?: string
+  }> {
+    const subagentId = generateId("srun")
+    const startedAt = Date.now()
     const task = opts.task.trim()
-    if (!task) return { ok: false, agent: "subagent", steps: 0, report: "", error: "task is required" }
+    if (!task) {
+      return {
+        ok: false,
+        subagentId,
+        agent: "subagent",
+        role: opts.role || "Subagent",
+        model: opts.model || session.model,
+        toolPreset: opts.toolPreset || "read_only",
+        steps: 0,
+        durationMs: 0,
+        report: "",
+        error: "task is required",
+      }
+    }
 
+    const latestSess = (await this.getSession(session.id)) || session
+    const customList = this.extractCustomSubagents(latestSess)
+    const customHit = opts.agentName
+      ? customList.find((s) => s.name.toLowerCase() === opts.agentName!.trim().toLowerCase()) || null
+      : null
     const pluginAgentHit =
-      opts.agentName && this.plugins ? this.plugins.findActiveAgent(opts.activePlugins, opts.agentName) : null
-    const agentLabel = pluginAgentHit
-      ? `${pluginAgentHit.plugin.name}:${pluginAgentHit.agent.name}`
-      : opts.agentName || (opts.readonly ? "research-subagent" : "worker-subagent")
-
-    const maxSteps = Math.max(1, Math.min(15, Math.round(opts.maxSteps || 10)))
-    const allowedByPlugin =
-      pluginAgentHit?.agent.tools && pluginAgentHit.agent.tools.length > 0
-        ? new Set(pluginAgentHit.agent.tools.map((t) => t.toLowerCase()))
+      !customHit && opts.agentName && this.plugins
+        ? this.plugins.findActiveAgent(opts.activePlugins, opts.agentName)
         : null
 
-    const readonlyNames = new Set([
+    const effectivePreset: SubagentToolPreset =
+      opts.toolPreset ||
+      customHit?.toolPreset ||
+      (opts.readonly ? "research" : "coding")
+    const isReadonlyMode = effectivePreset === "read_only" || effectivePreset === "research"
+
+    const agentLabel = customHit
+      ? customHit.name
+      : pluginAgentHit
+        ? `${pluginAgentHit.plugin.name}:${pluginAgentHit.agent.name}`
+        : opts.agentName || (opts.role ? opts.role.toLowerCase().replace(/[^a-z0-9-]+/g, "-") : isReadonlyMode ? "research-subagent" : "worker-subagent")
+    const roleLabel =
+      opts.role ||
+      customHit?.role ||
+      pluginAgentHit?.agent.name ||
+      (isReadonlyMode ? "Research Subagent" : "Coding Subagent")
+
+    const maxSteps = Math.max(1, Math.min(15, Math.round(opts.maxSteps || customHit?.maxSteps || 10)))
+    const explicitAllowed =
+      opts.allowedTools && opts.allowedTools.length > 0
+        ? new Set(opts.allowedTools.map((t) => t.toLowerCase()))
+        : customHit?.allowedTools && customHit.allowedTools.length > 0
+          ? new Set(customHit.allowedTools.map((t) => t.toLowerCase()))
+          : pluginAgentHit?.agent.tools && pluginAgentHit.agent.tools.length > 0
+            ? new Set(pluginAgentHit.agent.tools.map((t) => t.toLowerCase()))
+            : null
+
+    const readOnlyFileTools = new Set([
       "sandbox_list_files",
       "sandbox_read_file",
       "sandbox_grep",
@@ -5576,25 +5871,30 @@ export class AgentSessionRunner {
       "sandbox_git_diff",
       "session_temp_read",
       "session_temp_list",
-      "web_search",
-      "web_fetch",
     ])
+    const researchTools = new Set([...readOnlyFileTools, "web_search", "web_fetch"])
     const basePool: CanonicalToolDefinition[] = [
       ...SANDBOX_TOOLS,
       ...WEB_TOOLS,
-      ...SESSION_TEMP_TOOLS.filter((t) => t.name === "session_temp_read" || t.name === "session_temp_list"),
+      ...(effectivePreset === "full"
+        ? SESSION_TEMP_TOOLS
+        : SESSION_TEMP_TOOLS.filter((t) => t.name === "session_temp_read" || t.name === "session_temp_list")),
     ]
     const subTools = basePool.filter((t) => {
-      if (opts.readonly && !readonlyNames.has(t.name)) return false
-      if (allowedByPlugin && !allowedByPlugin.has(t.name.toLowerCase())) return false
+      if (effectivePreset === "read_only" && !readOnlyFileTools.has(t.name)) return false
+      if (effectivePreset === "research" && !researchTools.has(t.name)) return false
+      if (effectivePreset === "coding" && (t.name === "web_search" || t.name === "web_fetch")) return false
+      if (explicitAllowed && !explicitAllowed.has(t.name.toLowerCase())) return false
       return true
     })
 
     const subSystem = [
-      pluginAgentHit?.agent.systemPrompt ||
-        "You are a focused engineering subagent running inside Lessgravity Engine. Complete the assigned subtask thoroughly using the available tools, then return a concise, high-signal report with exact file paths and line numbers.",
-      opts.readonly
-        ? "MODE: READ-ONLY. Inspect and analyze; do not attempt to modify files."
+      opts.systemPrompt?.trim() ||
+        customHit?.systemPrompt ||
+        pluginAgentHit?.agent.systemPrompt ||
+        `You are a focused specialist subagent (${roleLabel}) running inside Lessgravity Engine. Complete the assigned subtask thoroughly using the available tools, then return a concise, high-signal report with exact file paths and line numbers.`,
+      isReadonlyMode
+        ? "MODE: READ-ONLY. Inspect, search, and analyze; do not modify files."
         : "MODE: WORKSPACE EXECUTION. Complete the focused edit/check cleanly inside the sandbox.",
       opts.contextFiles && opts.contextFiles.length > 0
         ? `PRIORITY_FILES_TO_INSPECT: ${opts.contextFiles.join(", ")}`
@@ -5607,96 +5907,221 @@ export class AgentSessionRunner {
       { role: "system", content: subSystem },
       { role: "user", content: task },
     ]
-    const subModel = pluginAgentHit?.agent.model || session.model
+    const subModel = opts.model || customHit?.model || pluginAgentHit?.agent.model || session.model
+    const subEffort = opts.effort || (customHit?.effort || undefined)
+    let resolvedSubModel = subModel
     let finalReport = ""
     let stepsDone = 0
 
-    for (let s = 0; s < maxSteps; s++) {
-      if (opts.signal?.aborted) {
-        return { ok: false, agent: agentLabel, steps: stepsDone, report: finalReport, error: "Subagent cancelled" }
-      }
-      stepsDone = s + 1
-      this.publishStage(
-        session.userId,
-        session.id,
-        parentRunId,
-        "tool_running",
-        `Субагент (${agentLabel}) · шаг ${stepsDone}/${maxSteps}...`
-      )
-      const res = await this.router.dispatchChat(
-        auth,
-        {
-          model: subModel,
-          messages,
-          tools: subTools.length > 0 ? subTools : undefined,
-          stream: false,
-          sessionId: session.id,
-        },
-        "agent_session",
-        opts.signal
-      )
-      finalReport = (res.content || "").trim()
-      const calls = res.toolCalls || []
-      messages.push({
-        role: "assistant",
-        content: res.content || "",
-        thinking: res.thinking,
-        thinkingSignature: res.thinkingSignature,
-        toolCalls: calls.length > 0 ? calls : undefined,
-      })
-      if (calls.length === 0) break
+    this.bus.publish({
+      type: "session.subagent",
+      userId: session.userId,
+      sessionId: session.id,
+      payload: {
+        runId: parentRunId,
+        subagentId,
+        agent: agentLabel,
+        role: roleLabel,
+        model: subModel,
+        toolPreset: effectivePreset,
+        status: "started",
+        step: 0,
+        maxSteps,
+        taskPreview: task.slice(0, 180),
+      },
+    })
 
-      for (const tc of calls) {
-        let parsedArgs: Record<string, unknown> = {}
-        try {
-          parsedArgs = JSON.parse(tc.arguments || "{}") as Record<string, unknown>
-        } catch (err) {
+    try {
+      for (let s = 0; s < maxSteps; s++) {
+        if (opts.signal?.aborted) {
+          this.bus.publish({
+            type: "session.subagent",
+            userId: session.userId,
+            sessionId: session.id,
+            payload: {
+              runId: parentRunId,
+              subagentId,
+              agent: agentLabel,
+              role: roleLabel,
+              model: resolvedSubModel,
+              toolPreset: effectivePreset,
+              status: "error",
+              step: stepsDone,
+              maxSteps,
+              error: "Subagent cancelled",
+            },
+          })
+          return {
+            ok: false,
+            subagentId,
+            agent: agentLabel,
+            role: roleLabel,
+            model: resolvedSubModel,
+            toolPreset: effectivePreset,
+            steps: stepsDone,
+            durationMs: Date.now() - startedAt,
+            report: finalReport,
+            error: "Subagent cancelled",
+          }
+        }
+        stepsDone = s + 1
+        this.publishStage(
+          session.userId,
+          session.id,
+          parentRunId,
+          "tool_running",
+          `Субагент (${roleLabel}) · шаг ${stepsDone}/${maxSteps}...`
+        )
+        this.bus.publish({
+          type: "session.subagent",
+          userId: session.userId,
+          sessionId: session.id,
+          payload: {
+            runId: parentRunId,
+            subagentId,
+            agent: agentLabel,
+            role: roleLabel,
+            model: resolvedSubModel,
+            toolPreset: effectivePreset,
+            status: "step",
+            step: stepsDone,
+            maxSteps,
+          },
+        })
+        const res = await this.router.dispatchChat(
+          auth,
+          {
+            model: subModel,
+            reasoningEffort: subEffort,
+            messages,
+            tools: subTools.length > 0 ? subTools : undefined,
+            stream: false,
+            sessionId: session.id,
+          },
+          "agent_session",
+          opts.signal
+        )
+        if (res.resolvedModel) resolvedSubModel = res.resolvedModel
+        finalReport = (res.content || "").trim()
+        const calls = res.toolCalls || []
+        messages.push({
+          role: "assistant",
+          content: res.content || "",
+          thinking: res.thinking,
+          thinkingSignature: res.thinkingSignature,
+          toolCalls: calls.length > 0 ? calls : undefined,
+        })
+        if (calls.length === 0) break
+
+        for (const tc of calls) {
+          let parsedArgs: Record<string, unknown> = {}
+          try {
+            parsedArgs = JSON.parse(tc.arguments || "{}") as Record<string, unknown>
+          } catch (err) {
+            messages.push({
+              role: "tool",
+              toolCallId: tc.id,
+              toolName: tc.name,
+              content: JSON.stringify({
+                ok: false,
+                error: `Invalid JSON arguments: ${err instanceof Error ? err.message : String(err)}`,
+              }),
+            })
+            continue
+          }
+          const allowed = subTools.some((t) => t.name === tc.name)
+          let toolOut: unknown
+          if (!allowed) {
+            toolOut = { ok: false, error: `Tool '${tc.name}' is not permitted in this subagent.` }
+          } else {
+            try {
+              toolOut = await this.executeToolCall(
+                auth,
+                session,
+                parentRunId,
+                tc.id,
+                tc.name,
+                parsedArgs,
+                opts.signal,
+                { activePlugins: opts.activePlugins, isSubagent: true }
+              )
+            } catch (err) {
+              toolOut = { ok: false, error: err instanceof Error ? err.message : String(err) }
+            }
+          }
+          const rawStr = typeof toolOut === "string" ? toolOut : JSON.stringify(toolOut)
           messages.push({
             role: "tool",
             toolCallId: tc.id,
             toolName: tc.name,
-            content: JSON.stringify({
-              ok: false,
-              error: `Invalid JSON arguments: ${err instanceof Error ? err.message : String(err)}`,
-            }),
+            content: trimToolResultForPrompt(rawStr, 0),
           })
-          continue
         }
-        const allowed = subTools.some((t) => t.name === tc.name)
-        let toolOut: unknown
-        if (!allowed) {
-          toolOut = { ok: false, error: `Tool '${tc.name}' is not permitted in this subagent.` }
-        } else {
-          try {
-            toolOut = await this.executeToolCall(
-              auth,
-              session,
-              parentRunId,
-              tc.id,
-              tc.name,
-              parsedArgs,
-              opts.signal,
-              { activePlugins: opts.activePlugins, isSubagent: true }
-            )
-          } catch (err) {
-            toolOut = { ok: false, error: err instanceof Error ? err.message : String(err) }
-          }
-        }
-        const rawStr = typeof toolOut === "string" ? toolOut : JSON.stringify(toolOut)
-        messages.push({
-          role: "tool",
-          toolCallId: tc.id,
-          toolName: tc.name,
-          content: trimToolResultForPrompt(rawStr, 0),
-        })
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      this.bus.publish({
+        type: "session.subagent",
+        userId: session.userId,
+        sessionId: session.id,
+        payload: {
+          runId: parentRunId,
+          subagentId,
+          agent: agentLabel,
+          role: roleLabel,
+          model: resolvedSubModel,
+          toolPreset: effectivePreset,
+          status: "error",
+          step: stepsDone,
+          maxSteps,
+          error: msg,
+        },
+      })
+      return {
+        ok: false,
+        subagentId,
+        agent: agentLabel,
+        role: roleLabel,
+        model: resolvedSubModel,
+        toolPreset: effectivePreset,
+        steps: stepsDone,
+        durationMs: Date.now() - startedAt,
+        report: finalReport,
+        error: msg,
       }
     }
 
+    const reportText = finalReport.slice(0, 16_000) || "(subagent completed without text summary)"
+    const durationMs = Date.now() - startedAt
+    this.bus.publish({
+      type: "session.subagent",
+      userId: session.userId,
+      sessionId: session.id,
+      payload: {
+        runId: parentRunId,
+        subagentId,
+        agent: agentLabel,
+        role: roleLabel,
+        model: resolvedSubModel,
+        toolPreset: effectivePreset,
+        status: "completed",
+        step: stepsDone,
+        maxSteps,
+        durationMs,
+        reportPreview: reportText.slice(0, 300),
+      },
+    })
+
     return {
       ok: true,
+      subagentId,
       agent: agentLabel,
+      role: roleLabel,
+      model: resolvedSubModel,
+      toolPreset: effectivePreset,
       steps: stepsDone,
-      report: finalReport.slice(0, 16_000) || "(subagent completed without text summary)",
+      durationMs,
+      report: reportText,
     }
   }
 

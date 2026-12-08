@@ -604,20 +604,106 @@ export const WEB_TOOLS: CanonicalToolDefinition[] = [
 
 export const DELEGATION_TOOLS: CanonicalToolDefinition[] = [
   {
+    name: "subagent_create",
+    description:
+      "Create and register a reusable specialized subagent for this session with its own name, role, system prompt, optional model, and tool access preset. Once created, invoke it anytime via `agent_delegate` or `agent_delegate_parallel`.",
+    parameters: {
+      type: "object",
+      properties: {
+        name: {
+          type: "string",
+          description: "Unique short identifier for this subagent (e.g. 'security-auditor', 'test-writer', 'docs-researcher')",
+        },
+        role: {
+          type: "string",
+          description: "Human-readable role title (e.g. 'Security Auditor', 'Frontend Reviewer')",
+        },
+        system_prompt: {
+          type: "string",
+          description: "Focused instructions, expertise, output format, and constraints for this subagent",
+        },
+        description: {
+          type: "string",
+          description: "Brief 1-sentence summary of when to use this subagent",
+        },
+        model: {
+          type: "string",
+          description: "Optional model ID (or provider:model) to run this subagent on; defaults to current session model",
+        },
+        effort: {
+          type: "string",
+          enum: ["minimal", "low", "medium", "high", "xhigh", "max"],
+          description: "Optional reasoning effort level for this subagent",
+        },
+        tool_preset: {
+          type: "string",
+          enum: ["read_only", "research", "coding", "full"],
+          description:
+            "Tool permission preset: 'read_only' (inspect files/git), 'research' (read files + web search/fetch), 'coding' (read/write/edit/run sandbox commands), 'full' (all sandbox + web + temp tools). Default 'research'.",
+        },
+        allowed_tools: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional explicit whitelist of tool names to further restrict this subagent",
+        },
+        max_steps: {
+          type: "number",
+          description: "Default max tool steps for this subagent (1-15, default 10)",
+        },
+      },
+      required: ["name", "role", "system_prompt"],
+    },
+  },
+  {
+    name: "subagent_list",
+    description: "List all custom subagents created in this session and all available plugin subagents.",
+    parameters: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
     name: "agent_delegate",
     description:
-      "Delegate a focused subtask (e.g. broad codebase exploration, security audit, log analysis, or invoking a specialized plugin agent from AVAILABLE_PLUGIN_AGENTS) to an isolated subagent with its own clean context window. Returns a concise report without bloating your main context.",
+      "Delegate a focused subtask to an isolated subagent with its own clean context window. You can invoke a session-created custom subagent (`subagent_create`), a plugin agent (`AVAILABLE_PLUGIN_AGENTS`), OR define a custom ad-hoc subagent inline by specifying `role`/`system_prompt`/`model`/`tool_preset`. Returns a concise structured report without bloating main context.",
     parameters: {
       type: "object",
       properties: {
         task: { type: "string", description: "Clear self-contained task description and expected output format" },
         agent_name: {
           type: "string",
-          description: "Optional specialized plugin agent id/name from AVAILABLE_PLUGIN_AGENTS",
+          description: "Optional name of a subagent created via subagent_create or listed in AVAILABLE_PLUGIN_AGENTS",
+        },
+        role: {
+          type: "string",
+          description: "Optional role title when spawning an ad-hoc custom subagent inline (e.g. 'Database Debugger')",
+        },
+        system_prompt: {
+          type: "string",
+          description: "Optional custom system prompt for an inline subagent (overrides default instructions)",
+        },
+        model: {
+          type: "string",
+          description: "Optional model ID (or provider:model) to run this subagent on",
+        },
+        effort: {
+          type: "string",
+          enum: ["minimal", "low", "medium", "high", "xhigh", "max"],
+          description: "Optional reasoning effort level",
+        },
+        tool_preset: {
+          type: "string",
+          enum: ["read_only", "research", "coding", "full"],
+          description: "Tool preset ('read_only' | 'research' | 'coding' | 'full'). Overrides `readonly` when provided.",
+        },
+        allowed_tools: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional explicit tool whitelist",
         },
         readonly: {
           type: "boolean",
-          description: "Restrict subagent strictly to read-only inspection/search tools (default true)",
+          description: "Legacy flag: restrict subagent strictly to read-only inspection/search tools (default true unless tool_preset is 'coding'/'full')",
         },
         context_files: {
           type: "array",
@@ -630,6 +716,37 @@ export const DELEGATION_TOOLS: CanonicalToolDefinition[] = [
         },
       },
       required: ["task"],
+    },
+  },
+  {
+    name: "agent_delegate_parallel",
+    description:
+      "Spawn 2 to 5 independent isolated subagents concurrently and return all of their reports together. Ideal for parallel codebase exploration, multi-angle reviews, or splitting independent modules.",
+    parameters: {
+      type: "object",
+      properties: {
+        tasks: {
+          type: "array",
+          description: "Array of 2-5 independent subagent task specifications to execute in parallel",
+          items: {
+            type: "object",
+            properties: {
+              task: { type: "string", description: "Self-contained subtask prompt" },
+              agent_name: { type: "string", description: "Optional saved/plugin subagent name" },
+              role: { type: "string", description: "Optional inline role title" },
+              system_prompt: { type: "string", description: "Optional inline system prompt" },
+              model: { type: "string", description: "Optional model ID" },
+              effort: { type: "string", enum: ["minimal", "low", "medium", "high", "xhigh", "max"] },
+              tool_preset: { type: "string", enum: ["read_only", "research", "coding", "full"] },
+              readonly: { type: "boolean" },
+              context_files: { type: "array", items: { type: "string" } },
+              max_steps: { type: "number" },
+            },
+            required: ["task"],
+          },
+        },
+      },
+      required: ["tasks"],
     },
   },
 ]
@@ -677,7 +794,10 @@ const TOOL_STAGE_LABELS: Record<string, { label: string; detailKey?: string }> =
   skill_load: { label: "Загрузка скилла плагина...", detailKey: "skill" },
   web_search: { label: "Поиск в интернете...", detailKey: "query" },
   web_fetch: { label: "Чтение веб-страницы...", detailKey: "url" },
+  subagent_create: { label: "Создание субагента...", detailKey: "name" },
+  subagent_list: { label: "Список субагентов..." },
   agent_delegate: { label: "Запуск субагента...", detailKey: "agent_name" },
+  agent_delegate_parallel: { label: "Параллельный запуск субагентов..." },
 }
 
 export function describeToolStage(

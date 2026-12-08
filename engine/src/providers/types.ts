@@ -20,18 +20,77 @@ export type AccountTier = "ultra" | "max" | "pro" | "plus" | "team" | "payg" | "
 export type AuthType = "oauth" | "api_key" | "session_token" | "relay"
 export type EffortLevel = "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
 export type OrchestratorRoleId = "planner" | "worker" | "reviewer" | "fast"
-export type OrchestratorMode = "smart_stages" | "always_pipeline" | "single_chain"
+export type OrchestratorMode = "smart_stages" | "always_pipeline" | "single_chain" | "graph"
+export type OrchestratorNodeKind = "input" | "router" | "model" | "balancer" | "synthesizer"
+export type OrchestratorLoadStrategy =
+  | "highest_quota"
+  | "tiered_priority"
+  | "round_robin"
+  | "weighted"
+  | "lowest_latency"
+export type OrchestratorConditionType =
+  | "always"
+  | "default"
+  | "simple_chat"
+  | "complex_task"
+  | "code"
+  | "keywords"
+  | "regex"
+  | "long_context"
+  | "on_error"
 
 export interface OrchestratorRoleConfig {
   enabled: boolean
   model: string
+  /** Optional provider/service lock (e.g. "antigravity", "claude", "openai", "deepseek"). */
+  provider?: string
   fallbackModels?: string[]
   effort?: EffortLevel | ""
   instruction?: string
+  /** Relative load weight (1-100) for weighted distribution. */
+  loadWeight?: number
+}
+
+export interface OrchestratorGraphNode {
+  id: string
+  kind: OrchestratorNodeKind
+  label: string
+  x: number
+  y: number
+  roleHint?: OrchestratorRoleId | "custom"
+  model?: string
+  provider?: string
+  fallbackModels?: string[]
+  effort?: EffortLevel | ""
+  taskPrompt?: string
+  loadWeight?: number
+  conditionType?: OrchestratorConditionType
+  conditionValue?: string
+  balanceStrategy?: OrchestratorLoadStrategy
+  fanOutMode?: "select_one" | "sequential_pipeline" | "parallel_synthesize"
+  maxSteps?: number
+  enabled?: boolean
+}
+
+export interface OrchestratorGraphEdge {
+  id: string
+  source: string
+  target: string
+  label?: string
+  conditionType?: OrchestratorConditionType
+  conditionValue?: string
+  weight?: number
+}
+
+export interface OrchestratorGraph {
+  nodes: OrchestratorGraphNode[]
+  edges: OrchestratorGraphEdge[]
 }
 
 export interface OrchestratorSchema {
   mode: OrchestratorMode
+  uiMode?: "simple" | "graph"
+  loadStrategy?: OrchestratorLoadStrategy
   description?: string
   roles: {
     planner?: OrchestratorRoleConfig
@@ -39,6 +98,23 @@ export interface OrchestratorSchema {
     reviewer?: OrchestratorRoleConfig
     fast?: OrchestratorRoleConfig
   }
+  graph?: OrchestratorGraph
+}
+
+export type SubagentToolPreset = "read_only" | "research" | "coding" | "full"
+
+export interface CustomSubagentDef {
+  id: string
+  name: string
+  role: string
+  description?: string
+  systemPrompt: string
+  model?: string
+  effort?: EffortLevel | ""
+  toolPreset: SubagentToolPreset
+  allowedTools?: string[]
+  maxSteps?: number
+  createdAt: string
 }
 
 export type SessionPlanStepStatus = "pending" | "in_progress" | "done" | "failed" | "skipped"
@@ -343,6 +419,7 @@ export interface CanonicalChatRequest {
   thinkingBudget?: number
   reasoningEffort?: EffortLevel
   overrideFallbackModels?: string[]
+  overrideProvider?: string
   overrideStrategy?: "highest_quota" | "tiered_priority" | "round_robin" | "lowest_latency"
   sessionId?: string
   metadata?: Record<string, unknown>

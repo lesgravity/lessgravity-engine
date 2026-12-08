@@ -37,8 +37,10 @@ export interface ServerSettings {
   autoCompactAtPct: number
   /** Re-read LIVE quotas of all enabled accounts in the background every `quotaPollIntervalSec`. */
   autoQuotaRefreshEnabled: boolean
-  /** Automatically update Docker server image when a MAJOR version mismatch is detected. */
+  /** Automatically update Docker server image when a MAJOR version mismatch is detected (legacy boolean). */
   serverAutoUpdateEnabled: boolean
+  /** Policy for server auto-updates: "always" | "incompatible_only" | "manual". */
+  serverAutoUpdatePolicy: "always" | "incompatible_only" | "manual"
   /** Optional pinned server version tag (e.g. "2.0"); empty = latest compatible. */
   pinnedServerVersion: string
   /** Enforce strict server-side sandbox jail (namespace/path isolation + stripped secrets). */
@@ -49,6 +51,10 @@ export interface ServerSettings {
   terminalCompactOutput: boolean
   /** Allow regular users to run isolated personal server-side plugins (e.g. personal Telegram bots). */
   allowUserServerPlugins: boolean
+  /** Automatically update shared/global server plugins in the background. */
+  serverPluginAutoUpdate: boolean
+  /** Background plugin update check interval in minutes (15-1440). */
+  pluginUpdateCheckIntervalMin: number
 }
 
 export const DEFAULT_SERVER_SETTINGS: ServerSettings = {
@@ -84,11 +90,14 @@ export const DEFAULT_SERVER_SETTINGS: ServerSettings = {
   autoCompactAtPct: 0.75,
   autoQuotaRefreshEnabled: true,
   serverAutoUpdateEnabled: true,
+  serverAutoUpdatePolicy: "incompatible_only",
   pinnedServerVersion: "",
   sandboxStrictIsolation: true,
   maxTerminalsPerSession: 6,
   terminalCompactOutput: true,
   allowUserServerPlugins: true,
+  serverPluginAutoUpdate: true,
+  pluginUpdateCheckIntervalMin: 60,
 }
 
 export interface UserAgentPreferences {
@@ -99,6 +108,16 @@ export interface UserAgentPreferences {
   autoRotateOn429?: boolean
   autoRefreshOn401?: boolean
   autoSkipOn403?: boolean
+  /** Global auto-update toggle for this user's own personal plugins (`scope === "user"`). */
+  pluginAutoUpdate?: boolean
+  /** Preferred client UI theme key (e.g. "obsidian", "midnight-violet", "emerald-matrix", "daylight"). */
+  appTheme?: string
+  /** Preferred client UI language ("auto" | "ru" | "en"). */
+  appLanguage?: "auto" | "ru" | "en"
+  /** Client app auto-update policy ("always" | "incompatible_only" | "manual"). */
+  clientAutoUpdatePolicy?: "always" | "incompatible_only" | "manual"
+  compactUi?: boolean
+  desktopNotifications?: boolean
 }
 
 export interface EffectiveAgentSettings {
@@ -110,6 +129,12 @@ export interface EffectiveAgentSettings {
   autoRotateOn429: boolean
   autoRefreshOn401: boolean
   autoSkipOn403: boolean
+  pluginAutoUpdate: boolean
+  appTheme: string
+  appLanguage: "auto" | "ru" | "en"
+  clientAutoUpdatePolicy: "always" | "incompatible_only" | "manual"
+  compactUi: boolean
+  desktopNotifications: boolean
 }
 
 export interface UserQuotas {
@@ -481,6 +506,8 @@ export class EngineDatabase {
         capabilities_json TEXT NOT NULL DEFAULT '["agent"]',
         permissions_json TEXT NOT NULL DEFAULT '[]',
         files_json TEXT NOT NULL DEFAULT '{}',
+        auto_update INTEGER,
+        update_meta_json TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -524,6 +551,8 @@ export class EngineDatabase {
       ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS capabilities_json TEXT NOT NULL DEFAULT '["agent"]';
       ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS permissions_json TEXT NOT NULL DEFAULT '[]';
       ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS files_json TEXT NOT NULL DEFAULT '{}';
+      ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS auto_update INTEGER;
+      ALTER TABLE installed_plugins ADD COLUMN IF NOT EXISTS update_meta_json TEXT NOT NULL DEFAULT '{}';
       ALTER TABLE users ADD COLUMN IF NOT EXISTS preferences_json TEXT NOT NULL DEFAULT '{}';
       UPDATE request_logs
         SET estimated_cost_usd = 0, cost_native = 0, cost_source = 'subscription'
@@ -778,6 +807,21 @@ export class EngineDatabase {
     if (typeof patch.autoRotateOn429 === "boolean") next.autoRotateOn429 = patch.autoRotateOn429
     if (typeof patch.autoRefreshOn401 === "boolean") next.autoRefreshOn401 = patch.autoRefreshOn401
     if (typeof patch.autoSkipOn403 === "boolean") next.autoSkipOn403 = patch.autoSkipOn403
+    if (typeof patch.pluginAutoUpdate === "boolean") next.pluginAutoUpdate = patch.pluginAutoUpdate
+    if (typeof patch.appTheme === "string" && patch.appTheme.trim()) {
+      next.appTheme = patch.appTheme.trim().slice(0, 40)
+    }
+    if (patch.appLanguage && ["auto", "ru", "en"].includes(patch.appLanguage)) {
+      next.appLanguage = patch.appLanguage
+    }
+    if (
+      patch.clientAutoUpdatePolicy &&
+      ["always", "incompatible_only", "manual"].includes(patch.clientAutoUpdatePolicy)
+    ) {
+      next.clientAutoUpdatePolicy = patch.clientAutoUpdatePolicy
+    }
+    if (typeof patch.compactUi === "boolean") next.compactUi = patch.compactUi
+    if (typeof patch.desktopNotifications === "boolean") next.desktopNotifications = patch.desktopNotifications
 
     await this.execute("UPDATE users SET preferences_json = ?, updated_at = ? WHERE id = ?", [
       JSON.stringify(next),
@@ -800,6 +844,12 @@ export class EngineDatabase {
       autoRotateOn429: prefs.autoRotateOn429 ?? srv.autoRotateOn429,
       autoRefreshOn401: prefs.autoRefreshOn401 ?? srv.autoRefreshOn401,
       autoSkipOn403: prefs.autoSkipOn403 ?? srv.autoSkipOn403,
+      pluginAutoUpdate: prefs.pluginAutoUpdate ?? true,
+      appTheme: prefs.appTheme || "obsidian",
+      appLanguage: prefs.appLanguage || "auto",
+      clientAutoUpdatePolicy: prefs.clientAutoUpdatePolicy || "incompatible_only",
+      compactUi: prefs.compactUi ?? false,
+      desktopNotifications: prefs.desktopNotifications ?? true,
     }
   }
 

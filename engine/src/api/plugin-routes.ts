@@ -153,6 +153,62 @@ export function registerPluginRoutes(
     }
   })
 
+  app.post("/api/plugins/check-updates", { preHandler: authService.requireAuth }, async (req) => {
+    return await plugins.checkAllVisibleUpdates(req.auth!)
+  })
+
+  app.post("/api/plugins/update-all", { preHandler: authService.requireAuth }, async (req) => {
+    const body = (req.body || {}) as { checkFirst?: boolean }
+    const result = await plugins.updateAllEditablePlugins(req.auth!, { checkFirst: Boolean(body.checkFirst) })
+    await database.addAuditLog({
+      actorUserId: req.auth!.userId,
+      action: "plugin.update_all",
+      targetType: "plugin",
+      details: { updatedCount: result.updatedCount, failedCount: result.failedCount },
+      ipAddress: req.ip,
+    })
+    return result
+  })
+
+  app.post("/api/plugins/:id/check-update", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const existing = await plugins.getById(id)
+    if (!existing) return reply.code(404).send({ error: { message: "Plugin not found" } })
+    const canSee =
+      existing.scope === "global" ||
+      existing.ownerUserId === req.auth!.userId ||
+      req.auth!.role === "admin"
+    if (!canSee) return reply.code(403).send({ error: { message: "Forbidden" } })
+    return await plugins.checkPluginUpdate(id)
+  })
+
+  app.post("/api/plugins/:id/update", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const existing = await plugins.getById(id)
+    if (!existing) return reply.code(404).send({ error: { message: "Plugin not found" } })
+    if (req.auth!.role !== "admin" && existing.ownerUserId !== req.auth!.userId) {
+      return reply.code(403).send({ error: { message: "Cannot update another user's or shared plugin" } })
+    }
+    try {
+      const result = await plugins.updatePluginFromSource(id)
+      await database.addAuditLog({
+        actorUserId: req.auth!.userId,
+        action: "plugin.update",
+        targetType: "plugin",
+        targetId: id,
+        details: {
+          slug: existing.slug,
+          previousVersion: result.previousVersion,
+          newVersion: result.newVersion,
+        },
+        ipAddress: req.ip,
+      })
+      return { ...result, plugin: stripHeavyFiles(result.plugin, false) }
+    } catch (err) {
+      return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+    }
+  })
+
   app.patch("/api/plugins/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
     const existing = await plugins.getById(id)

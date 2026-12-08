@@ -251,6 +251,19 @@ export interface PluginRuntimeStatus {
   logsTail?: PluginRuntimeLogEntry[]
 }
 
+export interface PluginUpdateMeta {
+  latestVersion?: string | null
+  updateAvailable?: boolean
+  lastCheckedAt?: string | null
+  lastUpdatedAt?: string | null
+  lastUpdateError?: string | null
+  latestRef?: string | null
+  latestCommitSha?: string | null
+  installedCommitSha?: string | null
+  releaseNotes?: string | null
+  releaseUrl?: string | null
+}
+
 export interface InstalledPlugin {
   id: string
   ownerUserId: string | null
@@ -285,6 +298,12 @@ export interface InstalledPlugin {
   /** Per-user personal setting values & toggle override for global plugins (attached dynamically per requesting user). */
   userSettingsValues?: Record<string, unknown>
   userEnabledOverride?: boolean | null
+  /** Per-plugin auto-update preference: null/undefined = inherit global toggle, true = enabled, false = disabled. */
+  autoUpdate?: boolean | null
+  /** Effective auto-update state after combining global scope policy and per-plugin toggle. */
+  effectiveAutoUpdate?: boolean
+  /** Remote source update check metadata (GitHub releases / default branch version & SHA). */
+  updateMeta?: PluginUpdateMeta
   /** Authorization hints computed for the current authenticated user. */
   canEdit?: boolean
   canDelete?: boolean
@@ -320,4 +339,6 @@ export interface PluginImportBundle {
   hooks?: PluginHookDef[]
   settingsSchema?: PluginSettingField[]
   settingsValues?: Record<string, unknown>
+  autoUpdate?: boolean | null
+  updateMeta?: PluginUpdateMeta
 }

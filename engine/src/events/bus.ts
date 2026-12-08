@@ -9,6 +9,7 @@ export interface EngineEvent {
     | "session.thinking"
     | "session.tool_call"
     | "session.tool_result"
+    | "session.subagent"
     | "session.stage"
     | "session.plan"
     | "session.queue"

@@ -180,6 +180,9 @@ export function registerUpdateRoutes(
       availableDesktopVersions: catalog.desktopReleases.slice(0, 15),
       availableEngineVersions: catalog.engineReleases.slice(0, 15),
       serverAutoUpdateEnabled: settings.serverAutoUpdateEnabled !== false,
+      serverAutoUpdatePolicy:
+        settings.serverAutoUpdatePolicy ||
+        (settings.serverAutoUpdateEnabled === false ? "manual" : "incompatible_only"),
       pinnedServerVersion: settings.pinnedServerVersion || "",
       dockerImage: DOCKER_IMAGE,
       isLocalDeploy: env.isLocalDeploy,
@@ -245,11 +248,19 @@ export function registerUpdateRoutes(
   app.patch("/api/updates/config", { preHandler: authService.requireAdmin }, async (req) => {
     const body = (req.body || {}) as {
       serverAutoUpdateEnabled?: boolean
+      serverAutoUpdatePolicy?: "always" | "incompatible_only" | "manual"
       pinnedServerVersion?: string
     }
     const patch: Record<string, unknown> = {}
-    if (typeof body.serverAutoUpdateEnabled === "boolean") {
+    if (
+      body.serverAutoUpdatePolicy &&
+      ["always", "incompatible_only", "manual"].includes(body.serverAutoUpdatePolicy)
+    ) {
+      patch.serverAutoUpdatePolicy = body.serverAutoUpdatePolicy
+      patch.serverAutoUpdateEnabled = body.serverAutoUpdatePolicy !== "manual"
+    } else if (typeof body.serverAutoUpdateEnabled === "boolean") {
       patch.serverAutoUpdateEnabled = body.serverAutoUpdateEnabled
+      patch.serverAutoUpdatePolicy = body.serverAutoUpdateEnabled ? "incompatible_only" : "manual"
     }
     if (typeof body.pinnedServerVersion === "string") {
       patch.pinnedServerVersion = body.pinnedServerVersion.trim().replace(/^v/i, "")
@@ -270,6 +281,7 @@ export function registerUpdateRoutes(
     return {
       ok: true,
       serverAutoUpdateEnabled: updated.serverAutoUpdateEnabled,
+      serverAutoUpdatePolicy: updated.serverAutoUpdatePolicy,
       pinnedServerVersion: updated.pinnedServerVersion,
     }
   })

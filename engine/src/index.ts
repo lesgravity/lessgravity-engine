@@ -113,6 +113,9 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
   } catch (err) {
     console.warn("[sandbox] personal temp migration skipped:", err instanceof Error ? err.message : err)
   }
+  if (env.logLevel !== "silent") {
+    plugins.startAutoUpdateLoop()
+  }
   accounts.startActiveQuotaRefresher(30_000, () => {
     const s = database.getSettings()
     return {
@@ -206,6 +209,7 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     pluginRuntime,
     sessions,
     close: async () => {
+      plugins.stopAutoUpdateLoop()
       await pluginRuntime.shutdownAll()
       pricingRegistry.stopBackgroundRefresh()
       accounts.stopActiveQuotaRefresher()

@@ -29,7 +29,41 @@ import type {
   PluginSettingField,
   PluginSkill,
   PluginSource,
+  PluginUpdateMeta,
 } from "./types.js"
+
+function compareLooseVersions(a: string, b: string): number {
+  const pa = String(a || "0")
+    .trim()
+    .replace(/^v/i, "")
+    .split(/[.-]/)
+    .map((s) => (/^\d+$/.test(s) ? Number(s) : s))
+  const pb = String(b || "0")
+    .trim()
+    .replace(/^v/i, "")
+    .split(/[.-]/)
+    .map((s) => (/^\d+$/.test(s) ? Number(s) : s))
+  const len = Math.max(pa.length, pb.length)
+  for (let i = 0; i < len; i++) {
+    const va = pa[i] ?? 0
+    const vb = pb[i] ?? 0
+    if (typeof va === "number" && typeof vb === "number") {
+      if (va !== vb) return va > vb ? 1 : -1
+    } else {
+      const cmp = String(va).localeCompare(String(vb))
+      if (cmp !== 0) return cmp > 0 ? 1 : -1
+    }
+  }
+  return 0
+}
+
+export function parseGitHubRepoSpec(raw: string): { owner: string; repo: string } | null {
+  const m = /(?:github\.com\/)?([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+?)(?:\.git)?(?:\/|$)/i.exec(
+    String(raw || "").trim()
+  )
+  if (!m) return null
+  return { owner: m[1], repo: m[2] }
+}
 
 function matchSimpleGlob(filePath: string, pattern: string): boolean {
   const norm = String(pattern || "").replace(/\\/g, "/").replace(/^\.?\//, "")
@@ -189,6 +223,9 @@ const BUILTIN_STARTER_PLUGINS: Array<PluginImportBundle & { slug: string; source
 
 export class PluginManager {
   private runtimeHost: PluginRuntimeHost | null = null
+  private autoUpdateTimer: ReturnType<typeof setInterval> | null = null
+  private autoUpdateInitialTimer: ReturnType<typeof setTimeout> | null = null
+  private autoUpdateRunning = false
 
   constructor(
     private readonly database: EngineDatabase,
@@ -304,6 +341,9 @@ export class PluginManager {
     const ownerUserId = row.owner_user_id ? String(row.owner_user_id) : null
     const isShared = Boolean(row.is_shared)
     const scope: PluginInstallScope = isShared && !ownerUserId ? "global" : "user"
+    const autoUpdate: boolean | null =
+      row.auto_update === null || row.auto_update === undefined ? null : Boolean(row.auto_update)
+    const updateMeta = parseJson<PluginUpdateMeta>(row.update_meta_json, {})
 
     const mapped: InstalledPlugin = {
       id: String(row.id),
@@ -319,6 +359,8 @@ export class PluginManager {
       source: (String(row.source || "local") as PluginSource),
       sourceUrl: String(row.source_url || ""),
       enabled: Boolean(row.enabled),
+      autoUpdate,
+      updateMeta,
       runtime: platformMeta.runtime,
       capabilities: platformMeta.capabilities,
       permissions: platformMeta.permissions,
@@ -469,12 +511,19 @@ export class PluginManager {
       })
     }
 
+    const srvSettings = this.database.getSettings()
+    const userPrefs = await this.database.getUserPreferences(auth.userId)
+    const serverAutoOn = srvSettings.serverPluginAutoUpdate !== false
+    const userAutoOn = userPrefs.pluginAutoUpdate !== false
+
     return rows.map((r) => {
       const p = this.mapRow(r)
       const isOwner = Boolean(p.ownerUserId && p.ownerUserId === auth.userId)
       const canModify = auth.role === "admin" || isOwner
       p.canEdit = canModify
       p.canDelete = canModify && p.source !== "builtin"
+      const scopeGlobalOn = p.scope === "global" ? serverAutoOn : userAutoOn
+      p.effectiveAutoUpdate = scopeGlobalOn && p.autoUpdate !== false
       const ov = overrideMap.get(p.id)
       if (ov) {
         p.userEnabledOverride = ov.enabledOverride
@@ -537,6 +586,30 @@ export class PluginManager {
       )
     }
 
+    const prevUpdateMeta: PluginUpdateMeta = existing
+      ? (() => {
+          try {
+            return JSON.parse(String(existing.update_meta_json || "{}")) as PluginUpdateMeta
+          } catch {
+            return {}
+          }
+        })()
+      : {}
+    const nextUpdateMeta: PluginUpdateMeta = {
+      ...prevUpdateMeta,
+      ...(bundle.updateMeta || {}),
+    }
+    const nextAutoUpdate: number | null =
+      bundle.autoUpdate !== undefined
+        ? bundle.autoUpdate === null
+          ? null
+          : bundle.autoUpdate
+            ? 1
+            : 0
+        : existing && existing.auto_update !== undefined && existing.auto_update !== null
+          ? Number(existing.auto_update)
+          : null
+
     if (existing) {
       const existingFiles = sanitizePluginFiles(
         (() => {
@@ -548,13 +621,16 @@ export class PluginManager {
         })()
       )
       const nextFiles = Object.keys(norm.files).length > 0 ? norm.files : existingFiles
+      const nextEnabled =
+        bundle.enabled === undefined ? (existing.enabled ? 1 : 0) : bundle.enabled === false ? 0 : 1
       await this.database.execute(
         `UPDATE installed_plugins SET
           name = ?, version = ?, description = ?, author = ?, format = ?,
           source = ?, source_url = ?, enabled = ?, manifest_json = ?,
           skills_json = ?, rules_json = ?, agents_json = ?, mcp_servers_json = ?,
           hooks_json = ?, settings_schema_json = ?, settings_values_json = ?,
-          runtime = ?, capabilities_json = ?, permissions_json = ?, files_json = ?, updated_at = ?
+          runtime = ?, capabilities_json = ?, permissions_json = ?, files_json = ?,
+          auto_update = ?, update_meta_json = ?, updated_at = ?
          WHERE id = ?`,
         [
           norm.name,
@@ -564,7 +640,7 @@ export class PluginManager {
           norm.format,
           opts.source || bundle.source || String(existing.source || "local"),
           opts.sourceUrl ?? bundle.sourceUrl ?? String(existing.source_url || ""),
-          bundle.enabled === false ? 0 : 1,
+          nextEnabled,
           JSON.stringify(norm.manifest),
           JSON.stringify(norm.skills),
           JSON.stringify(norm.rules),
@@ -577,6 +653,8 @@ export class PluginManager {
           JSON.stringify(norm.capabilities),
           JSON.stringify(norm.permissions),
           JSON.stringify(nextFiles),
+          nextAutoUpdate,
+          JSON.stringify(nextUpdateMeta),
           now,
           id,
         ]
@@ -587,8 +665,8 @@ export class PluginManager {
           id, owner_user_id, is_shared, slug, name, version, description, author, format,
           source, source_url, enabled, manifest_json, skills_json, rules_json, agents_json,
           mcp_servers_json, hooks_json, settings_schema_json, settings_values_json,
-          runtime, capabilities_json, permissions_json, files_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          runtime, capabilities_json, permissions_json, files_json, auto_update, update_meta_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           id,
           opts.userId,
@@ -614,6 +692,8 @@ export class PluginManager {
           JSON.stringify(norm.capabilities),
           JSON.stringify(norm.permissions),
           JSON.stringify(norm.files),
+          nextAutoUpdate,
+          JSON.stringify(nextUpdateMeta),
           now,
           now,
         ]
@@ -639,6 +719,8 @@ export class PluginManager {
       name: string
       description: string
       enabled: boolean
+      autoUpdate: boolean | null
+      updateMeta: PluginUpdateMeta
       runtime: PluginRuntimeTarget
       capabilities: PluginCapability[]
       permissions: PluginPermission[]
@@ -672,11 +754,28 @@ export class PluginManager {
     nextManifest.permissions = nextPermissions
     const nextFiles =
       patch.files !== undefined ? sanitizePluginFiles(patch.files) : existing.files || {}
+    const nextAutoUpdate: number | null =
+      patch.autoUpdate === undefined
+        ? existing.autoUpdate === null || existing.autoUpdate === undefined
+          ? null
+          : existing.autoUpdate
+            ? 1
+            : 0
+        : patch.autoUpdate === null
+          ? null
+          : patch.autoUpdate
+            ? 1
+            : 0
+    const nextUpdateMeta: PluginUpdateMeta =
+      patch.updateMeta !== undefined
+        ? { ...(existing.updateMeta || {}), ...patch.updateMeta }
+        : existing.updateMeta || {}
     const now = new Date().toISOString()
 
     await this.database.execute(
       `UPDATE installed_plugins SET
-        name = ?, description = ?, enabled = ?, manifest_json = ?, skills_json = ?, rules_json = ?,
+        name = ?, description = ?, enabled = ?, auto_update = ?, update_meta_json = ?,
+        manifest_json = ?, skills_json = ?, rules_json = ?,
         agents_json = ?, mcp_servers_json = ?, hooks_json = ?,
         settings_schema_json = ?, settings_values_json = ?,
         runtime = ?, capabilities_json = ?, permissions_json = ?, files_json = ?, updated_at = ?
@@ -685,6 +784,8 @@ export class PluginManager {
         patch.name !== undefined ? patch.name.trim() || existing.name : existing.name,
         patch.description !== undefined ? patch.description : existing.description,
         patch.enabled === undefined ? (existing.enabled ? 1 : 0) : patch.enabled ? 1 : 0,
+        nextAutoUpdate,
+        JSON.stringify(nextUpdateMeta),
         JSON.stringify(nextManifest),
         JSON.stringify(patch.skills ?? existing.skills),
         JSON.stringify(patch.rules ?? existing.rules),
@@ -1021,6 +1122,7 @@ export class PluginManager {
       })
     )
 
+    const nowIso = new Date().toISOString()
     return await this.installPlugin(
       {
         files,
@@ -1030,6 +1132,14 @@ export class PluginManager {
         author: repoMeta?.owner?.login || owner,
         source: "github",
         sourceUrl: `https://github.com/${owner}/${repo}`,
+        updateMeta: {
+          installedCommitSha: treeJson.sha || null,
+          latestCommitSha: treeJson.sha || null,
+          updateAvailable: false,
+          lastCheckedAt: nowIso,
+          lastUpdatedAt: nowIso,
+          lastUpdateError: null,
+        },
       },
       {
         userId: opts.userId,
@@ -1038,6 +1148,451 @@ export class PluginManager {
         sourceUrl: `https://github.com/${owner}/${repo}`,
       }
     )
+  }
+
+  /**
+   * Computes whether background auto-update is currently allowed for this plugin:
+   *  - Per-plugin toggle `autoUpdate === false` always disables auto-update.
+   *  - Global server toggle (`serverPluginAutoUpdate`) gates all `scope === "global"` plugins.
+   *  - User personal toggle (`userPreferences.pluginAutoUpdate`) gates that user's `scope === "user"` plugins.
+   */
+  async isAutoUpdateEffective(plugin: InstalledPlugin): Promise<boolean> {
+    if (plugin.autoUpdate === false) return false
+    if (plugin.source !== "github" && !parseGitHubRepoSpec(plugin.sourceUrl)) return false
+    if (plugin.scope === "global") {
+      return this.database.getSettings().serverPluginAutoUpdate !== false
+    }
+    if (plugin.ownerUserId) {
+      const prefs = await this.database.getUserPreferences(plugin.ownerUserId)
+      return prefs.pluginAutoUpdate !== false
+    }
+    return true
+  }
+
+  /**
+   * Checks a single plugin's remote GitHub repository (latest release + default branch manifest & tree SHA)
+   * and persists `updateMeta` so the UI immediately shows available updates.
+   */
+  async checkPluginUpdate(id: string): Promise<{
+    ok: boolean
+    pluginId: string
+    supported: boolean
+    currentVersion: string
+    latestVersion: string | null
+    updateAvailable: boolean
+    meta: PluginUpdateMeta
+    error?: string
+  }> {
+    const plugin = await this.getById(id)
+    if (!plugin) {
+      throw new Error("Plugin not found")
+    }
+    const spec = plugin.source === "github" || plugin.sourceUrl.includes("github.com")
+      ? parseGitHubRepoSpec(plugin.sourceUrl)
+      : null
+    if (!spec) {
+      const meta: PluginUpdateMeta = {
+        ...(plugin.updateMeta || {}),
+        updateAvailable: false,
+        lastCheckedAt: new Date().toISOString(),
+        lastUpdateError: null,
+      }
+      return {
+        ok: true,
+        pluginId: plugin.id,
+        supported: false,
+        currentVersion: plugin.version,
+        latestVersion: null,
+        updateAvailable: false,
+        meta,
+      }
+    }
+
+    const ghToken = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || ""
+    const ghHeaders: Record<string, string> = {
+      Accept: "application/vnd.github+json",
+      "User-Agent": "Lessgravity-Engine/2.15",
+    }
+    if (ghToken) ghHeaders.Authorization = `Bearer ${ghToken}`
+
+    const nowIso = new Date().toISOString()
+    try {
+      const [repoRes, relRes] = await Promise.all([
+        fetch(`https://api.github.com/repos/${spec.owner}/${spec.repo}`, {
+          headers: ghHeaders,
+          signal: AbortSignal.timeout(10_000),
+        }),
+        fetch(`https://api.github.com/repos/${spec.owner}/${spec.repo}/releases/latest`, {
+          headers: ghHeaders,
+          signal: AbortSignal.timeout(8_000),
+        }).catch(() => null),
+      ])
+
+      if (!repoRes.ok) {
+        throw new Error(`GitHub API HTTP ${repoRes.status}`)
+      }
+      const repoJson = (await repoRes.json()) as { default_branch?: string }
+      const defaultBranch = repoJson.default_branch || "main"
+
+      let releaseVersion: string | null = null
+      let releaseNotes: string | null = null
+      let releaseUrl: string | null = null
+      if (relRes && relRes.ok) {
+        const relJson = (await relRes.json()) as {
+          tag_name?: string
+          body?: string
+          html_url?: string
+          draft?: boolean
+          prerelease?: boolean
+        }
+        if (relJson.tag_name && !relJson.draft && !relJson.prerelease) {
+          releaseVersion = relJson.tag_name.replace(/^v/i, "").trim()
+          releaseNotes = (relJson.body || "").slice(0, 600) || null
+          releaseUrl = relJson.html_url || null
+        }
+      }
+
+      // Inspect latest commit / tree SHA and manifest version on default branch
+      const treeRes = await fetch(
+        `https://api.github.com/repos/${spec.owner}/${spec.repo}/git/trees/${encodeURIComponent(defaultBranch)}`,
+        { headers: ghHeaders, signal: AbortSignal.timeout(10_000) }
+      ).catch(() => null)
+      let latestSha: string | null = null
+      if (treeRes && treeRes.ok) {
+        const tj = (await treeRes.json()) as { sha?: string }
+        if (tj.sha) latestSha = tj.sha
+      }
+
+      let manifestVersion: string | null = null
+      for (const candidate of ["lessgravity-plugin.json", ".claude-plugin/plugin.json", "plugin.json", "package.json"]) {
+        const rawRes = await fetch(
+          `https://raw.githubusercontent.com/${spec.owner}/${spec.repo}/${encodeURIComponent(defaultBranch)}/${candidate}`,
+          {
+            headers: {
+              "User-Agent": "Lessgravity-Engine/2.15",
+              ...(ghToken ? { Authorization: `Bearer ${ghToken}` } : {}),
+            },
+            signal: AbortSignal.timeout(7_000),
+          }
+        ).catch(() => null)
+        if (rawRes && rawRes.ok) {
+          try {
+            const parsed = JSON.parse(await rawRes.text()) as { version?: string }
+            if (parsed?.version && String(parsed.version).trim()) {
+              manifestVersion = String(parsed.version).trim().replace(/^v/i, "")
+              break
+            }
+          } catch {
+            // try next manifest path
+          }
+        }
+      }
+
+      const latestVersion =
+        manifestVersion && releaseVersion
+          ? compareLooseVersions(manifestVersion, releaseVersion) >= 0
+            ? manifestVersion
+            : releaseVersion
+          : manifestVersion || releaseVersion || plugin.version
+
+      const versionNewer = Boolean(latestVersion && compareLooseVersions(latestVersion, plugin.version) > 0)
+      const installedSha = plugin.updateMeta?.installedCommitSha || null
+      const shaChanged = Boolean(latestSha && installedSha && latestSha !== installedSha)
+      const updateAvailable = versionNewer || shaChanged
+
+      const nextMeta: PluginUpdateMeta = {
+        ...(plugin.updateMeta || {}),
+        latestVersion,
+        updateAvailable,
+        lastCheckedAt: nowIso,
+        lastUpdateError: null,
+        latestRef: defaultBranch,
+        latestCommitSha: latestSha,
+        installedCommitSha: installedSha,
+        releaseNotes,
+        releaseUrl: releaseUrl || `https://github.com/${spec.owner}/${spec.repo}`,
+      }
+
+      await this.database.execute(
+        "UPDATE installed_plugins SET update_meta_json = ?, updated_at = ? WHERE id = ?",
+        [JSON.stringify(nextMeta), nowIso, plugin.id]
+      )
+      if (Boolean(plugin.updateMeta?.updateAvailable) !== updateAvailable) {
+        this.bus.publish({
+          type: "plugins.updated",
+          userId: plugin.ownerUserId,
+          payload: { action: "update_checked", pluginId: plugin.id, updateAvailable, latestVersion },
+        })
+      }
+
+      return {
+        ok: true,
+        pluginId: plugin.id,
+        supported: true,
+        currentVersion: plugin.version,
+        latestVersion,
+        updateAvailable,
+        meta: nextMeta,
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      const nextMeta: PluginUpdateMeta = {
+        ...(plugin.updateMeta || {}),
+        lastCheckedAt: nowIso,
+        lastUpdateError: msg,
+      }
+      await this.database.execute(
+        "UPDATE installed_plugins SET update_meta_json = ? WHERE id = ?",
+        [JSON.stringify(nextMeta), plugin.id]
+      )
+      return {
+        ok: false,
+        pluginId: plugin.id,
+        supported: true,
+        currentVersion: plugin.version,
+        latestVersion: plugin.updateMeta?.latestVersion || null,
+        updateAvailable: Boolean(plugin.updateMeta?.updateAvailable),
+        meta: nextMeta,
+        error: msg,
+      }
+    }
+  }
+
+  /**
+   * Manually (or automatically) updates an installed plugin from its remote GitHub source,
+   * preserving `enabled`, `autoUpdate`, `settingsValues`, ownership, and restarting its runtime worker.
+   */
+  async updatePluginFromSource(id: string): Promise<{
+    ok: boolean
+    plugin: InstalledPlugin
+    previousVersion: string
+    newVersion: string
+    updated: boolean
+  }> {
+    const existing = await this.getById(id)
+    if (!existing) throw new Error("Plugin not found")
+    const spec = parseGitHubRepoSpec(existing.sourceUrl)
+    if (!spec) {
+      throw new Error(`Плагин «${existing.name}» не привязан к GitHub-репозиторию и не может быть обновлён удалённо`)
+    }
+    const previousVersion = existing.version
+    const refreshed = await this.importFromGitHub(`${spec.owner}/${spec.repo}`, {
+      userId: existing.ownerUserId,
+      isShared: existing.isShared,
+    })
+    // Preserve previous enabled & autoUpdate flags explicitly (importFromGitHub preserves settingsValues)
+    const finalPlugin =
+      refreshed.enabled !== existing.enabled || refreshed.autoUpdate !== existing.autoUpdate
+        ? (await this.updatePlugin(refreshed.id, {
+            enabled: existing.enabled,
+            autoUpdate: existing.autoUpdate ?? null,
+          })) || refreshed
+        : refreshed
+
+    this.bus.publish({
+      type: "plugins.updated",
+      userId: finalPlugin.ownerUserId,
+      payload: {
+        action: "plugin_updated",
+        pluginId: finalPlugin.id,
+        name: finalPlugin.name,
+        previousVersion,
+        newVersion: finalPlugin.version,
+      },
+    })
+    return {
+      ok: true,
+      plugin: finalPlugin,
+      previousVersion,
+      newVersion: finalPlugin.version,
+      updated:
+        finalPlugin.version !== previousVersion ||
+        (Boolean(finalPlugin.updateMeta?.installedCommitSha) &&
+          finalPlugin.updateMeta?.installedCommitSha !== existing.updateMeta?.installedCommitSha),
+    }
+  }
+
+  async checkAllVisibleUpdates(auth: AuthContext): Promise<{
+    checked: number
+    updatesAvailable: number
+    results: Array<{
+      pluginId: string
+      name: string
+      supported: boolean
+      currentVersion: string
+      latestVersion: string | null
+      updateAvailable: boolean
+      error?: string
+    }>
+  }> {
+    const visible = await this.listVisiblePlugins(auth)
+    const results: Array<{
+      pluginId: string
+      name: string
+      supported: boolean
+      currentVersion: string
+      latestVersion: string | null
+      updateAvailable: boolean
+      error?: string
+    }> = []
+    for (const p of visible) {
+      if (p.source === "builtin") continue
+      const r = await this.checkPluginUpdate(p.id)
+      results.push({
+        pluginId: p.id,
+        name: p.name,
+        supported: r.supported,
+        currentVersion: r.currentVersion,
+        latestVersion: r.latestVersion,
+        updateAvailable: r.updateAvailable,
+        ...(r.error ? { error: r.error } : {}),
+      })
+    }
+    return {
+      checked: results.filter((r) => r.supported).length,
+      updatesAvailable: results.filter((r) => r.updateAvailable).length,
+      results,
+    }
+  }
+
+  async updateAllEditablePlugins(
+    auth: AuthContext,
+    opts?: { checkFirst?: boolean }
+  ): Promise<{
+    updatedCount: number
+    failedCount: number
+    items: Array<{
+      pluginId: string
+      name: string
+      ok: boolean
+      previousVersion?: string
+      newVersion?: string
+      error?: string
+    }>
+  }> {
+    if (opts?.checkFirst) {
+      await this.checkAllVisibleUpdates(auth)
+    }
+    const visible = await this.listVisiblePlugins(auth)
+    const candidates = visible.filter(
+      (p) =>
+        p.canEdit !== false &&
+        (p.source === "github" || Boolean(parseGitHubRepoSpec(p.sourceUrl))) &&
+        Boolean(p.updateMeta?.updateAvailable)
+    )
+    const items: Array<{
+      pluginId: string
+      name: string
+      ok: boolean
+      previousVersion?: string
+      newVersion?: string
+      error?: string
+    }> = []
+    for (const p of candidates) {
+      try {
+        const res = await this.updatePluginFromSource(p.id)
+        items.push({
+          pluginId: p.id,
+          name: p.name,
+          ok: true,
+          previousVersion: res.previousVersion,
+          newVersion: res.newVersion,
+        })
+      } catch (err) {
+        items.push({
+          pluginId: p.id,
+          name: p.name,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+    }
+    return {
+      updatedCount: items.filter((i) => i.ok).length,
+      failedCount: items.filter((i) => !i.ok).length,
+      items,
+    }
+  }
+
+  /**
+   * Executes one background pass across all GitHub-sourced plugins, checking updates and
+   * automatically applying them ONLY when both global scope setting AND per-plugin toggle allow it.
+   */
+  async runAutoUpdatePass(): Promise<{
+    checked: number
+    autoUpdated: Array<{ pluginId: string; name: string; previousVersion: string; newVersion: string }>
+  }> {
+    if (this.autoUpdateRunning) return { checked: 0, autoUpdated: [] }
+    this.autoUpdateRunning = true
+    const autoUpdated: Array<{ pluginId: string; name: string; previousVersion: string; newVersion: string }> = []
+    let checked = 0
+    try {
+      const rows = await this.database.query<Record<string, unknown>>(
+        "SELECT * FROM installed_plugins WHERE source = 'github' OR source_url LIKE '%github.com%'"
+      )
+      for (const r of rows) {
+        const plugin = this.mapRow(r)
+        const check = await this.checkPluginUpdate(plugin.id).catch(() => null)
+        if (!check || !check.supported) continue
+        checked++
+        if (!check.updateAvailable) continue
+        const allowed = await this.isAutoUpdateEffective(plugin)
+        if (!allowed) continue
+        try {
+          const applied = await this.updatePluginFromSource(plugin.id)
+          autoUpdated.push({
+            pluginId: plugin.id,
+            name: applied.plugin.name,
+            previousVersion: applied.previousVersion,
+            newVersion: applied.newVersion,
+          })
+          this.bus.publish({
+            type: "plugins.updated",
+            userId: applied.plugin.ownerUserId,
+            payload: {
+              action: "auto_updated",
+              pluginId: applied.plugin.id,
+              name: applied.plugin.name,
+              previousVersion: applied.previousVersion,
+              newVersion: applied.newVersion,
+            },
+          })
+        } catch {
+          // non-fatal, logged on update_meta_json next pass
+        }
+      }
+    } finally {
+      this.autoUpdateRunning = false
+    }
+    return { checked, autoUpdated }
+  }
+
+  startAutoUpdateLoop(): void {
+    this.stopAutoUpdateLoop()
+    const getIntervalMs = () => {
+      const min = Number(this.database.getSettings().pluginUpdateCheckIntervalMin || 60)
+      return Math.max(15, Math.min(1440, min)) * 60_000
+    }
+    // Gentle first check 90s after boot, then periodic checks
+    this.autoUpdateInitialTimer = setTimeout(() => {
+      this.runAutoUpdatePass().catch(() => {})
+    }, 90_000)
+    this.autoUpdateInitialTimer.unref?.()
+    this.autoUpdateTimer = setInterval(() => {
+      this.runAutoUpdatePass().catch(() => {})
+    }, getIntervalMs())
+    this.autoUpdateTimer.unref?.()
+  }
+
+  stopAutoUpdateLoop(): void {
+    if (this.autoUpdateInitialTimer) {
+      clearTimeout(this.autoUpdateInitialTimer)
+      this.autoUpdateInitialTimer = null
+    }
+    if (this.autoUpdateTimer) {
+      clearInterval(this.autoUpdateTimer)
+      this.autoUpdateTimer = null
+    }
   }
 
   private readonly ghSearchCache = new Map<

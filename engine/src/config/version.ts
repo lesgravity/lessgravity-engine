@@ -7,7 +7,7 @@
  * - Second number (`MINOR`): incremental improvements / bugfixes that do NOT break
  *   cross-compatibility and do NOT force an update.
  */
-export const ENGINE_VERSION = "2.14"
+export const ENGINE_VERSION = "2.15"
 
 export interface ParsedVersion {
   major: number

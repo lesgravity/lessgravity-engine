@@ -27,6 +27,7 @@ import type { OAuthManager } from "./oauth.js"
 import { pricingRegistry } from "./pricing.js"
 import {
   activeRoles,
+  collectOrchestratorModels,
   normalizeOrchestrator,
   ORCHESTRATOR_ROLE_LABELS,
   pickOrchestratorStage,
@@ -493,25 +494,15 @@ export class GatewayRouter {
       const visibleRoutes = (await this.listModelRoutes(auth)).filter((r) => r.enabled)
 
       const computeProfileMetrics = (rt: ModelRouteRule) => {
-        const roles = activeRoles(rt.orchestrator)
-        const allRoleModels: string[] = []
-        for (const { cfg } of roles) {
-          if (cfg.model) allRoleModels.push(cfg.model)
-          for (const fb of cfg.fallbackModels || []) {
-            if (fb) allRoleModels.push(fb)
-          }
-        }
+        const collected = collectOrchestratorModels(rt.orchestrator)
         const profileModels = Array.from(
           new Set(
-            (allRoleModels.length > 0 ? allRoleModels : [rt.targetModel, ...(rt.fallbackModels || [])]).filter(Boolean)
+            (collected.models.length > 0 ? collected.models : [rt.targetModel, ...(rt.fallbackModels || [])]).filter(
+              Boolean
+            )
           )
         )
-        const orchestratorRoles = roles.map(({ role, cfg }) => ({
-          role,
-          label: ORCHESTRATOR_ROLE_LABELS[role],
-          model: cfg.model,
-          ...(cfg.effort ? { effort: cfg.effort } : {}),
-        }))
+        const orchestratorRoles = collected.nodeSummaries.slice(0, 8)
         const provSet = new Set<ProviderId>()
         const readyAccs = new Set<string>()
         const totalAccs = new Set<string>()
@@ -779,8 +770,9 @@ export class GatewayRouter {
   } | null> {
     const route = await this.findMatchingRoute(auth, requestedModel)
     if (!route) return null
-    const stage = pickOrchestratorStage(route.orchestrator, ctx)
-    return { route, stage, strategy: route.strategy }
+    const dispatchSequence = ctx.dispatchSequence ?? this.rrCounter++
+    const stage = pickOrchestratorStage(route.orchestrator, { ...ctx, dispatchSequence })
+    return { route, stage, strategy: stage.overrideStrategy || route.strategy }
   }
 
   private isBackgroundTaskPrompt(req: CanonicalChatRequest): boolean {
@@ -804,13 +796,13 @@ export class GatewayRouter {
     const routes = (await this.listModelRoutes(auth)).filter((r) => r.enabled)
 
     let primaryModel = req.model
-    let targetProvider = ""
+    let targetProvider = req.overrideProvider ? req.overrideProvider.trim().toLowerCase() : ""
     let fallbackModels: string[] = Array.isArray(req.overrideFallbackModels)
       ? [...req.overrideFallbackModels]
       : []
     const effectiveAgent = await this.database.getEffectiveAgentSettings(auth.userId)
     let strategy = req.overrideStrategy || effectiveAgent.rotationStrategy
-    let matchedRoute = Boolean(req.overrideFallbackModels || req.overrideStrategy)
+    let matchedRoute = Boolean(req.overrideFallbackModels || req.overrideStrategy || req.overrideProvider)
 
     // Explicit provider prefix support: e.g. "provider:model-id"
     if (primaryModel.includes(":")) {
@@ -844,10 +836,39 @@ export class GatewayRouter {
           }
         }
         if (matched) {
-          primaryModel = rule.targetModel
-          if (rule.targetProvider) targetProvider = rule.targetProvider
-          fallbackModels = rule.fallbackModels
-          strategy = rule.strategy
+          if (rule.orchestrator?.mode === "graph" && rule.orchestrator.graph?.nodes?.length) {
+            const lastUser = [...req.messages].reverse().find((m) => m.role === "user")
+            const userPrompt =
+              typeof lastUser?.content === "string"
+                ? lastUser.content
+                : Array.isArray(lastUser?.content)
+                  ? lastUser.content
+                      .map((p) => (p.type === "text" ? p.text : ""))
+                      .join(" ")
+                  : ""
+            const stage = pickOrchestratorStage(rule.orchestrator, {
+              step: 0,
+              toolStepsInRun: 0,
+              isSimpleChat: userPrompt.length > 0 && userPrompt.length < 140 && !userPrompt.includes("```"),
+              hasPlan: false,
+              userPrompt,
+              dispatchSequence: this.rrCounter++,
+            })
+            primaryModel = stage.model
+            if (stage.provider) targetProvider = stage.provider
+            else if (rule.targetProvider) targetProvider = rule.targetProvider
+            fallbackModels = stage.fallbackModels
+            strategy = stage.overrideStrategy || rule.strategy
+          } else {
+            primaryModel = rule.targetModel
+            if (rule.orchestrator?.roles?.worker?.provider) {
+              targetProvider = rule.orchestrator.roles.worker.provider
+            } else if (rule.targetProvider) {
+              targetProvider = rule.targetProvider
+            }
+            fallbackModels = rule.fallbackModels
+            strategy = rule.strategy
+          }
           matchedRoute = true
           break
         }
@@ -947,9 +968,17 @@ export class GatewayRouter {
 
     const allCandidates: CandidateEntry[] = []
     for (let modelIdx = 0; modelIdx < modelSequence.length; modelIdx++) {
-      const candidateModel = modelSequence[modelIdx]
+      let candidateModel = modelSequence[modelIdx]
+      let candidateProvider = modelIdx === 0 ? targetProvider : ""
+      if (candidateModel.includes(":")) {
+        const [prov, rest] = candidateModel.split(":", 2)
+        if (rest) {
+          candidateProvider = prov.trim().toLowerCase()
+          candidateModel = rest.trim()
+        }
+      }
       for (const acc of eligibleAccounts) {
-        if (targetProvider && acc.provider !== targetProvider) continue
+        if (candidateProvider && acc.provider !== candidateProvider) continue
         const resolved = resolveAccountVariantModel(acc, candidateModel, req.reasoningEffort)
         if (resolved) {
           allCandidates.push({
