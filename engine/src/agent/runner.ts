@@ -44,6 +44,7 @@ import {
   selectCompactionBoundary,
   summaryBudget,
   trimForPrompt,
+  trimToolResultCacheStable,
   trimToolResultForPrompt,
   type CompactionRecord,
 } from "./context.js"
@@ -3572,12 +3573,12 @@ export class AgentSessionRunner {
     )
 
     const engineeringDiscipline = [
-      "ENGINEERING_DISCIPLINE:",
-      "1. Read before editing: locate symbols with `sandbox_grep`/`sandbox_glob` (or `pc_grep`/`pc_glob`), then inspect exact line ranges via `read_file(start_line, end_line)`. Never edit blindly from memory.",
-      "2. Surgical minimal diffs: prefer `sandbox_edit_file` / `sandbox_apply_patch` (or `pc_edit_file` / `pc_apply_patch`) with unique surrounding context instead of rewriting entire files. Never leave dead code, placeholders, or hardcoded hacks.",
-      "3. Verify after editing: run real typecheck, lint, build, or unit tests in a persistent terminal (`terminal_open` + `terminal_exec`) and report actual observed results. Never fabricate file paths, command outputs, or passing tests.",
-      "4. Anti-thrashing: if an edit or command fails twice with the same error, stop and diagnose the root cause (re-read the failing lines, inspect diff/status, or ask via `session_ask_user`) rather than retrying identically.",
-      "5. Workspace workflow matrix: use `sandbox_*` for fast autonomous work on synced/sandbox files; use `followg_project_inspect` + `followg_sync_paths` to pull only relevant project folders from PC; use `pc_*` or `terminal_open(target='pc')` for direct local PC execution/verification; use `subagent_create`, `agent_delegate`, and `agent_delegate_parallel` to create specialized subagents (with custom system prompt, role, model, and tool preset) and run independent research/coding/review tasks in isolated contexts without bloating your main window.",
+      "ENGINEERING_DISCIPLINE (TOKEN-EFFICIENT):",
+      "1. Explore smartly & save tokens: map unfamiliar files with `sandbox_file_outline`/`pc_file_outline` and locate symbols with `grep(output_mode='files'|'count')` BEFORE full reads. For large or minified files (up to 64MB!), NEVER dump the whole file — use `read_file(pattern=...)` (match-centered snippets!), `read_file(ranges=[...])`, `head_lines`/`tail_lines`, or `read_files` to read up to 8 related files in ONE call.",
+      "2. Surgical minimal edits: prefer `edit_file` (supports `old_text`->`new_text`, `start_line`+`end_line`, `insert_after`/`insert_before`, `insert_at_line`, `regex: true`) or `apply_patch` (atomic multi-edit) instead of rewriting whole files. Never leave dead code, placeholders, or hardcoded hacks.",
+      "3. Verify cleanly: run builds/tests in a persistent terminal (`terminal_open` + `terminal_exec`), using `filter_pattern` / `tail_lines` on noisy commands so you never dump megabytes of logs into context. Report actual observed results; never fabricate paths or outputs.",
+      "4. Anti-thrashing: if an edit or command fails twice with the same error, stop and diagnose the root cause (re-read failing lines, inspect diff/status, or ask via `session_ask_user`) rather than retrying identically.",
+      "5. Workspace workflow matrix: use `sandbox_*` for fast autonomous work on synced/sandbox files; use `followg_project_inspect` + `followg_sync_paths` to pull only relevant project folders from PC; use `pc_*` or `terminal_open(target='pc')` for direct local PC execution/verification; use `subagent_create`, `agent_delegate`, and `agent_delegate_parallel` to isolate heavy exploration/reviews in subagents without bloating your main context.",
       "6. Safety & scope: never run destructive commands (`rm -rf`, force pushes, dropping data) without explicit user intent. Always match the user's language in explanations and plans.",
     ].join("\n")
 
@@ -3766,32 +3767,30 @@ export class AgentSessionRunner {
   private trimCanonicalContent(
     role: SessionMessageRecord["role"],
     content: CanonicalMessage["content"],
-    toolRecencyIndex = 99
+    opts?: { cacheStable?: boolean; toolRecencyIndex?: number }
   ): CanonicalMessage["content"] {
     if (typeof content !== "string") return content
     if (role === "tool") {
-      return trimToolResultForPrompt(content, toolRecencyIndex, "результат инструмента сокращён")
+      if (opts?.cacheStable !== false) {
+        return trimToolResultCacheStable(
+          content,
+          CONTEXT_COMPACT_DEFAULTS.cacheStableToolResultChars,
+          "результат инструмента сокращён"
+        )
+      }
+      return trimToolResultForPrompt(content, opts?.toolRecencyIndex ?? 99, "результат инструмента сокращён")
     }
     return trimForPrompt(content, CONTEXT_COMPACT_DEFAULTS.maxMessageChars, "сообщение сокращено")
   }
 
   private toCanonicalHistory(messages: SessionMessageRecord[]): CanonicalMessage[] {
     const sanitized = sanitizeKeptMessages(messages)
-    // Pre-compute recency index from the end for every tool message (0 = newest tool result = 24KB budget)
-    const toolRecencyByIdx = new Map<number, number>()
-    let toolSeenFromEnd = 0
-    for (let i = sanitized.length - 1; i >= 0; i--) {
-      if (sanitized[i].role === "tool") {
-        toolRecencyByIdx.set(i, toolSeenFromEnd++)
-      }
-    }
-    const mapped: CanonicalMessage[] = sanitized.map((m, idx) => ({
+    // Cache-stable serialization: every tool message gets a FIXED deterministic cap (16KB) that
+    // NEVER mutates as newer steps append, preserving 85-95% KV prefix cache hits across multi-step runs!
+    // Rolling auto-compaction cleanly summarizes older history once the window threshold is approached.
+    const mapped: CanonicalMessage[] = sanitized.map((m) => ({
       role: m.role,
-      content: this.trimCanonicalContent(
-        m.role,
-        this.buildCanonicalMessageContent(m),
-        toolRecencyByIdx.get(idx) ?? 99
-      ),
+      content: this.trimCanonicalContent(m.role, this.buildCanonicalMessageContent(m), { cacheStable: true }),
       thinking: m.thinking || undefined,
       thinkingSignature:
         typeof m.usage?.thinkingSignature === "string" && m.usage.thinkingSignature
@@ -5567,6 +5566,11 @@ export class AgentSessionRunner {
               command,
               source: "agent",
               waitMs: typeof args.wait_ms === "number" ? args.wait_ms : undefined,
+              maxChars: typeof args.max_chars === "number" ? args.max_chars : undefined,
+              filterPattern: typeof args.filter_pattern === "string" ? args.filter_pattern : undefined,
+              caseInsensitive: typeof args.case_insensitive === "boolean" ? args.case_insensitive : undefined,
+              headLines: typeof args.head_lines === "number" ? args.head_lines : undefined,
+              tailLines: typeof args.tail_lines === "number" ? args.tail_lines : undefined,
               runId,
               toolCallId,
               permissionMode: permMode,
@@ -5596,8 +5600,13 @@ export class AgentSessionRunner {
               fromCommand: typeof args.from_command === "number" ? args.from_command : undefined,
               toCommand: typeof args.to_command === "number" ? args.to_command : undefined,
               order: args.order === "desc" ? "desc" : args.order === "asc" ? "asc" : undefined,
+              filterPattern: typeof args.filter_pattern === "string" ? args.filter_pattern : undefined,
+              caseInsensitive: typeof args.case_insensitive === "boolean" ? args.case_insensitive : undefined,
+              headLines: typeof args.head_lines === "number" ? args.head_lines : undefined,
+              tailLines: typeof args.tail_lines === "number" ? args.tail_lines : undefined,
               fromOffset: typeof args.from_offset === "number" ? args.from_offset : undefined,
               maxLines: typeof args.max_lines === "number" ? args.max_lines : undefined,
+              maxChars: typeof args.max_chars === "number" ? args.max_chars : undefined,
               permissionMode: permMode,
               signal,
             })
@@ -5680,13 +5689,57 @@ export class AgentSessionRunner {
           if (trackedState?.pcPath && this.canUsePcCapability(session, "followg_stat_read")) {
             await this.refreshTrackedFileFromPcIfNewer(session, normPath, trackedState.pcPath, signal).catch(() => {})
           }
+          const rawRanges = Array.isArray(args.ranges)
+            ? (args.ranges as Array<Record<string, unknown>>)
+                .filter((r) => r && typeof r === "object")
+                .map((r) => ({
+                  startLine: Number(r.start_line ?? r.startLine ?? 1),
+                  endLine: Number(r.end_line ?? r.endLine ?? 1),
+                }))
+            : undefined
           const readRes = this.sandbox.readFile(session.sandboxPath, targetPath, {
             startLine: typeof args.start_line === "number" ? args.start_line : undefined,
             endLine: typeof args.end_line === "number" ? args.end_line : undefined,
+            headLines: typeof args.head_lines === "number" ? args.head_lines : undefined,
+            tailLines: typeof args.tail_lines === "number" ? args.tail_lines : undefined,
+            ranges: rawRanges && rawRanges.length > 0 ? rawRanges : undefined,
+            pattern: typeof args.pattern === "string" ? args.pattern : undefined,
+            caseInsensitive: Boolean(args.case_insensitive),
+            fixedStrings: Boolean(args.fixed_strings),
+            contextLines: typeof args.context_lines === "number" ? args.context_lines : undefined,
+            maxMatches: typeof args.max_matches === "number" ? args.max_matches : undefined,
+            colStart: typeof args.col_start === "number" ? args.col_start : undefined,
+            colEnd: typeof args.col_end === "number" ? args.col_end : undefined,
+            maxLineChars: typeof args.max_line_chars === "number" ? args.max_line_chars : undefined,
             numbered: true,
           })
           const globRules = collectGlobRules(readRes.path)
           return { ok: true, ...readRes, ...(globRules.length > 0 ? { appliedPluginRules: globRules } : {}) }
+        }
+        case "sandbox_read_files": {
+          const rawFiles = Array.isArray(args.files) ? (args.files as Array<Record<string, unknown>>) : []
+          const specs = rawFiles.map((f) => ({
+            path: String(f?.path || ""),
+            startLine: typeof f?.start_line === "number" ? f.start_line : undefined,
+            endLine: typeof f?.end_line === "number" ? f.end_line : undefined,
+            headLines: typeof f?.head_lines === "number" ? f.head_lines : undefined,
+            tailLines: typeof f?.tail_lines === "number" ? f.tail_lines : undefined,
+            pattern: typeof f?.pattern === "string" ? f.pattern : undefined,
+            fixedStrings: Boolean(f?.fixed_strings),
+            caseInsensitive: Boolean(f?.case_insensitive),
+          }))
+          const batch = this.sandbox.readFilesBatch(session.sandboxPath, specs, {
+            maxTotalChars: typeof args.max_total_chars === "number" ? args.max_total_chars : undefined,
+          })
+          return { ok: true, ...batch }
+        }
+        case "sandbox_file_outline": {
+          const targetPath = String(args.path || "")
+          const outline = this.sandbox.getFileOutline(session.sandboxPath, targetPath, {
+            query: typeof args.query === "string" ? args.query : undefined,
+            maxSymbols: typeof args.max_symbols === "number" ? args.max_symbols : undefined,
+          })
+          return { ok: true, ...outline }
         }
         case "sandbox_write_file": {
           const wr = this.sandbox.writeFile(session.sandboxPath, String(args.path || ""), String(args.content || ""))
@@ -5704,9 +5757,18 @@ export class AgentSessionRunner {
           const ed = this.sandbox.editFile(
             session.sandboxPath,
             String(args.path || ""),
-            String(args.old_text || ""),
-            String(args.new_text || ""),
-            { replaceAll: Boolean(args.replace_all) }
+            String(args.old_text ?? ""),
+            String(args.new_text ?? ""),
+            {
+              replaceAll: Boolean(args.replace_all),
+              startLine: typeof args.start_line === "number" ? args.start_line : undefined,
+              endLine: typeof args.end_line === "number" ? args.end_line : undefined,
+              insertAtLine: typeof args.insert_at_line === "number" ? args.insert_at_line : undefined,
+              insertAfter: typeof args.insert_after === "string" ? args.insert_after : undefined,
+              insertBefore: typeof args.insert_before === "string" ? args.insert_before : undefined,
+              regex: Boolean(args.regex),
+              caseInsensitive: Boolean(args.case_insensitive),
+            }
           )
           if (rootPath) {
             await this.trackFileInFollowg(session, ed.path, join(rootPath, ed.path), {
@@ -5723,9 +5785,16 @@ export class AgentSessionRunner {
           const edits = rawEdits.map((e) => {
             const obj = e && typeof e === "object" ? (e as Record<string, unknown>) : {}
             return {
-              oldText: String(obj.old_text ?? obj.oldText ?? ""),
+              oldText: obj.old_text !== undefined || obj.oldText !== undefined ? String(obj.old_text ?? obj.oldText ?? "") : undefined,
               newText: String(obj.new_text ?? obj.newText ?? ""),
               replaceAll: Boolean(obj.replace_all ?? obj.replaceAll),
+              startLine: typeof obj.start_line === "number" ? obj.start_line : typeof obj.startLine === "number" ? obj.startLine : undefined,
+              endLine: typeof obj.end_line === "number" ? obj.end_line : typeof obj.endLine === "number" ? obj.endLine : undefined,
+              insertAtLine: typeof obj.insert_at_line === "number" ? obj.insert_at_line : typeof obj.insertAtLine === "number" ? obj.insertAtLine : undefined,
+              insertAfter: typeof obj.insert_after === "string" ? obj.insert_after : typeof obj.insertAfter === "string" ? obj.insertAfter : undefined,
+              insertBefore: typeof obj.insert_before === "string" ? obj.insert_before : typeof obj.insertBefore === "string" ? obj.insertBefore : undefined,
+              regex: Boolean(obj.regex),
+              caseInsensitive: Boolean(obj.case_insensitive ?? obj.caseInsensitive),
             }
           })
           const patched = this.sandbox.applyPatch(session.sandboxPath, String(args.path || ""), edits)
@@ -5746,12 +5815,14 @@ export class AgentSessionRunner {
               pattern: String(args.pattern || ""),
               path: typeof args.path === "string" ? args.path : undefined,
               glob: typeof args.glob === "string" ? args.glob : undefined,
+              excludeGlob: typeof args.exclude_glob === "string" ? args.exclude_glob : undefined,
               caseInsensitive: Boolean(args.case_insensitive),
               fixedStrings: Boolean(args.fixed_strings),
               contextLines: typeof args.context_lines === "number" ? args.context_lines : undefined,
               outputMode:
                 args.output_mode === "files" || args.output_mode === "count" ? args.output_mode : "content",
               maxResults: typeof args.max_results === "number" ? args.max_results : undefined,
+              maxLineChars: typeof args.max_line_chars === "number" ? args.max_line_chars : undefined,
             }),
           }
         case "sandbox_glob":
@@ -5807,6 +5878,7 @@ export class AgentSessionRunner {
         if (
           (name === "pc_list_dir" ||
             name === "pc_read_file" ||
+            name === "pc_file_outline" ||
             name === "pc_write_file" ||
             name === "pc_edit_file" ||
             name === "pc_apply_patch" ||
@@ -5822,6 +5894,16 @@ export class AgentSessionRunner {
           } else if (!p.startsWith("/") && !/^[a-zA-Z]:[\\/]/.test(p) && !p.startsWith("~")) {
             effectiveArgs.path = join(rootPath, p)
           }
+        } else if (name === "pc_read_files" && Array.isArray(effectiveArgs.files)) {
+          effectiveArgs.files = (effectiveArgs.files as Array<Record<string, unknown>>).map((item) => {
+            if (!item || typeof item !== "object" || typeof item.path !== "string") return item
+            const p = item.path.trim()
+            if (!p || p === ".") return { ...item, path: rootPath }
+            if (!p.startsWith("/") && !/^[a-zA-Z]:[\\/]/.test(p) && !p.startsWith("~")) {
+              return { ...item, path: join(rootPath, p) }
+            }
+            return item
+          })
         } else if ((name === "pc_list_dir" || name === "pc_grep" || name === "pc_glob") && !effectiveArgs.path) {
           effectiveArgs.path = rootPath
         }
@@ -5889,6 +5971,12 @@ export class AgentSessionRunner {
               initiatedBy: "agent",
               signal,
             })
+            // CRITICAL TOKEN SAVER: strip internal `rawContent` before returning to the LLM!
+            // `rawContent` is ONLY for `.followg` mirroring — otherwise every pc_read_file sends
+            // the entire file TWICE and every pc_edit_file dumps the entire file alongside the diff!
+            if (typeof d.rawContent === "string") {
+              delete d.rawContent
+            }
             const globRules = collectGlobRules(sbRel)
             if (globRules.length > 0) {
               return { ...res, appliedPluginRules: globRules }
@@ -6060,6 +6148,8 @@ export class AgentSessionRunner {
     const readOnlyFileTools = new Set([
       "sandbox_list_files",
       "sandbox_read_file",
+      "sandbox_read_files",
+      "sandbox_file_outline",
       "sandbox_grep",
       "sandbox_glob",
       "sandbox_search_files",

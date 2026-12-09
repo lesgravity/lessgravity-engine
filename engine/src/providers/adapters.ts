@@ -77,6 +77,12 @@ export interface ParsedUpstreamError {
   retryAfterSec?: number
   resetAt?: string | null
   isModelSpecific: boolean
+  /**
+   * True when HTTP 429 is a short-lived upstream server capacity / overload spike
+   * (e.g. Google Antigravity `MODEL_CAPACITY_EXHAUSTED` / `No capacity available`) rather than
+   * user quota exhaustion. Must be retried with backoff WITHOUT zeroing account quota!
+   */
+  isTransientCapacity?: boolean
   shortReason: string
   rawSummary: string
   /** For TOS bans: official appeal form URL returned by the provider. */
@@ -213,14 +219,32 @@ function extractRawErrorMessage(bodyText: string): string {
   if (!trimmed) return ""
   try {
     const parsed = JSON.parse(trimmed) as {
-      error?: { message?: string; code?: string; type?: string; status?: string } | string
+      error?:
+        | {
+            message?: string
+            code?: string | number
+            type?: string
+            status?: string
+            details?: Array<{ reason?: string; message?: string }>
+          }
+        | string
       message?: string
       detail?: string
     }
     if (typeof parsed.error === "string" && parsed.error.trim()) return parsed.error.trim()
     if (parsed.error && typeof parsed.error === "object") {
-      const parts = [parsed.error.message, parsed.error.code || parsed.error.status].filter(Boolean)
-      if (parts.length > 0) return parts.join(" · ").slice(0, 220)
+      const detailReasons = Array.isArray(parsed.error.details)
+        ? parsed.error.details
+            .map((d) => (d && typeof d.reason === "string" ? d.reason.trim() : ""))
+            .filter(Boolean)
+        : []
+      const parts = [
+        parsed.error.message,
+        detailReasons[0],
+        parsed.error.status || (typeof parsed.error.code === "string" ? parsed.error.code : ""),
+      ].filter(Boolean)
+      const deduped = Array.from(new Set(parts))
+      if (deduped.length > 0) return deduped.join(" · ").slice(0, 220)
     }
     if (typeof parsed.message === "string" && parsed.message.trim()) return parsed.message.trim().slice(0, 220)
     if (typeof parsed.detail === "string" && parsed.detail.trim()) return parsed.detail.trim().slice(0, 220)
@@ -362,16 +386,58 @@ export function parseUpstreamError(err: unknown): ParsedUpstreamError {
         lower.includes("quota_exhausted") ||
         lower.includes("resource_exhausted") ||
         lower.includes("model")
+      const isExplicitCapacity =
+        lower.includes("model_capacity_exhausted") ||
+        lower.includes("no capacity available") ||
+        lower.includes("capacity_exhausted") ||
+        lower.includes("overloaded_error") ||
+        lower.includes("temporarily overloaded") ||
+        lower.includes("server is busy") ||
+        lower.includes("overloaded") ||
+        lower.includes("too many concurrent") ||
+        lower.includes("high demand")
+      const hasLongReset = typeof retryAfterSec === "number" && retryAfterSec > 20
+      const isExplicitQuotaOrRateLimit =
+        isQuotaExhausted ||
+        lower.includes("quota exceeded") ||
+        lower.includes("quotaresettimestamp") ||
+        lower.includes("quotaresetdelay") ||
+        lower.includes("daily limit") ||
+        lower.includes("weekly limit") ||
+        lower.includes("rate limit exceeded") ||
+        (hasLongReset && !isExplicitCapacity)
+      const isGenericGoogleCapacity =
+        st === 429 &&
+        lower.includes("resource_exhausted") &&
+        !isExplicitQuotaOrRateLimit &&
+        (!retryAfterSec || retryAfterSec <= 15)
+      const isTransientCapacity =
+        st === 429 &&
+        !isExplicitQuotaOrRateLimit &&
+        (isExplicitCapacity ||
+          isGenericGoogleCapacity ||
+          (typeof retryAfterSec === "number" && retryAfterSec > 0 && retryAfterSec <= 15))
       const waitText = formatWaitDurationRu(retryAfterSec)
+      const cleanSummary = rawSummary && rawSummary !== `HTTP ${st}` ? rawSummary.slice(0, 140) : ""
+      const shortReason = isTransientCapacity
+        ? waitText
+          ? `Временная перегрузка серверов модели (capacity 429), повтор через ~${waitText}`
+          : cleanSummary
+            ? `Временная перегрузка серверов модели (capacity 429): ${cleanSummary}`
+            : "Временная перегрузка серверов модели (capacity 429)"
+        : waitText
+          ? `Исчерпан лимит (429), сброс через ~${waitText}`
+          : cleanSummary
+            ? `Превышен лимит запросов / квота исчерпана (429): ${cleanSummary}`
+            : "Превышен лимит запросов / квота исчерпана (429)"
       return {
         kind: isQuotaExhausted && st !== 429 ? "quota_exhausted" : "rate_limit_429",
         statusCode: st,
         retryAfterSec,
         resetAt,
         isModelSpecific: isPerModel,
-        shortReason: waitText
-          ? `Исчерпан лимит (429), сброс через ~${waitText}`
-          : "Превышен лимит запросов / квота исчерпана (429)",
+        isTransientCapacity,
+        shortReason,
         rawSummary,
       }
     }
@@ -516,6 +582,10 @@ export function formatFriendlyFailureMessage(
   )
 
   if (allRateLimited) {
+    const allTransientCapacity = attempts.every((a) => Boolean(a.parsed.isTransientCapacity))
+    if (allTransientCapacity) {
+      return `Серверы модели «${requestedModel}» временно перегружены (capacity 429 — квота аккаунта НЕ исчерпана). Повторите запрос через пару секунд или выберите другую модель.\n${summaryLines.join("\n")}`
+    }
     const shortestWait = attempts
       .map((a) => a.parsed.retryAfterSec)
       .filter((n): n is number => typeof n === "number" && n > 0)

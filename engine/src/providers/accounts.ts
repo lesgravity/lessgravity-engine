@@ -1019,7 +1019,8 @@ export class AccountManager {
   /**
    * Immediately records a real 429 / quota-exhausted error against the specific model (and its effort
    * siblings) so the router & UI instantly see 0% quota + reset time and rotate to another account.
-   * Only marks the entire account rate-limited when the limit is account-wide or all models are exhausted.
+   * When `preserveQuota` is true (transient upstream capacity spike like `MODEL_CAPACITY_EXHAUSTED`),
+   * applies only a brief soft cooldown WITHOUT wiping `remainingPct` or quota groups to 0%.
    */
   async markModelRateLimited(
     accountId: string,
@@ -1029,6 +1030,7 @@ export class AccountManager {
       cooldownSec: number
       resetAt?: string | null
       isAccountWide?: boolean
+      preserveQuota?: boolean
     }
   ): Promise<void> {
     const acc = await this.getById(accountId)
@@ -1036,7 +1038,10 @@ export class AccountManager {
     this.dirtyQuotaAccountIds.add(accountId)
 
     const now = new Date()
-    const safeCooldown = Math.max(15, Math.min(opts.cooldownSec || 120, 6 * 3600))
+    const preserveQuota = Boolean(opts.preserveQuota)
+    const safeCooldown = preserveQuota
+      ? Math.max(5, Math.min(opts.cooldownSec || 12, 30))
+      : Math.max(15, Math.min(opts.cooldownSec || 120, 6 * 3600))
     const cooldownUntil = new Date(now.getTime() + safeCooldown * 1000).toISOString()
     const resetAt = opts.resetAt || cooldownUntil
 
@@ -1060,18 +1065,25 @@ export class AccountManager {
     }
 
     for (const k of targetKeys) {
-      nextPerModel[k] = {
-        ...(nextPerModel[k] || {}),
-        remainingPct: 0,
-        resetAt,
-        cooldownUntil,
-        lastError: opts.errorMessage.slice(0, 260),
-      }
+      const existing = nextPerModel[k]
+      nextPerModel[k] = preserveQuota
+        ? {
+            ...(existing || { remainingPct: acc.quota.overallRemainingPct ?? 50, resetAt: null }),
+            cooldownUntil,
+            lastError: opts.errorMessage.slice(0, 260),
+          }
+        : {
+            ...(existing || {}),
+            remainingPct: 0,
+            resetAt,
+            cooldownUntil,
+            lastError: opts.errorMessage.slice(0, 260),
+          }
     }
     quota.perModel = nextPerModel
 
     // Also reflect 0% on matching Antigravity/provider quota group windows when model-family exhausted
-    if (Array.isArray(quota.groups) && quota.groups.length > 0) {
+    if (!preserveQuota && Array.isArray(quota.groups) && quota.groups.length > 0) {
       const lowerModel = modelId.toLowerCase()
       const isPartner = lowerModel.startsWith("claude") || lowerModel.startsWith("gpt")
       const isGemini = lowerModel.startsWith("gemini")
@@ -1096,13 +1108,14 @@ export class AccountManager {
     // Recompute overall remaining percentage if account-wide or if every tracked model is at 0%
     const activeModels = acc.models.filter((m) => m && m !== "*")
     const allModelsDepleted =
+      !preserveQuota &&
       activeModels.length > 0 &&
       activeModels.every((m) => {
         const b = nextPerModel[m]
         return b && (b.remainingPct <= 0 || (b.cooldownUntil && Date.parse(b.cooldownUntil) > now.getTime()))
       })
 
-    const markWholeAccount = Boolean(opts.isAccountWide || allModelsDepleted || activeModels.length <= 1)
+    const markWholeAccount = !preserveQuota && Boolean(opts.isAccountWide || allModelsDepleted || activeModels.length <= 1)
     if (markWholeAccount) {
       quota.overallRemainingPct = 0
       quota.resetAt = resetAt

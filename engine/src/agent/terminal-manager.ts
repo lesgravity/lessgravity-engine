@@ -485,13 +485,34 @@ export class TerminalManager {
     return ordered
   }
 
-  private formatCommandsForAgent(commands: InternalCommandRecord[], maxLines: number): string {
+  private formatCommandsForAgent(
+    commands: InternalCommandRecord[],
+    opts: {
+      maxLines: number
+      maxChars?: number
+      filterPattern?: string
+      filterCaseInsensitive?: boolean
+      headLines?: number
+      tailLines?: number
+    }
+  ): string {
     if (commands.length === 0) return ""
+    const perCmdChars = Math.max(2000, Math.floor((opts.maxChars || 14_000) / Math.max(1, Math.min(commands.length, 4))))
     const blocks = commands.map((c) => {
       const ec = c.exitCode !== null ? `exit=${c.exitCode}` : c.status
       const dur = c.durationMs !== null ? ` ${c.durationMs}ms` : ""
       const header = `[#${c.index} ${c.source} | ${ec}${dur}] $ ${c.command}`
-      const body = c.output ? compactTerminalOutput(c.output, { maxLines }) : "(no output)"
+      const sourceText = c.rawOutput || c.output
+      const body = sourceText
+        ? compactTerminalOutput(sourceText, {
+            maxLines: opts.maxLines,
+            maxChars: perCmdChars,
+            filterPattern: opts.filterPattern,
+            filterCaseInsensitive: opts.filterCaseInsensitive,
+            headLines: opts.headLines,
+            tailLines: opts.tailLines,
+          })
+        : "(no output)"
       return `${header}\n${body}`
     })
     return blocks.join("\n\n")
@@ -504,6 +525,11 @@ export class TerminalManager {
     command: string
     source?: TerminalCommandSource
     waitMs?: number
+    maxChars?: number
+    filterPattern?: string
+    caseInsensitive?: boolean
+    headLines?: number
+    tailLines?: number
     runId?: string
     toolCallId?: string
     permissionMode?: PcPermissionMode
@@ -527,7 +553,19 @@ export class TerminalManager {
   }> {
     const settings = this.database.getSettings()
     const compact = settings.terminalCompactOutput !== false
-    const maxChars = Math.max(4000, Math.min(64_000, (settings.sandboxMaxOutputKb || 128) * 512))
+    // Token-efficient LLM return budget: default 12KB (up to 32KB on explicit request), while full rawOutput stays in memory for UI & terminal_read!
+    const configuredMax = Math.max(4000, Math.min(32_000, (settings.sandboxMaxOutputKb || 128) * 256))
+    const maxChars =
+      typeof params.maxChars === "number" && Number.isFinite(params.maxChars)
+        ? Math.max(1000, Math.min(32_000, Math.floor(params.maxChars)))
+        : Math.min(12_000, configuredMax)
+    const compactOpts = {
+      maxChars,
+      filterPattern: params.filterPattern,
+      filterCaseInsensitive: params.caseInsensitive,
+      headLines: params.headLines,
+      tailLines: params.tailLines,
+    }
     const waitMs = Math.max(300, Math.min(180_000, Number(params.waitMs || 15_000)))
     const source: TerminalCommandSource = params.source || "agent"
 
@@ -611,7 +649,9 @@ export class TerminalManager {
         offset?: number
       }
       const rawOut = String(d.output || "")
-      const out = compact ? compactTerminalOutput(rawOut, { maxChars }) : rawOut.slice(-maxChars)
+      const out = compact || params.filterPattern || params.headLines || params.tailLines
+        ? compactTerminalOutput(rawOut, compactOpts)
+        : rawOut.slice(-maxChars)
       const finishedAt = new Date().toISOString()
       pcTerm.info.status = d.status || "idle"
       pcTerm.info.lastExitCode = d.exitCode ?? null
@@ -788,7 +828,10 @@ export class TerminalManager {
     // Read from `sentinel.startOffset` (which adjusts automatically if buffer trimmed past 256 KB!)
     const rawDelta = sb.buffer.slice(Math.max(0, sentinel.startOffset))
     sb.lastReadCursor = sb.buffer.length
-    const formatted = compact ? compactTerminalOutput(rawDelta, { maxChars }) : rawDelta.slice(-maxChars)
+    const formatted =
+      compact || params.filterPattern || params.headLines || params.tailLines
+        ? compactTerminalOutput(rawDelta, compactOpts)
+        : rawDelta.slice(-maxChars)
     if (!completed.finished) {
       cmdEntry.rawOutput = rawDelta.slice(-MAX_COMMAND_RAW_CHARS)
       cmdEntry.output = formatted
@@ -820,6 +863,11 @@ export class TerminalManager {
     terminalId: string
     fromOffset?: number
     maxLines?: number
+    maxChars?: number
+    filterPattern?: string
+    caseInsensitive?: boolean
+    headLines?: number
+    tailLines?: number
     commandIndex?: number
     fromCommand?: number
     toCommand?: number
@@ -842,7 +890,19 @@ export class TerminalManager {
   }> {
     const settings = this.database.getSettings()
     const compact = settings.terminalCompactOutput !== false
-    const maxLines = Math.max(20, Math.min(400, Number(params.maxLines || 160)))
+    const maxLines = Math.max(10, Math.min(400, Number(params.maxLines || 160)))
+    const maxChars =
+      typeof params.maxChars === "number" && Number.isFinite(params.maxChars)
+        ? Math.max(1000, Math.min(32_000, Math.floor(params.maxChars)))
+        : 14_000
+    const compactOpts = {
+      maxLines,
+      maxChars,
+      filterPattern: params.filterPattern,
+      filterCaseInsensitive: params.caseInsensitive,
+      headLines: params.headLines,
+      tailLines: params.tailLines,
+    }
     const useCommandIndexMode =
       params.commandIndex !== undefined ||
       params.fromCommand !== undefined ||
@@ -860,7 +920,7 @@ export class TerminalManager {
           target: "pc",
           status: pcTerm.info.status,
           cwd: pcTerm.info.cwd,
-          output: this.formatCommandsForAgent(selected, maxLines),
+          output: this.formatCommandsForAgent(selected, compactOpts),
           offset: pcTerm.lastReadCursor,
           hasMore: false,
           totalCommands: pcTerm.info.commandCount,
@@ -904,7 +964,11 @@ export class TerminalManager {
         target: "pc",
         status: pcTerm.info.status,
         cwd: pcTerm.info.cwd,
-        output: params.includeRaw ? rawOut : compact ? compactTerminalOutput(rawOut, { maxLines }) : rawOut,
+        output: params.includeRaw
+          ? rawOut
+          : compact || params.filterPattern || params.headLines || params.tailLines
+            ? compactTerminalOutput(rawOut, compactOpts)
+            : rawOut,
         offset: pcTerm.lastReadCursor,
         hasMore: false,
         totalCommands: pcTerm.info.commandCount,
@@ -924,7 +988,7 @@ export class TerminalManager {
         target: "sandbox",
         status: sb.info.status,
         cwd: sb.info.cwd,
-        output: this.formatCommandsForAgent(selected, maxLines),
+        output: this.formatCommandsForAgent(selected, compactOpts),
         offset: sb.buffer.length,
         hasMore: false,
         totalCommands: sb.info.commandCount,
@@ -941,7 +1005,11 @@ export class TerminalManager {
       target: "sandbox",
       status: sb.info.status,
       cwd: sb.info.cwd,
-      output: params.includeRaw ? delta : compact ? compactTerminalOutput(delta, { maxLines }) : delta,
+      output: params.includeRaw
+        ? delta
+        : compact || params.filterPattern || params.headLines || params.tailLines
+          ? compactTerminalOutput(delta, compactOpts)
+          : delta,
       offset: sb.lastReadCursor,
       hasMore: false,
       totalCommands: sb.info.commandCount,

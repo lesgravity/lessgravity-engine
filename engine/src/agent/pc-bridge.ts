@@ -22,6 +22,8 @@ export type PcPermissionMode = "ask_always" | "ask_smart" | "full_access"
 const READONLY_PC_TOOLS = new Set([
   "pc_list_dir",
   "pc_read_file",
+  "pc_read_files",
+  "pc_file_outline",
   "pc_grep",
   "pc_glob",
   "pc_terminal_read",

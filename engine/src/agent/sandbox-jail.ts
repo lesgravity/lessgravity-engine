@@ -43,7 +43,14 @@ export interface SandboxIsolationDiagnostics {
 export interface CompactOutputOptions {
   maxLines?: number
   maxChars?: number
+  /** Clamps each individual line (prevents a single minified JS line from exploding to 60KB!). Default 420. */
+  maxLineChars?: number
   collapseRepeats?: boolean
+  /** Optional regex/text filter to return ONLY matching lines (with match-centered clamping on long lines). */
+  filterPattern?: string
+  filterCaseInsensitive?: boolean
+  headLines?: number
+  tailLines?: number
 }
 
 interface BwrapProbeResult {
@@ -63,8 +70,9 @@ const hardenedWorkspaces = new Set<string>()
  */
 export function compactTerminalOutput(raw: string, opts?: CompactOutputOptions): string {
   if (!raw) return ""
-  const maxLines = Math.max(20, opts?.maxLines ?? 220)
-  const maxChars = Math.max(1000, opts?.maxChars ?? 16_000)
+  const maxLines = Math.max(10, opts?.maxLines ?? 180)
+  const maxChars = Math.max(800, opts?.maxChars ?? 12_000)
+  const maxLineChars = Math.max(100, Math.min(2000, opts?.maxLineChars ?? 420))
   const collapseRepeats = opts?.collapseRepeats !== false
 
   // 1. Strip ANSI CSI / OSC / single-char escape codes
@@ -84,12 +92,50 @@ export function compactTerminalOutput(raw: string, opts?: CompactOutputOptions):
     return parts.length > 0 ? parts[parts.length - 1] : ""
   })
 
+  // Optional regex/text line filter with match-centered windowing for minified lines
+  let filteredLines = rawLines
+  if (opts?.filterPattern && opts.filterPattern.trim()) {
+    const pat = opts.filterPattern.trim()
+    let re: RegExp
+    try {
+      re = new RegExp(pat, opts.filterCaseInsensitive !== false ? "i" : "")
+    } catch {
+      re = new RegExp(pat.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), opts.filterCaseInsensitive !== false ? "i" : "")
+    }
+    const matched: string[] = []
+    for (const line of rawLines) {
+      const m = re.exec(line)
+      if (!m) continue
+      if (line.length <= maxLineChars) {
+        matched.push(line)
+      } else {
+        const half = Math.max(40, Math.floor((maxLineChars - Math.min(m[0].length, 80)) / 2))
+        const start = Math.max(0, m.index - half)
+        const end = Math.min(line.length, Math.max(m.index + Math.max(1, m[0].length) + half, start + maxLineChars))
+        matched.push(
+          `${start > 0 ? "…" : ""}${line.slice(start, end)}${end < line.length ? "…" : ""}  [col ${start + 1}..${end}/${line.length}]`
+        )
+      }
+    }
+    if (matched.length === 0) {
+      return `[filter_pattern "${pat}" matched 0 of ${rawLines.length} lines]`
+    }
+    filteredLines = matched
+  }
+
+  // Clamp every individual line BEFORE collapsing/joining so 1 minified line NEVER explodes to 60KB!
+  const clampedLines = filteredLines.map((line) => {
+    const trimmed = line.replace(/\s+$/, "")
+    if (trimmed.length <= maxLineChars) return trimmed
+    return `${trimmed.slice(0, maxLineChars)}… [+${trimmed.length - maxLineChars} chars]`
+  })
+
   // 3. Collapse consecutive identical lines and runs of >2 blank lines
   const compacted: string[] = []
   let blankRun = 0
   let i = 0
-  while (i < rawLines.length) {
-    const line = rawLines[i].replace(/\s+$/, "")
+  while (i < clampedLines.length) {
+    const line = clampedLines[i]
     if (!line) {
       blankRun++
       if (blankRun <= 1) compacted.push("")
@@ -99,7 +145,7 @@ export function compactTerminalOutput(raw: string, opts?: CompactOutputOptions):
     blankRun = 0
     if (collapseRepeats) {
       let count = 1
-      while (i + count < rawLines.length && rawLines[i + count].replace(/\s+$/, "") === line) {
+      while (i + count < clampedLines.length && clampedLines[i + count] === line) {
         count++
       }
       if (count >= 3) {
@@ -118,9 +164,16 @@ export function compactTerminalOutput(raw: string, opts?: CompactOutputOptions):
   while (compacted.length > 0 && compacted[0] === "") compacted.shift()
   while (compacted.length > 0 && compacted[compacted.length - 1] === "") compacted.pop()
 
-  // 4. Cap line count keeping head + tail (errors & summaries live at the tail!)
+  // Optional explicit head_lines / tail_lines slice
   let linesOut = compacted
-  if (linesOut.length > maxLines) {
+  if (typeof opts?.tailLines === "number" && opts.tailLines > 0 && linesOut.length > opts.tailLines) {
+    const n = Math.min(maxLines, Math.floor(opts.tailLines))
+    linesOut = [`... [${linesOut.length - n} earlier lines omitted] ...`, ...linesOut.slice(-n)]
+  } else if (typeof opts?.headLines === "number" && opts.headLines > 0 && linesOut.length > opts.headLines) {
+    const n = Math.min(maxLines, Math.floor(opts.headLines))
+    linesOut = [...linesOut.slice(0, n), `... [${linesOut.length - n} later lines omitted] ...`]
+  } else if (linesOut.length > maxLines) {
+    // 4. Cap line count keeping head + tail (errors & summaries live at the tail!)
     const headCount = Math.floor(maxLines * 0.35)
     const tailCount = maxLines - headCount
     const omitted = linesOut.length - headCount - tailCount
@@ -134,7 +187,7 @@ export function compactTerminalOutput(raw: string, opts?: CompactOutputOptions):
   text = linesOut.join("\n")
   if (text.length > maxChars) {
     const headChars = Math.floor(maxChars * 0.35)
-    const tailChars = maxChars - headChars - 64
+    const tailChars = Math.max(200, maxChars - headChars - 64)
     const omittedChars = text.length - headChars - tailChars
     text = `${text.slice(0, headChars)}\n... [${omittedChars} chars omitted] ...\n${text.slice(-tailChars)}`
   }

@@ -1154,14 +1154,33 @@ export class GatewayRouter {
     })
   }
 
+  private async sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+    if (ms <= 0) return
+    if (signal?.aborted) throw new Error("Aborted")
+    await new Promise<void>((resolveWait, rejectWait) => {
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort)
+        resolveWait()
+      }, ms)
+      const onAbort = () => {
+        clearTimeout(timer)
+        rejectWait(new Error("Aborted"))
+      }
+      signal?.addEventListener("abort", onAbort, { once: true })
+    })
+  }
+
   private async handleAccountError(
     account: AccountRecord,
     resolvedModel: string,
     err: unknown,
     excludeProxyIds: string[],
-    userId?: string
+    userId?: string,
+    opts?: { capacityRetryCount?: number }
   ): Promise<{
     retrySameAccount: boolean
+    retryDelayMs?: number
+    isCapacityRetry?: boolean
     stopRotating?: boolean
     refreshedAccount?: AccountRecord
     parsed: ParsedUpstreamError
@@ -1232,8 +1251,41 @@ export class GatewayRouter {
         return { retrySameAccount: false, parsed }
       }
 
-      // 2. Rate limit (429) or quota exhausted -> immediately mark model quota = 0% + resetAt and rotate!
+      // 2. Rate limit (429) or quota exhausted
       if (parsed.kind === "rate_limit_429" || parsed.kind === "quota_exhausted") {
+        // 2a. Transient upstream capacity spike (e.g. Google Antigravity MODEL_CAPACITY_EXHAUSTED):
+        // retry the SAME account up to 3x with jittered backoff WITHOUT wiping quota to 0%!
+        if (parsed.kind === "rate_limit_429" && parsed.isTransientCapacity) {
+          const capacityRetryCount = opts?.capacityRetryCount ?? 0
+          if (capacityRetryCount < 3) {
+            const backoffSchedule = [1500, 3200, 5500]
+            const baseMs =
+              typeof parsed.retryAfterSec === "number" && parsed.retryAfterSec > 0
+                ? Math.min(10, Math.max(1, parsed.retryAfterSec)) * 1000
+                : backoffSchedule[capacityRetryCount] || 4000
+            const jitterMs = Math.floor(Math.random() * 450)
+            return {
+              retrySameAccount: true,
+              retryDelayMs: baseMs + jitterMs,
+              isCapacityRetry: true,
+              parsed,
+            }
+          }
+          // All 3 transient capacity retries still hit overload -> brief soft cooldown ONLY (preserve quota!)
+          await this.accounts.markModelRateLimited(account.id, resolvedModel, {
+            errorMessage: parsed.shortReason,
+            cooldownSec: 12,
+            isAccountWide: false,
+            preserveQuota: true,
+          })
+          return {
+            retrySameAccount: false,
+            stopRotating: !effectiveAgent.autoRotateOn429,
+            parsed,
+          }
+        }
+
+        // 2b. Real quota / rate limit exhaustion -> immediately mark model quota = 0% + resetAt and rotate!
         const cooldownSec = parsed.retryAfterSec || settings.rateLimitCooldownSec
         await this.accounts.markModelRateLimited(account.id, resolvedModel, {
           errorMessage: parsed.shortReason,
@@ -1358,7 +1410,9 @@ export class GatewayRouter {
         }
       }
 
-      for (let attempt = 0; attempt < 2; attempt++) {
+      let capacityRetries = 0
+      let nonCapacityRetries = 0
+      for (let attempt = 0; attempt < 6; attempt++) {
         try {
           const ipConstraints = await this.accounts.getSameServiceIpConstraints(account.provider, account.id)
           const avoidProxyIds = ipConstraints.usedProxyIds
@@ -1472,11 +1526,22 @@ export class GatewayRouter {
           return response
         } catch (err) {
           lastError = err instanceof Error ? err : new Error(String(err))
+          if (signal?.aborted) throw lastError
           retries++
-          const recovery = await this.handleAccountError(account, resolvedModel, err, excludeProxyIds, auth.userId)
-          if (recovery.retrySameAccount && attempt === 0) {
-            if (recovery.refreshedAccount) account = recovery.refreshedAccount
-            continue
+          const recovery = await this.handleAccountError(account, resolvedModel, err, excludeProxyIds, auth.userId, {
+            capacityRetryCount: capacityRetries,
+          })
+          if (recovery.retrySameAccount) {
+            if (recovery.isCapacityRetry && capacityRetries < 3) {
+              capacityRetries++
+              await this.sleepAbortable(recovery.retryDelayMs || 1500, signal)
+              continue
+            }
+            if (!recovery.isCapacityRetry && nonCapacityRetries < 1) {
+              nonCapacityRetries++
+              if (recovery.refreshedAccount) account = recovery.refreshedAccount
+              continue
+            }
           }
           failedAttempts.push({
             accountLabel: account.label,
@@ -1573,7 +1638,9 @@ export class GatewayRouter {
         }
       }
 
-      for (let attempt = 0; attempt < 2; attempt++) {
+      let capacityRetries = 0
+      let nonCapacityRetries = 0
+      for (let attempt = 0; attempt < 6; attempt++) {
         try {
           const prevFail = failedAttempts[failedAttempts.length - 1]
           onStage?.({
@@ -1581,9 +1648,11 @@ export class GatewayRouter {
             label:
               i === 0 && attempt === 0
                 ? "Ожидание ответа от API..."
-                : prevFail
-                  ? `${prevFail.parsed.shortReason} — переключение на ${account.label}...`
-                  : "Переключение маршрута и повторный запрос к API...",
+                : capacityRetries > 0
+                  ? `Повтор запроса после перегрузки серверов модели (${capacityRetries}/3)...`
+                  : prevFail
+                    ? `${prevFail.parsed.shortReason} — переключение на ${account.label}...`
+                    : "Переключение маршрута и повторный запрос к API...",
             detail: `${resolvedModel} · ${account.label}`,
           })
           const ipConstraints = await this.accounts.getSameServiceIpConstraints(account.provider, account.id)
@@ -1744,14 +1813,31 @@ export class GatewayRouter {
             msgLower.includes("socket hang up") ||
             msgLower.includes("other side closed") ||
             msgLower.includes("timeout")
-          if (isTransientDrop && attempt === 0) {
-            await new Promise((r) => setTimeout(r, 700))
+          if (isTransientDrop && nonCapacityRetries < 1) {
+            nonCapacityRetries++
+            await this.sleepAbortable(700, signal)
             continue
           }
-          const recovery = await this.handleAccountError(account, resolvedModel, err, excludeProxyIds, auth.userId)
-          if (recovery.retrySameAccount && attempt === 0) {
-            if (recovery.refreshedAccount) account = recovery.refreshedAccount
-            continue
+          const recovery = await this.handleAccountError(account, resolvedModel, err, excludeProxyIds, auth.userId, {
+            capacityRetryCount: capacityRetries,
+          })
+          if (recovery.retrySameAccount) {
+            if (recovery.isCapacityRetry && capacityRetries < 3) {
+              capacityRetries++
+              const waitSec = Math.max(1, Math.round((recovery.retryDelayMs || 1500) / 1000))
+              onStage?.({
+                phase: "retrying",
+                label: `Серверы модели перегружены (capacity 429) — повтор ${capacityRetries}/3 через ~${waitSec}с...`,
+                detail: `${resolvedModel} · ${account.label}`,
+              })
+              await this.sleepAbortable(recovery.retryDelayMs || 1500, signal)
+              continue
+            }
+            if (!recovery.isCapacityRetry && nonCapacityRetries < 1) {
+              nonCapacityRetries++
+              if (recovery.refreshedAccount) account = recovery.refreshedAccount
+              continue
+            }
           }
           failedAttempts.push({
             accountLabel: account.label,

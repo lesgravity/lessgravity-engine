@@ -34,6 +34,11 @@ export const CONTEXT_COMPACT_DEFAULTS = {
   minKeepMessages: 4,
   /** Do not bother compacting a handful of tiny messages. */
   minCoveredMessages: 2,
+  /**
+   * Cache-stable per-tool character ceiling used during live agent loops so prior tool results
+   * stay BIT-FOR-BIT IDENTICAL across steps (preserving 85-95% KV prefix cache hits on Gemini/Claude/OpenAI!).
+   */
+  cacheStableToolResultChars: 16_000,
   /** Hard cap for old (>6 steps ago) tool results kept in the prompt (full text stays in DB/temp). */
   maxToolResultChars: 4_000,
   /** Medium recency tier (steps 3..6 ago) tool result char budget. */
@@ -142,6 +147,27 @@ export function trimToolResultForPrompt(
   note = "результат инструмента сокращён"
 ): string {
   const maxChars = toolResultCapForRecency(recencyIndex)
+  return trimToolResultWithCap(raw, maxChars, note)
+}
+
+/**
+ * Cache-stable JSON-aware tool result cap: uses a FIXED character ceiling (`cacheStableToolResultChars`,
+ * default 16,000) that NEVER shifts as new steps are appended. Keeps prompt prefixes byte-identical
+ * across consecutive LLM calls so Google Gemini / Anthropic / OpenAI KV prompt caches stay 85-95% hot!
+ */
+export function trimToolResultCacheStable(
+  raw: string,
+  maxChars: number = CONTEXT_COMPACT_DEFAULTS.cacheStableToolResultChars,
+  note = "результат инструмента сокращён"
+): string {
+  return trimToolResultWithCap(raw, maxChars, note)
+}
+
+function trimToolResultWithCap(
+  raw: string,
+  maxChars: number,
+  note = "результат инструмента сокращён"
+): string {
   if (!raw || raw.length <= maxChars) return raw
 
   const trimmedStart = raw.trimStart()

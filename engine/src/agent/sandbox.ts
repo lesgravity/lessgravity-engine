@@ -16,6 +16,17 @@ import { dirname, relative, resolve, sep } from "node:path"
 import type { EngineEnv } from "../config/env.js"
 import type { EngineDatabase } from "../db/database.js"
 import {
+  applyFlexibleTextEdit,
+  compileSearchRegex,
+  extractFileOutlineOnDisk,
+  extractMatchWindow,
+  smartReadFileOnDisk,
+  type FileOutlineResult,
+  type FlexibleEditOptions,
+  type SmartReadOptions,
+  type SmartReadResult,
+} from "./file-tools-core.js"
+import {
   buildSandboxCommandPlan,
   compactTerminalOutput,
   isEscapingSymlink,
@@ -746,65 +757,122 @@ export class SandboxManager {
   readFile(
     workspaceDir: string,
     relPath: string,
-    opts?: { startLine?: number; endLine?: number; numbered?: boolean }
+    opts?: SmartReadOptions
   ): {
     path: string
     content: string
     size: number
+    mode?: SmartReadResult["mode"]
     totalLines?: number
     startLine?: number
     endLine?: number
+    matchCount?: number
     truncated?: boolean
     hasMore?: boolean
+    isBinary?: boolean
+    minifiedHint?: string
   } {
     const root = this.canonicalRoot(workspaceDir)
     const full = this.resolveSafePath(root, relPath)
     const st = statSync(full)
     const rel = relative(root, full).replace(/\\/g, "/")
-    const windowed = opts?.startLine !== undefined || opts?.endLine !== undefined || opts?.numbered === true
+    const useSmart =
+      opts !== undefined &&
+      (opts.startLine !== undefined ||
+        opts.endLine !== undefined ||
+        opts.headLines !== undefined ||
+        opts.tailLines !== undefined ||
+        (Array.isArray(opts.ranges) && opts.ranges.length > 0) ||
+        Boolean(opts.pattern) ||
+        opts.colStart !== undefined ||
+        opts.colEnd !== undefined ||
+        opts.maxLineChars !== undefined ||
+        opts.maxChars !== undefined ||
+        opts.numbered === true)
 
-    const maxBytes = windowed ? 4 * 1024 * 1024 : 512 * 1024
-    if (st.size > maxBytes) {
-      throw new Error(`File too large (${st.size} bytes, limit ${Math.round(maxBytes / 1024)}KB)`)
-    }
-    const raw = readFileSync(full, "utf8")
-    if (!windowed) {
+    if (!useSmart) {
+      const maxBytes = 512 * 1024
+      if (st.size > maxBytes) {
+        throw new Error(`File too large (${st.size} bytes, limit ${Math.round(maxBytes / 1024)}KB)`)
+      }
+      const raw = readFileSync(full, "utf8")
       return { path: rel, content: raw, size: st.size }
     }
 
-    const allLines = raw.split(/\r?\n/)
-    const totalLines = allLines.length
-    const startLine = Math.max(1, Math.min(totalLines, Math.floor(Number(opts?.startLine || 1))))
-    const requestedEnd =
-      opts?.endLine !== undefined
-        ? Math.max(startLine, Math.min(totalLines, Math.floor(Number(opts.endLine))))
-        : Math.min(totalLines, startLine + 299)
-    // Hard cap single read to 600 lines or 32KB so the model stays fast and focused
-    const cappedEnd = Math.min(requestedEnd, startLine + 599)
-    const slice = allLines.slice(startLine - 1, cappedEnd)
-    const outLines: string[] = []
-    let chars = 0
-    let actualEnd = startLine - 1
-    for (let i = 0; i < slice.length; i++) {
-      const lineNo = startLine + i
-      const rendered = opts?.numbered === false ? slice[i] : `${lineNo}: ${slice[i]}`
-      if (chars + rendered.length + 1 > 32_000 && outLines.length > 0) break
-      outLines.push(rendered)
-      chars += rendered.length + 1
-      actualEnd = lineNo
+    return smartReadFileOnDisk(full, rel, opts)
+  }
+
+  /**
+   * Reads up to 8 sandbox files in a single tool call with a shared character budget,
+   * eliminating redundant sequential read turns.
+   */
+  readFilesBatch(
+    workspaceDir: string,
+    files: Array<{ path: string } & SmartReadOptions>,
+    opts?: { maxTotalChars?: number }
+  ): {
+    results: Array<
+      | ({ ok: true } & SmartReadResult)
+      | { ok: false; path: string; error: string }
+    >
+    truncated: boolean
+  } {
+    const list = Array.isArray(files) ? files.slice(0, 8) : []
+    const totalBudget = Math.max(4_000, Math.min(36_000, Number(opts?.maxTotalChars || 24_000)))
+    let remaining = totalBudget
+    let truncated = files.length > 8
+    const results: Array<({ ok: true } & SmartReadResult) | { ok: false; path: string; error: string }> = []
+
+    for (let i = 0; i < list.length; i++) {
+      const req = list[i]
+      const targetPath = String(req?.path || "")
+      if (!targetPath) {
+        results.push({ ok: false, path: "", error: "Empty file path" })
+        continue
+      }
+      if (remaining < 600) {
+        truncated = true
+        results.push({ ok: false, path: targetPath, error: "Batch character budget exhausted; read remaining files separately." })
+        continue
+      }
+      const leftCount = Math.max(1, list.length - i)
+      const perFileCap = Math.min(remaining, req.maxChars || Math.max(2_500, Math.floor((remaining / leftCount) * 1.35)))
+      try {
+        const root = this.canonicalRoot(workspaceDir)
+        const full = this.resolveSafePath(root, targetPath)
+        const rel = relative(root, full).replace(/\\/g, "/")
+        const res = smartReadFileOnDisk(full, rel, {
+          ...req,
+          numbered: req.numbered !== false,
+          maxChars: perFileCap,
+        })
+        remaining -= res.content.length
+        results.push({ ok: true, ...res })
+      } catch (err) {
+        results.push({
+          ok: false,
+          path: targetPath,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
     }
-    const hasMore = actualEnd < totalLines
-    const truncated = startLine > 1 || hasMore
-    return {
-      path: rel,
-      content: outLines.join("\n"),
-      size: st.size,
-      totalLines,
-      startLine,
-      endLine: Math.max(startLine, actualEnd),
-      truncated,
-      hasMore,
-    }
+
+    return { results, truncated }
+  }
+
+  /**
+   * Zero-dependency structural symbol outline of a sandbox file (classes, functions, methods,
+   * headings, JSON/YAML keys) using ~5% of the tokens of reading the full file.
+   */
+  getFileOutline(
+    workspaceDir: string,
+    relPath: string,
+    opts?: { query?: string; maxSymbols?: number }
+  ): FileOutlineResult {
+    const root = this.canonicalRoot(workspaceDir)
+    const full = this.resolveSafePath(root, relPath)
+    const rel = relative(root, full).replace(/\\/g, "/")
+    return extractFileOutlineOnDisk(full, rel, opts)
   }
 
   writeFile(
@@ -840,13 +908,23 @@ export class SandboxManager {
     relPath: string,
     oldText: string,
     newText: string,
-    opts?: { replaceAll?: boolean }
+    opts?: Omit<FlexibleEditOptions, "oldText" | "newText">
   ): { path: string; replaced: number; created: false; addedLines: number; removedLines: number; diff: string } {
     const root = this.canonicalRoot(workspaceDir)
     const full = this.resolveSafePath(root, relPath)
     const rel = relative(root, full).replace(/\\/g, "/")
     const original = readFileSync(full, "utf8")
-    const { updated, replaced } = applySingleTextEdit(original, oldText, newText, rel, opts)
+    const hasFlexibleOpts =
+      opts !== undefined &&
+      (opts.startLine !== undefined ||
+        opts.endLine !== undefined ||
+        opts.insertAtLine !== undefined ||
+        Boolean(opts.insertAfter) ||
+        Boolean(opts.insertBefore) ||
+        Boolean(opts.regex))
+    const { updated, replaced } = hasFlexibleOpts
+      ? applyFlexibleTextEdit(original, rel, { ...opts, oldText, newText })
+      : applySingleTextEdit(original, oldText, newText, rel, { replaceAll: opts?.replaceAll })
     writeFileSync(full, updated, "utf8")
     syncWorkspacePathOwnership(root, full)
     const stats = computeLineDiffStats(original, updated)
@@ -860,7 +938,7 @@ export class SandboxManager {
   applyPatch(
     workspaceDir: string,
     relPath: string,
-    edits: Array<{ oldText: string; newText: string; replaceAll?: boolean }>
+    edits: Array<FlexibleEditOptions>
   ): {
     path: string
     appliedEdits: number
@@ -870,7 +948,7 @@ export class SandboxManager {
     diff: string
   } {
     if (!Array.isArray(edits) || edits.length === 0) {
-      throw new Error("edits array must contain at least one { old_text, new_text } item")
+      throw new Error("edits array must contain at least one edit item")
     }
     const root = this.canonicalRoot(workspaceDir)
     const full = this.resolveSafePath(root, relPath)
@@ -881,7 +959,7 @@ export class SandboxManager {
     for (let i = 0; i < edits.length; i++) {
       const e = edits[i]
       try {
-        const res = applySingleTextEdit(current, e.oldText, e.newText, rel, { replaceAll: e.replaceAll })
+        const res = applyFlexibleTextEdit(current, rel, e)
         current = res.updated
         totalReplaced += res.replaced
       } catch (err) {
@@ -1121,11 +1199,13 @@ export class SandboxManager {
       pattern: string
       path?: string
       glob?: string
+      excludeGlob?: string
       caseInsensitive?: boolean
       fixedStrings?: boolean
       contextLines?: number
       outputMode?: "content" | "files" | "count"
       maxResults?: number
+      maxLineChars?: number
     }
   ): {
     engine: "rg" | "node"
@@ -1143,6 +1223,20 @@ export class SandboxManager {
     const outputMode = opts.outputMode || "content"
     const maxResults = Math.max(1, Math.min(300, Number(opts.maxResults || 120)))
     const ctxLines = Math.max(0, Math.min(5, Number(opts.contextLines || 0)))
+    const maxLineChars = Math.max(80, Math.min(1000, Number(opts.maxLineChars || 260)))
+    const targetStat = statSync(targetPath)
+    const isSingleFile = targetStat.isFile()
+    const matchRe = compileSearchRegex(pattern, {
+      fixedStrings: Boolean(opts.fixedStrings),
+      caseInsensitive: Boolean(opts.caseInsensitive),
+    })
+
+    const formatLineSnippet = (rawLine: string): string => {
+      if (rawLine.length <= maxLineChars) return rawLine
+      const m = matchRe.exec(rawLine)
+      if (m) return extractMatchWindow(rawLine, m.index, m[0].length, maxLineChars)
+      return `${rawLine.slice(0, maxLineChars)}… [+${rawLine.length - maxLineChars} chars]`
+    }
 
     // 1. Try ripgrep (`rg`) when installed on the host/container
     const rgArgs: string[] = [
@@ -1153,11 +1247,15 @@ export class SandboxManager {
       "--glob", "!node_modules/**",
       "--glob", "!.lessgravity-checkpoints/**",
       "--glob", "!.lg_tmp/**",
-      "--max-filesize", "512K",
+      "--max-filesize", isSingleFile ? "32M" : "2M",
     ]
     if (opts.caseInsensitive) rgArgs.push("-i")
     if (opts.fixedStrings) rgArgs.push("-F")
     if (opts.glob) rgArgs.push("--glob", opts.glob)
+    if (opts.excludeGlob) {
+      const cleanEx = opts.excludeGlob.startsWith("!") ? opts.excludeGlob : `!${opts.excludeGlob}`
+      rgArgs.push("--glob", cleanEx)
+    }
     if (outputMode === "files") rgArgs.push("-l")
     else if (outputMode === "count") rgArgs.push("-c")
     else {
@@ -1169,8 +1267,8 @@ export class SandboxManager {
     const rg = spawnSync("rg", rgArgs, {
       cwd: root,
       encoding: "utf8",
-      timeout: 8_000,
-      maxBuffer: 2 * 1024 * 1024,
+      timeout: 10_000,
+      maxBuffer: 4 * 1024 * 1024,
     })
     if (!rg.error && (rg.status === 0 || rg.status === 1)) {
       const rawLines = (rg.stdout || "").split(/\r?\n/).filter(Boolean)
@@ -1186,11 +1284,23 @@ export class SandboxManager {
             const rel = relative(root, resolve(root, line.slice(0, idx))).replace(/\\/g, "/")
             matches.push({ path: rel, count: Number(line.slice(idx + 1)) || 0 })
           }
+        } else if (isSingleFile) {
+          const m = /^(\d+)[:-](.*)$/.exec(line)
+          if (m) {
+            const rel = relative(root, targetPath).replace(/\\/g, "/")
+            matches.push({ path: rel, line: Number(m[1]), text: formatLineSnippet(m[2]) })
+          } else {
+            const mWithPath = /^(.+?)[:-](\d+)[:-](.*)$/.exec(line)
+            if (mWithPath) {
+              const rel = relative(root, resolve(root, mWithPath[1])).replace(/\\/g, "/")
+              matches.push({ path: rel, line: Number(mWithPath[2]), text: formatLineSnippet(mWithPath[3]) })
+            }
+          }
         } else {
           const m = /^(.+?)[:-](\d+)[:-](.*)$/.exec(line)
           if (m) {
             const rel = relative(root, resolve(root, m[1])).replace(/\\/g, "/")
-            matches.push({ path: rel, line: Number(m[2]), text: m[3].slice(0, 300) })
+            matches.push({ path: rel, line: Number(m[2]), text: formatLineSnippet(m[3]) })
           }
         }
       }
@@ -1198,21 +1308,14 @@ export class SandboxManager {
     }
 
     // 2. Fast pure-Node fallback (no 400-file cap!)
-    let regex: RegExp
-    try {
-      const src = opts.fixedStrings ? pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : pattern
-      regex = new RegExp(src, opts.caseInsensitive ? "i" : "")
-    } catch {
-      const escaped = pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-      regex = new RegExp(escaped, opts.caseInsensitive ? "i" : "")
-    }
+    const regex = matchRe
     const globRe = opts.glob ? globPatternToRegex(opts.glob) : null
+    const excludeRe = opts.excludeGlob ? globPatternToRegex(opts.excludeGlob.replace(/^!/, "")) : null
     const matches: Array<{ path: string; line?: number; text?: string; count?: number }> = []
     let truncated = false
 
-    const targetStat = statSync(targetPath)
     const filesToScan: string[] = []
-    if (targetStat.isFile()) {
+    if (isSingleFile) {
       filesToScan.push(targetPath)
     } else {
       const walk = (dir: string, depth: number) => {
@@ -1240,6 +1343,7 @@ export class SandboxManager {
           } else {
             const rel = relative(root, full).replace(/\\/g, "/")
             if (globRe && !globRe.test(rel) && !globRe.test(item.name)) continue
+            if (excludeRe && (excludeRe.test(rel) || excludeRe.test(item.name))) continue
             filesToScan.push(full)
           }
         }
@@ -1247,6 +1351,7 @@ export class SandboxManager {
       walk(targetPath, 0)
     }
 
+    const maxFileSizeBytes = isSingleFile ? 16 * 1024 * 1024 : 2 * 1024 * 1024
     for (const full of filesToScan) {
       if (matches.length >= maxResults) {
         truncated = true
@@ -1254,7 +1359,7 @@ export class SandboxManager {
       }
       try {
         const st = statSync(full)
-        if (st.size > 512 * 1024) continue
+        if (st.size > maxFileSizeBytes) continue
         const buf = readFileSync(full)
         // Skip binary files quickly (check NUL byte in first 2KB)
         if (buf.subarray(0, 2048).includes(0)) continue
@@ -1276,11 +1381,11 @@ export class SandboxManager {
               const to = Math.min(lines.length - 1, i + ctxLines)
               const block = lines
                 .slice(from, to + 1)
-                .map((l, off) => `${from + off + 1}${from + off === i ? ":" : "-"} ${l.slice(0, 240)}`)
+                .map((l, off) => `${from + off + 1}${from + off === i ? ":" : "-"} ${formatLineSnippet(l)}`)
                 .join("\n")
               matches.push({ path: rel, line: i + 1, text: block })
             } else {
-              matches.push({ path: rel, line: i + 1, text: lines[i].slice(0, 280) })
+              matches.push({ path: rel, line: i + 1, text: formatLineSnippet(lines[i]) })
             }
             if (matches.length >= maxResults) {
               truncated = true

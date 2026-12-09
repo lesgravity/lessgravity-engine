@@ -12,13 +12,82 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "sandbox_read_file",
     description:
-      "Read a file inside the server-side session sandbox with 1-based line numbers. Supports line ranges (`start_line`/`end_line`, default first 300 lines, up to 600 lines per call) so large files can be inspected cleanly without truncation.",
+      "Flexible token-saving file reader (up to 64MB, streaming & minified-safe!). Modes: (1) line window (`start_line`/`end_line`, default 1..220), (2) in-file search (`pattern` with match-centered ±180-char windows on minified/huge files!), (3) multi-range (`ranges: [{start_line,end_line}]`), (4) `head_lines` / `tail_lines`, (5) column slice (`col_start`/`col_end`) for long lines.",
     parameters: {
       type: "object",
       properties: {
         path: { type: "string", description: "Relative file path inside sandbox" },
-        start_line: { type: "number", description: "Optional 1-based start line (default 1)" },
-        end_line: { type: "number", description: "Optional 1-based inclusive end line (default start_line + 299)" },
+        start_line: { type: "number", description: "1-based start line (default 1)" },
+        end_line: { type: "number", description: "1-based inclusive end line (default start_line + 219)" },
+        head_lines: { type: "number", description: "Read only the first N lines (1–400)" },
+        tail_lines: { type: "number", description: "Read only the last N lines (1–400, fast EOF scan)" },
+        ranges: {
+          type: "array",
+          description: "Read multiple non-contiguous line ranges in 1 call (up to 10 ranges)",
+          items: {
+            type: "object",
+            properties: {
+              start_line: { type: "number" },
+              end_line: { type: "number" },
+            },
+            required: ["start_line", "end_line"],
+          },
+        },
+        pattern: {
+          type: "string",
+          description: "Regex or literal text to search INSIDE this file (works on huge/minified files up to 64MB!)",
+        },
+        case_insensitive: { type: "boolean", description: "Case-insensitive `pattern` search (default false)" },
+        fixed_strings: { type: "boolean", description: "Treat `pattern` as literal text instead of regex" },
+        context_lines: { type: "number", description: "Context lines around each `pattern` match (0–5, default 1)" },
+        max_matches: { type: "number", description: "Max `pattern` matches to return (default 30, max 100)" },
+        col_start: { type: "number", description: "Optional 1-based column start for slicing very long/minified lines" },
+        col_end: { type: "number", description: "Optional 1-based column end for slicing very long/minified lines" },
+        max_line_chars: { type: "number", description: "Max chars per line before clamping (default 500, max 4000)" },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "sandbox_read_files",
+    description:
+      "Batch-read up to 8 sandbox files (with per-file line range, tail_lines, or in-file `pattern`) in ONE tool call to save turns and tokens.",
+    parameters: {
+      type: "object",
+      properties: {
+        files: {
+          type: "array",
+          description: "List of up to 8 file read specs",
+          items: {
+            type: "object",
+            properties: {
+              path: { type: "string" },
+              start_line: { type: "number" },
+              end_line: { type: "number" },
+              head_lines: { type: "number" },
+              tail_lines: { type: "number" },
+              pattern: { type: "string" },
+              fixed_strings: { type: "boolean" },
+              case_insensitive: { type: "boolean" },
+            },
+            required: ["path"],
+          },
+        },
+        max_total_chars: { type: "number", description: "Total char budget across batch (default 24000, max 36000)" },
+      },
+      required: ["files"],
+    },
+  },
+  {
+    name: "sandbox_file_outline",
+    description:
+      "Extract a compact structural outline of a file (classes, functions, methods, interfaces, Markdown headings, JSON/YAML keys + line numbers) using ~5% of the tokens of reading the full file. Prefer this BEFORE reading unfamiliar medium/large files!",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Relative file path inside sandbox" },
+        query: { type: "string", description: "Optional regex/substring filter for symbol names" },
+        max_symbols: { type: "number", description: "Max symbols to return (default 150, max 400)" },
       },
       required: ["path"],
     },
@@ -38,22 +107,29 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "sandbox_edit_file",
     description:
-      "Surgically replace a unique snippet in a sandbox file (returns a compact unified diff). Fails if old_text is empty or appears multiple times unless replace_all=true.",
+      "Flexible surgical editor for a sandbox file (returns compact unified diff). Supports: (1) unique `old_text` -> `new_text` (exact/CRLF/trimmed fallback, or `regex: true`), (2) `start_line`+`end_line` line-range replacement, (3) `insert_after` / `insert_before` anchor insertion, or (4) `insert_at_line`.",
     parameters: {
       type: "object",
       properties: {
         path: { type: "string", description: "Relative file path inside sandbox" },
-        old_text: { type: "string", description: "Non-empty exact snippet to replace (include surrounding lines for uniqueness)" },
-        new_text: { type: "string", description: "Replacement snippet" },
-        replace_all: { type: "boolean", description: "Set true to replace every occurrence in the file (default false)" },
+        old_text: { type: "string", description: "Exact snippet (or regex when regex=true) to replace" },
+        new_text: { type: "string", description: "Replacement or inserted text" },
+        replace_all: { type: "boolean", description: "Replace every occurrence (default false)" },
+        start_line: { type: "number", description: "1-based start line for line-range replacement (requires end_line)" },
+        end_line: { type: "number", description: "1-based inclusive end line for line-range replacement" },
+        insert_at_line: { type: "number", description: "Insert new_text before this 1-based line number" },
+        insert_after: { type: "string", description: "Insert new_text immediately after this unique anchor snippet" },
+        insert_before: { type: "string", description: "Insert new_text immediately before this unique anchor snippet" },
+        regex: { type: "boolean", description: "Treat old_text as a regular expression (default false)" },
+        case_insensitive: { type: "boolean", description: "Case-insensitive regex replacement (only when regex=true)" },
       },
-      required: ["path", "old_text", "new_text"],
+      required: ["path", "new_text"],
     },
   },
   {
     name: "sandbox_apply_patch",
     description:
-      "Atomically apply multiple surgical edits to a single sandbox file in one call (all-or-nothing, returns unified diff). Prefer over repeated sandbox_edit_file calls on the same file.",
+      "Atomically apply multiple surgical edits to a single sandbox file in one call (all-or-nothing, returns unified diff). Each edit supports `old_text`->`new_text`, `start_line`+`end_line`, `insert_after`/`insert_before`, `insert_at_line`, or `regex: true`.",
     parameters: {
       type: "object",
       properties: {
@@ -64,11 +140,18 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
           items: {
             type: "object",
             properties: {
-              old_text: { type: "string", description: "Non-empty exact snippet to replace" },
-              new_text: { type: "string", description: "Replacement snippet" },
-              replace_all: { type: "boolean", description: "Optional replace all occurrences (default false)" },
+              old_text: { type: "string" },
+              new_text: { type: "string" },
+              replace_all: { type: "boolean" },
+              start_line: { type: "number" },
+              end_line: { type: "number" },
+              insert_at_line: { type: "number" },
+              insert_after: { type: "string" },
+              insert_before: { type: "string" },
+              regex: { type: "boolean" },
+              case_insensitive: { type: "boolean" },
             },
-            required: ["old_text", "new_text"],
+            required: ["new_text"],
           },
         },
       },
@@ -78,13 +161,14 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "sandbox_grep",
     description:
-      "Fast ripgrep-backed regex/text search across the sandbox (no 400-file cap). Supports glob filtering, context lines, and 'content'/'files'/'count' modes.",
+      "Fast ripgrep-backed regex/text search across the sandbox (no 400-file cap, match-centered windowing on minified lines!). Prefer `output_mode='files'` or `'count'` first on large codebases to save tokens.",
     parameters: {
       type: "object",
       properties: {
         pattern: { type: "string", description: "Regular expression (or literal text when fixed_strings=true)" },
         path: { type: "string", description: "Optional relative file or directory to restrict search (default '.')" },
-        glob: { type: "string", description: "Optional glob filter (e.g. '*.ts', 'src/**/*.tsx')" },
+        glob: { type: "string", description: "Optional include glob (e.g. '*.ts', 'src/**/*.tsx')" },
+        exclude_glob: { type: "string", description: "Optional exclude glob (e.g. '*.min.js', '*.lock')" },
         case_insensitive: { type: "boolean", description: "Ignore case (default false)" },
         fixed_strings: { type: "boolean", description: "Treat pattern as literal text instead of regex (default false)" },
         context_lines: { type: "number", description: "Optional surrounding context lines (0–5)" },
@@ -94,6 +178,7 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
           description: "'content' (matching lines), 'files' (paths only), or 'count' (counts per file)",
         },
         max_results: { type: "number", description: "Max results to return (default 120, max 300)" },
+        max_line_chars: { type: "number", description: "Max snippet length per match (default 260, centered around match)" },
       },
       required: ["pattern"],
     },
@@ -177,13 +262,80 @@ export const PC_BRIDGE_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "pc_read_file",
     description:
-      "Read a file on the user's LOCAL PC with 1-based line numbers and optional start_line/end_line windowing. Subject to session PC_ACCESS_POLICY.",
+      "Flexible token-saving file reader on the user's LOCAL PC (up to 64MB, streaming & minified-safe!). Modes: line window (`start_line`/`end_line`), in-file search (`pattern` with match-centered windows on minified/huge files!), multi-range (`ranges`), `head_lines`/`tail_lines`, or column slice (`col_start`/`col_end`). Subject to session PC_ACCESS_POLICY.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "File path on the user's PC (absolute or relative to PROJECT_ROOT_PATH)" },
-        start_line: { type: "number", description: "Optional 1-based start line (default 1)" },
-        end_line: { type: "number", description: "Optional 1-based inclusive end line (default start_line + 299)" },
+        path: { type: "string", description: "File path on PC (absolute or relative to PROJECT_ROOT_PATH)" },
+        start_line: { type: "number", description: "1-based start line (default 1)" },
+        end_line: { type: "number", description: "1-based inclusive end line (default start_line + 219)" },
+        head_lines: { type: "number", description: "Read only the first N lines (1–400)" },
+        tail_lines: { type: "number", description: "Read only the last N lines (1–400, fast EOF scan)" },
+        ranges: {
+          type: "array",
+          description: "Read up to 10 non-contiguous line ranges in 1 call",
+          items: {
+            type: "object",
+            properties: { start_line: { type: "number" }, end_line: { type: "number" } },
+            required: ["start_line", "end_line"],
+          },
+        },
+        pattern: {
+          type: "string",
+          description: "Regex or literal text to search INSIDE this file (works on huge/minified files up to 64MB!)",
+        },
+        case_insensitive: { type: "boolean" },
+        fixed_strings: { type: "boolean" },
+        context_lines: { type: "number", description: "Context lines around each match (0–5, default 1)" },
+        max_matches: { type: "number", description: "Max pattern matches (default 30, max 100)" },
+        col_start: { type: "number", description: "1-based column start for long/minified lines" },
+        col_end: { type: "number", description: "1-based column end for long/minified lines" },
+        max_line_chars: { type: "number", description: "Max chars per line before clamping (default 500)" },
+        reason: { type: "string", description: "Clear explanation shown to user" },
+      },
+      required: ["path", "reason"],
+    },
+  },
+  {
+    name: "pc_read_files",
+    description:
+      "Batch-read up to 8 files on the user's LOCAL PC (with per-file range, tail_lines, or in-file `pattern`) in ONE tool call. Auto-runs in ask_smart.",
+    parameters: {
+      type: "object",
+      properties: {
+        files: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              path: { type: "string" },
+              start_line: { type: "number" },
+              end_line: { type: "number" },
+              head_lines: { type: "number" },
+              tail_lines: { type: "number" },
+              pattern: { type: "string" },
+              fixed_strings: { type: "boolean" },
+              case_insensitive: { type: "boolean" },
+            },
+            required: ["path"],
+          },
+        },
+        max_total_chars: { type: "number" },
+        reason: { type: "string", description: "Clear explanation shown to user" },
+      },
+      required: ["files", "reason"],
+    },
+  },
+  {
+    name: "pc_file_outline",
+    description:
+      "Extract a compact structural outline (classes, functions, methods, headings, JSON/YAML keys + line numbers, or minified bundle hints) of a file on the user's LOCAL PC using ~5% of the tokens of reading the full file. Auto-runs in ask_smart.",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "File path on PC (absolute or relative to PROJECT_ROOT_PATH)" },
+        query: { type: "string", description: "Optional regex/substring filter for symbol names" },
+        max_symbols: { type: "number", description: "Max symbols (default 150, max 400)" },
         reason: { type: "string", description: "Clear explanation shown to user" },
       },
       required: ["path", "reason"],
@@ -192,16 +344,20 @@ export const PC_BRIDGE_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "pc_grep",
     description:
-      "Fast regex/text search inside a directory on the user's LOCAL PC (ripgrep when available, Node fallback). Subject to session PC_ACCESS_POLICY.",
+      "Fast regex/text search inside a directory or file on the user's LOCAL PC (ripgrep when available, Node fallback, match-centered windowing on minified lines!). Subject to session PC_ACCESS_POLICY.",
     parameters: {
       type: "object",
       properties: {
         pattern: { type: "string", description: "Regex or literal search pattern" },
         path: { type: "string", description: "Directory or file path on PC (default PROJECT_ROOT_PATH)" },
-        glob: { type: "string", description: "Optional glob filter (e.g. '*.ts')" },
+        glob: { type: "string", description: "Optional include glob (e.g. '*.ts')" },
+        exclude_glob: { type: "string", description: "Optional exclude glob (e.g. '*.min.js')" },
         case_insensitive: { type: "boolean" },
+        fixed_strings: { type: "boolean", description: "Treat pattern as literal text instead of regex" },
+        context_lines: { type: "number", description: "Surrounding context lines (0–5)" },
         output_mode: { type: "string", enum: ["content", "files", "count"] },
         max_results: { type: "number" },
+        max_line_chars: { type: "number", description: "Max snippet length per match (default 260)" },
         reason: { type: "string", description: "Clear explanation shown to user" },
       },
       required: ["pattern", "reason"],
@@ -279,23 +435,30 @@ export const PC_BRIDGE_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "pc_edit_file",
     description:
-      "Surgically replace a unique text snippet inside a file on the user's LOCAL PC (returns compact unified diff). Fails on empty old_text or ambiguous matches unless replace_all=true. Subject to session PC_ACCESS_POLICY.",
+      "Flexible surgical editor for a file on the user's LOCAL PC (returns compact unified diff). Supports `old_text`->`new_text` (exact/CRLF/trimmed or `regex: true`), `start_line`+`end_line`, `insert_after`/`insert_before`, or `insert_at_line`. Subject to session PC_ACCESS_POLICY.",
     parameters: {
       type: "object",
       properties: {
         path: { type: "string", description: "File path on PC (absolute or relative to PROJECT_ROOT_PATH)" },
-        old_text: { type: "string", description: "Non-empty exact snippet to replace" },
-        new_text: { type: "string", description: "Replacement text" },
+        old_text: { type: "string", description: "Exact snippet (or regex when regex=true) to replace" },
+        new_text: { type: "string", description: "Replacement or inserted text" },
         replace_all: { type: "boolean", description: "Replace all occurrences (default false)" },
+        start_line: { type: "number" },
+        end_line: { type: "number" },
+        insert_at_line: { type: "number" },
+        insert_after: { type: "string" },
+        insert_before: { type: "string" },
+        regex: { type: "boolean" },
+        case_insensitive: { type: "boolean" },
         reason: { type: "string", description: "Clear explanation shown to user" },
       },
-      required: ["path", "old_text", "new_text", "reason"],
+      required: ["path", "new_text", "reason"],
     },
   },
   {
     name: "pc_apply_patch",
     description:
-      "Atomically apply multiple surgical edits to a single file on the user's LOCAL PC (all-or-nothing, returns unified diff). Subject to session PC_ACCESS_POLICY.",
+      "Atomically apply multiple surgical edits to a single file on the user's LOCAL PC (all-or-nothing, returns unified diff). Supports `old_text`->`new_text`, `start_line`+`end_line`, `insert_after`/`insert_before`, `insert_at_line`, or `regex: true`. Subject to session PC_ACCESS_POLICY.",
     parameters: {
       type: "object",
       properties: {
@@ -308,8 +471,15 @@ export const PC_BRIDGE_TOOLS: CanonicalToolDefinition[] = [
               old_text: { type: "string" },
               new_text: { type: "string" },
               replace_all: { type: "boolean" },
+              start_line: { type: "number" },
+              end_line: { type: "number" },
+              insert_at_line: { type: "number" },
+              insert_after: { type: "string" },
+              insert_before: { type: "string" },
+              regex: { type: "boolean" },
+              case_insensitive: { type: "boolean" },
             },
-            required: ["old_text", "new_text"],
+            required: ["new_text"],
           },
         },
         reason: { type: "string", description: "Clear explanation shown to user" },
@@ -480,13 +650,18 @@ export const TERMINAL_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "terminal_exec",
     description:
-      "PREFERRED over `sandbox_run_command`. Runs a command in an open persistent terminal and IMMEDIATELY returns its compact output, `commandIndex` (#1..#N), `exitCode`, `durationMs`, and updated `cwd` in a single tool call — NO follow-up `terminal_read` needed unless a background server/watcher keeps running (set smaller `wait_ms` like 3000 for servers).",
+      "PREFERRED over `sandbox_run_command`. Runs a command in an open persistent terminal and IMMEDIATELY returns compact output (default ≤12KB, long lines clamped; full output stays buffered for `terminal_read`), `commandIndex`, `exitCode`, `durationMs`, and `cwd`. Supports `filter_pattern`, `head_lines`, `tail_lines`, `max_chars` to avoid dumping noisy logs into context!",
     parameters: {
       type: "object",
       properties: {
         terminal_id: { type: "string" },
         command: { type: "string" },
         wait_ms: { type: "number", description: "Wait ms before returning running status (default 15000, max 180000)" },
+        filter_pattern: { type: "string", description: "Optional regex/text filter so ONLY matching output lines are returned" },
+        case_insensitive: { type: "boolean", description: "Case-insensitive filter_pattern (default true)" },
+        head_lines: { type: "number", description: "Return only the first N lines of output" },
+        tail_lines: { type: "number", description: "Return only the last N lines of output" },
+        max_chars: { type: "number", description: "Override return char cap (1000–32000, default 12000)" },
         reason: { type: "string" },
       },
       required: ["terminal_id", "command"],
@@ -495,7 +670,7 @@ export const TERMINAL_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "terminal_read",
     description:
-      "Inspect terminal history by COMMAND INDEX (top-down or bottom-up) OR read new streaming output from a running background process. Supports `command_index` (1=first, -1=latest, -2=previous), `last_commands` (N most recent), `from_command`/`to_command`, and `order` ('asc' top-down or 'desc' bottom-up).",
+      "Inspect terminal history by COMMAND INDEX (top-down or bottom-up) OR read new streaming output from a running background process. Supports `command_index` (1=first, -1=latest, -2=previous), `last_commands`, `from_command`/`to_command`, `order` ('asc'|'desc'), PLUS `filter_pattern`, `head_lines`, `tail_lines`, `max_chars` to extract exact lines from large logs!",
     parameters: {
       type: "object",
       properties: {
@@ -515,8 +690,13 @@ export const TERMINAL_TOOLS: CanonicalToolDefinition[] = [
           enum: ["asc", "desc"],
           description: "Command ordering: 'asc' (top-down #1->#N) or 'desc' (bottom-up #N->#1, newest first)",
         },
+        filter_pattern: { type: "string", description: "Optional regex/text filter over the selected output" },
+        case_insensitive: { type: "boolean", description: "Case-insensitive filter_pattern (default true)" },
+        head_lines: { type: "number", description: "Return only the first N lines" },
+        tail_lines: { type: "number", description: "Return only the last N lines" },
         from_offset: { type: "number", description: "Optional raw byte offset for streaming background output" },
         max_lines: { type: "number", description: "Max output lines per command (default 160)" },
+        max_chars: { type: "number", description: "Max total chars returned (1000–32000, default 14000)" },
       },
       required: ["terminal_id"],
     },
@@ -772,6 +952,10 @@ const TOOL_STAGE_LABELS: Record<string, { label: string; detailKey?: string }> =
   sandbox_run_command: { label: "Выполняется команда в песочнице...", detailKey: "command" },
   pc_read_file: { label: "Чтение файла на ПК...", detailKey: "path" },
   sandbox_read_file: { label: "Чтение файла в песочнице...", detailKey: "path" },
+  pc_read_files: { label: "Пакетное чтение файлов на ПК..." },
+  sandbox_read_files: { label: "Пакетное чтение файлов..." },
+  pc_file_outline: { label: "Структура файла на ПК...", detailKey: "path" },
+  sandbox_file_outline: { label: "Структура файла...", detailKey: "path" },
   session_temp_read: { label: "Чтение файла из temp/...", detailKey: "filename" },
   pc_write_file: { label: "Запись файла на ПК...", detailKey: "path" },
   sandbox_write_file: { label: "Запись файла в песочнице...", detailKey: "path" },
