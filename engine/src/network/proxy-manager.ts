@@ -1266,6 +1266,7 @@ export class ProxyManager {
       avoidProxyIds?: string[]
       blockedExitIps?: string[]
       blockDirectForSameService?: boolean
+      allowCrossCountryFallback?: boolean
       ownerUserId?: string | null
       excludeProxyIds?: string[]
     }
@@ -1489,17 +1490,25 @@ export class ProxyManager {
           candidates = sameCountryFallback.length > 0 ? sameCountryFallback : allCandidates
         }
       } else if (stickyCountry) {
-        // Stay strictly inside `stickyCountry` across ALL retry attempts (even when excluded.size > 0!)
-        // so fallback exhausts every node in the chosen country before ever considering leaving it!
+        // Stay strictly inside `stickyCountry` across ALL retry attempts while that country has
+        // legally usable unique-IP proxies, so normal failovers NEVER hop countries unnecessarily!
         const sameCountryNodes = allCandidates.filter((p) => {
+          const c = (p.country || detectCountryFromName(p.name)).trim().toUpperCase()
+          return Boolean(c && c === stickyCountry)
+        })
+        // Check whether `stickyCountry` has ANY non-IP-blocked enabled proxy at all (ignoring `excluded`).
+        // If another active account of the same provider owns the ONLY exit IP(s) in `stickyCountry`,
+        // staying trapped in `stickyCountry` would deadlock even though other countries have free unique IPs!
+        const sameCountryHasAnyUniqueIpProxy = allProxies.some((p) => {
+          if (!p.enabled) return false
+          if (!this.getEffectiveProxyUrl(p)) return false
+          if (isSingboxProtocol(p.protocol) && !this.singbox.getStatus().running) return false
+          if (poolIpGuard.isBlocked(p)) return false
           const c = (p.country || detectCountryFromName(p.name)).trim().toUpperCase()
           return Boolean(c && c === stickyCountry)
         })
         if (strictCountry) {
           // User explicitly locked this country (`country:XX`): NEVER leave this country!
-          // If all nodes in this country are only on per-domain geo cooldown (while other countries are
-          // unbenched), still retry transport-alive nodes in `stickyCountry` instead of throwing
-          // "All proxy candidates failed"!
           candidates =
             sameCountryNodes.length > 0
               ? sameCountryNodes
@@ -1507,9 +1516,11 @@ export class ProxyManager {
                 ? findBenchedAliveProxies(stickyCountry)
                 : []
         } else if (options?.preferredProxyMode === "auto") {
-          // Mode "auto" ("🔒 1 страна · 1 прокси"): NEVER hop randomly across US/JP/DE/FR!
-          // Stay inside `stickyCountry` (same-country fallback only). Only allow leaving `stickyCountry`
-          // when another country has an already Tier-0 model-proven route (`__google_proven__`).
+          // Mode "auto" ("🔒 1 страна · 1 прокси"): stay inside `stickyCountry` while it has usable
+          // unique-IP proxies. Escape to another non-restricted country ONLY when:
+          //  1) Another country has an already Tier-0 model-proven route (`__google_proven__`), OR
+          //  2) `stickyCountry` has ZERO proxies with a unique IP (all occupied by another account of same service), OR
+          //  3) Caller explicitly enabled `allowCrossCountryFallback` after exhausting every `stickyCountry` node!
           const provenElsewhere = isGoogleAiTarget
             ? allCandidates.filter((p) => Boolean(p.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]?.ok))
             : []
@@ -1519,11 +1530,18 @@ export class ProxyManager {
             candidates = sameCountryNodes
           } else if (provenElsewhere.length > 0) {
             candidates = provenElsewhere
+          } else if (!sameCountryHasAnyUniqueIpProxy && allCandidates.length > 0) {
+            candidates = allCandidates
           } else if (geoRestrictedTarget) {
-            // Even when `stickyCountry` nodes are on per-domain `__google_geo__` cooldown (while other
-            // countries remain unbenched), retry transport-alive `stickyCountry` nodes instead of
-            // collapsing to `candidates = []` ("All proxy candidates failed")!
-            candidates = findBenchedAliveProxies(stickyCountry)
+            const benchedSameCountry = findBenchedAliveProxies(stickyCountry)
+            candidates =
+              benchedSameCountry.length > 0
+                ? benchedSameCountry
+                : options?.allowCrossCountryFallback && allCandidates.length > 0
+                  ? allCandidates
+                  : []
+          } else if (options?.allowCrossCountryFallback && allCandidates.length > 0) {
+            candidates = allCandidates
           } else {
             candidates = []
           }
@@ -1587,26 +1605,46 @@ export class ProxyManager {
         if (effectiveProxyUrl) {
           return { mode: "proxy", proxy: chosen, effectiveProxyUrl, forceIpv4, dohEnabled, matchedRule }
         }
-      } else if (skippedByIpIsolation > 0 && (poolIpGuard.blockedIps.size > 0 || poolIpGuard.avoidIds.size > 0)) {
+      } else if (
+        skippedByIpIsolation > 0 &&
+        excluded.size === 0 &&
+        (poolIpGuard.blockedIps.size > 0 || poolIpGuard.avoidIds.size > 0)
+      ) {
         const ipHint =
           poolIpGuard.blockedIps.size > 0
             ? ` (${Array.from(poolIpGuard.blockedIps).slice(0, 3).join(", ")})`
             : ""
-        throw new Error(
-          `Нет доступного прокси с уникальным выходным IP: все доступные прокси разделяют IP${ipHint} с другим активным аккаунтом этого же провайдера. 1 IP не может обслуживать 2 аккаунта одного сервиса.`
-        )
+        if (strictCountry && stickyCountry && allCandidates.length > 0) {
+          throw new Error(
+            `В закреплённой стране ${stickyCountry} нет свободного прокси с уникальным IP: все прокси этой страны разделяют IP${ipHint} с другим активным аккаунтом этого же сервиса. Смените страну или сбросьте прикрепление.`
+          )
+        }
+        if (allCandidates.length === 0) {
+          throw new Error(
+            `Нет доступного прокси с уникальным выходным IP: все доступные прокси разделяют IP${ipHint} с другим активным аккаунтом этого же провайдера. 1 IP не может обслуживать 2 аккаунта одного сервиса.`
+          )
+        }
       }
     }
 
-    if (options?.blockDirectForSameService && !isLoopbackTarget) {
-      throw new Error(
-        "Прямое подключение (IP сервера) уже используется другим активным аккаунтом этого же провайдера. Добавьте прокси с уникальным выходным IP."
-      )
-    }
-
-    // Smart-DNS geo-unblocking fallback (zero-VPN regional bypass via verified substituted IPv4)
+    // Smart-DNS geo-unblocking fallback (routes via external substituted proxy IPv4, NOT machine direct IP!).
+    // During Phase 1 retry loops (`excluded.size > 0`), use ONLY instant cached Smart-DNS addresses so
+    // `resolveRoute()` never stalls Phase 1 before Phase 2 (unchecked proxies) & Phase 3 (bounded Smart-DNS + carrier-SNI)!
     if (geoRestrictedTarget && parsed.protocol === "https:") {
-      const smartIps = await this.smartDns.resolveSubstitutedAddresses(hostname).catch(() => [] as string[])
+      const cachedSmart = this.smartDns
+        .getCachedAddresses(hostname)
+        .filter((ip) => !ipGuard.blockedIps.has(ip))
+      const smartIps =
+        cachedSmart.length > 0
+          ? cachedSmart
+          : excluded.size === 0
+            ? await Promise.race([
+                this.smartDns
+                  .resolveSubstitutedAddresses(hostname, ipGuard.blockedIps)
+                  .catch(() => [] as string[]),
+                new Promise<string[]>((resolveWait) => setTimeout(() => resolveWait([]), 2_200)),
+              ])
+            : []
       if (smartIps.length > 0) {
         return {
           mode: "direct",
@@ -1618,6 +1656,12 @@ export class ProxyManager {
           smartDnsIp: smartIps[0],
         }
       }
+    }
+
+    if (options?.blockDirectForSameService && !isLoopbackTarget) {
+      throw new Error(
+        "Прямое подключение (IP сервера) уже используется другим активным аккаунтом этого же провайдера. Добавьте прокси с уникальным выходным IP."
+      )
     }
 
     return { mode: "direct", proxy: null, effectiveProxyUrl: null, forceIpv4, dohEnabled, matchedRule }
@@ -2654,7 +2698,7 @@ export class ProxyManager {
         })
         if (!isGeo) return { ...directRes, response: rebuilt }
 
-        // Direct IP was geo-blocked -> automatically try software Smart-DNS + carrier-SNI in parallel (<= 3.5s)
+        // Direct IP was geo-blocked -> automatically try software Smart-DNS + carrier-SNI in parallel (<= 6.5s)
         const excludeSmart = route.smartDnsIp ? [route.smartDnsIp] : []
         if (route.smartDnsIp) this.smartDns.feedback(hostname, route.smartDnsIp, false)
         const [smartIps, carrierIps] = await Promise.race([
@@ -2664,7 +2708,7 @@ export class ProxyManager {
               ? this.smartDns.resolveCarrierSniAddresses(hostname, GOOGLE_CARRIER_SNI_HOST).catch(() => [] as string[])
               : Promise.resolve([] as string[]),
           ]),
-          new Promise<[string[], string[]]>((resolve) => setTimeout(() => resolve([[], []]), 3_500)),
+          new Promise<[string[], string[]]>((resolve) => setTimeout(() => resolve([[], []]), 6_500)),
         ])
         for (const ip of smartIps.slice(0, 2)) {
           if (options.signal?.aborted) break
@@ -2717,7 +2761,7 @@ export class ProxyManager {
     let lastGeoBlockedResult: RoutedFetchResult | null = null
 
     const failoverStarted = Date.now()
-    const failoverBudgetMs = options.failoverBudgetMs ?? 10_000
+    const failoverBudgetMs = options.failoverBudgetMs ?? 22_000
     const hasBudget = () => Date.now() - failoverStarted < failoverBudgetMs
 
     const allEnabled = (await this.listProxies(options.ownerUserId, true)).filter((p) => p.enabled)
@@ -2804,23 +2848,68 @@ export class ProxyManager {
     )
     const shouldBatchUnchecked = uncheckedSingboxNodes.length > 3
 
-    // PHASE 1: Sticky / proven / known-healthy proxies (deduplicated by exit IP, bounded attempts + budget)
-    const maxPhase1Attempts = 8
+    // PHASE 1: Sticky / proven / known-healthy proxies (same-country first, then cross-country fallback
+    // when `!strictCountry` and stickyCountry is exhausted — deduplicated by exit IP!)
+    const maxPhase1Attempts = 10
     let attemptCounter = 0
+    let allowCrossCountry = false
+    let ipIsolationError: unknown = null
     for (let attempt = 0; attempt < maxPhase1Attempts; attempt++) {
       if (attempt > 0 && !hasBudget()) break
-      let route = await this.resolveRoute(url, {
-        preferredProxyMode: mode,
-        preferredProxyId: options.preferredProxyId,
-        stickyProxyId: options.stickyProxyId,
-        stickyCountry: options.stickyCountry,
-        strictCountry: options.strictCountry,
-        avoidProxyIds: options.avoidProxyIds,
-        blockedExitIps: Array.from(fetchIpGuard.blockedIps),
-        blockDirectForSameService: options.blockDirectForSameService,
-        ownerUserId: options.ownerUserId,
-        excludeProxyIds: Array.from(triedProxyIds),
-      })
+      let route: ResolvedRoute
+      try {
+        route = await this.resolveRoute(url, {
+          preferredProxyMode: mode,
+          preferredProxyId: options.preferredProxyId,
+          stickyProxyId: options.stickyProxyId,
+          stickyCountry: options.stickyCountry,
+          strictCountry: options.strictCountry,
+          avoidProxyIds: options.avoidProxyIds,
+          blockedExitIps: Array.from(fetchIpGuard.blockedIps),
+          blockDirectForSameService: options.blockDirectForSameService,
+          allowCrossCountryFallback: allowCrossCountry,
+          ownerUserId: options.ownerUserId,
+          excludeProxyIds: Array.from(triedProxyIds),
+        })
+      } catch (err) {
+        ipIsolationError = err
+        // NEVER abort Phase 2 (unchecked proxies) & Phase 3 (Smart-DNS / carrier-SNI) prematurely!
+        break
+      }
+
+      // If stickyCountry ran out of working nodes in `auto` mode (NOT explicitly country-locked),
+      // allow cross-country fallback to unique-IP proxies in other non-restricted countries BEFORE
+      // giving up with a geo-block or falling back to Smart-DNS!
+      if (
+        route.mode === "direct" &&
+        !allowCrossCountry &&
+        !options.strictCountry &&
+        Boolean(options.stickyCountry) &&
+        mode === "auto"
+      ) {
+        allowCrossCountry = true
+        try {
+          const crossRoute = await this.resolveRoute(url, {
+            preferredProxyMode: mode,
+            preferredProxyId: options.preferredProxyId,
+            stickyProxyId: options.stickyProxyId,
+            stickyCountry: options.stickyCountry,
+            strictCountry: false,
+            avoidProxyIds: options.avoidProxyIds,
+            blockedExitIps: Array.from(fetchIpGuard.blockedIps),
+            blockDirectForSameService: options.blockDirectForSameService,
+            allowCrossCountryFallback: true,
+            ownerUserId: options.ownerUserId,
+            excludeProxyIds: Array.from(triedProxyIds),
+          })
+          if (crossRoute.mode === "proxy" && crossRoute.proxy) {
+            route = crossRoute
+          }
+        } catch (err) {
+          ipIsolationError = err
+          break
+        }
+      }
 
       // Strict runtime exit-IP verification when another active account of the same provider owns exit IP(s)
       // and this proxy's exit IP hasn't been probed yet: trace BEFORE sending any upstream request!
@@ -2959,23 +3048,28 @@ export class ProxyManager {
     }
 
     // PHASE 2: Fast parallel liveness race for unchecked subscription nodes (<=3.2s instead of 27 × 15s!)
-    // In `auto` ("🔒 1 страна · 1 прокси") or `strictCountry` with a non-restricted stickyCountry,
-    // ONLY probe unchecked nodes inside that same country — never jump to random countries!
+    // Prefer unchecked nodes in `stickyCountry` first; if none remain in `stickyCountry` and the user did
+    // NOT explicitly lock a country (`!strictCountry`), fall back to other non-restricted countries!
     const rawStickyUpper = (options.stickyCountry || "").trim().toUpperCase()
-    const lockedCountryUpper =
+    const preferCountryUpper =
       rawStickyUpper &&
       !(geoRestrictedTarget && RESTRICTED_ORIGIN_COUNTRIES.has(rawStickyUpper) && !options.strictCountry) &&
       (options.strictCountry || mode === "auto")
         ? rawStickyUpper
         : ""
-    const remainingUnchecked = uncheckedSingboxNodes.filter((p) => {
-      if (triedProxyIds.has(p.id)) return false
-      if (lockedCountryUpper) {
-        const c = (p.country || detectCountryFromName(p.name)).trim().toUpperCase()
-        if (c !== lockedCountryUpper) return false
-      }
-      return true
-    })
+    const sameCountryUnchecked = preferCountryUpper
+      ? uncheckedSingboxNodes.filter((p) => {
+          if (triedProxyIds.has(p.id)) return false
+          const c = (p.country || detectCountryFromName(p.name)).trim().toUpperCase()
+          return c === preferCountryUpper
+        })
+      : []
+    const remainingUnchecked =
+      sameCountryUnchecked.length > 0
+        ? sameCountryUnchecked
+        : options.strictCountry && preferCountryUpper
+          ? []
+          : uncheckedSingboxNodes.filter((p) => !triedProxyIds.has(p.id))
     if (shouldBatchUnchecked && remainingUnchecked.length > 0 && hasBudget() && !options.signal?.aborted) {
       options.onProgress?.({
         phase: "unchecked_probe",
@@ -3023,23 +3117,26 @@ export class ProxyManager {
       this.maybeRefreshDegradedSubscriptions()
     }
 
-    // PHASE 3: Parallel bounded software Smart-DNS bypass (direct substituted IPv4 + carrier-SNI in <= 3.5s!)
+    // PHASE 3: Parallel bounded software Smart-DNS bypass (direct substituted IPv4 + carrier-SNI in <= 6.5s!)
+    // Smart-DNS routes through external proxy IPs (never the blocked VPN IP or local server IP).
     if (geoRestrictedTarget && parsedUrl.protocol === "https:" && !options.signal?.aborted) {
       options.onProgress?.({
         phase: "smart_dns",
         message: "Программный обход через Smart-DNS...",
         attempt: attemptCounter + 1,
       })
+      const excludedSmart = new Set<string>([...triedSmartDnsIps, ...fetchIpGuard.blockedIps])
+      const excludedCarrier = new Set<string>([...triedCarrierIps, ...fetchIpGuard.blockedIps])
       const [smartIps, carrierIps] = await Promise.race([
         Promise.all([
-          this.smartDns.resolveSubstitutedAddresses(hostname, triedSmartDnsIps).catch(() => [] as string[]),
+          this.smartDns.resolveSubstitutedAddresses(hostname, excludedSmart).catch(() => [] as string[]),
           isGoogleCloudCodeHost
             ? this.smartDns
-                .resolveCarrierSniAddresses(hostname, GOOGLE_CARRIER_SNI_HOST, triedCarrierIps)
+                .resolveCarrierSniAddresses(hostname, GOOGLE_CARRIER_SNI_HOST, excludedCarrier)
                 .catch(() => [] as string[])
             : Promise.resolve([] as string[]),
         ]),
-        new Promise<[string[], string[]]>((resolve) => setTimeout(() => resolve([[], []]), 3_500)),
+        new Promise<[string[], string[]]>((resolve) => setTimeout(() => resolve([[], []]), 6_500)),
       ])
       for (const ip of smartIps.slice(0, 2)) {
         if (options.signal?.aborted) break
@@ -3097,16 +3194,24 @@ export class ProxyManager {
       }
     }
 
-    // Final fallback to direct connection ONLY when NOT locked to a country AND local machine exit is NOT blocked!
-    if (mode === "auto" && !options.strictCountry && !(geoRestrictedTarget && (await this.isMachineExitBlocked()))) {
+    // Final fallback to direct connection ONLY when NOT locked to a country, local machine exit
+    // is NOT blocked, AND direct server IP is not already owned by another account of the same provider!
+    if (
+      mode === "auto" &&
+      !options.strictCountry &&
+      !options.blockDirectForSameService &&
+      !ipIsolationError &&
+      !(geoRestrictedTarget && (await this.isMachineExitBlocked()))
+    ) {
       const directRoute = await this.resolveRoute(url, {
         preferredProxyMode: "direct",
+        blockDirectForSameService: options.blockDirectForSameService,
         ownerUserId: options.ownerUserId,
       })
       return this.executeSingleRoutedFetch(url, directRoute, options)
     }
 
-    throw lastError || new Error("All proxy candidates failed")
+    throw ipIsolationError || lastError || new Error("All proxy candidates failed")
   }
 
   private async executeSingleRoutedFetch(

@@ -798,7 +798,10 @@ export class AccountManager {
       mergedQuota.stickyProxyId = null
       mergedQuota.stickyProxyName = null
       mergedQuota.stickyExitIp = null
-      if (!patch.quota?.stickyCountry) {
+      // When resetStickyProxy is explicitly requested, ALWAYS clear stickyCountry too unless
+      // the caller simultaneously locked a NEW explicit country (`stickyCountryLocked: true`).
+      const explicitNewCountryLock = Boolean(patch.quota?.stickyCountryLocked && patch.quota?.stickyCountry)
+      if (!explicitNewCountryLock) {
         mergedQuota.stickyCountry = null
         mergedQuota.stickyCountryLocked = false
       }

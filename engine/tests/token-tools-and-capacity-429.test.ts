@@ -490,4 +490,96 @@ describe("Token-Efficient Tools & Transient Capacity 429 Resilience", () => {
     assert.equal(parsed.ok, true)
     assert.equal(parsed._truncatedForContext, true)
   })
+
+  it("5. resetStickyProxy clears stickyCountry even with spread quota, and auto mode escapes IP-deadlocked stickyCountry instead of falsely throwing IP collision", async () => {
+    const dataDir = join(tempRoot, "ip-deadlock-escape")
+    const bundle = await createEngineServer({
+      host: "127.0.0.1",
+      port: 0,
+      dataDir,
+      sandboxRoot: join(dataDir, "workspaces"),
+      adminApiKey: "lg-test-ip-escape-key",
+      encryptionSecret: "unit-test-secret-0123456789abcdef",
+      logLevel: "silent",
+      webDistDir: join(dataDir, "no-web-dist"),
+    })
+
+    try {
+      await bundle.database.updateSettings({ autoProxyEnabled: true })
+      const nl1 = await bundle.proxies.addProxy({ name: "NL Bridge 1", uri: "http://198.51.100.11:8080", country: "NL" })
+      const nl2 = await bundle.proxies.addProxy({ name: "NL Bridge 2", uri: "http://198.51.100.12:8080", country: "NL" })
+      const de1 = await bundle.proxies.addProxy({ name: "DE Clean 1", uri: "http://198.51.100.21:8080", country: "DE" })
+      const setExit = async (id: string, ip: string) => {
+        await bundle.database.execute(
+          "UPDATE proxies SET verified_domains_json = ?, health_status = 'healthy' WHERE id = ?",
+          [JSON.stringify({ __exit__: { ok: true, blockedReason: `ip:${ip}`, checkedAt: new Date().toISOString() } }), id]
+        )
+      }
+      // Both NL bridges egress through 31.59.207.11; DE Clean 1 has its own distinct exit IP!
+      await setExit(nl1.id, "31.59.207.11")
+      await setExit(nl2.id, "31.59.207.11")
+      await setExit(de1.id, "91.102.50.88")
+
+      const ag1 = await bundle.accounts.createAccount({
+        provider: "antigravity",
+        authType: "oauth",
+        label: "Artyom-Starter",
+        proxyMode: "auto",
+        credentials: { accessToken: "tok-ag1" },
+        quota: { stickyProxyId: nl1.id, stickyProxyName: nl1.name, stickyExitIp: "31.59.207.11", stickyCountry: "NL" },
+      })
+      const ag2 = await bundle.accounts.createAccount({
+        provider: "antigravity",
+        authType: "oauth",
+        label: "deepseekapi-Pro",
+        proxyMode: "auto",
+        credentials: { accessToken: "tok-ag2" },
+        quota: { stickyProxyId: nl2.id, stickyProxyName: nl2.name, stickyExitIp: "31.59.207.11", stickyCountry: "NL" },
+      })
+      assert.ok(ag1.id)
+
+      // 5a. Even BEFORE resetting stickyCountry="NL", ag2 MUST automatically escape the NL IP-isolation
+      // deadlock (all NL bridges share 31.59.207.11 with ag1) and pick DE Clean 1!
+      const ipConstraints = await bundle.accounts.getSameServiceIpConstraints("antigravity", ag2.id)
+      const escapedRoute = await bundle.proxies.resolveRoute(
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+        {
+          preferredProxyMode: "auto",
+          stickyProxyId: ag2.quota.stickyProxyId,
+          stickyCountry: ag2.quota.stickyCountry,
+          strictCountry: false,
+          avoidProxyIds: ipConstraints.usedProxyIds,
+          blockedExitIps: ipConstraints.blockedExitIps,
+        }
+      )
+      assert.equal(escapedRoute.mode, "proxy")
+      assert.equal(escapedRoute.proxy?.id, de1.id, "Must escape deadlocked NL and select DE Clean 1 with unique IP")
+
+      // 5b. Even when ag2 sends resetStickyProxy: true alongside spread old quota (containing stickyCountry: "NL"),
+      // updateAccount MUST clear stickyCountry + stickyProxyId + stickyExitIp!
+      const resetAcc = await bundle.accounts.updateAccount(ag2.id, {
+        resetStickyProxy: true,
+        quota: { ...ag2.quota, stickyCountryLocked: false },
+      })
+      assert.equal(resetAcc?.quota.stickyProxyId, null)
+      assert.equal(resetAcc?.quota.stickyExitIp, null)
+      assert.equal(resetAcc?.quota.stickyCountry, null)
+      assert.equal(resetAcc?.quota.stickyCountryLocked, false)
+
+      // 5c. When DE Clean 1 is excluded (already tried & failed/geo-blocked), resolveRoute MUST NOT throw
+      // a bogus 'all proxies share IP' error (so routedFetch can proceed cleanly to Phase 2/3 Smart-DNS)!
+      const afterDeExcluded = await bundle.proxies.resolveRoute(
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+        {
+          preferredProxyMode: "auto",
+          avoidProxyIds: ipConstraints.usedProxyIds,
+          blockedExitIps: ipConstraints.blockedExitIps,
+          excludeProxyIds: [de1.id],
+        }
+      )
+      assert.equal(afterDeExcluded.mode, "direct")
+    } finally {
+      await bundle.close()
+    }
+  })
 })
