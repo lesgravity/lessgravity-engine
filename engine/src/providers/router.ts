@@ -1360,13 +1360,18 @@ export class GatewayRouter {
 
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          const avoidProxyIds = await this.accounts.getSameServiceUsedProxyIds(account.provider, account.id)
+          const ipConstraints = await this.accounts.getSameServiceIpConstraints(account.provider, account.id)
+          const avoidProxyIds = ipConstraints.usedProxyIds
+          const blockedExitIps = ipConstraints.blockedExitIps
+          const blockDirectForSameService = ipConstraints.directUsed
           const { response, route, rateLimit } = await invokeUpstreamChat({
             account,
             request: req,
             resolvedModel,
             proxies: this.proxies,
             avoidProxyIds,
+            blockedExitIps,
+            blockDirectForSameService,
             excludeProxyIds,
             signal,
             transformBuiltRequest: this.pluginRuntime
@@ -1383,6 +1388,8 @@ export class GatewayRouter {
                               stickyCountry: account.quota.stickyCountry,
                               strictCountry: Boolean(account.quota.stickyCountryLocked),
                               avoidProxyIds,
+                              blockedExitIps,
+                              blockDirectForSameService,
                               ownerUserId: account.ownerUserId,
                               excludeProxyIds,
                             })
@@ -1395,6 +1402,8 @@ export class GatewayRouter {
                               stickyCountry: account.quota.stickyCountry,
                               strictCountry: Boolean(account.quota.stickyCountryLocked),
                               avoidProxyIds,
+                              blockedExitIps,
+                              blockDirectForSameService,
                               ownerUserId: account.ownerUserId,
                               excludeProxyIds,
                             })
@@ -1577,13 +1586,18 @@ export class GatewayRouter {
                   : "Переключение маршрута и повторный запрос к API...",
             detail: `${resolvedModel} · ${account.label}`,
           })
-          const avoidProxyIds = await this.accounts.getSameServiceUsedProxyIds(account.provider, account.id)
+          const ipConstraints = await this.accounts.getSameServiceIpConstraints(account.provider, account.id)
+          const avoidProxyIds = ipConstraints.usedProxyIds
+          const blockedExitIps = ipConstraints.blockedExitIps
+          const blockDirectForSameService = ipConstraints.directUsed
           const gen = streamUpstreamChat({
             account,
             request: req,
             resolvedModel,
             proxies: this.proxies,
             avoidProxyIds,
+            blockedExitIps,
+            blockDirectForSameService,
             excludeProxyIds,
             signal,
             onRouteProgress: (info) => {
@@ -1607,6 +1621,8 @@ export class GatewayRouter {
                               stickyCountry: account.quota.stickyCountry,
                               strictCountry: Boolean(account.quota.stickyCountryLocked),
                               avoidProxyIds,
+                              blockedExitIps,
+                              blockDirectForSameService,
                               ownerUserId: account.ownerUserId,
                               excludeProxyIds,
                             })
@@ -1619,6 +1635,8 @@ export class GatewayRouter {
                               stickyCountry: account.quota.stickyCountry,
                               strictCountry: Boolean(account.quota.stickyCountryLocked),
                               avoidProxyIds,
+                              blockedExitIps,
+                              blockDirectForSameService,
                               ownerUserId: account.ownerUserId,
                               excludeProxyIds,
                             })

@@ -266,6 +266,8 @@ export interface AccountQuotaState {
   subscriptionName?: string
   stickyProxyId?: string | null
   stickyProxyName?: string | null
+  /** Last verified external exit IP associated with this account's sticky proxy (used for 1-IP-per-provider isolation). */
+  stickyExitIp?: string | null
   stickyCountry?: string | null
   /** True when the user explicitly pinned this account to `stickyCountry` (never jump to other countries silently). */
   stickyCountryLocked?: boolean

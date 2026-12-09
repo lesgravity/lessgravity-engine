@@ -104,6 +104,10 @@ export interface RoutedFetchOptions {
   stickyCountry?: string | null
   strictCountry?: boolean
   avoidProxyIds?: string[]
+  /** Hard-excluded external exit IPs already owned by another active account of the SAME provider. */
+  blockedExitIps?: string[]
+  /** True when another active account of the SAME provider already uses direct (server IP) routing. */
+  blockDirectForSameService?: boolean
   ownerUserId?: string | null
   excludeProxyIds?: string[]
   skipRecordOutcome?: boolean
@@ -379,6 +383,55 @@ export class ProxyManager {
       }
     }
     return null
+  }
+
+  getProxyKnownExitIp(proxy: ProxyRecord): string | null {
+    return this.getKnownExitIp(proxy)
+  }
+
+  async getProxyKnownExitIpById(proxyId: string): Promise<string | null> {
+    if (!proxyId) return null
+    const mem = this.proxyExitIps.get(proxyId)
+    if (mem) return mem
+    const p = await this.getProxyById(proxyId)
+    return p ? this.getKnownExitIp(p) : null
+  }
+
+  getCachedMachineExitIp(): string | null {
+    return this.machineExitCache?.ip || null
+  }
+
+  private async buildSameServiceIpGuard(
+    options?: { avoidProxyIds?: string[]; blockedExitIps?: string[] },
+    knownProxies?: ProxyRecord[]
+  ): Promise<{ blockedIps: Set<string>; avoidIds: Set<string>; isBlocked: (p: ProxyRecord) => boolean }> {
+    const avoidIds = new Set<string>((options?.avoidProxyIds || []).filter(Boolean))
+    const blockedIps = new Set<string>(
+      (options?.blockedExitIps || []).map((s) => String(s || "").trim()).filter(Boolean)
+    )
+    if (avoidIds.size > 0) {
+      const byId = knownProxies ? new Map(knownProxies.map((p) => [p.id, p])) : null
+      for (const pid of avoidIds) {
+        const mem = this.proxyExitIps.get(pid)
+        if (mem) {
+          blockedIps.add(mem)
+          continue
+        }
+        const p = byId ? byId.get(pid) : await this.getProxyById(pid)
+        const ip = p ? this.getKnownExitIp(p) : null
+        if (ip) blockedIps.add(ip)
+      }
+    }
+    // Strict 1-exit-IP-per-provider rule:
+    // - When a proxy's real exit IP is known, decide strictly by exit IP (ignoring proxy.id!).
+    // - When a proxy's exit IP is not known yet, avoid reusing the exact same unprobed proxy ID
+    //   already held by another active account of the same provider.
+    const isBlocked = (p: ProxyRecord): boolean => {
+      const ip = this.getKnownExitIp(p)
+      if (ip) return blockedIps.has(ip)
+      return avoidIds.has(p.id)
+    }
+    return { blockedIps, avoidIds, isBlocked }
   }
 
   private async getSiblingProxyIdsByExitIp(proxyId: string, exitIp?: string | null): Promise<string[]> {
@@ -1211,6 +1264,8 @@ export class ProxyManager {
       stickyCountry?: string | null
       strictCountry?: boolean
       avoidProxyIds?: string[]
+      blockedExitIps?: string[]
+      blockDirectForSameService?: boolean
       ownerUserId?: string | null
       excludeProxyIds?: string[]
     }
@@ -1218,11 +1273,15 @@ export class ProxyManager {
     const settings = this.database.getSettings()
     const parsed = new URL(targetUrl)
     const hostname = parsed.hostname
+    const isLoopbackTarget =
+      hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1" || hostname === "[::1]"
     const matchedRule = await this.matchBypassRule(hostname)
     const forceIpv4 = matchedRule ? matchedRule.forceIpv4 : settings.forceIpv4
     const dohEnabled = matchedRule ? matchedRule.dohEnabled : settings.dohEnabled
     const excluded = new Set(options?.excludeProxyIds || [])
-    const avoidIds = new Set(options?.avoidProxyIds || [])
+    const ipGuard = isLoopbackTarget
+      ? { blockedIps: new Set<string>(), avoidIds: new Set<string>(), isBlocked: () => false }
+      : await this.buildSameServiceIpGuard(options)
     const geoRestrictedTarget = isGeoRestrictedAiHost(hostname)
     const rawStickyCountry = (options?.stickyCountry || "").trim().toUpperCase()
     // Never trap a geo-restricted Western AI account inside a restricted origin country (e.g. RU) unless explicitly forced
@@ -1236,6 +1295,11 @@ export class ProxyManager {
     const nowMs = Date.now()
 
     if (options?.preferredProxyMode === "direct") {
+      if (options.blockDirectForSameService && !isLoopbackTarget) {
+        throw new Error(
+          "Прямое подключение (IP сервера) уже используется другим активным аккаунтом этого же провайдера. 1 IP не может обслуживать 2 аккаунта одного сервиса — выберите прокси с другим IP."
+        )
+      }
       // Software regional bypass works even in "direct" (no-VPN) mode when a verified Smart-DNS route is cached!
       const cachedSmart =
         geoRestrictedTarget && parsed.protocol === "https:"
@@ -1255,6 +1319,12 @@ export class ProxyManager {
     if (options?.preferredProxyMode === "specific" && options.preferredProxyId) {
       const bound = await this.getProxyById(options.preferredProxyId)
       if (bound && bound.enabled && !excluded.has(bound.id)) {
+        if (ipGuard.isBlocked(bound)) {
+          const dupIp = this.getKnownExitIp(bound)
+          throw new Error(
+            `Прокси «${bound.name}»${dupIp ? ` (IP ${dupIp})` : ""} использует тот же выходной IP, что и другой активный аккаунт этого же провайдера. 1 IP может обслуживать только 1 аккаунт одного сервиса.`
+          )
+        }
         const url = this.getEffectiveProxyUrl(bound)
         if (url) return { mode: "proxy", proxy: bound, effectiveProxyUrl: url, forceIpv4, dohEnabled, matchedRule }
       }
@@ -1275,6 +1345,7 @@ export class ProxyManager {
         pinned &&
         pinned.enabled &&
         pinned.healthStatus !== "blocked" &&
+        !ipGuard.isBlocked(pinned) &&
         !wrongLockedCountry &&
         !restrictedSticky &&
         !domainCooled &&
@@ -1309,6 +1380,8 @@ export class ProxyManager {
     if (shouldUsePool) {
       const now = Date.now()
       const allProxies = await this.listProxies(options?.ownerUserId, true)
+      const poolIpGuard = await this.buildSameServiceIpGuard(options, allProxies)
+      let skippedByIpIsolation = 0
       const lockedPoolId =
         options?.preferredProxyMode === "pool" && options.preferredProxyId
           ? options.preferredProxyId
@@ -1331,6 +1404,10 @@ export class ProxyManager {
       let allCandidates = allProxies.filter((p) => {
         if (!p.enabled || excluded.has(p.id)) return false
         if (!this.getEffectiveProxyUrl(p)) return false
+        if (poolIpGuard.isBlocked(p)) {
+          skippedByIpIsolation++
+          return false
+        }
         if (p.cooldownUntil && new Date(p.cooldownUntil).getTime() > now) return false
         const pCountry = (p.country || detectCountryFromName(p.name)).trim().toUpperCase()
         // NEVER route Western geo-restricted AI targets (Google/Claude/OpenAI/Copilot) through RU/BY/CN/... proxies!
@@ -1354,11 +1431,12 @@ export class ProxyManager {
 
       // "Being last is the punishment; disappearing is not":
       // Recover transport-alive proxies whose ONLY cooldown is per-domain geo cooldown (never resurrect
-      // TCP/TLS-dead `degraded`/`blocked` proxies or active transport `cooldownUntil`!).
+      // TCP/TLS-dead `degraded`/`blocked` proxies or proxies violating 1-exit-IP-per-provider!).
       const findBenchedAliveProxies = (countryFilter?: string): ProxyRecord[] => {
         const list = allProxies.filter((p) => {
           if (!p.enabled || excluded.has(p.id)) return false
           if (!this.getEffectiveProxyUrl(p)) return false
+          if (poolIpGuard.isBlocked(p)) return false
           if (p.healthStatus === "degraded" || p.healthStatus === "blocked") return false
           if (p.cooldownUntil && new Date(p.cooldownUntil).getTime() > now) return false
           if (isSingboxProtocol(p.protocol) && !this.singbox.getStatus().running) return false
@@ -1475,11 +1553,7 @@ export class ProxyManager {
             } else if (lockedPoolCountries.size > 0 && pCountry && lockedPoolCountries.has(pCountry)) {
               s += 3_500
             }
-            // 3. Per-service IP isolation: avoid proxies pinned to OTHER accounts of the SAME service
-            // (different services are free to share the exact same proxy!)
-            if (avoidIds.has(p.id) && p.id !== options?.stickyProxyId) {
-              s -= 4_000
-            }
+            // 3. Per-service IP isolation is already hard-enforced above via `poolIpGuard.isBlocked(p)`.
             // 4. Deprioritize geo-blocked origin countries (RU/BY/CN/HK/IR) for Western AI APIs
             if (geoRestrictedTarget && pCountry && RESTRICTED_ORIGIN_COUNTRIES.has(pCountry)) {
               s -= 8_000
@@ -1513,7 +1587,21 @@ export class ProxyManager {
         if (effectiveProxyUrl) {
           return { mode: "proxy", proxy: chosen, effectiveProxyUrl, forceIpv4, dohEnabled, matchedRule }
         }
+      } else if (skippedByIpIsolation > 0 && (poolIpGuard.blockedIps.size > 0 || poolIpGuard.avoidIds.size > 0)) {
+        const ipHint =
+          poolIpGuard.blockedIps.size > 0
+            ? ` (${Array.from(poolIpGuard.blockedIps).slice(0, 3).join(", ")})`
+            : ""
+        throw new Error(
+          `Нет доступного прокси с уникальным выходным IP: все доступные прокси разделяют IP${ipHint} с другим активным аккаунтом этого же провайдера. 1 IP не может обслуживать 2 аккаунта одного сервиса.`
+        )
       }
+    }
+
+    if (options?.blockDirectForSameService && !isLoopbackTarget) {
+      throw new Error(
+        "Прямое подключение (IP сервера) уже используется другим активным аккаунтом этого же провайдера. Добавьте прокси с уникальным выходным IP."
+      )
     }
 
     // Smart-DNS geo-unblocking fallback (zero-VPN regional bypass via verified substituted IPv4)
@@ -1936,6 +2024,8 @@ export class ProxyManager {
     stickyCountry?: string | null
     strictCountry?: boolean
     avoidProxyIds?: string[]
+    blockedExitIps?: string[]
+    blockDirectForSameService?: boolean
     ownerUserId?: string | null
     excludeProxyIds?: string[]
     maxProbes?: number
@@ -2468,9 +2558,23 @@ export class ProxyManager {
         stickyCountry: options.stickyCountry,
         strictCountry: options.strictCountry,
         avoidProxyIds: options.avoidProxyIds,
+        blockedExitIps: options.blockedExitIps,
+        blockDirectForSameService: options.blockDirectForSameService,
         ownerUserId: options.ownerUserId,
         excludeProxyIds: options.excludeProxyIds,
       })
+      const specGuard = await this.buildSameServiceIpGuard(options)
+      if (route.proxy && specGuard.blockedIps.size > 0 && !this.getKnownExitIp(route.proxy)) {
+        const tr = await this.probeExitTrace(route, 2600).catch(() => null)
+        if (tr?.ok && tr.ip) {
+          this.noteProxyExitIp(route.proxy.id, tr.ip)
+          if (specGuard.blockedIps.has(tr.ip)) {
+            throw new Error(
+              `Прокси «${route.proxy.name}» (IP ${tr.ip}) имеет тот же выходной IP, что и другой активный аккаунт этого же провайдера. 1 IP может обслуживать только 1 аккаунт одного сервиса.`
+            )
+          }
+        }
+      }
       const useStoredCarrier = Boolean(
         route.proxy && isGoogleCloudCodeHost && this.proxyRequiresCarrierSni.has(route.proxy.id)
       )
@@ -2529,6 +2633,7 @@ export class ProxyManager {
     if (mode === "direct") {
       const route = await this.resolveRoute(url, {
         preferredProxyMode: "direct",
+        blockDirectForSameService: options.blockDirectForSameService,
         ownerUserId: options.ownerUserId,
       })
       const directRes = await this.executeSingleRoutedFetch(url, route, options)
@@ -2616,6 +2721,10 @@ export class ProxyManager {
     const hasBudget = () => Date.now() - failoverStarted < failoverBudgetMs
 
     const allEnabled = (await this.listProxies(options.ownerUserId, true)).filter((p) => p.enabled)
+    const fetchIpGuard = await this.buildSameServiceIpGuard(options, allEnabled)
+    for (const ip of fetchIpGuard.blockedIps) {
+      triedExitIps.add(ip)
+    }
     const markProxyAndSameExitTried = (proxy: ProxyRecord, isGeoBlock: boolean) => {
       triedProxyIds.add(proxy.id)
       const ip = this.getKnownExitIp(proxy)
@@ -2688,6 +2797,7 @@ export class ProxyManager {
       (p) =>
         p.healthStatus === "unchecked" &&
         !triedProxyIds.has(p.id) &&
+        !fetchIpGuard.isBlocked(p) &&
         isSingboxProtocol(p.protocol) &&
         Boolean(this.getEffectiveProxyUrl(p)) &&
         !(geoRestrictedTarget && p.country && RESTRICTED_ORIGIN_COUNTRIES.has(p.country.toUpperCase()))
@@ -2706,9 +2816,24 @@ export class ProxyManager {
         stickyCountry: options.stickyCountry,
         strictCountry: options.strictCountry,
         avoidProxyIds: options.avoidProxyIds,
+        blockedExitIps: Array.from(fetchIpGuard.blockedIps),
+        blockDirectForSameService: options.blockDirectForSameService,
         ownerUserId: options.ownerUserId,
         excludeProxyIds: Array.from(triedProxyIds),
       })
+
+      // Strict runtime exit-IP verification when another active account of the same provider owns exit IP(s)
+      // and this proxy's exit IP hasn't been probed yet: trace BEFORE sending any upstream request!
+      if (route.proxy && fetchIpGuard.blockedIps.size > 0 && !this.getKnownExitIp(route.proxy)) {
+        const tr = await this.probeExitTrace(route, 2400).catch(() => null)
+        if (tr?.ok && tr.ip) {
+          this.noteProxyExitIp(route.proxy.id, tr.ip)
+          if (fetchIpGuard.blockedIps.has(tr.ip)) {
+            markProxyAndSameExitTried(route.proxy, false)
+            continue
+          }
+        }
+      }
 
       if (route.mode === "direct" && route.smartDnsIp && triedSmartDnsIps.has(route.smartDnsIp)) {
         const nextSmart = await this.smartDns

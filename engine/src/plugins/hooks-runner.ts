@@ -79,6 +79,7 @@ async function runSingleHook(
         LG_HOOK_EVENT: ctx.event,
         ...(ctx.toolName ? { LG_TOOL_NAME: ctx.toolName } : {}),
       },
+      ...(plan.uid !== undefined ? { uid: plan.uid, gid: plan.gid } : {}),
     })
 
     const finish = (code: number) => {

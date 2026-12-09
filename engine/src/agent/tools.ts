@@ -149,7 +149,7 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "sandbox_run_command",
     description:
-      "Execute a one-shot shell command inside the isolated server-side session sandbox (runs even when user's PC is offline). For stateful or repeated commands, prefer persistent terminal_* tools.",
+      "Execute a stateless one-shot shell command inside the isolated server-side session sandbox. Prefer `terminal_open` + `terminal_exec` for builds, tests, git, package installs, and any multi-step shell workflow (preserves cwd/env, gives instant output + indexed command history visible in the UI).",
     parameters: {
       type: "object",
       properties: {
@@ -466,11 +466,11 @@ export const TERMINAL_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "terminal_open",
     description:
-      "Open a persistent interactive terminal (preserves cwd, env, venvs, background servers across calls). target='sandbox' (jailed server shell) or target='pc' (local PC via PC Bridge).",
+      "PREFERRED way to run shell commands. Opens a persistent interactive terminal (preserves cwd, env, venvs, background servers across calls and shows structured command history in the user's terminal panel). target='sandbox' (jailed server shell) or target='pc' (local PC via PC Bridge).",
     parameters: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Short label (e.g. 'tests', 'dev-server', 'build')" },
+        name: { type: "string", description: "Short label (e.g. 'main', 'tests', 'dev-server', 'build')" },
         target: { type: "string", enum: ["sandbox", "pc"] },
         cwd: { type: "string", description: "Initial working directory" },
         reason: { type: "string", description: "Reason shown to user when target='pc'" },
@@ -480,7 +480,7 @@ export const TERMINAL_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "terminal_exec",
     description:
-      "Run a command in an open persistent terminal (returns compact ANSI-stripped output). Set smaller wait_ms (e.g. 3000) for background servers/watchers.",
+      "PREFERRED over `sandbox_run_command`. Runs a command in an open persistent terminal and IMMEDIATELY returns its compact output, `commandIndex` (#1..#N), `exitCode`, `durationMs`, and updated `cwd` in a single tool call — NO follow-up `terminal_read` needed unless a background server/watcher keeps running (set smaller `wait_ms` like 3000 for servers).",
     parameters: {
       type: "object",
       properties: {
@@ -494,13 +494,29 @@ export const TERMINAL_TOOLS: CanonicalToolDefinition[] = [
   },
   {
     name: "terminal_read",
-    description: "Read ONLY new incremental output from a persistent terminal since the last read.",
+    description:
+      "Inspect terminal history by COMMAND INDEX (top-down or bottom-up) OR read new streaming output from a running background process. Supports `command_index` (1=first, -1=latest, -2=previous), `last_commands` (N most recent), `from_command`/`to_command`, and `order` ('asc' top-down or 'desc' bottom-up).",
     parameters: {
       type: "object",
       properties: {
         terminal_id: { type: "string" },
-        from_offset: { type: "number" },
-        max_lines: { type: "number" },
+        command_index: {
+          type: "number",
+          description: "Specific command by index: positive (1, 2, ...) from top, negative (-1=latest, -2=second latest) from bottom",
+        },
+        last_commands: {
+          type: "number",
+          description: "Read the last N commands with their outputs (1–50)",
+        },
+        from_command: { type: "number", description: "Range start command index (positive or negative)" },
+        to_command: { type: "number", description: "Range end command index (positive or negative)" },
+        order: {
+          type: "string",
+          enum: ["asc", "desc"],
+          description: "Command ordering: 'asc' (top-down #1->#N) or 'desc' (bottom-up #N->#1, newest first)",
+        },
+        from_offset: { type: "number", description: "Optional raw byte offset for streaming background output" },
+        max_lines: { type: "number", description: "Max output lines per command (default 160)" },
       },
       required: ["terminal_id"],
     },

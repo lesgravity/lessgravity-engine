@@ -3,6 +3,7 @@ import { createHash } from "node:crypto"
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -18,7 +19,9 @@ import {
   buildSandboxCommandPlan,
   compactTerminalOutput,
   isEscapingSymlink,
+  prepareWorkspaceJailPermissions,
   resolveStrictSandboxPath,
+  syncWorkspacePathOwnership,
 } from "./sandbox-jail.js"
 
 const PROJECT_SCOPE_PREFIX = "proj_"
@@ -306,6 +309,7 @@ export class SandboxManager {
       throw new Error("Invalid session workspace path")
     }
     mkdirSync(dir, { recursive: true })
+    prepareWorkspaceJailPermissions(dir)
     return dir
   }
 
@@ -316,6 +320,7 @@ export class SandboxManager {
       throw new Error("Invalid project workspace path")
     }
     mkdirSync(dir, { recursive: true })
+    prepareWorkspaceJailPermissions(dir)
     return dir
   }
 
@@ -586,6 +591,49 @@ export class SandboxManager {
     return { ...res, fullPath: this.resolveSafePath(dir, rel) }
   }
 
+  readSessionTempRawFile(
+    sessionId: string,
+    filename: string,
+    maxBytes = 25 * 1024 * 1024
+  ): { path: string; fullPath: string; data: Buffer; size: number } {
+    const { dir, rel } = this.tempDirForPath(sessionId, filename)
+    if (!existsSync(dir)) {
+      throw new Error(`Session temp file not found: ${filename}`)
+    }
+    const res = this.readRawFile(dir, rel, maxBytes)
+    return { ...res, fullPath: this.resolveSafePath(dir, rel) }
+  }
+
+  /**
+   * Migrates a standalone session (`project_id = NULL`) off a stale/deleted `proj_*` workspace
+   * onto its own private `/data/workspaces/sess_<id>` folder, copying any existing files safely.
+   */
+  migrateStandaloneSessionSandbox(sessionId: string, currentSandboxPath: string): {
+    migrated: boolean
+    sandboxPath: string
+    filesCopied: number
+  } {
+    this.setSessionScope(sessionId, null)
+    const desired = this.ensureSessionWorkspace(sessionId)
+    const cur = String(currentSandboxPath || "").trim()
+    if (!cur || cur === desired) {
+      return { migrated: false, sandboxPath: desired, filesCopied: 0 }
+    }
+    let filesCopied = 0
+    if (existsSync(cur)) {
+      try {
+        const beforeCount = this.listFiles(desired, ".", 6, 2000).filter((f) => f.type === "file").length
+        this.mergeCopyDir(cur, desired)
+        const afterCount = this.listFiles(desired, ".", 6, 2000).filter((f) => f.type === "file").length
+        filesCopied = Math.max(0, afterCount - beforeCount)
+        prepareWorkspaceJailPermissions(desired)
+      } catch {
+        // non-fatal; keep desired workspace clean
+      }
+    }
+    return { migrated: true, sandboxPath: desired, filesCopied }
+  }
+
   writeSessionTempFile(sessionId: string, filename: string, content: string): { path: string; fullPath: string; bytes: number } {
     const { dir, rel } = this.tempDirForPath(sessionId, filename)
     mkdirSync(dir, { recursive: true })
@@ -777,6 +825,7 @@ export class SandboxManager {
     }
     mkdirSync(dirname(full), { recursive: true })
     writeFileSync(full, content, "utf8")
+    syncWorkspacePathOwnership(root, full)
     const diff = computeLineDiffStats(before, content)
     return {
       path: relative(root, full),
@@ -799,6 +848,7 @@ export class SandboxManager {
     const original = readFileSync(full, "utf8")
     const { updated, replaced } = applySingleTextEdit(original, oldText, newText, rel, opts)
     writeFileSync(full, updated, "utf8")
+    syncWorkspacePathOwnership(root, full)
     const stats = computeLineDiffStats(original, updated)
     const diff = buildCompactUnifiedDiff(rel, original, updated)
     return { path: rel, replaced, created: false, ...stats, diff }
@@ -840,6 +890,7 @@ export class SandboxManager {
       }
     }
     writeFileSync(full, current, "utf8")
+    syncWorkspacePathOwnership(root, full)
     const stats = computeLineDiffStats(original, current)
     const diff = buildCompactUnifiedDiff(rel, original, current)
     return { path: rel, appliedEdits: edits.length, replaced: totalReplaced, ...stats, diff }
@@ -864,7 +915,11 @@ export class SandboxManager {
     if (!existsSync(full)) {
       return { deleted: false, path: relative(root, full), removedLines: 0, wasDir: false }
     }
-    const st = statSync(full)
+    const st = lstatSync(full)
+    if (st.isSymbolicLink()) {
+      rmSync(full, { force: true })
+      return { deleted: true, path: relative(root, full), removedLines: 0, wasDir: false }
+    }
     if (st.isDirectory()) {
       rmSync(full, { recursive: true, force: true })
       return { deleted: true, path: relative(root, full), removedLines: 0, wasDir: true }
@@ -890,7 +945,11 @@ export class SandboxManager {
     if (!existsSync(full)) {
       return { deleted: false, path: relative(root, full), removedLines: 0 }
     }
-    const st = statSync(full)
+    const st = lstatSync(full)
+    if (st.isSymbolicLink()) {
+      rmSync(full, { force: true })
+      return { deleted: true, path: relative(root, full), removedLines: 0 }
+    }
     if (st.isDirectory()) {
       // Directories are deleted recursively — the explorer & agent tools allow deleting whole folders.
       const res = this.deleteEntry(root, relPath)
@@ -906,6 +965,40 @@ export class SandboxManager {
     }
     rmSync(full, { force: true })
     return { deleted: true, path: relative(root, full), removedLines }
+  }
+
+  readRawFile(
+    workspaceDir: string,
+    relPath: string,
+    maxBytes = 25 * 1024 * 1024
+  ): { path: string; data: Buffer; size: number } {
+    const root = this.canonicalRoot(workspaceDir)
+    const full = this.resolveSafePath(root, relPath)
+    const st = statSync(full)
+    if (st.isDirectory()) {
+      throw new Error(`Path is a directory: ${relPath}`)
+    }
+    if (st.size > maxBytes) {
+      throw new Error(`File too large (${st.size} bytes, limit ${Math.round(maxBytes / (1024 * 1024))}MB)`)
+    }
+    return {
+      path: relative(root, full).replace(/\\/g, "/"),
+      data: readFileSync(full),
+      size: st.size,
+    }
+  }
+
+  writeBinaryFile(
+    workspaceDir: string,
+    relPath: string,
+    data: Buffer
+  ): { path: string; bytes: number } {
+    const root = this.canonicalRoot(workspaceDir)
+    const full = this.resolveSafePath(root, relPath)
+    mkdirSync(dirname(full), { recursive: true })
+    writeFileSync(full, data)
+    syncWorkspacePathOwnership(root, full)
+    return { path: relative(root, full).replace(/\\/g, "/"), bytes: data.byteLength }
   }
 
   statAndReadFile(
@@ -1277,6 +1370,7 @@ export class SandboxManager {
         detached: !isWin,
         stdio: ["ignore", "pipe", "pipe"],
         env: plan.env,
+        ...(plan.uid !== undefined ? { uid: plan.uid, gid: plan.gid } : {}),
       })
 
       const appendChunk = (prev: string, chunk: Buffer, cap: number): string =>
@@ -1544,6 +1638,7 @@ export class SandboxManager {
         const dst = this.resolveSafePath(workspaceDir, relPath)
         mkdirSync(dirname(dst), { recursive: true })
         copyFileSync(src, dst)
+        syncWorkspacePathOwnership(workspaceDir, dst)
         restoredCount++
       } catch {
         // ignore

@@ -25,6 +25,8 @@ services:
     image: ghcr.io/lesgravity/lessgravity-engine:${LESSGRAVITY_IMAGE_TAG:-latest}
     container_name: lessgravity-engine
     restart: unless-stopped
+    security_opt:
+      - seccomp:unconfined
     depends_on:
       postgres:
         condition: service_healthy

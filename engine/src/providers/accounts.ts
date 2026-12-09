@@ -480,6 +480,7 @@ export class AccountManager {
         subscriptionName: quota.subscriptionName,
         stickyProxyId: quota.stickyProxyId ?? null,
         stickyProxyName: quota.stickyProxyName ?? null,
+        stickyExitIp: quota.stickyExitIp ?? null,
         stickyCountry: quota.stickyCountry ?? null,
         stickyCountryLocked: Boolean(quota.stickyCountryLocked),
         groups: Array.isArray(quota.groups) ? quota.groups : undefined,
@@ -597,6 +598,7 @@ export class AccountManager {
       subscriptionName: acc.quota.subscriptionName || defaultSubscriptionName(acc),
       stickyProxyId: acc.quota.stickyProxyId || null,
       stickyProxyName: acc.quota.stickyProxyName || null,
+      stickyExitIp: acc.quota.stickyExitIp || null,
       stickyCountry: acc.quota.stickyCountry || null,
       stickyCountryLocked: Boolean(acc.quota.stickyCountryLocked),
       credentialSummary: {
@@ -677,6 +679,7 @@ export class AccountManager {
       subscriptionName: params.quota?.subscriptionName,
       stickyProxyId: params.quota?.stickyProxyId ?? null,
       stickyProxyName: params.quota?.stickyProxyName ?? null,
+      stickyExitIp: params.quota?.stickyExitIp ?? null,
       stickyCountry: params.quota?.stickyCountry ?? null,
       stickyCountryLocked: Boolean(params.quota?.stickyCountryLocked),
       groups: params.quota?.groups,
@@ -794,6 +797,7 @@ export class AccountManager {
     ) {
       mergedQuota.stickyProxyId = null
       mergedQuota.stickyProxyName = null
+      mergedQuota.stickyExitIp = null
       if (!patch.quota?.stickyCountry) {
         mergedQuota.stickyCountry = null
         mergedQuota.stickyCountryLocked = false
@@ -1295,10 +1299,14 @@ export class AccountManager {
       lockedCountry ||
       incomingCountry ||
       (isWesternGeoAcc && existingCountry && restrictedCountries.has(existingCountry) ? null : existingCountry || null)
+    const resolvedExitIp =
+      (await this.proxies.getProxyKnownExitIpById(proxy.id)) ||
+      (acc.quota.stickyProxyId === proxy.id ? acc.quota.stickyExitIp || null : null)
     if (
       acc.quota.stickyProxyId === proxy.id &&
       acc.quota.stickyProxyName === proxy.name &&
-      acc.quota.stickyCountry === nextCountry
+      acc.quota.stickyCountry === nextCountry &&
+      (acc.quota.stickyExitIp || null) === resolvedExitIp
     ) {
       return
     }
@@ -1306,6 +1314,7 @@ export class AccountManager {
       quota: {
         stickyProxyId: proxy.id,
         stickyProxyName: proxy.name,
+        stickyExitIp: resolvedExitIp,
         stickyCountry: nextCountry,
         stickyCountryLocked: Boolean(acc.quota.stickyCountryLocked),
       },
@@ -1313,29 +1322,64 @@ export class AccountManager {
   }
 
   /**
-   * Returns proxy IDs currently pinned/bound to OTHER enabled accounts of the EXACT SAME provider.
-   * Different services/providers are intentionally allowed to share the same proxy!
+   * Returns strict per-service exit IP isolation constraints from OTHER enabled accounts
+   * of the EXACT SAME provider/resource.
+   *
+   * Policy:
+   * - 1 external exit IP MAY serve multiple DIFFERENT providers simultaneously (e.g. codex + claude + antigravity).
+   * - 1 external exit IP MUST NEVER serve 2+ accounts of the SAME provider (regardless of proxy ID!).
    */
-  async getSameServiceUsedProxyIds(provider: ProviderId, excludeAccountId: string): Promise<string[]> {
+  async getSameServiceIpConstraints(
+    provider: ProviderId,
+    excludeAccountId: string
+  ): Promise<{ usedProxyIds: string[]; blockedExitIps: string[]; directUsed: boolean }> {
     const rows = await this.database.query<{
       id: string
+      proxy_mode: string
       proxy_id: string | null
       quota_json: string
     }>(
-      "SELECT id, proxy_id, quota_json FROM accounts WHERE provider = ? AND enabled = 1 AND id != ?",
+      "SELECT id, proxy_mode, proxy_id, quota_json FROM accounts WHERE provider = ? AND enabled = 1 AND id != ?",
       [provider, excludeAccountId]
     )
-    const used = new Set<string>()
+    const usedProxyIds = new Set<string>()
+    const blockedExitIps = new Set<string>()
+    let directUsed = false
     for (const r of rows) {
-      if (r.proxy_id) used.add(String(r.proxy_id))
+      if (String(r.proxy_mode || "") === "direct") {
+        directUsed = true
+        const machineIp = this.proxies.getCachedMachineExitIp()
+        if (machineIp) blockedExitIps.add(machineIp)
+      }
+      if (r.proxy_id) usedProxyIds.add(String(r.proxy_id))
       try {
         const q = JSON.parse(String(r.quota_json || "{}")) as Partial<AccountQuotaState>
-        if (q.stickyProxyId) used.add(String(q.stickyProxyId))
+        if (q.stickyProxyId) usedProxyIds.add(String(q.stickyProxyId))
+        if (q.stickyExitIp && String(q.stickyExitIp).trim()) {
+          blockedExitIps.add(String(q.stickyExitIp).trim())
+        }
       } catch {
         // ignore
       }
     }
-    return Array.from(used)
+    for (const pid of usedProxyIds) {
+      const ip = await this.proxies.getProxyKnownExitIpById(pid)
+      if (ip) blockedExitIps.add(ip)
+    }
+    return {
+      usedProxyIds: Array.from(usedProxyIds),
+      blockedExitIps: Array.from(blockedExitIps),
+      directUsed,
+    }
+  }
+
+  /**
+   * Returns proxy IDs currently pinned/bound to OTHER enabled accounts of the EXACT SAME provider.
+   * Different services/providers are intentionally allowed to share the same proxy!
+   */
+  async getSameServiceUsedProxyIds(provider: ProviderId, excludeAccountId: string): Promise<string[]> {
+    const { usedProxyIds } = await this.getSameServiceIpConstraints(provider, excludeAccountId)
+    return usedProxyIds
   }
 
   /**
@@ -1427,14 +1471,16 @@ export class AccountManager {
     const meta = PROVIDER_META[acc.provider]
     const baseUrl = (acc.credentials.baseUrl || meta.defaultBaseUrl).replace(/\/+$/, "")
     const started = Date.now()
-    const avoidProxyIds = await this.getSameServiceUsedProxyIds(acc.provider, acc.id)
+    const ipConstraints = await this.getSameServiceIpConstraints(acc.provider, acc.id)
     const proxyRouteOpts = {
       preferredProxyMode: acc.proxyMode,
       preferredProxyId: acc.proxyId,
       stickyProxyId: acc.quota.stickyProxyId,
       stickyCountry: acc.quota.stickyCountry,
       strictCountry: Boolean(acc.quota.stickyCountryLocked),
-      avoidProxyIds,
+      avoidProxyIds: ipConstraints.usedProxyIds,
+      blockedExitIps: ipConstraints.blockedExitIps,
+      blockDirectForSameService: ipConstraints.directUsed,
       ownerUserId: acc.ownerUserId,
     }
 

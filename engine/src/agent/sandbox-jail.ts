@@ -1,15 +1,43 @@
 import { execFileSync } from "node:child_process"
-import { existsSync, lstatSync, mkdirSync, realpathSync } from "node:fs"
-import { dirname, isAbsolute, resolve, sep } from "node:path"
+import { createHash } from "node:crypto"
+import {
+  chmodSync,
+  chownSync,
+  existsSync,
+  lchownSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  realpathSync,
+} from "node:fs"
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+
+export type SandboxIsolationMode = "bwrap" | "uid_jail" | "restricted_shell"
 
 export interface SandboxJailPlan {
-  mode: "bwrap" | "restricted_shell"
+  mode: SandboxIsolationMode
   command: string
   args: string[]
   cwd: string
   env: Record<string, string>
   /** Virtual workspace path as seen inside the shell (`/workspace` for bwrap, real workspaceDir otherwise). */
   visibleWorkspaceDir: string
+  /** Optional non-root Linux UID/GID to drop privileges to in child_process.spawn. */
+  uid?: number
+  gid?: number
+}
+
+export interface SandboxIsolationDiagnostics {
+  platform: NodeJS.Platform
+  effectiveMode: SandboxIsolationMode
+  bwrapAvailable: boolean
+  bwrapProcMode: "proc" | "tmpfs" | "none"
+  bwrapUseUserNs: boolean
+  bwrapError: string | null
+  uidIsolationAvailable: boolean
+  runningAsRoot: boolean
+  kernelHardened: boolean
+  failClosedEnforced: boolean
 }
 
 export interface CompactOutputOptions {
@@ -18,7 +46,15 @@ export interface CompactOutputOptions {
   collapseRepeats?: boolean
 }
 
-let cachedBwrapAvailable: boolean | null = null
+interface BwrapProbeResult {
+  available: boolean
+  useUserNs: boolean
+  procMode: "proc" | "tmpfs" | "none"
+  error: string | null
+}
+
+let cachedBwrapProbe: BwrapProbeResult | null = null
+const hardenedWorkspaces = new Set<string>()
 
 /**
  * Strips ANSI escape sequences, resolves carriage-return (`\r`) progress-bar overwrites,
@@ -105,26 +141,387 @@ export function compactTerminalOutput(raw: string, opts?: CompactOutputOptions):
   return text
 }
 
+function isLinuxRoot(): boolean {
+  return process.platform === "linux" && typeof process.getuid === "function" && process.getuid() === 0
+}
+
 /**
- * Probes once whether Linux `bubblewrap` (`bwrap`) can create an isolated mount namespace in this runtime.
- * In Docker with unprivileged user namespaces enabled, this gives true kernel-level filesystem isolation.
+ * Computes a deterministic unprivileged Linux UID/GID in range [20000..49999] for a workspace path.
+ * Each workspace gets its own UID so even without user namespaces, Linux DAC (`0700`) strictly
+ * isolates workspaces from each other and from root-owned engine/data/docker resources.
  */
-export function isBubblewrapAvailable(): boolean {
-  if (cachedBwrapAvailable !== null) return cachedBwrapAvailable
+export function computeWorkspaceUidGid(workspaceReal: string): { uid: number; gid: number } {
+  const hash = createHash("sha256").update(workspaceReal).digest()
+  const num = hash.readUInt32BE(0)
+  const id = 20000 + (num % 30000)
+  return { uid: id, gid: id }
+}
+
+/**
+ * Probes Linux `bubblewrap` (`bwrap`) with user/mount/PID/IPC/UTS namespaces.
+ * Handles Docker's masked `/proc` by automatically falling back from `--proc /proc` to `--tmpfs /proc`,
+ * and records the exact failure reason instead of silently swallowing it.
+ */
+function probeBubblewrap(): BwrapProbeResult {
+  if (cachedBwrapProbe !== null) return cachedBwrapProbe
   if (process.platform !== "linux") {
-    cachedBwrapAvailable = false
-    return false
+    cachedBwrapProbe = {
+      available: false,
+      useUserNs: false,
+      procMode: "none",
+      error: `bwrap is Linux-only (current platform: ${process.platform})`,
+    }
+    return cachedBwrapProbe
   }
+
+  const baseRo = ["/usr", "/bin", "/lib"].filter((p) => existsSync(p)).flatMap((p) => ["--ro-bind", p, p])
+  const probePlans: Array<{ useUserNs: boolean; procMode: "proc" | "tmpfs"; args: string[] }> = [
+    {
+      useUserNs: true,
+      procMode: "proc",
+      args: [
+        "--unshare-user",
+        "--uid",
+        "1000",
+        "--gid",
+        "1000",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--die-with-parent",
+        "--cap-drop",
+        "ALL",
+        ...baseRo,
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--",
+        "/bin/true",
+      ],
+    },
+    {
+      useUserNs: true,
+      procMode: "tmpfs",
+      args: [
+        "--unshare-user",
+        "--uid",
+        "1000",
+        "--gid",
+        "1000",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--die-with-parent",
+        "--cap-drop",
+        "ALL",
+        ...baseRo,
+        "--tmpfs",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--",
+        "/bin/true",
+      ],
+    },
+    {
+      useUserNs: false,
+      procMode: "proc",
+      args: [
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--die-with-parent",
+        "--cap-drop",
+        "ALL",
+        ...baseRo,
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--",
+        "/bin/true",
+      ],
+    },
+    {
+      useUserNs: false,
+      procMode: "tmpfs",
+      args: [
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--die-with-parent",
+        "--cap-drop",
+        "ALL",
+        ...baseRo,
+        "--tmpfs",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--",
+        "/bin/true",
+      ],
+    },
+  ]
+
+  const errors: string[] = []
+  for (const plan of probePlans) {
+    try {
+      execFileSync("bwrap", plan.args, {
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 3000,
+        encoding: "utf8",
+      })
+      cachedBwrapProbe = {
+        available: true,
+        useUserNs: plan.useUserNs,
+        procMode: plan.procMode,
+        error: null,
+      }
+      return cachedBwrapProbe
+    } catch (err) {
+      const e = err as { stderr?: string | Buffer; message?: string }
+      const stderrText =
+        typeof e.stderr === "string"
+          ? e.stderr.trim()
+          : Buffer.isBuffer(e.stderr)
+            ? e.stderr.toString("utf8").trim()
+            : ""
+      const msg = stderrText || e.message || String(err)
+      errors.push(`${plan.useUserNs ? "userns" : "direct"}/${plan.procMode}: ${msg.split("\n")[0]}`)
+    }
+  }
+
+  cachedBwrapProbe = {
+    available: false,
+    useUserNs: false,
+    procMode: "none",
+    error: errors[0] || "bwrap probe failed",
+  }
+  return cachedBwrapProbe
+}
+
+export function isBubblewrapAvailable(): boolean {
+  return probeBubblewrap().available
+}
+
+export function getSandboxIsolationDiagnostics(): SandboxIsolationDiagnostics {
+  const probe = probeBubblewrap()
+  const runningAsRoot = isLinuxRoot()
+  const uidIsolationAvailable = runningAsRoot
+  const effectiveMode: SandboxIsolationMode = probe.available
+    ? "bwrap"
+    : uidIsolationAvailable
+      ? "uid_jail"
+      : "restricted_shell"
+  const allowUnjailed =
+    process.env.SANDBOX_ALLOW_UNJAILED === "true" || process.env.NODE_ENV === "test"
+  return {
+    platform: process.platform,
+    effectiveMode,
+    bwrapAvailable: probe.available,
+    bwrapProcMode: probe.procMode,
+    bwrapUseUserNs: probe.useUserNs,
+    bwrapError: probe.error,
+    uidIsolationAvailable,
+    runningAsRoot,
+    kernelHardened: effectiveMode === "bwrap" || effectiveMode === "uid_jail",
+    failClosedEnforced: process.platform === "linux" && !allowUnjailed,
+  }
+}
+
+/**
+ * Ensures a workspace directory on Linux (when engine runs as root) is `0700` owned by its
+ * deterministic unprivileged workspace UID/GID so no other workspace or unprivileged process
+ * can read, list, or delete its files.
+ */
+export function prepareWorkspaceJailPermissions(workspaceDir: string): { uid: number; gid: number } | null {
+  if (!isLinuxRoot()) return null
+  mkdirSync(workspaceDir, { recursive: true })
+  const workspaceReal = realpathSync(workspaceDir)
+  const { uid, gid } = computeWorkspaceUidGid(workspaceReal)
   try {
-    execFileSync("bwrap", ["--ro-bind", "/", "/", "--unshare-pid", "--die-with-parent", "--", "/bin/true"], {
-      stdio: "ignore",
-      timeout: 3000,
-    })
-    cachedBwrapAvailable = true
+    chownSync(workspaceReal, uid, gid)
+    chmodSync(workspaceReal, 0o700)
   } catch {
-    cachedBwrapAvailable = false
+    return null
   }
-  return cachedBwrapAvailable
+
+  // Ensure `.lg_tmp` inside the workspace is writable by the workspace UID
+  const lgTmp = join(workspaceReal, ".lg_tmp")
+  try {
+    mkdirSync(lgTmp, { recursive: true })
+    chownSync(lgTmp, uid, gid)
+    chmodSync(lgTmp, 0o700)
+  } catch {
+    // ignore
+  }
+
+  // On first touch in this process, recursively align ownership of existing files/dirs inside workspace
+  if (!hardenedWorkspaces.has(workspaceReal)) {
+    hardenedWorkspaces.add(workspaceReal)
+    const walkChown = (dir: string, depth: number) => {
+      if (depth > 24) return
+      let entries
+      try {
+        entries = readdirSync(dir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of entries) {
+        const full = join(dir, entry.name)
+        try {
+          const lst = lstatSync(full)
+          if (lst.isSymbolicLink()) {
+            // Never follow symlinks when changing ownership!
+            if (!isEscapingSymlink(workspaceReal, full) && (lst.uid !== uid || lst.gid !== gid)) {
+              try {
+                lchownSync(full, uid, gid)
+              } catch {
+                // ignore
+              }
+            }
+            continue
+          }
+          if (lst.uid !== uid || lst.gid !== gid) {
+            chownSync(full, uid, gid)
+          }
+          if (lst.isDirectory()) {
+            walkChown(full, depth + 1)
+          }
+        } catch {
+          // ignore transient files
+        }
+      }
+    }
+    walkChown(workspaceReal, 0)
+  }
+  return { uid, gid }
+}
+
+/**
+ * Aligns ownership of a file or directory created by the root engine process inside a workspace
+ * so sandboxed non-root commands in that workspace can read/edit/delete it seamlessly.
+ */
+export function syncWorkspacePathOwnership(workspaceDir: string, targetPath: string): void {
+  if (!isLinuxRoot()) return
+  try {
+    const workspaceReal = existsSync(workspaceDir) ? realpathSync(workspaceDir) : resolve(workspaceDir)
+    const { uid, gid } = computeWorkspaceUidGid(workspaceReal)
+    const rootPrefix = workspaceReal.endsWith(sep) ? workspaceReal : workspaceReal + sep
+    let cur = resolve(targetPath)
+    let hops = 0
+    while (hops++ < 32 && (cur === workspaceReal || cur.startsWith(rootPrefix))) {
+      if (existsSync(cur)) {
+        const lst = lstatSync(cur)
+        if (!lst.isSymbolicLink() && (lst.uid !== uid || lst.gid !== gid)) {
+          chownSync(cur, uid, gid)
+        }
+      }
+      if (cur === workspaceReal) break
+      const parent = dirname(cur)
+      if (parent === cur) break
+      cur = parent
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+/**
+ * Boot-time host hardening on Linux containers running as root:
+ * - Sets `dataDir` and `sandboxRoot` to `0711` (`rwx--x--x`) so non-root sandbox UIDs can traverse
+ *   into their own workspace by exact path while `ls ..` / `readdir('/data/workspaces')` gets `EACCES`.
+ * - Locks sensitive engine paths (`/data/singbox`, `/data/plugins`, `/data/session-temp`,
+ *   `/data/workspaces/.checkpoints`, root `/data/*` DB/config files, `/app`) to `0700`/`0600 root:root`.
+ * - Hardens every existing workspace under `sandboxRoot` to `0700` owned by its unique workspace UID.
+ */
+export function hardenServerSandboxHost(dataDir: string, sandboxRoot: string): {
+  hardened: boolean
+  workspacesHardened: number
+} {
+  if (!isLinuxRoot()) {
+    return { hardened: false, workspacesHardened: 0 }
+  }
+  let workspacesHardened = 0
+  try {
+    mkdirSync(dataDir, { recursive: true })
+    mkdirSync(sandboxRoot, { recursive: true })
+    const dataReal = realpathSync(dataDir)
+    const sbReal = realpathSync(sandboxRoot)
+
+    // Allow traversal only (not listing!) on parent directories of workspaces
+    try {
+      chmodSync(dataReal, 0o711)
+    } catch {
+      // ignore
+    }
+    try {
+      chmodSync(sbReal, 0o711)
+    } catch {
+      // ignore
+    }
+
+    // Lock sensitive engine siblings inside dataDir to root-only (0700 / 0600)
+    try {
+      for (const entry of readdirSync(dataReal, { withFileTypes: true })) {
+        const full = join(dataReal, entry.name)
+        if (realpathSync(full) === sbReal) continue
+        try {
+          const lst = lstatSync(full)
+          if (lst.isSymbolicLink()) continue
+          chmodSync(full, lst.isDirectory() ? 0o700 : 0o600)
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    // Lock /app (engine code/dist/package.json) in Docker to root-only (sandbox binaries live in /usr & /bin)
+    if (existsSync("/app/engine")) {
+      try {
+        const st = lstatSync("/app")
+        if (st.uid === 0) chmodSync("/app", 0o700)
+      } catch {
+        // ignore
+      }
+    }
+
+    // Lock checkpoints & harden every existing workspace directory
+    try {
+      for (const entry of readdirSync(sbReal, { withFileTypes: true })) {
+        const full = join(sbReal, entry.name)
+        if (entry.name.startsWith(".")) {
+          try {
+            chmodSync(full, entry.isDirectory() ? 0o700 : 0o600)
+          } catch {
+            // ignore
+          }
+          continue
+        }
+        if (entry.isDirectory()) {
+          if (prepareWorkspaceJailPermissions(full)) {
+            workspacesHardened++
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return { hardened: true, workspacesHardened }
+  } catch {
+    return { hardened: false, workspacesHardened }
+  }
 }
 
 /**
@@ -253,7 +650,11 @@ export function isEscapingSymlink(workspaceDir: string, entryFullPath: string): 
  * Guarantees server secrets (`LESSGRAVITY_ADMIN_KEY`, `DATABASE_URL`, `LESSGRAVITY_ENCRYPTION_SECRET`, etc.)
  * are NEVER visible to agent code running in the server sandbox.
  */
-export function buildSanitizedSandboxEnv(workspaceDir: string, visibleWorkspaceDir?: string): Record<string, string> {
+export function buildSanitizedSandboxEnv(
+  workspaceDir: string,
+  visibleWorkspaceDir?: string,
+  opts?: { interactive?: boolean }
+): Record<string, string> {
   const home = visibleWorkspaceDir || workspaceDir
   const tmpDir = visibleWorkspaceDir ? "/tmp" : resolve(workspaceDir, ".lg_tmp")
   if (!visibleWorkspaceDir) {
@@ -274,8 +675,8 @@ export function buildSanitizedSandboxEnv(workspaceDir: string, visibleWorkspaceD
     TMPDIR: tmpDir,
     LANG: "C.UTF-8",
     LC_ALL: "C.UTF-8",
-    TERM: "dumb",
-    NO_COLOR: "1",
+    TERM: opts?.interactive ? "xterm-256color" : "dumb",
+    ...(opts?.interactive ? { CLICOLOR: "1", COLORTERM: "truecolor" } : { NO_COLOR: "1" }),
     LESSGRAVITY_SANDBOX: "1",
     SANDBOX_ROOT: home,
   }
@@ -327,12 +728,54 @@ export function getVisibleSandboxWorkspace(workspaceDir: string, strictIsolation
 }
 
 /**
+ * Checks whether any path-like token inside `cmd` traverses above `currentSubdirDepth`
+ * via `..` segments (e.g., `..`, `../proj_xxx`, `a/../../b`), without false-positives on
+ * git ranges (`HEAD..main`), brace ranges (`{1..10}`), or spread syntax (`...args`).
+ */
+function hasEscapingParentTraversal(cmd: string, currentSubdirDepth: number): boolean {
+  const baseDepth = Math.max(0, currentSubdirDepth)
+  const rawTokens = cmd.split(/[\s"'`(),;{}[\]<>|&]+/).filter(Boolean)
+  for (const raw of rawTokens) {
+    if (!raw.includes("..")) continue
+    // Handle `--flag=../foo`, `KEY=../foo`, `-C../foo`
+    const candidates = [raw]
+    const eqIdx = raw.indexOf("=")
+    if (eqIdx >= 0 && eqIdx < raw.length - 1) {
+      candidates.push(raw.slice(eqIdx + 1))
+    }
+    const shortFlagMatch = /^-[a-zA-Z](\.\.(?:\/.*)?)$/.exec(raw)
+    if (shortFlagMatch) {
+      candidates.push(shortFlagMatch[1])
+    }
+    for (const tok of candidates) {
+      const normalized = tok.replace(/\\/g, "/")
+      const parts = normalized.split("/")
+      let hasDotDotSegment = false
+      let depth = baseDepth
+      for (const seg of parts) {
+        if (!seg || seg === ".") continue
+        if (seg === "..") {
+          hasDotDotSegment = true
+          depth -= 1
+          if (depth < 0) return true
+        } else {
+          depth += 1
+        }
+      }
+      if (hasDotDotSegment && depth < 0) return true
+    }
+  }
+  return false
+}
+
+/**
  * Validates a command string for sandbox escape attempts when strict isolation is enabled.
  * Returns `{ allowed: true }` or `{ allowed: false, reason }`.
  */
 export function validateSandboxCommand(
   command: string,
-  workspaceDir: string
+  workspaceDir: string,
+  opts?: { currentSubdirDepth?: number }
 ): { allowed: boolean; reason?: string } {
   const cmd = String(command || "")
   if (!cmd.trim()) return { allowed: true }
@@ -386,18 +829,12 @@ export function validateSandboxCommand(
     }
   }
 
-  // 3. Block deep traversal targeting host/system roots (`../../../etc/...` or 3+ levels of `../`)
-  if (/(?:^|[\s"'=:(;])(?:\.\.\/){3,}/.test(cmdWithoutSelfWs) || /\.\.\/[^\s"'`]*?(?:etc\/|proc\/|root\/|var\/|Users\/|home\/)/i.test(cmdWithoutSelfWs)) {
+  // 3. Block ANY `..` path traversal that climbs above the workspace root (including `ls ..`,
+  //    `cat ../proj_*`, `rm -rf ../sess_*`, `python -c "os.listdir('..')"`, etc.)!
+  if (hasEscapingParentTraversal(strippedUrls, opts?.currentSubdirDepth ?? 0)) {
     return {
       allowed: false,
-      reason: "Sandbox isolation blocked multi-level parent traversal outside sandbox",
-    }
-  }
-  // Block bare `../` targeting sibling directories from workspace root via file commands
-  if (/(?:^|[\s;&|(])(?:cat|head|tail|less|more|ls|find|cp|mv|rm|python3?|node|grep|rg|awk|sed)\s+[^\n]*?(?:^|\s)\.\.(?:\/(?:etc|var|root|data|app|Users|home)|\s|$)/i.test(cmdWithoutSelfWs)) {
-    return {
-      allowed: false,
-      reason: "Sandbox isolation blocked accessing parent directory ('..') outside sandbox",
+      reason: "Sandbox isolation blocked accessing parent directory ('..') outside sandbox workspace",
     }
   }
 
@@ -408,7 +845,7 @@ export function validateSandboxCommand(
  * Generates a bash preamble that overrides `cd` and `pushd` so a shell session
  * (including persistent interactive terminals!) can NEVER leave `$SANDBOX_ROOT`.
  */
-export function buildJailedBashPreamble(jailedRoot: string): string {
+export function buildJailedBashPreamble(jailedRoot: string, opts?: { isolatedUid?: boolean }): string {
   const escaped = jailedRoot.replace(/'/g, "'\\''")
   return [
     `export SANDBOX_ROOT='${escaped}'`,
@@ -425,14 +862,117 @@ export function buildJailedBashPreamble(jailedRoot: string): string {
     `}`,
     `pushd() { cd "$@"; }`,
     `ulimit -f 2097152 2>/dev/null || true`,
+    // Only cap RLIMIT_NPROC when running under a dedicated isolated Linux UID/PID namespace;
+    // on macOS / shared host UIDs, RLIMIT_NPROC counts ALL host user processes and breaks fork().
+    ...(opts?.isolatedUid ? [`ulimit -u 256 2>/dev/null || true`] : []),
     `builtin cd -- "$SANDBOX_ROOT"`,
   ].join("\n")
 }
 
+function buildBwrapBaseArgs(workspaceReal: string, probe: BwrapProbeResult, interactive: boolean): string[] {
+  const bwrapArgs: string[] = []
+  if (probe.useUserNs) {
+    bwrapArgs.push("--unshare-user", "--uid", "1000", "--gid", "1000")
+  }
+  bwrapArgs.push(
+    "--unshare-pid",
+    "--unshare-ipc",
+    "--unshare-uts",
+    "--die-with-parent",
+    "--cap-drop",
+    "ALL"
+  )
+  if (!interactive) {
+    bwrapArgs.push("--new-session")
+  }
+  if (probe.procMode === "proc") {
+    bwrapArgs.push("--proc", "/proc")
+  } else {
+    bwrapArgs.push("--tmpfs", "/proc")
+  }
+  bwrapArgs.push("--dev", "/dev", "--tmpfs", "/tmp")
+
+  const roSystemDirs = [
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/etc/ssl",
+    "/etc/ca-certificates",
+    "/etc/alternatives",
+    "/etc/resolv.conf",
+    "/etc/hosts",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/nsswitch.conf",
+    "/etc/mime.types",
+  ]
+  for (const p of roSystemDirs) {
+    if (existsSync(p)) {
+      bwrapArgs.push("--ro-bind", p, p)
+    }
+  }
+  bwrapArgs.push(
+    "--bind",
+    workspaceReal,
+    "/workspace",
+    "--chdir",
+    "/workspace",
+    "--clearenv",
+    "--setenv",
+    "PATH",
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "--setenv",
+    "HOME",
+    "/workspace",
+    "--setenv",
+    "PWD",
+    "/workspace",
+    "--setenv",
+    "TMPDIR",
+    "/tmp",
+    "--setenv",
+    "LANG",
+    "C.UTF-8",
+    "--setenv",
+    "LC_ALL",
+    "C.UTF-8",
+    "--setenv",
+    "TERM",
+    interactive ? "xterm-256color" : "dumb",
+    ...(interactive
+      ? ["--setenv", "CLICOLOR", "1", "--setenv", "COLORTERM", "truecolor"]
+      : ["--setenv", "NO_COLOR", "1"]),
+    "--setenv",
+    "LESSGRAVITY_SANDBOX",
+    "1",
+    "--setenv",
+    "SANDBOX_ROOT",
+    "/workspace"
+  )
+  return bwrapArgs
+}
+
+function assertLinuxKernelIsolationOrFailClosed(strict: boolean): void {
+  if (!strict || process.platform !== "linux") return
+  if (process.env.SANDBOX_ALLOW_UNJAILED === "true" || process.env.NODE_ENV === "test") return
+  const diag = getSandboxIsolationDiagnostics()
+  throw new Error(
+    `Sandbox kernel isolation unavailable (${diag.bwrapError || "bwrap failed"} and uid_jail requires root). ` +
+      `Enable security_opt: ["seccomp:unconfined"] in Docker Compose for bubblewrap isolation, ` +
+      `or explicitly set SANDBOX_ALLOW_UNJAILED=true if you accept reduced isolation.`
+  )
+}
+
 /**
  * Builds the concrete spawn plan for running a single command inside `workspaceDir`.
- * Uses Linux `bubblewrap` mount namespace when available, falling back cleanly to a
- * sanitized + `cd`-jailed bash shell on macOS / non-userns hosts.
+ * Priority:
+ *  1) Linux `bubblewrap` mount+user+PID+IPC+UTS namespace (combined with per-workspace UID on root host)
+ *  2) Linux kernel per-workspace unprivileged UID/GID (`0700` workspace + `0711` parent) DAC isolation
+ *  3) Fail-closed on Linux if neither kernel layer is available (unless SANDBOX_ALLOW_UNJAILED=true);
+ *     sanitized + `cd`-jailed bash on macOS/Windows local dev.
  */
 export function buildSandboxCommandPlan(
   workspaceDir: string,
@@ -461,54 +1001,17 @@ export function buildSandboxCommandPlan(
     }
   }
 
-  if (strict && isBubblewrapAvailable()) {
-    const bwrapArgs: string[] = [
-      "--unshare-pid",
-      "--die-with-parent",
-      "--new-session",
-      "--proc", "/proc",
-      "--dev", "/dev",
-      "--tmpfs", "/tmp",
-    ]
-    const roSystemDirs = [
-      "/usr",
-      "/bin",
-      "/sbin",
-      "/lib",
-      "/lib64",
-      "/etc/ssl",
-      "/etc/ca-certificates",
-      "/etc/alternatives",
-      "/etc/resolv.conf",
-      "/etc/hosts",
-      "/etc/ld.so.cache",
-      "/etc/ld.so.conf",
-      "/etc/ld.so.conf.d",
-      "/etc/nsswitch.conf",
-    ]
-    for (const p of roSystemDirs) {
-      if (existsSync(p)) {
-        bwrapArgs.push("--ro-bind", p, p)
-      }
-    }
-    bwrapArgs.push(
-      "--bind", workspaceReal, "/workspace",
-      "--chdir", "/workspace",
-      "--clearenv",
-      "--setenv", "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-      "--setenv", "HOME", "/workspace",
-      "--setenv", "PWD", "/workspace",
-      "--setenv", "TMPDIR", "/tmp",
-      "--setenv", "LANG", "C.UTF-8",
-      "--setenv", "TERM", "dumb",
-      "--setenv", "NO_COLOR", "1",
-      "--setenv", "LESSGRAVITY_SANDBOX", "1",
-      "--setenv", "SANDBOX_ROOT", "/workspace",
+  const uidGid = strict ? prepareWorkspaceJailPermissions(workspaceReal) : null
+  const probe = strict ? probeBubblewrap() : null
+
+  if (strict && probe?.available) {
+    const bwrapArgs = [
+      ...buildBwrapBaseArgs(workspaceReal, probe, false),
       "--",
       "/bin/bash",
       "-c",
-      `${buildJailedBashPreamble("/workspace")}\n${command}`
-    )
+      `${buildJailedBashPreamble("/workspace", { isolatedUid: true })}\n${command}`,
+    ]
     return {
       mode: "bwrap",
       command: "bwrap",
@@ -516,10 +1019,28 @@ export function buildSandboxCommandPlan(
       cwd: workspaceReal,
       env: buildSanitizedSandboxEnv(workspaceReal, "/workspace"),
       visibleWorkspaceDir: "/workspace",
+      // When using userns, spawn bwrap itself under the workspace UID so host DAC + mountns both apply!
+      ...(probe.useUserNs && uidGid ? { uid: uidGid.uid, gid: uidGid.gid } : {}),
     }
   }
 
-  // Fallback (macOS local dev or Docker without userns): strict sanitized env + jailed cd/pushd bash
+  if (strict && uidGid) {
+    const wrappedCmd = `${buildJailedBashPreamble(workspaceReal, { isolatedUid: true })}\n${command}`
+    return {
+      mode: "uid_jail",
+      command: "/bin/bash",
+      args: ["--noprofile", "--norc", "-c", wrappedCmd],
+      cwd: workspaceReal,
+      env: buildSanitizedSandboxEnv(workspaceReal),
+      visibleWorkspaceDir: workspaceReal,
+      uid: uidGid.uid,
+      gid: uidGid.gid,
+    }
+  }
+
+  assertLinuxKernelIsolationOrFailClosed(strict)
+
+  // macOS local dev / explicit SANDBOX_ALLOW_UNJAILED: strict sanitized env + jailed cd/pushd bash
   const wrappedCmd = `${buildJailedBashPreamble(workspaceReal)}\n${command}`
   return {
     mode: "restricted_shell",
@@ -548,72 +1069,67 @@ export function buildJailedTerminalSpawn(
       command: process.env.ComSpec || "cmd.exe",
       args: ["/Q"],
       cwd: workspaceReal,
-      env: buildSanitizedSandboxEnv(workspaceReal),
+      env: buildSanitizedSandboxEnv(workspaceReal, undefined, { interactive: true }),
       visibleWorkspaceDir: workspaceReal,
     }
   }
 
-  if (strict && isBubblewrapAvailable()) {
-    const bwrapArgs: string[] = [
-      "--unshare-pid",
-      "--die-with-parent",
-      "--proc", "/proc",
-      "--dev", "/dev",
-      "--tmpfs", "/tmp",
-    ]
-    const roSystemDirs = [
-      "/usr",
-      "/bin",
-      "/sbin",
-      "/lib",
-      "/lib64",
-      "/etc/ssl",
-      "/etc/ca-certificates",
-      "/etc/alternatives",
-      "/etc/resolv.conf",
-      "/etc/hosts",
-      "/etc/ld.so.cache",
-      "/etc/ld.so.conf",
-      "/etc/ld.so.conf.d",
-      "/etc/nsswitch.conf",
-    ]
-    for (const p of roSystemDirs) {
-      if (existsSync(p)) bwrapArgs.push("--ro-bind", p, p)
-    }
-    bwrapArgs.push(
-      "--bind", workspaceReal, "/workspace",
-      "--chdir", "/workspace",
-      "--clearenv",
-      "--setenv", "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-      "--setenv", "HOME", "/workspace",
-      "--setenv", "PWD", "/workspace",
-      "--setenv", "TMPDIR", "/tmp",
-      "--setenv", "LANG", "C.UTF-8",
-      "--setenv", "TERM", "dumb",
-      "--setenv", "NO_COLOR", "1",
-      "--setenv", "LESSGRAVITY_SANDBOX", "1",
-      "--setenv", "SANDBOX_ROOT", "/workspace",
+  const uidGid = strict ? prepareWorkspaceJailPermissions(workspaceReal) : null
+  const probe = strict ? probeBubblewrap() : null
+
+  if (strict && probe?.available) {
+    const bwrapArgs = [
+      ...buildBwrapBaseArgs(workspaceReal, probe, true),
       "--",
       "/bin/bash",
       "--noprofile",
-      "--norc"
-    )
+      "--norc",
+    ]
     return {
       mode: "bwrap",
       command: "bwrap",
       args: bwrapArgs,
       cwd: workspaceReal,
-      env: buildSanitizedSandboxEnv(workspaceReal, "/workspace"),
+      env: buildSanitizedSandboxEnv(workspaceReal, "/workspace", { interactive: true }),
       visibleWorkspaceDir: "/workspace",
+      ...(probe.useUserNs && uidGid ? { uid: uidGid.uid, gid: uidGid.gid } : {}),
     }
   }
+
+  if (strict && uidGid) {
+    return {
+      mode: "uid_jail",
+      command: "/bin/bash",
+      args: ["--noprofile", "--norc"],
+      cwd: workspaceReal,
+      env: buildSanitizedSandboxEnv(workspaceReal, undefined, { interactive: true }),
+      visibleWorkspaceDir: workspaceReal,
+      uid: uidGid.uid,
+      gid: uidGid.gid,
+    }
+  }
+
+  assertLinuxKernelIsolationOrFailClosed(strict)
 
   return {
     mode: "restricted_shell",
     command: "/bin/bash",
     args: ["--noprofile", "--norc"],
     cwd: workspaceReal,
-    env: buildSanitizedSandboxEnv(workspaceReal),
+    env: buildSanitizedSandboxEnv(workspaceReal, undefined, { interactive: true }),
     visibleWorkspaceDir: workspaceReal,
   }
+}
+
+/**
+ * Helper to compute how many subdirectory levels deep `currentCwd` is inside `visibleRoot`.
+ * Used by persistent terminals so `cat ../README.md` works inside `src/` while `cat ..` at root is blocked.
+ */
+export function computeSandboxSubdirDepth(visibleRoot: string, currentCwd: string): number {
+  const rootNorm = resolve(visibleRoot)
+  const cwdNorm = resolve(currentCwd || visibleRoot)
+  if (cwdNorm === rootNorm) return 0
+  const rel = relative(rootNorm, cwdNorm).replace(/\\/g, "/")
+  if (!rel || rel === "." || rel.startsWith("..")) return 0
+  return rel.split("/").filter(Boolean).length
 }

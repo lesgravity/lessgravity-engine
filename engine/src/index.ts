@@ -7,6 +7,7 @@ import { join } from "node:path"
 import { PcBridgeHub } from "./agent/pc-bridge.js"
 import { AgentSessionRunner } from "./agent/runner.js"
 import { SandboxManager } from "./agent/sandbox.js"
+import { getSandboxIsolationDiagnostics, hardenServerSandboxHost } from "./agent/sandbox-jail.js"
 import { TerminalManager } from "./agent/terminal-manager.js"
 import { registerAdminAndManagementRoutes } from "./api/admin-routes.js"
 import { registerPluginRoutes } from "./api/plugin-routes.js"
@@ -58,6 +59,17 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
   accounts.setTokenRefresher((acc) => oauth.refreshAccountToken(acc))
   accounts.setTokenLifecycle((acc, opts) => oauth.ensureFreshAccountToken(acc, opts))
   const router = new GatewayRouter(database, accounts, oauth, proxies, bus)
+  const hostHardening = hardenServerSandboxHost(env.dataDir, env.sandboxRoot)
+  const sandboxDiag = getSandboxIsolationDiagnostics()
+  if (env.logLevel !== "silent") {
+    console.log(
+      `[sandbox] isolation=${sandboxDiag.effectiveMode} bwrap=${sandboxDiag.bwrapAvailable}` +
+        `${sandboxDiag.bwrapAvailable ? `(${sandboxDiag.bwrapUseUserNs ? "userns" : "direct"}/${sandboxDiag.bwrapProcMode})` : ""}` +
+        ` uidJail=${sandboxDiag.uidIsolationAvailable}` +
+        `${hostHardening.hardened ? ` hardenedWorkspaces=${hostHardening.workspacesHardened}` : ""}` +
+        `${sandboxDiag.bwrapError && process.platform === "linux" ? ` bwrapReason=${sandboxDiag.bwrapError}` : ""}`
+    )
+  }
   const sandbox = new SandboxManager(env, database)
   await sandbox.hydrateScopeCache()
   const pcBridge = new PcBridgeHub(database, bus)
@@ -94,6 +106,23 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
   }
 
   await proxies.initialize()
+  // Clean up fake auto-imported projects (e.g. ~/.zcode/workspace/draft-* / default) and give
+  // detached standalone sessions their own private sandbox directory instead of stale proj_* dirs.
+  try {
+    const cleaned = await sessions.cleanupFakeImportedProjectsAndOrphanSandboxes()
+    if (
+      cleaned.fakeProjectsRemoved > 0 ||
+      cleaned.sandboxesMigrated > 0 ||
+      cleaned.workingDirsCleaned > 0
+    ) {
+      console.log(
+        `[sandbox] cleanup: ${cleaned.fakeProjectsRemoved} fake project(s) removed, ` +
+          `${cleaned.sandboxesMigrated} standalone sandbox(es) migrated, ${cleaned.workingDirsCleaned} stale workingDir(s) cleared`
+      )
+    }
+  } catch (err) {
+    console.warn("[sandbox] fake-project cleanup skipped:", err instanceof Error ? err.message : err)
+  }
   // Sessions of one project share a single sandbox workspace + temp folder: migrate legacy per-session dirs.
   try {
     const migrated = await sandbox.migrateToProjectScopes()
@@ -147,6 +176,7 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     uptimeSec: Math.round(process.uptime()),
     isLocalDeploy: env.isLocalDeploy,
     singboxRunning: proxies.singbox.getStatus().running,
+    sandboxIsolation: getSandboxIsolationDiagnostics(),
   }))
 
   registerGatewayRoutes(app, authService, router)

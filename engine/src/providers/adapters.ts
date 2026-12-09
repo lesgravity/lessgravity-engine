@@ -1323,6 +1323,8 @@ export async function invokeUpstreamChat(params: {
   resolvedModel: string
   proxies: ProxyManager
   avoidProxyIds?: string[]
+  blockedExitIps?: string[]
+  blockDirectForSameService?: boolean
   excludeProxyIds?: string[]
   signal?: AbortSignal
   onRouteProgress?: (info: { phase: string; message: string; proxyName?: string; attempt: number; total?: number }) => void
@@ -1368,6 +1370,8 @@ export async function invokeUpstreamChat(params: {
       stickyCountry: directLoopback ? null : params.account.quota.stickyCountry,
       strictCountry: directLoopback ? false : Boolean(params.account.quota.stickyCountryLocked),
       avoidProxyIds: directLoopback ? [] : params.avoidProxyIds,
+      blockedExitIps: directLoopback ? [] : params.blockedExitIps,
+      blockDirectForSameService: directLoopback ? false : params.blockDirectForSameService,
       ownerUserId: params.account.ownerUserId,
       excludeProxyIds: directLoopback ? [] : params.excludeProxyIds,
       onProgress: params.onRouteProgress,
@@ -1390,6 +1394,8 @@ export async function invokeUpstreamChat(params: {
       stickyCountry: params.account.quota.stickyCountry,
       strictCountry: Boolean(params.account.quota.stickyCountryLocked),
       avoidProxyIds: params.avoidProxyIds,
+      blockedExitIps: params.blockedExitIps,
+      blockDirectForSameService: params.blockDirectForSameService,
       ownerUserId: params.account.ownerUserId,
       excludeProxyIds: params.excludeProxyIds,
       onProgress: params.onRouteProgress,
@@ -1545,6 +1551,8 @@ export async function* streamUpstreamChat(params: {
   resolvedModel: string
   proxies: ProxyManager
   avoidProxyIds?: string[]
+  blockedExitIps?: string[]
+  blockDirectForSameService?: boolean
   excludeProxyIds?: string[]
   signal?: AbortSignal
   onRouteProgress?: (info: { phase: string; message: string; proxyName?: string; attempt: number; total?: number }) => void
@@ -1589,6 +1597,8 @@ export async function* streamUpstreamChat(params: {
       stickyCountry: directLoopback ? null : params.account.quota.stickyCountry,
       strictCountry: directLoopback ? false : Boolean(params.account.quota.stickyCountryLocked),
       avoidProxyIds: directLoopback ? [] : params.avoidProxyIds,
+      blockedExitIps: directLoopback ? [] : params.blockedExitIps,
+      blockDirectForSameService: directLoopback ? false : params.blockDirectForSameService,
       ownerUserId: params.account.ownerUserId,
       excludeProxyIds: directLoopback ? [] : params.excludeProxyIds,
       onProgress: params.onRouteProgress,
@@ -1611,6 +1621,8 @@ export async function* streamUpstreamChat(params: {
       stickyCountry: params.account.quota.stickyCountry,
       strictCountry: Boolean(params.account.quota.stickyCountryLocked),
       avoidProxyIds: params.avoidProxyIds,
+      blockedExitIps: params.blockedExitIps,
+      blockDirectForSameService: params.blockDirectForSameService,
       ownerUserId: params.account.ownerUserId,
       excludeProxyIds: params.excludeProxyIds,
       onProgress: params.onRouteProgress,

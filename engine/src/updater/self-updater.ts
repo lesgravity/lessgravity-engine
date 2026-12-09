@@ -264,6 +264,14 @@ export class ServerSelfUpdater {
             safeHostConfig[k] = rawHost[k]
           }
         }
+        // Enable unprivileged bubblewrap (bwrap) user+mount namespaces in the upgraded container
+        // without granting CAP_SYS_ADMIN or privileged mode.
+        const existingSecOpt = Array.isArray(safeHostConfig.SecurityOpt)
+          ? (safeHostConfig.SecurityOpt as unknown[]).map(String)
+          : []
+        if (!existingSecOpt.some((opt) => opt.startsWith("seccomp"))) {
+          safeHostConfig.SecurityOpt = [...existingSecOpt, "seccomp=unconfined"]
+        }
 
         const createBody: Record<string, unknown> = {
           Image: targetImage,

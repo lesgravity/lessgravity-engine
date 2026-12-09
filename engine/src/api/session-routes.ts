@@ -1,4 +1,43 @@
+import { basename, extname } from "node:path"
 import type { FastifyInstance } from "fastify"
+
+const RAW_FILE_MIME_TYPES: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+  ".bmp": "image/bmp",
+  ".avif": "image/avif",
+  ".pdf": "application/pdf",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+  ".m4a": "audio/mp4",
+  ".flac": "audio/flac",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+  ".md": "text/markdown; charset=utf-8",
+  ".txt": "text/plain; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".csv": "text/csv; charset=utf-8",
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".ts": "text/plain; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
+  ".yaml": "text/yaml; charset=utf-8",
+  ".yml": "text/yaml; charset=utf-8",
+  ".zip": "application/zip",
+}
+
+function guessRawMimeType(filePath: string): string {
+  const ext = extname(filePath).toLowerCase()
+  return RAW_FILE_MIME_TYPES[ext] || "application/octet-stream"
+}
 import type { PcBridgeHub } from "../agent/pc-bridge.js"
 import type { AgentSessionRunner } from "../agent/runner.js"
 import type { SandboxManager } from "../agent/sandbox.js"
@@ -441,6 +480,32 @@ export function registerSessionAndBridgeRoutes(
     }
   )
 
+  app.get("/api/sessions/:id/files/raw", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const session = await sessions.getSession(id)
+    if (!session) return reply.code(404).send({ error: { message: "Session not found" } })
+    if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
+      return reply.code(403).send({ error: { message: "Forbidden" } })
+    }
+    const q = req.query as { path?: string; download?: string }
+    if (!q.path?.trim()) {
+      return reply.code(400).send({ error: { message: "Query parameter 'path' is required" } })
+    }
+    try {
+      const res = await sessions.readSandboxOrTempRawFile(session, q.path)
+      const mime = guessRawMimeType(res.path)
+      const fileName = basename(res.path).replace(/["\r\n]/g, "_")
+      const disposition = q.download === "1" || q.download === "true" ? "attachment" : "inline"
+      reply.header("Content-Type", mime)
+      reply.header("Content-Length", String(res.size))
+      reply.header("Content-Disposition", `${disposition}; filename*=UTF-8''${encodeURIComponent(fileName)}`)
+      reply.header("Cache-Control", "no-store")
+      return reply.send(res.data)
+    } catch (err) {
+      return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+    }
+  })
+
   app.get("/api/sessions/:id/files", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
     const session = await sessions.getSession(id)
@@ -534,6 +599,8 @@ export function registerSessionAndBridgeRoutes(
         title: string
         projectName?: string
         projectRootPath?: string
+        migratedAppDataDir?: string
+        importedFiles?: Array<{ path: string; encoding?: "base64" | "utf8"; data: string }>
         model?: string
         createdAt?: string
         updatedAt?: string
@@ -612,6 +679,7 @@ export function registerSessionAndBridgeRoutes(
         userId: session.userId,
         terminalId: tid,
         command: body.command,
+        source: "user",
         waitMs: body.waitMs,
         permissionMode: "full_access", // user manually typed command in UI
         reason: "User ran terminal command from UI",
@@ -628,14 +696,34 @@ export function registerSessionAndBridgeRoutes(
     if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
       return reply.code(403).send({ error: { message: "Forbidden" } })
     }
-    const q = req.query as { fromOffset?: string; maxLines?: string }
+    const q = req.query as {
+      fromOffset?: string
+      maxLines?: string
+      commandIndex?: string
+      fromCommand?: string
+      toCommand?: string
+      lastCommands?: string
+      order?: string
+      includeRaw?: string
+    }
     try {
+      const parseOptionalNum = (v?: string): number | undefined => {
+        if (v === undefined || v === "") return undefined
+        const n = Number(v)
+        return Number.isFinite(n) ? n : undefined
+      }
       return await sessions.terminals.readTerminal({
         sessionId: id,
         userId: session.userId,
         terminalId: tid,
-        fromOffset: q.fromOffset !== undefined ? Number(q.fromOffset) : 0,
-        maxLines: q.maxLines !== undefined ? Number(q.maxLines) : 250,
+        fromOffset: parseOptionalNum(q.fromOffset),
+        maxLines: parseOptionalNum(q.maxLines) ?? 250,
+        commandIndex: parseOptionalNum(q.commandIndex),
+        fromCommand: parseOptionalNum(q.fromCommand),
+        toCommand: parseOptionalNum(q.toCommand),
+        lastCommands: parseOptionalNum(q.lastCommands),
+        order: q.order === "desc" ? "desc" : q.order === "asc" ? "asc" : undefined,
+        includeRaw: q.includeRaw === "1" || q.includeRaw === "true",
         permissionMode: "full_access",
       })
     } catch (err) {

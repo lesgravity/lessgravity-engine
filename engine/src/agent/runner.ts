@@ -298,9 +298,128 @@ export class AgentSessionRunner {
   }
 
   async deleteProject(id: string): Promise<boolean> {
+    const attached = await this.database.query<{ id: string; sandbox_path: string }>(
+      "SELECT id, sandbox_path FROM sessions WHERE project_id = ?",
+      [id]
+    )
     await this.database.execute("UPDATE sessions SET project_id = NULL WHERE project_id = ?", [id])
+    for (const row of attached) {
+      const migrated = this.sandbox.migrateStandaloneSessionSandbox(row.id, row.sandbox_path)
+      if (migrated.migrated) {
+        await this.database.execute("UPDATE sessions SET sandbox_path = ? WHERE id = ?", [
+          migrated.sandboxPath,
+          row.id,
+        ])
+      }
+    }
     const res = await this.database.execute("DELETE FROM projects WHERE id = ?", [id])
     return Number(res.changes) > 0
+  }
+
+  /**
+   * Detects internal/ephemeral workspace paths created by external AI tools (e.g. ZCode
+   * `~/.zcode/workspace/draft-*` or `default`, Antigravity scratch, Claude/Codex internal dirs,
+   * OS temp dirs, server `/data/workspaces`, or bare home dir) that are NOT real user projects.
+   */
+  isEphemeralOrAppWorkspacePath(rawPath: string | null | undefined): boolean {
+    const clean = String(rawPath || "").trim().replace(/\\/g, "/").replace(/\/+$/, "")
+    if (!clean) return true
+    const lower = clean.toLowerCase()
+    if (lower === "/" || lower === "~" || /^[a-z]:$/i.test(lower)) return true
+    // Bare home directory (/Users/name, /home/name, C:/Users/name)
+    if (/^(?:[a-z]:)?\/(?:users|home)\/[^/]+$/i.test(clean)) return true
+    // App-internal scratch/draft/default workspaces
+    if (
+      /\/(?:\.zcode|\.antigravity|\.cursor|\.codex|\.claude)\//i.test(lower) ||
+      /\/\.gemini\/antigravity\/(?:brain|scratch|tmp)\b/i.test(lower) ||
+      /\/workspace\/(?:default|draft-[a-z0-9_-]+|untitled(?:-\d+)?|scratch(?:-[a-z0-9_-]+)?)$/i.test(lower) ||
+      /^\/(?:private\/)?(?:tmp|var\/tmp|var\/folders|data\/workspaces)(?:\/|$)/i.test(lower) ||
+      /\/appdata\/local\/temp(?:\/|$)/i.test(lower)
+    ) {
+      return true
+    }
+    return false
+  }
+
+  /**
+   * Startup cleanup migration:
+   * 1) Removes fake auto-imported projects whose rootPath is an ephemeral AI app workspace (`draft-*`, `default`, `~/.zcode/workspace/...`)
+   *    and moves their sessions back to standalone ("Общие сессии").
+   * 2) Gives standalone sessions (`project_id IS NULL`) that still point to a stale `/data/workspaces/proj_*` folder
+   *    their own clean `/data/workspaces/sess_<id>` folder (copying any files safely), and strips stale `~/.zcode/workspace/...` workingDir.
+   */
+  async cleanupFakeImportedProjectsAndOrphanSandboxes(): Promise<{
+    fakeProjectsRemoved: number
+    sessionsDetached: number
+    sandboxesMigrated: number
+    workingDirsCleaned: number
+  }> {
+    let fakeProjectsRemoved = 0
+    let sessionsDetached = 0
+    let sandboxesMigrated = 0
+    let workingDirsCleaned = 0
+
+    try {
+      const projects = await this.database.query<{ id: string; name: string; root_path: string; description: string }>(
+        "SELECT id, name, root_path, description FROM projects"
+      )
+      for (const proj of projects) {
+        const rootPath = String(proj.root_path || "").trim()
+        const isFakeName = /^(?:default|draft-[a-f0-9-]{6,})$/i.test(String(proj.name || "").trim())
+        const isFakeRoot = Boolean(rootPath) && this.isEphemeralOrAppWorkspacePath(rootPath)
+        const isAutoImported = String(proj.description || "").startsWith("Импортировано из ")
+        if (isFakeRoot || (isFakeName && isAutoImported)) {
+          const attached = await this.database.query<{ id: string }>(
+            "SELECT id FROM sessions WHERE project_id = ?",
+            [proj.id]
+          )
+          await this.database.execute("UPDATE sessions SET project_id = NULL WHERE project_id = ?", [proj.id])
+          await this.database.execute("DELETE FROM projects WHERE id = ?", [proj.id])
+          fakeProjectsRemoved++
+          sessionsDetached += attached.length
+        }
+      }
+
+      const standalone = await this.database.query<{
+        id: string
+        sandbox_path: string
+        metadata_json: string | null
+      }>("SELECT id, sandbox_path, metadata_json FROM sessions WHERE project_id IS NULL OR project_id = ''")
+
+      for (const row of standalone) {
+        const currentSb = String(row.sandbox_path || "")
+        if (/[/\\]proj_[^/\\]+$/i.test(currentSb)) {
+          const res = this.sandbox.migrateStandaloneSessionSandbox(row.id, currentSb)
+          if (res.migrated) {
+            await this.database.execute("UPDATE sessions SET sandbox_path = ? WHERE id = ?", [
+              res.sandboxPath,
+              row.id,
+            ])
+            sandboxesMigrated++
+          }
+        }
+        if (row.metadata_json) {
+          try {
+            const meta = JSON.parse(row.metadata_json) as Record<string, unknown>
+            const wd = typeof meta.workingDir === "string" ? meta.workingDir.trim() : ""
+            if (wd && this.isEphemeralOrAppWorkspacePath(wd)) {
+              delete meta.workingDir
+              await this.database.execute("UPDATE sessions SET metadata_json = ? WHERE id = ?", [
+                JSON.stringify(meta),
+                row.id,
+              ])
+              workingDirsCleaned++
+            }
+          } catch {
+            // ignore malformed metadata
+          }
+        }
+      }
+    } catch {
+      // non-fatal boot migration
+    }
+
+    return { fakeProjectsRemoved, sessionsDetached, sandboxesMigrated, workingDirsCleaned }
   }
 
   getActiveRunCount(): number {
@@ -2064,6 +2183,33 @@ export class AgentSessionRunner {
     return { ...res, source: "sandbox" }
   }
 
+  async readSandboxOrTempRawFile(
+    session: SessionRecord,
+    rawPath: string,
+    maxBytes = 25 * 1024 * 1024
+  ): Promise<{ path: string; data: Buffer; size: number; source: "sandbox" | "temp" }> {
+    const clean = rawPath.replace(/\\/g, "/").replace(/^\/+/, "")
+    const physical = this.physicalSandboxPath(clean)
+    if (physical) {
+      const sb = this.sandbox.readRawFile(session.sandboxPath, physical, maxBytes)
+      return { path: clean, data: sb.data, size: sb.size, source: "sandbox" }
+    }
+    if (clean.startsWith("temp/")) {
+      const rel = clean.slice(5)
+      try {
+        const res = this.sandbox.readSessionTempRawFile(session.id, rel, maxBytes)
+        return { path: `temp/${res.path}`, data: res.data, size: res.size, source: "temp" }
+      } catch {
+        // Fallback to unified temp read (e.g. PC-mirrored text file)
+        const txt = await this.readTempFileUnified(session, rel)
+        const buf = Buffer.from(txt.content, "utf8")
+        return { path: `temp/${txt.path}`, data: buf, size: buf.byteLength, source: "temp" }
+      }
+    }
+    const res = this.sandbox.readRawFile(session.sandboxPath, clean, maxBytes)
+    return { ...res, source: "sandbox" }
+  }
+
   /**
    * Explorer-visible path → physical sandbox path. Everything the engine creates for itself must be
    * visible INSIDE temp/ (the single scratch area), so `temp/pc-files/...` is backed by
@@ -2136,7 +2282,13 @@ export class AgentSessionRunner {
     durationMs: number
     messages: { total: number; user: number; assistant: number; tool: number }
     tokens: { input: number; output: number; cached: number; total: number }
-    cost: { usd: number; subscription: boolean }
+    cost: {
+      usd: number
+      subscription: boolean
+      mixedSubscription: boolean
+      subscriptionSteps: number
+      paidSteps: number
+    }
     steps: number
     toolCalls: { total: number; byTool: Array<{ name: string; count: number }> }
     models: Array<{ model: string; steps: number; inputTokens: number; outputTokens: number; costUsd: number }>
@@ -2175,7 +2327,8 @@ export class AgentSessionRunner {
     let outputTokens = 0
     let cachedTokens = 0
     let costUsd = 0
-    let subscription = false
+    let subscriptionSteps = 0
+    let paidSteps = 0
     let steps = 0
     let totalLatency = 0
     let latencySamples = 0
@@ -2184,7 +2337,7 @@ export class AgentSessionRunner {
     const toolCounter = new Map<string, number>()
     const modelAgg = new Map<string, { steps: number; inputTokens: number; outputTokens: number; costUsd: number }>()
     const providerAgg = new Map<string, { steps: number; costUsd: number }>()
-    const accountAgg = new Map<string, { label: string; steps: number }>()
+    const accountAgg = new Map<string, { label: string; provider: string; steps: number }>()
     let lastStep: Awaited<ReturnType<AgentSessionRunner["getSessionUsageStats"]>>["lastStep"] = null
     let firstActivityAt: string | null = null
     let lastActivityAt: string | null = null
@@ -2215,7 +2368,11 @@ export class AgentSessionRunner {
       const cachedTok = num("cachedTokens")
       const stepCost = num("costUsd")
       const latency = num("latencyMs")
-      if (usage.billingMode === "subscription") subscription = true
+      if (stepCost > 0) {
+        paidSteps++
+      } else if (usage.billingMode === "subscription") {
+        subscriptionSteps++
+      }
       if (inTok > 0 || outTok > 0 || String(row.model || "")) steps++
       inputTokens += inTok
       outputTokens += outTok
@@ -2241,13 +2398,18 @@ export class AgentSessionRunner {
       p.costUsd += stepCost
       providerAgg.set(providerKey, p)
 
-      const accountId = String(row.account_id || "")
-      const accountLabel = typeof usage.accountLabel === "string" ? usage.accountLabel : ""
+      const accountId = String(row.account_id || "").trim()
+      const accountLabel = typeof usage.accountLabel === "string" ? usage.accountLabel.trim() : ""
       if (accountId || accountLabel) {
-        const key = accountId || accountLabel
-        const a = accountAgg.get(key) || { label: accountLabel || accountId, steps: 0 }
+        const key = accountId || `label:${accountLabel}`
+        const a = accountAgg.get(key) || {
+          label: accountLabel || accountId,
+          provider: providerKey !== "unknown" ? providerKey : "",
+          steps: 0,
+        }
         a.steps++
         if (accountLabel) a.label = accountLabel
+        if (providerKey !== "unknown" && !a.provider) a.provider = providerKey
         accountAgg.set(key, a)
       }
 
@@ -2262,6 +2424,27 @@ export class AgentSessionRunner {
         at: row.created_at,
       }
     }
+
+    // Disambiguate distinct accounts that share the exact same display name (e.g. re-added "Артём")
+    const rawAccounts = Array.from(accountAgg.entries())
+      .map(([accountId, v]) => ({ accountId, label: v.label, provider: v.provider, steps: v.steps }))
+      .sort((a, b) => b.steps - a.steps)
+    const labelCounts = new Map<string, number>()
+    for (const a of rawAccounts) {
+      const norm = a.label.trim().toLowerCase()
+      labelCounts.set(norm, (labelCounts.get(norm) || 0) + 1)
+    }
+    const disambiguatedAccounts = rawAccounts.slice(0, 8).map((a) => {
+      const dupCount = labelCounts.get(a.label.trim().toLowerCase()) || 0
+      if (dupCount > 1 && a.accountId && !a.accountId.startsWith("label:")) {
+        const shortId = a.accountId.replace(/^acc_/, "").slice(0, 4)
+        return { accountId: a.accountId, label: `${a.label} (#${shortId})`, steps: a.steps }
+      }
+      return { accountId: a.accountId, label: a.label, steps: a.steps }
+    })
+
+    const isPureSubscription = costUsd <= 0 && subscriptionSteps > 0 && paidSteps === 0
+    const isMixedSubscription = costUsd > 0 && subscriptionSteps > 0
 
     const first = firstActivityAt ? new Date(firstActivityAt).getTime() : 0
     const last = lastActivityAt ? new Date(lastActivityAt).getTime() : 0
@@ -2280,7 +2463,13 @@ export class AgentSessionRunner {
       durationMs,
       messages: { total: rows.length, user, assistant, tool },
       tokens: { input: inputTokens, output: outputTokens, cached: cachedTokens, total: inputTokens + outputTokens },
-      cost: { usd: costUsd, subscription },
+      cost: {
+        usd: costUsd,
+        subscription: isPureSubscription,
+        mixedSubscription: isMixedSubscription,
+        subscriptionSteps,
+        paidSteps,
+      },
       steps,
       toolCalls: {
         total: tool,
@@ -2295,10 +2484,7 @@ export class AgentSessionRunner {
       providers: Array.from(providerAgg.entries())
         .map(([provider, v]) => ({ provider, ...v }))
         .sort((a, b) => b.steps - a.steps),
-      accounts: Array.from(accountAgg.entries())
-        .map(([accountId, v]) => ({ accountId, label: v.label, steps: v.steps }))
-        .sort((a, b) => b.steps - a.steps)
-        .slice(0, 8),
+      accounts: disambiguatedAccounts,
       latency: {
         avgMs: latencySamples ? Math.round(totalLatency / latencySamples) : 0,
         maxMs: maxLatency,
@@ -3410,7 +3596,7 @@ export class AgentSessionRunner {
       "PLAN & QUESTIONS: For multi-step engineering tasks, call `session_update_plan` FIRST (3–8 steps, mark step 1 `in_progress`, keep statuses current, mark all done before final reply). Use `session_ask_user` sparingly when genuine ambiguity exists.",
       "SESSION TITLE: If this session still has a generic placeholder title ('Новая сессия', 'New Session', 'Сессия №N'), call `session_set_title` once with a crisp 2–5 word title in the user's language.",
       "STRICT SERVER SANDBOX ISOLATION: On the server, you can ONLY access files and run commands strictly inside YOUR session sandbox workspace. Host paths (/data, /app, /etc, /root, other sessions) and server secrets are inaccessible.",
-      "PERSISTENT MULTI-TERMINAL WORKFLOW: Open persistent named terminals with `terminal_open` (target='sandbox' or target='pc') and reuse them with `terminal_exec` / `terminal_read` / `terminal_write` / `terminal_close` to preserve cwd, venvs, and background servers while saving tokens.",
+      "PERSISTENT MULTI-TERMINAL WORKFLOW (PREFERRED OVER `sandbox_run_command`): Always prefer opening a persistent named terminal (`terminal_open`) and reusing it with `terminal_exec` for builds, tests, git, scripts, package installs, and diagnostics. `terminal_exec` IMMEDIATELY returns the command's output, `commandIndex`, `exitCode`, and updated `cwd` in a single call — DO NOT waste an extra `terminal_read` call after `terminal_exec` unless a background process is still running. When inspecting history, use `terminal_read` by command index (`command_index: 1` from top, `command_index: -1` for latest, `last_commands: 3`, `order: 'asc' | 'desc'`).",
       `SESSION_TEMP_DIR: ${tempInfo.path} (visible in Explorer as 'temp/')`,
       "PERSONAL TEMP MEMORY: Files written via `session_temp_*` live in THIS session's isolated folder `temp/<sessionId>/` (e.g. `MEMORY.md` for architecture, verified commands, key file paths). Only `.followg`/`.ignoreg` are project-shared.",
       "SMART SYNC (temp/.followg & temp/.ignoreg): `.ignoreg` excludes build artifacts/junk; `.followg` tracks project files strictly inside PROJECT_ROOT_PATH for bidirectional sync (PC writes/deletes follow session PC_ACCESS_POLICY).",
@@ -5379,6 +5565,7 @@ export class AgentSessionRunner {
               userId: session.userId,
               terminalId,
               command,
+              source: "agent",
               waitMs: typeof args.wait_ms === "number" ? args.wait_ms : undefined,
               runId,
               toolCallId,
@@ -5404,6 +5591,11 @@ export class AgentSessionRunner {
               sessionId: session.id,
               userId: session.userId,
               terminalId,
+              commandIndex: typeof args.command_index === "number" ? args.command_index : undefined,
+              lastCommands: typeof args.last_commands === "number" ? args.last_commands : undefined,
+              fromCommand: typeof args.from_command === "number" ? args.from_command : undefined,
+              toCommand: typeof args.to_command === "number" ? args.to_command : undefined,
+              order: args.order === "desc" ? "desc" : args.order === "asc" ? "asc" : undefined,
               fromOffset: typeof args.from_offset === "number" ? args.from_offset : undefined,
               maxLines: typeof args.max_lines === "number" ? args.max_lines : undefined,
               permissionMode: permMode,
@@ -6254,6 +6446,8 @@ export class AgentSessionRunner {
       title: string
       projectName?: string
       projectRootPath?: string
+      migratedAppDataDir?: string
+      importedFiles?: Array<{ path: string; encoding?: "base64" | "utf8"; data: string }>
       model?: string
       createdAt?: string
       updatedAt?: string
@@ -6271,12 +6465,15 @@ export class AgentSessionRunner {
     skippedDuplicates: number
     createdProjects: number
     importedMessages: number
+    importedFiles: number
     sessionIds: string[]
   }> {
     const existingProjects = await this.listProjects(auth)
     const projectByRoot = new Map<string, ProjectRecord>()
     for (const p of existingProjects) {
-      if (p.rootPath) projectByRoot.set(p.rootPath.replace(/[/\\]+$/, "").toLowerCase(), p)
+      if (p.rootPath && !this.isEphemeralOrAppWorkspacePath(p.rootPath)) {
+        projectByRoot.set(p.rootPath.replace(/[/\\]+$/, "").toLowerCase(), p)
+      }
     }
 
     const existingSessions = await this.listSessions(auth)
@@ -6290,6 +6487,7 @@ export class AgentSessionRunner {
     let skippedDuplicates = 0
     let createdProjects = 0
     let importedMessages = 0
+    let importedFilesCount = 0
     const sessionIds: string[] = []
 
     for (const item of items.slice(0, 200)) {
@@ -6301,7 +6499,9 @@ export class AgentSessionRunner {
       }
 
       let projectId: string | null = null
-      const normRoot = (item.projectRootPath || "").trim().replace(/[/\\]+$/, "")
+      const rawRoot = (item.projectRootPath || "").trim().replace(/[/\\]+$/, "")
+      const isRealProjectRoot = Boolean(rawRoot) && !this.isEphemeralOrAppWorkspacePath(rawRoot)
+      const normRoot = isRealProjectRoot ? rawRoot : ""
       if (normRoot) {
         const lookupKey = normRoot.toLowerCase()
         let proj = projectByRoot.get(lookupKey)
@@ -6329,13 +6529,30 @@ export class AgentSessionRunner {
         ? this.sandbox.ensureProjectWorkspace(projectId)
         : this.sandbox.ensureSessionWorkspace(id)
       const title = (item.title || "").trim().slice(0, 96) || `${item.sourceApp} (${createdAt.slice(0, 10)})`
+      const migratedDir = (item.migratedAppDataDir || "").trim()
       const metadata: Record<string, unknown> = {
         importedFrom: {
           sourceApp: item.sourceApp,
           externalKey: extKey,
           importedAt: new Date().toISOString(),
+          ...(migratedDir ? { migratedAppDataDir: migratedDir } : {}),
         },
-        ...(normRoot ? { workingDir: normRoot } : {}),
+        ...(normRoot ? { workingDir: normRoot } : migratedDir ? { workingDir: migratedDir } : {}),
+      }
+
+      if (Array.isArray(item.importedFiles) && item.importedFiles.length > 0) {
+        for (const f of item.importedFiles.slice(0, 150)) {
+          if (!f?.path || typeof f.data !== "string") continue
+          try {
+            const buf =
+              f.encoding === "utf8" ? Buffer.from(f.data, "utf8") : Buffer.from(f.data, "base64")
+            if (buf.byteLength > 10 * 1024 * 1024) continue
+            this.sandbox.writeBinaryFile(sandboxPath, f.path, buf)
+            importedFilesCount++
+          } catch {
+            // skip unsafe or invalid path cleanly
+          }
+        }
       }
 
       await this.database.execute(
@@ -6397,6 +6614,13 @@ export class AgentSessionRunner {
       })
     }
 
-    return { importedSessions, skippedDuplicates, createdProjects, importedMessages, sessionIds }
+    return {
+      importedSessions,
+      skippedDuplicates,
+      createdProjects,
+      importedMessages,
+      importedFiles: importedFilesCount,
+      sessionIds,
+    }
   }
 }

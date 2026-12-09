@@ -9,12 +9,30 @@ import {
   buildJailedBashPreamble,
   buildJailedTerminalSpawn,
   compactTerminalOutput,
+  computeSandboxSubdirDepth,
   resolveStrictSandboxPath,
   validateSandboxCommand,
+  type SandboxIsolationMode,
 } from "./sandbox-jail.js"
 
 export type TerminalTarget = "sandbox" | "pc"
 export type TerminalStatus = "idle" | "running" | "closed"
+export type TerminalCommandSource = "agent" | "user"
+
+export interface TerminalCommandEntry {
+  index: number
+  command: string
+  source: TerminalCommandSource
+  cwdBefore: string
+  cwdAfter: string
+  startedAt: string
+  finishedAt: string | null
+  durationMs: number | null
+  exitCode: number | null
+  status: "running" | "done" | "error" | "blocked" | "interrupted"
+  output: string
+  rawOutput?: string
+}
 
 export interface TerminalInfo {
   id: string
@@ -23,12 +41,18 @@ export interface TerminalInfo {
   target: TerminalTarget
   cwd: string
   status: TerminalStatus
-  isolationMode: "bwrap" | "restricted_shell" | "pc_bridge"
+  isolationMode: SandboxIsolationMode | "pc_bridge"
   lastCommand: string
   lastExitCode: number | null
+  commandCount: number
   bufferLength: number
   createdAt: string
   updatedAt: string
+}
+
+interface InternalCommandRecord extends TerminalCommandEntry {
+  rawOutput: string
+  bufferStartOffset: number
 }
 
 interface SandboxTerminalState {
@@ -40,10 +64,14 @@ interface SandboxTerminalState {
   buffer: string
   /** Cursor tracking what the agent has already read so incremental reads never repeat old output. */
   lastReadCursor: number
+  /** Structured command history (1-based monotonic index). */
+  commands: InternalCommandRecord[]
+  nextCommandIndex: number
   /** Active sentinel waiter if a command is currently executing. */
   activeSentinel: {
     token: string
     startOffset: number
+    commandEntry: InternalCommandRecord
     resolve: (res: { exitCode: number; cwd: string }) => void
   } | null
 }
@@ -54,9 +82,13 @@ interface PcTerminalRecord {
   remoteTerminalId: string
   lastReadCursor: number
   cachedOutput: string
+  commands: InternalCommandRecord[]
+  nextCommandIndex: number
 }
 
 const MAX_BUFFER_CHARS = 256_000
+const MAX_COMMAND_HISTORY = 200
+const MAX_COMMAND_RAW_CHARS = 48_000
 
 /**
  * Manages multiple persistent interactive terminals per session:
@@ -168,6 +200,7 @@ export class TerminalManager {
         isolationMode: "pc_bridge",
         lastCommand: "",
         lastExitCode: null,
+        commandCount: 0,
         bufferLength: 0,
         createdAt: now,
         updatedAt: now,
@@ -178,6 +211,8 @@ export class TerminalManager {
         remoteTerminalId: String(data.terminalId || terminalId),
         lastReadCursor: 0,
         cachedOutput: "",
+        commands: [],
+        nextCommandIndex: 1,
       })
       this.emitUpdate(params.userId, params.sessionId, "opened", info)
       return { ...info }
@@ -205,6 +240,7 @@ export class TerminalManager {
       detached: !isWin,
       stdio: ["pipe", "pipe", "pipe"],
       env: plan.env,
+      ...(plan.uid !== undefined ? { uid: plan.uid, gid: plan.gid } : {}),
     })
 
     const initialCwd = initialSubDir
@@ -221,6 +257,7 @@ export class TerminalManager {
       isolationMode: plan.mode,
       lastCommand: "",
       lastExitCode: null,
+      commandCount: 0,
       bufferLength: 0,
       createdAt: now,
       updatedAt: now,
@@ -234,6 +271,8 @@ export class TerminalManager {
       child,
       buffer: "",
       lastReadCursor: 0,
+      commands: [],
+      nextCommandIndex: 1,
       activeSentinel: null,
     }
     this.sandboxTerminals.set(terminalId, state)
@@ -252,7 +291,7 @@ export class TerminalManager {
       state.info.bufferLength = state.buffer.length
       state.info.updatedAt = new Date().toISOString()
 
-      // Detect sentinel completion marker
+      // Live-update active command entry output while running
       if (state.activeSentinel) {
         const markerRe = new RegExp(
           `${state.activeSentinel.token}:(-?\\d+):([^\\r\\n]*)\\r?\\n`
@@ -272,7 +311,25 @@ export class TerminalManager {
           state.info.status = "idle"
           const waiter = state.activeSentinel
           state.activeSentinel = null
+
+          const finalRaw = state.buffer
+            .slice(Math.max(0, waiter.startOffset), beforeMarker.length)
+            .slice(-MAX_COMMAND_RAW_CHARS)
+          const entry = waiter.commandEntry
+          if (entry.index > 0) {
+            entry.rawOutput = finalRaw
+            entry.output = compactTerminalOutput(finalRaw)
+            entry.cwdAfter = nextCwd
+            entry.exitCode = state.info.lastExitCode
+            entry.finishedAt = new Date().toISOString()
+            entry.durationMs = Math.max(0, Date.parse(entry.finishedAt) - Date.parse(entry.startedAt))
+            entry.status = state.info.lastExitCode === 0 ? "done" : "error"
+          }
           waiter.resolve({ exitCode: state.info.lastExitCode, cwd: nextCwd })
+        } else if (state.activeSentinel.commandEntry.index > 0) {
+          const liveRaw = sliceFrom.slice(-MAX_COMMAND_RAW_CHARS)
+          state.activeSentinel.commandEntry.rawOutput = liveRaw
+          state.activeSentinel.commandEntry.output = compactTerminalOutput(liveRaw)
         }
       }
     }
@@ -305,7 +362,9 @@ export class TerminalManager {
     // Initialize jailed cd/pushd preamble inside the bash terminal silently
     if (!isWin && child.stdin?.writable) {
       const initToken = `__LG_INIT_${generateId("i")}__`
-      const preamble = buildJailedBashPreamble(plan.visibleWorkspaceDir)
+      const preamble = buildJailedBashPreamble(plan.visibleWorkspaceDir, {
+        isolatedUid: plan.mode === "bwrap" || plan.mode === "uid_jail",
+      })
       const cdInit = initialSubDir
         ? `cd -- '${initialSubDir.replace(/'/g, "'\\''")}'`
         : ""
@@ -314,9 +373,25 @@ export class TerminalManager {
           state.activeSentinel = null
           resolveInit()
         }, 3000)
+        const initEntry: InternalCommandRecord = {
+          index: 0,
+          command: "",
+          source: "agent",
+          cwdBefore: initialCwd,
+          cwdAfter: initialCwd,
+          startedAt: now,
+          finishedAt: null,
+          durationMs: null,
+          exitCode: null,
+          status: "running",
+          output: "",
+          rawOutput: "",
+          bufferStartOffset: 0,
+        }
         state.activeSentinel = {
           token: initToken,
           startOffset: 0,
+          commandEntry: initEntry,
           resolve: () => {
             clearTimeout(timer)
             // Clear any startup chatter so initial terminal buffer is spotless
@@ -334,11 +409,100 @@ export class TerminalManager {
     return { ...state.info }
   }
 
+  private pushCommandRecord(
+    list: InternalCommandRecord[],
+    info: TerminalInfo,
+    entry: InternalCommandRecord
+  ): void {
+    list.push(entry)
+    if (list.length > MAX_COMMAND_HISTORY) {
+      list.splice(0, list.length - MAX_COMMAND_HISTORY)
+    }
+    info.commandCount = entry.index
+  }
+
+  private serializeCommands(
+    entries: InternalCommandRecord[],
+    opts: { includeRaw?: boolean }
+  ): TerminalCommandEntry[] {
+    return entries.map((e) => ({
+      index: e.index,
+      command: e.command,
+      source: e.source,
+      cwdBefore: e.cwdBefore,
+      cwdAfter: e.cwdAfter,
+      startedAt: e.startedAt,
+      finishedAt: e.finishedAt,
+      durationMs: e.durationMs,
+      exitCode: e.exitCode,
+      status: e.status,
+      output: e.output,
+      ...(opts.includeRaw ? { rawOutput: e.rawOutput } : {}),
+    }))
+  }
+
+  private selectCommands(
+    all: InternalCommandRecord[],
+    opts: {
+      commandIndex?: number
+      fromCommand?: number
+      toCommand?: number
+      lastCommands?: number
+      order?: "asc" | "desc"
+    }
+  ): InternalCommandRecord[] {
+    if (all.length === 0) return []
+    let selected = all
+    if (typeof opts.commandIndex === "number" && Number.isFinite(opts.commandIndex) && opts.commandIndex !== 0) {
+      const idx = Math.trunc(opts.commandIndex)
+      if (idx > 0) {
+        const found = all.find((c) => c.index === idx)
+        selected = found ? [found] : []
+      } else {
+        // Negative index: -1 = latest command, -2 = second latest, etc.
+        const pos = all.length + idx
+        selected = pos >= 0 && pos < all.length ? [all[pos]] : []
+      }
+    } else if (typeof opts.lastCommands === "number" && Number.isFinite(opts.lastCommands) && opts.lastCommands > 0) {
+      const n = Math.min(50, Math.max(1, Math.trunc(opts.lastCommands)))
+      selected = all.slice(-n)
+    } else if (opts.fromCommand !== undefined || opts.toCommand !== undefined) {
+      const resolveBound = (v: number | undefined, fallback: number): number => {
+        if (v === undefined || !Number.isFinite(v) || v === 0) return fallback
+        const t = Math.trunc(v)
+        if (t > 0) return t
+        const pos = all.length + t
+        return pos >= 0 && pos < all.length ? all[pos].index : fallback
+      }
+      const lo = resolveBound(opts.fromCommand, all[0].index)
+      const hi = resolveBound(opts.toCommand, all[all.length - 1].index)
+      const minIdx = Math.min(lo, hi)
+      const maxIdx = Math.max(lo, hi)
+      selected = all.filter((c) => c.index >= minIdx && c.index <= maxIdx)
+    }
+
+    const ordered = opts.order === "desc" ? [...selected].reverse() : [...selected]
+    return ordered
+  }
+
+  private formatCommandsForAgent(commands: InternalCommandRecord[], maxLines: number): string {
+    if (commands.length === 0) return ""
+    const blocks = commands.map((c) => {
+      const ec = c.exitCode !== null ? `exit=${c.exitCode}` : c.status
+      const dur = c.durationMs !== null ? ` ${c.durationMs}ms` : ""
+      const header = `[#${c.index} ${c.source} | ${ec}${dur}] $ ${c.command}`
+      const body = c.output ? compactTerminalOutput(c.output, { maxLines }) : "(no output)"
+      return `${header}\n${body}`
+    })
+    return blocks.join("\n\n")
+  }
+
   async execInTerminal(params: {
     sessionId: string
     userId: string
     terminalId: string
     command: string
+    source?: TerminalCommandSource
     waitMs?: number
     runId?: string
     toolCallId?: string
@@ -350,7 +514,11 @@ export class TerminalManager {
     terminalId: string
     target: TerminalTarget
     status: TerminalStatus
+    commandIndex: number
+    totalCommands: number
+    command: string
     exitCode: number | null
+    durationMs: number | null
     cwd: string
     output: string
     offset: number
@@ -361,6 +529,7 @@ export class TerminalManager {
     const compact = settings.terminalCompactOutput !== false
     const maxChars = Math.max(4000, Math.min(64_000, (settings.sandboxMaxOutputKb || 128) * 512))
     const waitMs = Math.max(300, Math.min(180_000, Number(params.waitMs || 15_000)))
+    const source: TerminalCommandSource = params.source || "agent"
 
     // 1. PC Terminal via PC Bridge
     const pcTerm = this.pcTerminals.get(params.terminalId)
@@ -368,9 +537,26 @@ export class TerminalManager {
       if (pcTerm.info.status === "closed") {
         throw new Error(`Terminal '${params.terminalId}' is closed`)
       }
+      const startedAt = new Date().toISOString()
+      const cmdEntry: InternalCommandRecord = {
+        index: pcTerm.nextCommandIndex++,
+        command: params.command,
+        source,
+        cwdBefore: pcTerm.info.cwd,
+        cwdAfter: pcTerm.info.cwd,
+        startedAt,
+        finishedAt: null,
+        durationMs: null,
+        exitCode: null,
+        status: "running",
+        output: "",
+        rawOutput: "",
+        bufferStartOffset: pcTerm.cachedOutput.length,
+      }
+      this.pushCommandRecord(pcTerm.commands, pcTerm.info, cmdEntry)
       pcTerm.info.status = "running"
       pcTerm.info.lastCommand = params.command
-      pcTerm.info.updatedAt = new Date().toISOString()
+      pcTerm.info.updatedAt = startedAt
       this.emitUpdate(params.userId, params.sessionId, "running", { ...pcTerm.info })
 
       const rpc = await this.pcBridge.requestAndExecutePcTool({
@@ -391,6 +577,13 @@ export class TerminalManager {
       })
 
       if (!rpc.ok) {
+        const finishedAt = new Date().toISOString()
+        const errText = rpc.error || "PC terminal command failed"
+        cmdEntry.finishedAt = finishedAt
+        cmdEntry.durationMs = Math.max(0, Date.parse(finishedAt) - Date.parse(startedAt))
+        cmdEntry.status = "error"
+        cmdEntry.output = errText
+        cmdEntry.rawOutput = errText
         pcTerm.info.status = "idle"
         this.emitUpdate(params.userId, params.sessionId, "idle", { ...pcTerm.info })
         return {
@@ -398,11 +591,15 @@ export class TerminalManager {
           terminalId: params.terminalId,
           target: "pc",
           status: pcTerm.info.status,
+          commandIndex: cmdEntry.index,
+          totalCommands: pcTerm.info.commandCount,
+          command: params.command,
           exitCode: null,
+          durationMs: cmdEntry.durationMs,
           cwd: pcTerm.info.cwd,
-          output: "",
+          output: errText,
           offset: pcTerm.lastReadCursor,
-          error: rpc.error || "PC terminal command failed",
+          error: errText,
         }
       }
 
@@ -415,6 +612,7 @@ export class TerminalManager {
       }
       const rawOut = String(d.output || "")
       const out = compact ? compactTerminalOutput(rawOut, { maxChars }) : rawOut.slice(-maxChars)
+      const finishedAt = new Date().toISOString()
       pcTerm.info.status = d.status || "idle"
       pcTerm.info.lastExitCode = d.exitCode ?? null
       if (d.cwd) pcTerm.info.cwd = d.cwd
@@ -423,14 +621,27 @@ export class TerminalManager {
         pcTerm.cachedOutput = `${pcTerm.cachedOutput}${rawOut}`.slice(-MAX_BUFFER_CHARS)
         pcTerm.info.bufferLength = pcTerm.cachedOutput.length
       }
-      pcTerm.info.updatedAt = new Date().toISOString()
+      cmdEntry.rawOutput = rawOut.slice(-MAX_COMMAND_RAW_CHARS)
+      cmdEntry.output = out
+      cmdEntry.cwdAfter = pcTerm.info.cwd
+      cmdEntry.exitCode = pcTerm.info.lastExitCode
+      if (pcTerm.info.status !== "running") {
+        cmdEntry.finishedAt = finishedAt
+        cmdEntry.durationMs = Math.max(0, Date.parse(finishedAt) - Date.parse(startedAt))
+        cmdEntry.status = pcTerm.info.lastExitCode === 0 ? "done" : "error"
+      }
+      pcTerm.info.updatedAt = finishedAt
       this.emitUpdate(params.userId, params.sessionId, pcTerm.info.status, { ...pcTerm.info })
       return {
         ok: true,
         terminalId: params.terminalId,
         target: "pc",
         status: pcTerm.info.status,
+        commandIndex: cmdEntry.index,
+        totalCommands: pcTerm.info.commandCount,
+        command: params.command,
         exitCode: pcTerm.info.lastExitCode,
+        durationMs: cmdEntry.durationMs,
         cwd: pcTerm.info.cwd,
         output: out,
         offset: pcTerm.lastReadCursor,
@@ -451,36 +662,84 @@ export class TerminalManager {
       )
     }
 
+    const startedAt = new Date().toISOString()
     if (settings.sandboxStrictIsolation !== false) {
-      const check = validateSandboxCommand(params.command, sb.workspaceReal)
+      const currentDepth = computeSandboxSubdirDepth(sb.visibleRoot, sb.info.cwd)
+      const check = validateSandboxCommand(params.command, sb.workspaceReal, {
+        currentSubdirDepth: currentDepth,
+      })
       if (!check.allowed) {
+        const reason = check.reason || "Command blocked by sandbox isolation"
+        const blockedEntry: InternalCommandRecord = {
+          index: sb.nextCommandIndex++,
+          command: params.command,
+          source,
+          cwdBefore: sb.info.cwd,
+          cwdAfter: sb.info.cwd,
+          startedAt,
+          finishedAt: startedAt,
+          durationMs: 0,
+          exitCode: 126,
+          status: "blocked",
+          output: reason,
+          rawOutput: `\x1b[31m${reason}\x1b[0m`,
+          bufferStartOffset: sb.buffer.length,
+        }
+        this.pushCommandRecord(sb.commands, sb.info, blockedEntry)
+        sb.info.lastCommand = params.command
+        sb.info.lastExitCode = 126
+        sb.info.updatedAt = startedAt
+        this.emitUpdate(params.userId, params.sessionId, "blocked", { ...sb.info })
         return {
           ok: false,
           terminalId: params.terminalId,
           target: "sandbox",
           status: sb.info.status,
+          commandIndex: blockedEntry.index,
+          totalCommands: sb.info.commandCount,
+          command: params.command,
           exitCode: 126,
+          durationMs: 0,
           cwd: sb.info.cwd,
-          output: "",
+          output: reason,
           offset: sb.buffer.length,
-          error: check.reason || "Command blocked by sandbox isolation",
+          error: reason,
         }
       }
     }
 
+    const cmdEntry: InternalCommandRecord = {
+      index: sb.nextCommandIndex++,
+      command: params.command,
+      source,
+      cwdBefore: sb.info.cwd,
+      cwdAfter: sb.info.cwd,
+      startedAt,
+      finishedAt: null,
+      durationMs: null,
+      exitCode: null,
+      status: "running",
+      output: "",
+      rawOutput: "",
+      bufferStartOffset: sb.buffer.length,
+    }
+    this.pushCommandRecord(sb.commands, sb.info, cmdEntry)
+
     const sentinel: {
       token: string
       startOffset: number
+      commandEntry: InternalCommandRecord
       resolve: (res: { exitCode: number; cwd: string }) => void
     } = {
       token: `__LG_DONE_${generateId("cmd")}__`,
       startOffset: sb.buffer.length,
+      commandEntry: cmdEntry,
       resolve: () => {},
     }
     const token = sentinel.token
     sb.info.status = "running"
     sb.info.lastCommand = params.command
-    sb.info.updatedAt = new Date().toISOString()
+    sb.info.updatedAt = startedAt
     this.emitUpdate(params.userId, params.sessionId, "running", { ...sb.info })
 
     const completed = await new Promise<{ finished: boolean; exitCode: number | null; cwd: string }>((resolveWait) => {
@@ -495,6 +754,10 @@ export class TerminalManager {
 
       const onAbort = () => {
         this.interruptChild(sb)
+        cmdEntry.status = "interrupted"
+        cmdEntry.exitCode = 130
+        cmdEntry.finishedAt = new Date().toISOString()
+        cmdEntry.durationMs = Math.max(0, Date.parse(cmdEntry.finishedAt) - Date.parse(startedAt))
         done({ finished: false, exitCode: 130, cwd: sb.info.cwd })
       }
       if (params.signal?.aborted) {
@@ -526,6 +789,12 @@ export class TerminalManager {
     const rawDelta = sb.buffer.slice(Math.max(0, sentinel.startOffset))
     sb.lastReadCursor = sb.buffer.length
     const formatted = compact ? compactTerminalOutput(rawDelta, { maxChars }) : rawDelta.slice(-maxChars)
+    if (!completed.finished) {
+      cmdEntry.rawOutput = rawDelta.slice(-MAX_COMMAND_RAW_CHARS)
+      cmdEntry.output = formatted
+    } else if (!cmdEntry.output && formatted) {
+      cmdEntry.output = formatted
+    }
     this.emitUpdate(params.userId, params.sessionId, sb.info.status, { ...sb.info })
 
     return {
@@ -533,7 +802,11 @@ export class TerminalManager {
       terminalId: params.terminalId,
       target: "sandbox",
       status: completed.finished ? "idle" : sb.info.status,
+      commandIndex: cmdEntry.index,
+      totalCommands: sb.info.commandCount,
+      command: params.command,
       exitCode: completed.exitCode,
+      durationMs: cmdEntry.durationMs,
       cwd: completed.cwd,
       output: formatted,
       offset: sb.lastReadCursor,
@@ -547,6 +820,12 @@ export class TerminalManager {
     terminalId: string
     fromOffset?: number
     maxLines?: number
+    commandIndex?: number
+    fromCommand?: number
+    toCommand?: number
+    lastCommands?: number
+    order?: "asc" | "desc"
+    includeRaw?: boolean
     permissionMode?: PcPermissionMode
     signal?: AbortSignal
   }): Promise<{
@@ -558,13 +837,37 @@ export class TerminalManager {
     output: string
     offset: number
     hasMore: boolean
+    totalCommands: number
+    commands: TerminalCommandEntry[]
   }> {
     const settings = this.database.getSettings()
     const compact = settings.terminalCompactOutput !== false
     const maxLines = Math.max(20, Math.min(400, Number(params.maxLines || 160)))
+    const useCommandIndexMode =
+      params.commandIndex !== undefined ||
+      params.fromCommand !== undefined ||
+      params.toCommand !== undefined ||
+      params.lastCommands !== undefined ||
+      params.order !== undefined
 
     const pcTerm = this.pcTerminals.get(params.terminalId)
     if (pcTerm && pcTerm.info.sessionId === params.sessionId) {
+      if (useCommandIndexMode) {
+        const selected = this.selectCommands(pcTerm.commands, params)
+        return {
+          ok: true,
+          terminalId: params.terminalId,
+          target: "pc",
+          status: pcTerm.info.status,
+          cwd: pcTerm.info.cwd,
+          output: this.formatCommandsForAgent(selected, maxLines),
+          offset: pcTerm.lastReadCursor,
+          hasMore: false,
+          totalCommands: pcTerm.info.commandCount,
+          commands: this.serializeCommands(selected, { includeRaw: params.includeRaw }),
+        }
+      }
+
       const fromOffset = params.fromOffset !== undefined ? Math.max(0, params.fromOffset) : pcTerm.lastReadCursor
       const rpc = await this.pcBridge.requestAndExecutePcTool({
         userId: params.userId,
@@ -590,15 +893,22 @@ export class TerminalManager {
       if (d.status) pcTerm.info.status = d.status
       if (d.cwd) pcTerm.info.cwd = d.cwd
       if (typeof d.offset === "number") pcTerm.lastReadCursor = d.offset
+      if (rawOut && pcTerm.commands.length > 0 && pcTerm.commands[pcTerm.commands.length - 1].status === "running") {
+        const lastCmd = pcTerm.commands[pcTerm.commands.length - 1]
+        lastCmd.rawOutput = `${lastCmd.rawOutput}${rawOut}`.slice(-MAX_COMMAND_RAW_CHARS)
+        lastCmd.output = compact ? compactTerminalOutput(lastCmd.rawOutput, { maxLines }) : lastCmd.rawOutput
+      }
       return {
         ok: true,
         terminalId: params.terminalId,
         target: "pc",
         status: pcTerm.info.status,
         cwd: pcTerm.info.cwd,
-        output: compact ? compactTerminalOutput(rawOut, { maxLines }) : rawOut,
+        output: params.includeRaw ? rawOut : compact ? compactTerminalOutput(rawOut, { maxLines }) : rawOut,
         offset: pcTerm.lastReadCursor,
         hasMore: false,
+        totalCommands: pcTerm.info.commandCount,
+        commands: this.serializeCommands(pcTerm.commands, { includeRaw: params.includeRaw }),
       }
     }
 
@@ -606,6 +916,22 @@ export class TerminalManager {
     if (!sb || sb.info.sessionId !== params.sessionId) {
       throw new Error(`Terminal not found: ${params.terminalId}`)
     }
+    if (useCommandIndexMode) {
+      const selected = this.selectCommands(sb.commands, params)
+      return {
+        ok: true,
+        terminalId: params.terminalId,
+        target: "sandbox",
+        status: sb.info.status,
+        cwd: sb.info.cwd,
+        output: this.formatCommandsForAgent(selected, maxLines),
+        offset: sb.buffer.length,
+        hasMore: false,
+        totalCommands: sb.info.commandCount,
+        commands: this.serializeCommands(selected, { includeRaw: params.includeRaw }),
+      }
+    }
+
     const cursor = params.fromOffset !== undefined ? Math.max(0, params.fromOffset) : sb.lastReadCursor
     const delta = sb.buffer.slice(cursor)
     sb.lastReadCursor = sb.buffer.length
@@ -615,9 +941,11 @@ export class TerminalManager {
       target: "sandbox",
       status: sb.info.status,
       cwd: sb.info.cwd,
-      output: compact ? compactTerminalOutput(delta, { maxLines }) : delta,
+      output: params.includeRaw ? delta : compact ? compactTerminalOutput(delta, { maxLines }) : delta,
       offset: sb.lastReadCursor,
       hasMore: false,
+      totalCommands: sb.info.commandCount,
+      commands: this.serializeCommands(sb.commands, { includeRaw: params.includeRaw }),
     }
   }
 
@@ -667,13 +995,25 @@ export class TerminalManager {
       if (sb.activeSentinel) {
         const w = sb.activeSentinel
         sb.activeSentinel = null
+        if (w.commandEntry.index > 0) {
+          w.commandEntry.status = "interrupted"
+          w.commandEntry.exitCode = 130
+          w.commandEntry.finishedAt = new Date().toISOString()
+          w.commandEntry.durationMs = Math.max(
+            0,
+            Date.parse(w.commandEntry.finishedAt) - Date.parse(w.commandEntry.startedAt)
+          )
+        }
         w.resolve({ exitCode: 130, cwd: sb.info.cwd })
       }
       sb.info.status = "idle"
     } else if (typeof params.input === "string" && sb.child.stdin?.writable) {
       const settings = this.database.getSettings()
       if (settings.sandboxStrictIsolation !== false && params.input.trim()) {
-        const check = validateSandboxCommand(params.input, sb.workspaceReal)
+        const currentDepth = computeSandboxSubdirDepth(sb.visibleRoot, sb.info.cwd)
+        const check = validateSandboxCommand(params.input, sb.workspaceReal, {
+          currentSubdirDepth: currentDepth,
+        })
         if (!check.allowed) {
           throw new Error(check.reason || "Input blocked by sandbox isolation")
         }
