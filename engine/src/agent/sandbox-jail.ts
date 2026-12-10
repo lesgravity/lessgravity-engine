@@ -8,6 +8,7 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  readlinkSync,
   realpathSync,
 } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
@@ -194,6 +195,32 @@ export function compactTerminalOutput(raw: string, opts?: CompactOutputOptions):
   return text
 }
 
+/**
+ * Builds bwrap mount args for system dirs. On merged-/usr distros (Debian/Ubuntu/GitHub runners)
+ * `/bin`, `/sbin`, `/lib`, `/lib64` are SYMLINKS into `/usr`; `--ro-bind` of such a symlink leaves
+ * `/bin/true` / `/bin/bash` missing inside the jail (`execvp /bin/true: No such file`), which silently
+ * disabled bwrap. Recreate those entries as symlinks (`--symlink`) exactly like Flatpak does,
+ * and `--ro-bind` real directories.
+ */
+function buildSystemMountArgs(paths: string[]): string[] {
+  const args: string[] = []
+  const symlinks: string[] = []
+  for (const p of paths) {
+    try {
+      const st = lstatSync(p)
+      if (st.isSymbolicLink()) {
+        symlinks.push("--symlink", readlinkSync(p), p)
+      } else {
+        args.push("--ro-bind", p, p)
+      }
+    } catch {
+      // path does not exist on this distro
+    }
+  }
+  // Real directories (e.g. /usr) first, then symlinks that point into them
+  return [...args, ...symlinks]
+}
+
 function isLinuxRoot(): boolean {
   return process.platform === "linux" && typeof process.getuid === "function" && process.getuid() === 0
 }
@@ -227,7 +254,7 @@ function probeBubblewrap(): BwrapProbeResult {
     return cachedBwrapProbe
   }
 
-  const baseRo = ["/usr", "/bin", "/lib"].filter((p) => existsSync(p)).flatMap((p) => ["--ro-bind", p, p])
+  const baseRo = buildSystemMountArgs(["/usr", "/bin", "/lib"])
   const probePlans: Array<{ useUserNs: boolean; procMode: "proc" | "tmpfs"; args: string[] }> = [
     {
       useUserNs: true,
@@ -962,11 +989,7 @@ function buildBwrapBaseArgs(workspaceReal: string, probe: BwrapProbeResult, inte
     "/etc/nsswitch.conf",
     "/etc/mime.types",
   ]
-  for (const p of roSystemDirs) {
-    if (existsSync(p)) {
-      bwrapArgs.push("--ro-bind", p, p)
-    }
-  }
+  bwrapArgs.push(...buildSystemMountArgs(roSystemDirs))
   bwrapArgs.push(
     "--bind",
     workspaceReal,
