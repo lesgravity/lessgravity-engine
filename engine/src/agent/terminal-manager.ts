@@ -336,6 +336,8 @@ export class TerminalManager {
 
     child.stdout?.on("data", appendOutput)
     child.stderr?.on("data", appendOutput)
+    // Shell may die between commands: async EPIPE on stdin must never crash the engine process
+    child.stdin?.on("error", () => {})
     child.on("close", (code) => {
       state.child = null
       state.info.status = "closed"

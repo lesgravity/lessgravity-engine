@@ -173,6 +173,8 @@ async function callStdioMcpJsonRpc(
       if (stderrBuf.length < 2048) stderrBuf += d.toString("utf8")
     })
     child.on("error", (err) => finish(err))
+    // Server may exit before reading our JSON-RPC lines: swallow async EPIPE instead of crashing the engine
+    child.stdin?.on("error", () => {})
     child.on("close", () => {
       if (!settled) {
         finish(new Error(`MCP stdio server '${server.name}' exited before replying${stderrBuf ? `: ${stderrBuf.trim()}` : ""}`))

@@ -127,6 +127,11 @@ async function runSingleHook(
     })
     child.on("close", (code) => finish(typeof code === "number" ? code : 1))
 
+    // Hook commands like `echo '{...}'` often exit before reading stdin: the async EPIPE / ECONNRESET on
+    // the stdin stream would otherwise surface as an uncaughtException and crash the whole engine process!
+    child.stdin?.on("error", () => {
+      // child closed stdin early — perfectly valid for hooks that ignore the JSON payload
+    })
     try {
       child.stdin?.write(stdinPayload)
       child.stdin?.end()
