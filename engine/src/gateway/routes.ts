@@ -594,7 +594,8 @@ export function registerGatewayRoutes(
   // 5. Google Gemini API compatibility (/v1beta/models/:modelAction)
   app.post("/v1beta/models/:modelAction", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { modelAction } = req.params as { modelAction: string }
-    const [model] = modelAction.split(":")
+    const lastColonIdx = modelAction.lastIndexOf(":")
+    const model = lastColonIdx > 0 ? modelAction.slice(0, lastColonIdx) : modelAction
     const body = (req.body || {}) as Record<string, unknown>
 
     const messages: CanonicalMessage[] = []

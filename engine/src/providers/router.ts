@@ -22,7 +22,7 @@ import {
   pickDefaultEffort,
   sortEfforts,
 } from "./antigravity-client.js"
-import { findModelDef, TIER_RANK } from "./catalog.js"
+import { findModelDef, parseProviderModelRef, TIER_RANK } from "./catalog.js"
 import type { OAuthManager } from "./oauth.js"
 import { pricingRegistry } from "./pricing.js"
 import {
@@ -73,10 +73,16 @@ function resolveAccountVariantModel(
 
   const modelSet = new Set(acc.models)
   const effortGroups = acc.quota.modelEffortGroups || {}
+  const reqTrimmed = requestedModel.trim()
+  const reqLower = reqTrimmed.toLowerCase()
   const reqCanon = canonicalModelKey(requestedModel)
   const reqParsed = parseEffortVariant(requestedModel)
   const reqBaseCanon = canonicalModelKey(reqParsed.baseId)
   const effectiveEffort = desiredEffort || reqParsed.effort || undefined
+  // Compatibility key for sessions saved before canonicalModelKey stopped turning "4-35b" into "4.35b"
+  const legacyParamKey = (id: string) =>
+    canonicalModelKey(id).replace(/(?<!\d)(\d{1,2})\.(\d{1,2})(?=[bmkt](?:$|[-_:/\s]))/g, "$1-$2")
+  const reqLegacyKey = legacyParamKey(requestedModel)
 
   // 1. Check declared groupedModels mapping first (e.g. Antigravity's native groupedModels)
   let declaredGroup = effortGroups[requestedModel]
@@ -116,15 +122,23 @@ function resolveAccountVariantModel(
 
   // 2. Check suffix variants matching `requestedModel` (exact or canonical base ID)
   const variantsByEffort = new Map<EffortLevel, string>()
+  let directCaseInsensitiveMatch: string | null = null
   let directCanonicalMatch: string | null = null
+  let directLegacyMatch: string | null = null
   for (const m of acc.models) {
     const parsed = parseEffortVariant(m, modelSet)
     const mBaseCanon = canonicalModelKey(parsed.baseId)
     if (parsed.effort && (parsed.baseId === requestedModel || mBaseCanon === reqCanon || (reqParsed.effort && mBaseCanon === reqBaseCanon))) {
       variantsByEffort.set(parsed.effort, m)
     }
+    if (!directCaseInsensitiveMatch && m.toLowerCase() === reqLower) {
+      directCaseInsensitiveMatch = m
+    }
     if (!directCanonicalMatch && (m === requestedModel || canonicalModelKey(m) === reqCanon || (reqParsed.effort && !parsed.effort && mBaseCanon === reqBaseCanon))) {
       directCanonicalMatch = m
+    }
+    if (!directLegacyMatch && legacyParamKey(m) === reqLegacyKey) {
+      directLegacyMatch = m
     }
   }
 
@@ -148,17 +162,24 @@ function resolveAccountVariantModel(
     }
     // If bare base model also exists verbatim, prefer it when no effort was explicitly requested
     if (modelSet.has(requestedModel)) return requestedModel
+    if (directCaseInsensitiveMatch && !effectiveEffort) return directCaseInsensitiveMatch
     if (directCanonicalMatch && !effectiveEffort) return directCanonicalMatch
     const defEff = pickDefaultEffort(sortEfforts(variantsByEffort.keys()))
     if (defEff && variantsByEffort.has(defEff)) return variantsByEffort.get(defEff)!
   }
 
-  // 3. Exact or canonical match (handles non-effort models across dot/dash naming conventions)
+  // 3. Exact, case-insensitive, canonical, or legacy-compat match (always returning exact upstream raw model ID)
   if (modelSet.has(requestedModel)) {
     return requestedModel
   }
+  if (directCaseInsensitiveMatch) {
+    return directCaseInsensitiveMatch
+  }
   if (directCanonicalMatch) {
     return directCanonicalMatch
+  }
+  if (directLegacyMatch) {
+    return directLegacyMatch
   }
 
   return null
@@ -195,6 +216,18 @@ export class GatewayRouter {
 
   setPluginRuntime(host: import("../plugins/runtime-host.js").PluginRuntimeHost): void {
     this.pluginRuntime = host
+  }
+
+  async getAccountCostContext(
+    accountId: string
+  ): Promise<{ authType?: string; accountCurrency?: string; baseUrl?: string } | null> {
+    const acc = await this.accounts.getById(accountId)
+    if (!acc) return null
+    return {
+      authType: acc.authType,
+      accountCurrency: acc.quota.billing?.balanceCurrency,
+      baseUrl: acc.credentials.baseUrl,
+    }
   }
 
   private mapRouteRow(r: Record<string, unknown>): ModelRouteRule {
@@ -367,6 +400,7 @@ export class GatewayRouter {
         efforts: Set<EffortLevel>
         effortVariants: Record<string, string>
         rawModelIds: Set<string>
+        preferredRawBaseId?: string
         upstreamDisplayName?: string
         hasDirectBase: boolean
       }
@@ -450,6 +484,9 @@ export class GatewayRouter {
         agg.providers.add(acc.provider)
         agg.totalAccounts.add(acc.id)
         agg.rawModelIds.add(rawModelId)
+        if (!agg.preferredRawBaseId && (acc.provider === "custom_openai" || rawBaseId.includes("/") || rawBaseId.includes(":"))) {
+          agg.preferredRawBaseId = rawBaseId
+        }
 
         const perModelBucket = acc.quota.perModel?.[rawModelId] || acc.quota.perModel?.[baseId]
         const modelCooldownActive = Boolean(
@@ -669,12 +706,16 @@ export class GatewayRouter {
         availableEfforts.length > 0 ||
         /thinking|reasoner|r1|neon|carbon|opus|sonnet/i.test(baseId)
 
+      const isCustomOnly = providers.length === 1 && providers[0] === "custom_openai"
+      const catalogId = isCustomOnly && agg.preferredRawBaseId ? agg.preferredRawBaseId : baseId
+      const displaySourceId = agg.preferredRawBaseId || baseId
+
       builtModelEntries.push({
-        id: baseId,
+        id: catalogId,
         object: "model",
         created,
         owned_by: providers.join("+"),
-        displayName: def?.displayName || cleanBaseDisplayName(baseId, agg.upstreamDisplayName),
+        displayName: def?.displayName || cleanBaseDisplayName(displaySourceId, agg.upstreamDisplayName),
         family: def?.family || providers[0] || "custom",
         providers,
         accountsReady: agg.readyAccounts.size,
@@ -740,11 +781,7 @@ export class GatewayRouter {
 
   async findMatchingRoute(auth: AuthContext, requestedModel: string): Promise<ModelRouteRule | null> {
     const routes = (await this.listModelRoutes(auth)).filter((r) => r.enabled)
-    let probe = requestedModel
-    if (probe.includes(":")) {
-      const [, rest] = probe.split(":", 2)
-      if (rest) probe = rest
-    }
+    const probe = parseProviderModelRef(requestedModel).model
     for (const rule of routes) {
       if (rule.matchType === "exact" && rule.pattern === probe) return rule
       if (rule.matchType === "prefix" && probe.startsWith(rule.pattern)) return rule
@@ -804,13 +841,11 @@ export class GatewayRouter {
     let strategy = req.overrideStrategy || effectiveAgent.rotationStrategy
     let matchedRoute = Boolean(req.overrideFallbackModels || req.overrideStrategy || req.overrideProvider)
 
-    // Explicit provider prefix support: e.g. "provider:model-id"
-    if (primaryModel.includes(":")) {
-      const [prov, rest] = primaryModel.split(":", 2)
-      if (rest) {
-        targetProvider = prov
-        primaryModel = rest
-      }
+    // Explicit provider prefix support: e.g. "provider:model-id" (preserving colons inside local/GGUF/Ollama model IDs)
+    const parsedPrimary = parseProviderModelRef(primaryModel)
+    if (parsedPrimary.provider) {
+      targetProvider = parsedPrimary.provider
+      primaryModel = parsedPrimary.model
     }
 
     // Silent background downgrading (only when explicitly configured with a real model)
@@ -970,12 +1005,10 @@ export class GatewayRouter {
     for (let modelIdx = 0; modelIdx < modelSequence.length; modelIdx++) {
       let candidateModel = modelSequence[modelIdx]
       let candidateProvider = modelIdx === 0 ? targetProvider : ""
-      if (candidateModel.includes(":")) {
-        const [prov, rest] = candidateModel.split(":", 2)
-        if (rest) {
-          candidateProvider = prov.trim().toLowerCase()
-          candidateModel = rest.trim()
-        }
+      const parsedStep = parseProviderModelRef(candidateModel)
+      if (parsedStep.provider) {
+        candidateProvider = parsedStep.provider
+        candidateModel = parsedStep.model
       }
       for (const acc of eligibleAccounts) {
         if (candidateProvider && acc.provider !== candidateProvider) continue
@@ -1092,6 +1125,7 @@ export class GatewayRouter {
       authType: billingAccount?.authType,
       usage: entry.usage,
       accountCurrency: billingAccount?.quota.billing?.balanceCurrency,
+      baseUrl: billingAccount?.credentials.baseUrl,
     })
 
     await this.database.execute(
@@ -1310,8 +1344,7 @@ export class GatewayRouter {
       // 4. Regional / local eligibility refusal:
       //    a) For Antigravity accounts with an active provider plugin, FIRST verify/re-apply the local
       //       `agy` / `extension.js` geo-gate patch (do NOT blame or rotate the user's VPN/proxy!).
-      //    b) Never penalize/rotate away from a user's explicit `specific` proxy or plugin-managed hub!
-      //    c) Only penalize/rotate pool proxies when `proxyMode === "auto"` and NOT plugin-managed.
+      //    b) Never penalize or rotate proxies on geo_block.
       if (parsed.kind === "geo_block") {
         if (account.provider === "antigravity" && !opts?.geoPatchRetried) {
           const plugin = this.pluginRuntime?.findActiveProviderPluginForUserId(
@@ -1343,26 +1376,6 @@ export class GatewayRouter {
           }
         }
 
-        // Preserve user-selected explicit proxy/VPN and plugin-managed hubs — never penalize or thrash proxies!
-        if (account.proxyMode === "specific" || account.credentials.pluginManaged) {
-          return { retrySameAccount: false, parsed }
-        }
-
-        if (err.route.proxy) {
-          excludeProxyIds.push(err.route.proxy.id)
-          const gateHost = isGoogleCloudCodeAccount(account) ? "daily-cloudcode-pa.googleapis.com" : "upstream"
-          await this.proxies.penalizeProxyGeoBlock(
-            err.route.proxy.id,
-            gateHost,
-            err.statusCode,
-            0,
-            "Geo-blocked on live request"
-          )
-          if (err.geoBlockExhausted) {
-            return { retrySameAccount: false, parsed }
-          }
-          return { retrySameAccount: true, parsed }
-        }
         return { retrySameAccount: false, parsed }
       }
 
@@ -1411,7 +1424,6 @@ export class GatewayRouter {
       throw new Error(formatFriendlyFailureMessage(req.model, []))
     }
 
-    const excludeProxyIds: string[] = []
     const failedAttempts: Array<{
       accountLabel: string
       provider: string
@@ -1423,6 +1435,7 @@ export class GatewayRouter {
 
     for (let i = 0; i < candidates.length; i++) {
       let { account, resolvedModel } = candidates[i]
+      const excludeProxyIds: string[] = []
       let stopAll = false
 
       // Proactive pre-flight OAuth refresh (5m window before expiry, identical to Antigravity IDE)
@@ -1638,7 +1651,6 @@ export class GatewayRouter {
       throw new Error(formatFriendlyFailureMessage(req.model, []))
     }
 
-    const excludeProxyIds: string[] = []
     const failedAttempts: Array<{
       accountLabel: string
       provider: string
@@ -1650,6 +1662,7 @@ export class GatewayRouter {
 
     for (let i = 0; i < candidates.length; i++) {
       let { account, resolvedModel } = candidates[i]
+      const excludeProxyIds: string[] = []
       let emittedAny = false
       let stopAll = false
 

@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto"
 import type { EngineDatabase } from "../db/database.js"
-import { GOOGLE_GEO_CACHE_KEY, type ProxyManager } from "../network/proxy-manager.js"
+import type { ProxyManager } from "../network/proxy-manager.js"
 import type { PluginRuntimeHost } from "../plugins/runtime-host.js"
 import { generateId } from "../security/crypto.js"
 import type { AccountManager } from "./accounts.js"
@@ -325,12 +325,16 @@ export class OAuthManager {
       let resolvedProxyCountry: string | null = null
       let googleGeoWarning: string | null = null
       if (effectiveProxyMode !== "direct") {
-        // Verify Google's OWN GeoIP (hl != ru) + Cloud Code PA TLS reachability so "auto" mode skips dead/RU nodes!
+        const ipConstraints = await this.accounts.getSameServiceIpConstraints(params.provider, "")
+        // Verify proxy liveness + Cloud Code PA connectivity while enforcing strict 1-IP/1-proxy per provider!
         const preRoute = await this.proxies
           .resolveGoogleCleanRoute({
             preferredProxyMode: effectiveProxyMode,
             preferredProxyId: params.proxyId ?? null,
             stickyCountry: cleanCountry || null,
+            avoidProxyIds: ipConstraints.usedProxyIds,
+            blockedExitIps: ipConstraints.blockedExitIps,
+            blockDirectForSameService: ipConstraints.directUsed,
             ownerUserId: params.userId,
           })
           .catch(() => null)
@@ -447,6 +451,7 @@ export class OAuthManager {
     let resolvedProxyCountry: string | null = null
     let googleGeoWarning: string | null = null
     if (effectiveProxyMode !== "direct") {
+      const ipConstraints = await this.accounts.getSameServiceIpConstraints(params.provider, "")
       const preRoute =
         params.provider === "antigravity" || params.provider === "gemini"
           ? await this.proxies
@@ -454,6 +459,9 @@ export class OAuthManager {
                 preferredProxyMode: effectiveProxyMode,
                 preferredProxyId: params.proxyId ?? null,
                 stickyCountry: cleanCountry || null,
+                avoidProxyIds: ipConstraints.usedProxyIds,
+                blockedExitIps: ipConstraints.blockedExitIps,
+                blockDirectForSameService: ipConstraints.directUsed,
                 ownerUserId: params.userId,
               })
               .catch(() => null)
@@ -462,6 +470,9 @@ export class OAuthManager {
                 preferredProxyMode: effectiveProxyMode,
                 preferredProxyId: params.proxyId ?? null,
                 stickyCountry: cleanCountry || null,
+                avoidProxyIds: ipConstraints.usedProxyIds,
+                blockedExitIps: ipConstraints.blockedExitIps,
+                blockDirectForSameService: ipConstraints.directUsed,
                 ownerUserId: params.userId,
               })
               .catch(() => null)
@@ -603,20 +614,6 @@ export class OAuthManager {
           (typeof submitBody.error === "string" ? submitBody.error : submitBody.error?.message) ||
           `Не удалось завершить вход в плагине «${plugin.name}»`
         const isGeoBlock = /location|region|country|eligible|license_required/i.test(rawReason)
-        if (isGeoBlock && extra.resolvedProxyId) {
-          const outcome = {
-            ok: false,
-            statusCode: 451,
-            latencyMs: 0,
-            blocked: true,
-            domainOnly: true,
-            domainCooldownSec: 180,
-            error: rawReason.slice(0, 220),
-          }
-          await this.proxies.recordProxyOutcome(extra.resolvedProxyId, GOOGLE_GEO_CACHE_KEY, outcome).catch(() => {})
-          await this.proxies.recordProxyOutcome(extra.resolvedProxyId, "daily-cloudcode-pa.googleapis.com", outcome).catch(() => {})
-          await this.proxies.recordProxyOutcome(extra.resolvedProxyId, "cloudcode-pa.googleapis.com", outcome).catch(() => {})
-        }
         const proxyTag = extra.resolvedProxyName ? ` (прокси: ${extra.resolvedProxyName})` : ""
         const geoHint = isGeoBlock
           ? extra.resolvedProxyId
@@ -679,11 +676,15 @@ export class OAuthManager {
       (extra.proxyCountry ? extra.proxyCountry.trim().toUpperCase() : "") ||
       (extra.resolvedProxyCountry ? extra.resolvedProxyCountry.trim().toUpperCase() : "") ||
       null
+    const ipConstraints = await this.accounts.getSameServiceIpConstraints(provider, "")
     const oauthProxyOpts = {
       preferredProxyMode: proxyMode,
       preferredProxyId: proxyId,
       stickyProxyId: extra.resolvedProxyId ?? null,
       stickyCountry: proxyCountry,
+      avoidProxyIds: ipConstraints.usedProxyIds,
+      blockedExitIps: ipConstraints.blockedExitIps,
+      blockDirectForSameService: ipConstraints.directUsed,
     }
 
     // Clean code (Claude sometimes returns code#state when pasted manually)
@@ -896,6 +897,7 @@ export class OAuthManager {
   }> {
     const cleanCountry = params.proxyCountry ? params.proxyCountry.trim().toUpperCase() : ""
     const effectiveProxyMode = params.proxyMode || (params.proxyId ? "specific" : "auto")
+    const ipConstraints = await this.accounts.getSameServiceIpConstraints("copilot", "")
     const { response, route } = await this.proxies.routedFetch("https://github.com/login/device/code", {
       method: "POST",
       headers: {
@@ -910,6 +912,10 @@ export class OAuthManager {
       preferredProxyMode: effectiveProxyMode,
       preferredProxyId: params.proxyId ?? null,
       stickyCountry: cleanCountry || null,
+      avoidProxyIds: ipConstraints.usedProxyIds,
+      blockedExitIps: ipConstraints.blockedExitIps,
+      blockDirectForSameService: ipConstraints.directUsed,
+      ownerUserId: params.userId,
     })
 
     if (!response.ok) {
@@ -1001,11 +1007,15 @@ export class OAuthManager {
       (cpExtra.proxyCountry ? cpExtra.proxyCountry.trim().toUpperCase() : "") ||
       (cpExtra.resolvedProxyCountry ? cpExtra.resolvedProxyCountry.trim().toUpperCase() : "") ||
       null
+    const ipConstraints = await this.accounts.getSameServiceIpConstraints("copilot", "")
     const cpProxyOpts = {
       preferredProxyMode: proxyMode,
       preferredProxyId: proxyId,
       stickyProxyId: cpExtra.resolvedProxyId ?? null,
       stickyCountry: proxyCountry,
+      avoidProxyIds: ipConstraints.usedProxyIds,
+      blockedExitIps: ipConstraints.blockedExitIps,
+      blockDirectForSameService: ipConstraints.directUsed,
     }
     const { response } = await this.proxies.routedFetch(
       "https://github.com/login/oauth/access_token",
@@ -1175,6 +1185,7 @@ export class OAuthManager {
     const initBearer = randomBytes(32).toString("hex")
     const zProvider = params.zcodeProvider === "bigmodel" ? "bigmodel" : "zai"
 
+    const ipConstraints = await this.accounts.getSameServiceIpConstraints("zcode", "")
     const { response, route } = await this.proxies.routedFetch("https://zcode.z.ai/api/v1/oauth/cli/init", {
       method: "POST",
       headers: {
@@ -1187,6 +1198,10 @@ export class OAuthManager {
       preferredProxyMode: effectiveProxyMode,
       preferredProxyId: params.proxyId ?? null,
       stickyCountry: cleanCountry || null,
+      avoidProxyIds: ipConstraints.usedProxyIds,
+      blockedExitIps: ipConstraints.blockedExitIps,
+      blockDirectForSameService: ipConstraints.directUsed,
+      ownerUserId: params.userId,
     })
 
     const raw = await response.text()
@@ -1299,6 +1314,7 @@ export class OAuthManager {
       (extra.resolvedProxyCountry ? extra.resolvedProxyCountry.trim().toUpperCase() : "") ||
       null
 
+    const ipConstraints = await this.accounts.getSameServiceIpConstraints("zcode", "")
     const { response } = await this.proxies.routedFetch(
       `https://zcode.z.ai/api/v1/oauth/cli/poll/${encodeURIComponent(flowId)}`,
       {
@@ -1312,6 +1328,9 @@ export class OAuthManager {
         preferredProxyId: proxyId,
         stickyProxyId: extra.resolvedProxyId ?? null,
         stickyCountry: proxyCountry,
+        avoidProxyIds: ipConstraints.usedProxyIds,
+        blockedExitIps: ipConstraints.blockedExitIps,
+        blockDirectForSameService: ipConstraints.directUsed,
       }
     )
 
@@ -1436,6 +1455,7 @@ export class OAuthManager {
     reqInit: { method: "GET" | "POST"; headers: Record<string, string>; body?: string; timeoutMs: number },
     allowDirectFallback: boolean
   ): Promise<Response> {
+    const ipConstraints = await this.accounts.getSameServiceIpConstraints(account.provider, account.id)
     try {
       const { response } = await this.proxies.routedFetch(url, {
         ...reqInit,
@@ -1443,6 +1463,10 @@ export class OAuthManager {
         preferredProxyId: account.proxyId,
         stickyProxyId: account.quota.stickyProxyId,
         stickyCountry: account.quota.stickyCountry,
+        strictCountry: Boolean(account.quota.stickyCountryLocked),
+        avoidProxyIds: ipConstraints.usedProxyIds,
+        blockedExitIps: ipConstraints.blockedExitIps,
+        blockDirectForSameService: ipConstraints.directUsed,
         ownerUserId: account.ownerUserId,
         failoverBudgetMs: 12_000,
       })
@@ -1450,13 +1474,19 @@ export class OAuthManager {
     } catch (proxyErr) {
       // Token endpoints like oauth2.googleapis.com / api.github.com are not geo-blocked;
       // if all proxies timed out and account isn't locked to a specific proxy, fall back to direct
-      // so a dead VPN node never kills a valid refresh_token!
-      if (!allowDirectFallback || account.proxyMode === "specific" || account.proxyMode === "direct") {
+      // ONLY if direct server IP is not already owned by another active account of the same provider!
+      if (
+        !allowDirectFallback ||
+        ipConstraints.directUsed ||
+        account.proxyMode === "specific" ||
+        account.proxyMode === "direct"
+      ) {
         throw proxyErr
       }
       const { response } = await this.proxies.routedFetch(url, {
         ...reqInit,
         preferredProxyMode: "direct",
+        blockDirectForSameService: ipConstraints.directUsed,
         ownerUserId: account.ownerUserId,
       })
       return response

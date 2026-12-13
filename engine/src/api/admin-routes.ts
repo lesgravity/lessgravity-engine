@@ -20,6 +20,8 @@ import {
   isLocalOrLanUrl,
   localEndpointEquivalenceKey,
   normalizeLocalOpenAiBaseUrl,
+  type DiscoveredLocalApiServer,
+  type LocalApiSoftware,
 } from "../providers/local-api-discovery.js"
 import type { OAuthManager } from "../providers/oauth.js"
 import { pricingRegistry } from "../providers/pricing.js"
@@ -1035,23 +1037,362 @@ export function registerAdminAndManagementRoutes(
   })
 
   app.post("/api/accounts/discover-local", { preHandler: authService.requireAuth }, async (req) => {
+    const auth = req.auth!
     const body = (req.body || {}) as {
       extraUrls?: string[]
       extraPorts?: number[]
       timeoutMs?: number
+      pcLanIps?: string[]
+      pcServers?: Array<{
+        id?: string
+        baseUrl?: string
+        displayUrl?: string
+        host?: string
+        port?: number
+        name?: string
+        software?: string
+        provider?: string
+        models?: string[]
+        modelCount?: number
+        latencyMs?: number
+        requiresAuth?: boolean
+        processName?: string
+      }>
     }
-    const visible = await accounts.listVisibleAccounts(req.auth!)
+
+    const visible = await accounts.listVisibleAccounts(auth)
     const existingAccounts = visible.map((a) => ({
       id: a.id,
       provider: a.provider,
       baseUrl: a.credentials.baseUrl || null,
     }))
-    return await discoverLocalApiServers({
-      extraUrls: Array.isArray(body.extraUrls) ? body.extraUrls.map(String) : undefined,
-      extraPorts: Array.isArray(body.extraPorts) ? body.extraPorts.map(Number) : undefined,
-      timeoutMs: typeof body.timeoutMs === "number" ? body.timeoutMs : undefined,
-      existingAccounts,
-    })
+
+    // Exclude Engine's own HTTP port and sing-box local proxy port range so Engine NEVER discovers itself
+    const excludePorts: number[] = [env.port]
+    const sbBase = Number.isFinite(env.singboxBasePort) ? env.singboxBasePort : 20100
+    for (let p = sbBase; p <= sbBase + 200; p++) {
+      excludePorts.push(p)
+    }
+    const excludeSet = new Set(excludePorts)
+
+    const requestExtraUrls = Array.isArray(body.extraUrls)
+      ? body.extraUrls.map(String).map((s) => s.trim()).filter(Boolean)
+      : []
+    const requestExtraPorts = Array.isArray(body.extraPorts)
+      ? body.extraPorts
+          .map((p) => Math.round(Number(p)))
+          .filter((p) => Number.isFinite(p) && p >= 1 && p <= 65535 && !excludeSet.has(p))
+      : []
+    const requestPcLanIps = Array.isArray(body.pcLanIps)
+      ? Array.from(
+          new Set(
+            body.pcLanIps
+              .map((ip) => String(ip || "").trim())
+              .filter((ip) => ip && isLocalOrLanUrl(`http://${ip}:80`))
+          )
+        )
+      : []
+
+    const requestPcServers = Array.isArray(body.pcServers)
+      ? body.pcServers
+          .filter((s) => s && typeof s === "object" && Number.isFinite(Number(s.port)))
+          .map((s) => {
+            const port = Math.round(Number(s.port))
+            const host = String(s.host || "127.0.0.1").trim()
+            const baseUrl = String(s.baseUrl || `http://${host}:${port}/v1`).trim()
+            const models = Array.isArray(s.models)
+              ? Array.from(new Set(s.models.map(String).map((m) => m.trim()).filter(Boolean)))
+              : []
+            return {
+              id: String(s.id || `pc:${port}`),
+              software: String(s.software || "openai_compat"),
+              name: String(s.name || `Local API (:${port})`),
+              host,
+              port,
+              baseUrl,
+              displayUrl: String(s.displayUrl || baseUrl),
+              provider: String(s.provider || "custom_openai"),
+              models,
+              modelCount: models.length,
+              latencyMs: Math.max(1, Number(s.latencyMs) || 1),
+              requiresAuth: Boolean(s.requiresAuth),
+              ...(typeof s.processName === "string" && s.processName.trim()
+                ? { processName: s.processName.trim() }
+                : {}),
+              fromPcBridge: false,
+            }
+          })
+          .filter((s) => s.port >= 1 && s.port <= 65535 && !excludeSet.has(s.port))
+      : []
+
+    const seedPorts = Array.from(
+      new Set([...requestExtraPorts, ...requestPcServers.map((s) => s.port)])
+    )
+    const timeoutMs = typeof body.timeoutMs === "number" ? body.timeoutMs : undefined
+
+    // Run Engine host/Docker scan and PC Bridge RPC scan in parallel
+    const [enginePass1, pcBridgeResult] = await Promise.all([
+      discoverLocalApiServers({
+        extraUrls: requestExtraUrls.length > 0 ? requestExtraUrls : undefined,
+        extraPorts: seedPorts.length > 0 ? seedPorts : undefined,
+        excludePorts,
+        extraHosts: requestPcLanIps.length > 0 ? requestPcLanIps : undefined,
+        existingAccounts,
+        timeoutMs,
+      }),
+      pcBridge
+        .scanLocalApisOnPc(auth.userId, {
+          extraPorts: requestExtraPorts.length > 0 ? requestExtraPorts : undefined,
+          extraUrls: requestExtraUrls.length > 0 ? requestExtraUrls : undefined,
+          timeoutMs,
+        })
+        .catch(() => null),
+    ])
+
+    const pcBridgeServers = (pcBridgeResult?.servers || [])
+      .filter((s) => s.port >= 1 && s.port <= 65535 && !excludeSet.has(s.port))
+      .map((s) => ({ ...s, fromPcBridge: true }))
+
+    const allPcLanIps = Array.from(
+      new Set([
+        ...requestPcLanIps,
+        ...(pcBridgeResult?.lanIps || []).filter((ip) => isLocalOrLanUrl(`http://${ip}:80`)),
+      ])
+    )
+    const pcLanIpSet = new Set(allPcLanIps)
+
+    // Feed ALL listening ports & LAN IPs discovered on the user's PC via PC Bridge into Engine verification probes
+    const alreadyScannedPorts = new Set(enginePass1.scannedPorts)
+    const alreadyScannedHosts = new Set(enginePass1.scannedHosts)
+    const pcBridgePorts = Array.from(
+      new Set([
+        ...pcBridgeServers.map((s) => s.port),
+        ...(pcBridgeResult?.listeningPorts || []),
+      ])
+    ).filter((p) => p >= 1 && p <= 65535 && !excludeSet.has(p))
+
+    const newPortsForPass2 = pcBridgePorts.filter((p) => !alreadyScannedPorts.has(p))
+    const newLanIpsForPass2 = allPcLanIps.filter((ip) => !alreadyScannedHosts.has(ip))
+    const allPcActivePorts = Array.from(
+      new Set([...pcBridgePorts, ...requestPcServers.map((s) => s.port)])
+    )
+
+    let enginePass2: Awaited<ReturnType<typeof discoverLocalApiServers>> | null = null
+    if (newPortsForPass2.length > 0 || (newLanIpsForPass2.length > 0 && allPcActivePorts.length > 0)) {
+      const pcProcByPort = new Map<number, string>()
+      for (const s of [...pcBridgeServers, ...requestPcServers]) {
+        if (s.processName && !pcProcByPort.has(s.port)) pcProcByPort.set(s.port, s.processName)
+      }
+      const pass2Ports =
+        newPortsForPass2.length > 0
+          ? Array.from(new Set([...newPortsForPass2, ...(newLanIpsForPass2.length > 0 ? allPcActivePorts : [])]))
+          : allPcActivePorts
+      const pass2Hosts =
+        newPortsForPass2.length > 0
+          ? Array.from(new Set([...enginePass1.scannedHosts, ...allPcLanIps]))
+          : newLanIpsForPass2
+
+      if (pass2Hosts.length > 0 && pass2Ports.length > 0) {
+        enginePass2 = await discoverLocalApiServers({
+          hostsOverride: pass2Hosts,
+          specsOverride: pass2Ports.slice(0, 64).map((port) => ({
+            port,
+            defaultSoftware: "openai_compat" as LocalApiSoftware,
+            defaultName: `Local API (:${port})`,
+            provider: "custom_openai" as ProviderId,
+            checkOllamaTags: true,
+            checkLlamaProps: true,
+            ...(pcProcByPort.get(port) ? { processName: pcProcByPort.get(port) } : {}),
+          })),
+          excludePorts,
+          existingAccounts,
+          timeoutMs: Math.min(timeoutMs ?? 1100, 1100),
+          disablePortEnumeration: true,
+        })
+      }
+    }
+
+    const modelsOverlap = (a: string[], b: string[]): boolean => {
+      if (a.length === 0 && b.length === 0) return true
+      if (a.length === 0 || b.length === 0) return false
+      const setA = new Set(a.map((m) => m.toLowerCase()))
+      return b.some((m) => setA.has(m.toLowerCase()))
+    }
+
+    const sourcePriority = (s: DiscoveredLocalApiServer): number => {
+      if (s.reachableFromEngine === false) return 10
+      if (enginePass1.runningInDocker) {
+        if (s.source === "docker_host") return 0
+        if (s.source === "engine") return 1
+        if (s.source === "lan") return 2
+        return 3
+      }
+      if (s.source === "engine") return 0
+      if (s.source === "docker_host") return 1
+      if (s.source === "lan") return 2
+      return 3
+    }
+
+    // Deduplicate all Engine-verified servers across loopback, Docker host, Docker gateway IP, and PC LAN IPs
+    const mergedServers: DiscoveredLocalApiServer[] = []
+    const mergeEngineCandidate = (cand: DiscoveredLocalApiServer) => {
+      const candKey = localEndpointEquivalenceKey(cand.baseUrl)
+      const candIsLocalOrPcLan =
+        Boolean(candKey?.startsWith("local:")) || pcLanIpSet.has(cand.host)
+
+      const existingIdx = mergedServers.findIndex((prev) => {
+        const prevKey = localEndpointEquivalenceKey(prev.baseUrl)
+        if (candKey && prevKey && candKey === prevKey) return true
+        const prevIsLocalOrPcLan =
+          Boolean(prevKey?.startsWith("local:")) || pcLanIpSet.has(prev.host)
+        if (
+          prev.port === cand.port &&
+          candIsLocalOrPcLan &&
+          prevIsLocalOrPcLan &&
+          (modelsOverlap(prev.models, cand.models) || prev.software === cand.software)
+        ) {
+          return true
+        }
+        return false
+      })
+
+      if (existingIdx < 0) {
+        mergedServers.push({ ...cand, reachableFromEngine: true })
+        return
+      }
+
+      const prev = mergedServers[existingIdx]
+      const mergedModels = Array.from(new Set([...prev.models, ...cand.models]))
+      const winner = sourcePriority(cand) < sourcePriority(prev) ? { ...cand } : { ...prev }
+      const loser = winner.baseUrl === cand.baseUrl ? prev : cand
+      winner.models = mergedModels
+      winner.modelCount = mergedModels.length
+      if (!winner.processName && loser.processName) winner.processName = loser.processName
+      if (winner.software === "openai_compat" && loser.software !== "openai_compat") {
+        winner.software = loser.software
+        winner.name = loser.name
+      }
+      winner.reachableFromEngine = true
+      mergedServers[existingIdx] = winner
+    }
+
+    for (const s of [...enginePass1.servers, ...(enginePass2?.servers || [])]) {
+      mergeEngineCandidate(s)
+    }
+
+    // Merge PC-discovered servers (from PC Bridge or Electron) — enrich verified ones, or keep unreachable ones with clear hint
+    const allPcReported = [...pcBridgeServers, ...requestPcServers]
+    const seenPcPorts = new Set<string>()
+    for (const ps of allPcReported) {
+      const pcKey = `${ps.host}:${ps.port}`
+      if (seenPcPorts.has(pcKey)) continue
+      seenPcPorts.add(pcKey)
+
+      const matched = mergedServers.find((srv) => {
+        if (srv.port !== ps.port) return false
+        const srvKey = localEndpointEquivalenceKey(srv.baseUrl)
+        const srvIsLocalOrPcLan =
+          Boolean(srvKey?.startsWith("local:")) || pcLanIpSet.has(srv.host) || srv.host === ps.host
+        return srvIsLocalOrPcLan && (modelsOverlap(srv.models, ps.models) || srv.software === ps.software)
+      })
+
+      if (matched) {
+        if (!matched.processName && ps.processName) matched.processName = ps.processName
+        if (matched.software === "openai_compat" && ps.software && ps.software !== "openai_compat") {
+          matched.software = ps.software as LocalApiSoftware
+          matched.name = ps.name
+        }
+        if (ps.models.length > 0) {
+          matched.models = Array.from(new Set([...matched.models, ...ps.models]))
+          matched.modelCount = matched.models.length
+        }
+        continue
+      }
+
+      // Server exists ONLY on the user's PC and could NOT be reached from Engine
+      const pcOnlyHint = enginePass1.runningInDocker
+        ? "Сервер найден на вашем ПК, но недоступен из Engine (слушает только 127.0.0.1 или Engine работает удалённо). Запустите его с --host 0.0.0.0 или используйте локальный Engine."
+        : "Сервер слушает только 127.0.0.1 на вашем ПК и недоступен с удалённого Engine. Запустите его с --host 0.0.0.0 или используйте локальный Engine."
+
+      mergedServers.push({
+        id: `pc_bridge:${ps.host}:${ps.port}`,
+        software: (ps.software || "openai_compat") as LocalApiSoftware,
+        name: ps.name,
+        host: ps.host,
+        port: ps.port,
+        baseUrl: ps.baseUrl,
+        displayUrl: ps.displayUrl || ps.baseUrl,
+        provider: (ps.provider === "cliproxyapi" ? "cliproxyapi" : "custom_openai") as ProviderId,
+        models: ps.models,
+        modelCount: ps.models.length,
+        latencyMs: ps.latencyMs,
+        requiresAuth: ps.requiresAuth,
+        alreadyConnected: false,
+        source: ps.fromPcBridge ? "pc_bridge" : "electron",
+        reachableFromEngine: false,
+        unreachableReason: pcOnlyHint,
+        ...(ps.processName ? { processName: ps.processName } : {}),
+      })
+    }
+
+    // Accurately tag `alreadyConnected` & `existingAccountId` across 127.0.0.1 / host.docker.internal / Docker GW / PC LAN IP
+    const existingByKey = new Map<string, string>()
+    const existingByLocalPort = new Map<number, string>()
+    for (const acc of existingAccounts) {
+      const k = localEndpointEquivalenceKey(acc.baseUrl)
+      if (k && !existingByKey.has(k)) {
+        existingByKey.set(k, acc.id)
+      }
+      if (acc.baseUrl && isLocalOrLanUrl(acc.baseUrl)) {
+        try {
+          const u = new URL(acc.baseUrl)
+          const p = Number(u.port || (u.protocol === "https:" ? 443 : 80))
+          const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, "")
+          if ((k?.startsWith("local:") || pcLanIpSet.has(h)) && !existingByLocalPort.has(p)) {
+            existingByLocalPort.set(p, acc.id)
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    const finalServers = mergedServers
+      .map((s) => {
+        const k = localEndpointEquivalenceKey(s.baseUrl)
+        const isLocalOrPcLan = Boolean(k?.startsWith("local:")) || pcLanIpSet.has(s.host)
+        const existingAccountId =
+          (k ? existingByKey.get(k) : undefined) ||
+          (isLocalOrPcLan ? existingByLocalPort.get(s.port) : undefined)
+        return {
+          ...s,
+          alreadyConnected: Boolean(existingAccountId),
+          ...(existingAccountId ? { existingAccountId } : {}),
+        }
+      })
+      .sort(
+        (a, b) =>
+          Number(a.reachableFromEngine === false) - Number(b.reachableFromEngine === false) ||
+          Number(a.alreadyConnected) - Number(b.alreadyConnected) ||
+          b.modelCount - a.modelCount ||
+          a.port - b.port
+      )
+
+    const scannedHosts = Array.from(
+      new Set([...enginePass1.scannedHosts, ...(enginePass2?.scannedHosts || [])])
+    )
+    const scannedPorts = Array.from(
+      new Set([...enginePass1.scannedPorts, ...(enginePass2?.scannedPorts || [])])
+    ).sort((a, b) => a - b)
+
+    return {
+      runningInDocker: enginePass1.runningInDocker,
+      scannedHosts,
+      scannedPorts,
+      pcBridgeConnected: Boolean(pcBridgeResult?.connected),
+      ...(pcBridgeResult?.hostname ? { pcHostname: pcBridgeResult.hostname } : {}),
+      servers: finalServers,
+    }
   })
 
   app.post("/api/accounts/connect-local", { preHandler: authService.requireAuth }, async (req, reply) => {
@@ -1123,10 +1464,10 @@ export function registerAdminAndManagementRoutes(
         const isShared = auth.role === "admin" ? item.isShared !== false : false
         const ownerUserId = auth.role === "admin" && isShared ? null : auth.userId
         const urlObj = new URL(normalizedUrl)
-        const defaultLabel = `${item.label || item.name || "Local API"} (:${urlObj.port || "80"})`
-        const label =
-          item.label?.trim() ||
-          (item.name && item.name.includes(":") ? item.name.trim() : defaultLabel)
+        const portStr = urlObj.port || (urlObj.protocol === "https:" ? "443" : "80")
+        const rawLabel = (item.label?.trim() || item.name?.trim() || "Local API").trim()
+        const hasPortSuffix = new RegExp(`\\(:${portStr}\\)$|:${portStr}\\b`).test(rawLabel)
+        const label = hasPortSuffix ? rawLabel : `${rawLabel} (:${portStr})`
         const cleanModels = Array.isArray(item.models)
           ? Array.from(new Set(item.models.map(String).map((s) => s.trim()).filter(Boolean)))
           : []

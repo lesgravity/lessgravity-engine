@@ -247,6 +247,23 @@ export const PROVIDER_META: Record<ProviderId, ProviderMetadata> = {
   },
 }
 
+export function isKnownProviderId(value: string): value is ProviderId {
+  return Object.prototype.hasOwnProperty.call(PROVIDER_META, value.trim().toLowerCase())
+}
+
+export function parseProviderModelRef(raw: string): { provider: ProviderId | null; model: string } {
+  const trimmed = raw.trim()
+  const colonIdx = trimmed.indexOf(":")
+  if (colonIdx > 0) {
+    const candidate = trimmed.slice(0, colonIdx).trim().toLowerCase()
+    const rest = trimmed.slice(colonIdx + 1).trim()
+    if (rest && isKnownProviderId(candidate)) {
+      return { provider: candidate as ProviderId, model: rest }
+    }
+  }
+  return { provider: null, model: trimmed }
+}
+
 export function findModelDef(modelId: string, provider?: ProviderId): ModelDefinition | undefined {
   const normalized = modelId.trim()
   if (provider) {

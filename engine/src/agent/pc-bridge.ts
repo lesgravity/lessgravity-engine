@@ -17,6 +17,32 @@ export interface ConnectedPcClient {
   socket: WebSocket
 }
 
+export interface PcBridgeScannedLocalApi {
+  id: string
+  software: string
+  name: string
+  host: string
+  port: number
+  baseUrl: string
+  displayUrl: string
+  provider: string
+  models: string[]
+  modelCount: number
+  latencyMs: number
+  requiresAuth: boolean
+  processName?: string
+  source?: string
+}
+
+export interface PcBridgeLocalApiScanResult {
+  connected: boolean
+  servers: PcBridgeScannedLocalApi[]
+  listeningPorts: number[]
+  lanIps: string[]
+  hostname?: string
+  platform?: string
+}
+
 export type PcPermissionMode = "ask_always" | "ask_smart" | "full_access"
 
 const READONLY_PC_TOOLS = new Set([
@@ -148,11 +174,12 @@ export class PcBridgeHub {
           return
         }
 
-        if (msg.type === "tool_result" && msg.requestId) {
-          const waiter = this.rpcWaiters.get(String(msg.requestId))
+        if (msg.type === "tool_result" && (msg.requestId || msg.reqId)) {
+          const reqId = String(msg.requestId || msg.reqId)
+          const waiter = this.rpcWaiters.get(reqId)
           if (waiter) {
             clearTimeout(waiter.timer)
-            this.rpcWaiters.delete(String(msg.requestId))
+            this.rpcWaiters.delete(reqId)
             waiter.resolve({
               ok: Boolean(msg.ok),
               data: msg.data,
@@ -239,6 +266,141 @@ export class PcBridgeHub {
       }
     }
     return null
+  }
+
+  /**
+   * Read-only RPC to discover locally running AI API servers and listening ports on the user's connected Desktop PC.
+   * Enforces strict `c.userId === userId` ownership and checks the `"scan_local_apis"` capability.
+   */
+  async scanLocalApisOnPc(
+    userId: string,
+    opts?: { extraPorts?: number[]; extraUrls?: string[]; timeoutMs?: number }
+  ): Promise<PcBridgeLocalApiScanResult | null> {
+    let targetClient: ConnectedPcClient | null = null
+    for (const c of this.clients.values()) {
+      if (
+        c.userId === userId &&
+        c.socket.readyState === 1 &&
+        c.capabilities.includes("scan_local_apis")
+      ) {
+        targetClient = c
+        break
+      }
+    }
+    if (!targetClient) return null
+
+    const reqId = generateId("pcscan")
+    const rpcResult = await new Promise<{ ok: boolean; data: unknown; error?: string }>((resolveRpc) => {
+      let settled = false
+      const settle = (res: { ok: boolean; data: unknown; error?: string }) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        this.rpcWaiters.delete(reqId)
+        resolveRpc(res)
+      }
+      const timer = setTimeout(() => {
+        settle({ ok: false, data: null, error: "PC Bridge local API scan timed out (5s)" })
+      }, 5000)
+
+      this.rpcWaiters.set(reqId, {
+        resolve: settle,
+        timer,
+        sessionId: "",
+        socket: targetClient!.socket,
+      })
+
+      try {
+        targetClient!.socket.send(
+          JSON.stringify({
+            type: "scan_local_apis",
+            requestId: reqId,
+            reqId,
+            ...(opts?.extraPorts?.length ? { extraPorts: opts.extraPorts } : {}),
+            ...(opts?.extraUrls?.length ? { extraUrls: opts.extraUrls } : {}),
+            ...(typeof opts?.timeoutMs === "number" ? { timeoutMs: opts.timeoutMs } : {}),
+          })
+        )
+      } catch (err) {
+        settle({
+          ok: false,
+          data: null,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+    })
+
+    if (!rpcResult.ok || !rpcResult.data || typeof rpcResult.data !== "object") {
+      return {
+        connected: true,
+        servers: [],
+        listeningPorts: [],
+        lanIps: [],
+        hostname: targetClient.hostname,
+        platform: targetClient.platform,
+      }
+    }
+
+    const payload = rpcResult.data as Record<string, unknown>
+    const rawServers = Array.isArray(payload.servers) ? payload.servers : []
+    const servers: PcBridgeScannedLocalApi[] = []
+    for (const item of rawServers) {
+      if (!item || typeof item !== "object") continue
+      const s = item as Record<string, unknown>
+      const port = Math.round(Number(s.port))
+      const baseUrl = String(s.baseUrl || "").trim()
+      if (!Number.isFinite(port) || port < 1 || port > 65535 || !baseUrl) continue
+      const models = Array.isArray(s.models)
+        ? Array.from(new Set(s.models.map(String).map((m) => m.trim()).filter(Boolean)))
+        : []
+      servers.push({
+        id: String(s.id || `pc:${port}`),
+        software: String(s.software || "openai_compat"),
+        name: String(s.name || `Local API (:${port})`),
+        host: String(s.host || "127.0.0.1"),
+        port,
+        baseUrl,
+        displayUrl: String(s.displayUrl || baseUrl),
+        provider: String(s.provider || "custom_openai"),
+        models,
+        modelCount: models.length,
+        latencyMs: Math.max(1, Number(s.latencyMs) || 1),
+        requiresAuth: Boolean(s.requiresAuth),
+        ...(typeof s.processName === "string" && s.processName.trim()
+          ? { processName: s.processName.trim() }
+          : {}),
+        ...(typeof s.source === "string" ? { source: s.source } : {}),
+      })
+    }
+
+    const listeningPorts = Array.isArray(payload.listeningPorts)
+      ? Array.from(
+          new Set(
+            payload.listeningPorts
+              .map((p) => Math.round(Number(p)))
+              .filter((p) => Number.isFinite(p) && p >= 1 && p <= 65535)
+          )
+        )
+      : []
+
+    const lanIps = Array.isArray(payload.lanIps)
+      ? Array.from(
+          new Set(
+            payload.lanIps
+              .map((ip) => String(ip || "").trim())
+              .filter((ip) => /^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip))
+          )
+        )
+      : []
+
+    return {
+      connected: true,
+      servers,
+      listeningPorts,
+      lanIps,
+      hostname: typeof payload.hostname === "string" ? payload.hostname : targetClient.hostname,
+      platform: typeof payload.platform === "string" ? payload.platform : targetClient.platform,
+    }
   }
 
   private mapApprovalRow(row: Record<string, unknown>): PcApprovalRecord {

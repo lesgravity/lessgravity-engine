@@ -1,3 +1,4 @@
+import { parseProviderModelRef } from "./catalog.js"
 import type {
   EffortLevel,
   OrchestratorConditionType,
@@ -61,7 +62,7 @@ export function formatModelWithProvider(model: string, provider?: string): strin
   const cleanModel = String(model || "").trim()
   if (!cleanModel) return ""
   const cleanProvider = String(provider || "").trim().toLowerCase()
-  if (!cleanProvider || cleanModel.includes(":")) return cleanModel
+  if (!cleanProvider || parseProviderModelRef(cleanModel).provider) return cleanModel
   return `${cleanProvider}:${cleanModel}`
 }
 
@@ -295,8 +296,9 @@ export function collectOrchestratorModels(schema: OrchestratorSchema): {
   const addModel = (m?: string, p?: string) => {
     const clean = String(m || "").trim()
     if (!clean) return
-    const bare = clean.includes(":") ? clean.split(":", 2)[1] : clean
-    const prov = p || (clean.includes(":") ? clean.split(":", 2)[0] : "")
+    const parsed = parseProviderModelRef(clean)
+    const bare = parsed.model
+    const prov = p || parsed.provider || ""
     if (bare && !models.includes(bare)) models.push(bare)
     if (prov && !providers.includes(prov)) providers.push(prov)
   }

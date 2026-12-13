@@ -267,11 +267,17 @@ export function cleanBaseDisplayName(baseId: string, rawUpstreamDisplayName?: st
   if (rawUpstreamDisplayName?.trim()) {
     const cleaned = rawUpstreamDisplayName.trim().replace(DISPLAY_EFFORT_PAREN_RE, "").trim()
     // Guard against Google returning an alias displayName (e.g. "Gemini 3.5 Flash Lite" for "gemini-2.5-flash")
-    const idVer = /\b(\d+(?:\.\d+)?)\b/.exec(baseId.replace(/(\d+)-(\d+)/g, "$1.$2"))?.[1]
+    const idVer = /\b(\d+(?:\.\d+)?)\b/.exec(
+      baseId.replace(/(\d+)-(\d+)(?!\d)(?![bmkt](?:$|[-_:/\s]))/gi, "$1.$2")
+    )?.[1]
     const nameVer = /\b(\d+(?:\.\d+)?)\b/.exec(cleaned)?.[1]
     if (cleaned && (!idVer || !nameVer || idVer === nameVer)) {
       return cleaned
     }
+  }
+  // Preserve HuggingFace / GGUF / Ollama namespaced or quantized IDs verbatim (e.g. "OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:IQ3_XS", "llama3:8b")
+  if (baseId.includes("/") || baseId.includes(":")) {
+    return baseId
   }
   // Clean humanization for model IDs like "gemini-4-neon", "claude-opus-5-5", "gpt-oss-120b"
   return baseId
@@ -289,18 +295,19 @@ export function cleanBaseDisplayName(baseId: string, rawUpstreamDisplayName?: st
       return part.charAt(0).toUpperCase() + part.slice(1)
     })
     .join(" ")
-    .replace(/(\d+)\s+(\d+)/g, "$1.$2")
+    .replace(/(\d+)\s+(\d+)(?!\d)(?![bmkt](?:$|[-_:/\s]))/gi, "$1.$2")
 }
 
 /**
  * Canonical model key for cross-provider deduplication and routing.
  * Normalizes version separators between short numbers (e.g. "claude-opus-5-5" <-> "claude-opus-5.5")
- * while preserving ISO date suffixes such as "2024-11-20".
+ * while preserving ISO date suffixes such as "2024-11-20" and parameter/context size suffixes
+ * such as "qwen4-35b", "llama-3-8b", "deepseek-v3-32k".
  */
 export function canonicalModelKey(modelId: string): string {
   let lower = modelId.trim().toLowerCase()
   if (!lower) return ""
   if (lower === "gpt-4-o-preview") return "gpt-4o"
   lower = lower.replace(/-tiered$/, "")
-  return lower.replace(/(?<!\d{4}-)(?<!\d)(\d{1,2})-(\d{1,2})(?!-\d{2}\b)(?!\d)/g, "$1.$2")
+  return lower.replace(/(?<!\d{4}-)(?<!\d)(\d{1,2})-(\d{1,2})(?!-\d{2}\b)(?!\d)(?![bmkt](?:$|[-_:/\s]))/g, "$1.$2")
 }

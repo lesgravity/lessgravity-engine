@@ -106,6 +106,15 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
   }
 
   await proxies.initialize()
+  // Enforce strict 1-proxy / 1-exit-IP per provider on startup by clearing any legacy colliding sticky bindings.
+  try {
+    const dedup = await accounts.deduplicateSameServiceStickyProxies()
+    if (dedup.clearedCount > 0 && env.logLevel !== "silent") {
+      console.log(`[accounts] deduplicated ${dedup.clearedCount} conflicting same-service sticky proxy binding(s)`)
+    }
+  } catch (err) {
+    console.warn("[accounts] sticky proxy deduplication skipped:", err instanceof Error ? err.message : err)
+  }
   // Clean up fake auto-imported projects (e.g. ~/.zcode/workspace/draft-* / default) and give
   // detached standalone sessions their own private sandbox directory instead of stale proj_* dirs.
   try {

@@ -154,6 +154,18 @@ export class AccountManager {
   private readonly dirtyQuotaAccountIds = new Set<string>()
   private readonly refreshingQuotaIds = new Set<string>()
   private readonly revokedRefreshBackoff = new Map<string, { updatedAt: string; nextTryAt: number }>()
+  private readonly providerPinLocks = new Map<ProviderId, Promise<void>>()
+  private readonly inFlightRefreshes = new Map<
+    string,
+    Promise<{
+      ok: boolean
+      account: Awaited<ReturnType<AccountManager["sanitize"]>> | null
+      discoveredModels: string[]
+      statusCode: number
+      latencyMs: number
+      error?: string
+    }>
+  >()
   private activeQuotaTimer: ReturnType<typeof setInterval> | null = null
   private tokenKeepaliveRunning = false
   private tokenKeepaliveNextAt = 0
@@ -170,6 +182,25 @@ export class AccountManager {
     private readonly proxies: ProxyManager,
     private readonly bus: EventBus
   ) {}
+
+  private async withProviderPinLock<T>(provider: ProviderId, fn: () => Promise<T>): Promise<T> {
+    const prev = this.providerPinLocks.get(provider) ?? Promise.resolve()
+    let release!: () => void
+    const current = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const chained = prev.then(() => current)
+    this.providerPinLocks.set(provider, chained)
+    await prev
+    try {
+      return await fn()
+    } finally {
+      release()
+      if (this.providerPinLocks.get(provider) === chained) {
+        this.providerPinLocks.delete(provider)
+      }
+    }
+  }
 
   setTokenRefresher(fn: (account: AccountRecord) => Promise<AccountRecord | null>): void {
     this.tokenRefresher = fn
@@ -566,11 +597,26 @@ export class AccountManager {
 
   async sanitize(acc: AccountRecord) {
     const { credentials, ...rest } = acc
-    const secretHint = credentials.apiKey
-      ? `${credentials.apiKey.slice(0, 6)}...${credentials.apiKey.slice(-4)}`
-      : credentials.accessToken
-        ? `oauth:${credentials.accessToken.slice(0, 6)}...`
-        : "none"
+    const rawSecret = (credentials.apiKey || "").trim()
+    const lowerSecret = rawSecret.toLowerCase()
+    const isLocalBase = isLocalOrLanUrl(credentials.baseUrl)
+    let secretHint: string
+    if (
+      isLocalBase &&
+      !credentials.accessToken &&
+      (!rawSecret || lowerSecret === "local" || lowerSecret === "not-needed" || lowerSecret === "none")
+    ) {
+      secretHint = "без ключа"
+    } else if (rawSecret) {
+      secretHint =
+        rawSecret.length <= 8
+          ? `${rawSecret.slice(0, 2)}***`
+          : `${rawSecret.slice(0, 6)}...${rawSecret.slice(-4)}`
+    } else if (credentials.accessToken) {
+      secretHint = `oauth:${credentials.accessToken.slice(0, 6)}...`
+    } else {
+      secretHint = "none"
+    }
 
     const isPayg = acc.authType === "api_key" || acc.authType === "relay"
     const balanceCurrency = acc.quota.billing?.balanceCurrency || "USD"
@@ -660,78 +706,140 @@ export class AccountManager {
     weight?: number
     enabled?: boolean
   }): Promise<AccountRecord> {
-    const id = params.id?.trim() || generateId("acc")
-    const now = new Date().toISOString()
-    const meta = PROVIDER_META[params.provider]
-    const defaultModels = params.models && params.models.length > 0 ? params.models : meta?.defaultModels || []
-    const authType: AuthType =
-      params.authType ||
-      (params.credentials.accessToken || params.credentials.refreshToken
-        ? "oauth"
-        : params.provider === "cliproxyapi"
-          ? "relay"
-          : "api_key")
+    return this.withProviderPinLock(params.provider, async () => {
+      const id = params.id?.trim() || generateId("acc")
+      const now = new Date().toISOString()
+      const meta = PROVIDER_META[params.provider]
+      const defaultModels = params.models && params.models.length > 0 ? params.models : meta?.defaultModels || []
+      const authType: AuthType =
+        params.authType ||
+        (params.credentials.accessToken || params.credentials.refreshToken
+          ? "oauth"
+          : params.provider === "cliproxyapi"
+            ? "relay"
+            : "api_key")
 
-    const quota: AccountQuotaState = {
-      overallRemainingPct: params.quota?.overallRemainingPct ?? 100,
-      fiveHourRemainingPct: params.quota?.fiveHourRemainingPct ?? 100,
-      weeklyRemainingPct: params.quota?.weeklyRemainingPct ?? 100,
-      resetAt: params.quota?.resetAt ?? null,
-      subscriptionName: params.quota?.subscriptionName,
-      stickyProxyId: params.quota?.stickyProxyId ?? null,
-      stickyProxyName: params.quota?.stickyProxyName ?? null,
-      stickyExitIp: params.quota?.stickyExitIp ?? null,
-      stickyCountry: params.quota?.stickyCountry ?? null,
-      stickyCountryLocked: Boolean(params.quota?.stickyCountryLocked),
-      groups: params.quota?.groups,
-      perModel: params.quota?.perModel ?? {},
-      modelDisplayNames: params.quota?.modelDisplayNames,
-      modelEffortGroups: params.quota?.modelEffortGroups,
-      lastCheckedAt: now,
-      source: params.quota?.source ?? "estimated",
-    }
+      const quota: AccountQuotaState = {
+        overallRemainingPct: params.quota?.overallRemainingPct ?? 100,
+        fiveHourRemainingPct: params.quota?.fiveHourRemainingPct ?? 100,
+        weeklyRemainingPct: params.quota?.weeklyRemainingPct ?? 100,
+        resetAt: params.quota?.resetAt ?? null,
+        subscriptionName: params.quota?.subscriptionName,
+        stickyProxyId: params.quota?.stickyProxyId ?? null,
+        stickyProxyName: params.quota?.stickyProxyName ?? null,
+        stickyExitIp: params.quota?.stickyExitIp ?? null,
+        stickyCountry: params.quota?.stickyCountry ?? null,
+        stickyCountryLocked: Boolean(params.quota?.stickyCountryLocked),
+        groups: params.quota?.groups,
+        perModel: params.quota?.perModel ?? {},
+        modelDisplayNames: params.quota?.modelDisplayNames,
+        modelEffortGroups: params.quota?.modelEffortGroups,
+        lastCheckedAt: now,
+        source: params.quota?.source ?? "estimated",
+      }
 
-    const isApiKey = authType === "api_key" || authType === "relay"
-    const defaultPriority = isApiKey ? 20 : 50
+      const nextEnabled = params.enabled !== false
+      const nextProxyMode = params.proxyMode || "auto"
+      const nextProxyId = params.proxyId ?? null
+      const isLocalEndpoint = isLocalOrLanUrl(params.credentials.baseUrl)
+      if (nextEnabled && !isLocalEndpoint) {
+        const constraints = await this.getSameServiceIpConstraints(params.provider, id)
+        if (nextProxyMode === "specific" && nextProxyId) {
+          const targetExitIp = await this.proxies.getProxyKnownExitIpById(nextProxyId)
+          if (
+            constraints.usedProxyIds.includes(nextProxyId) ||
+            (targetExitIp && constraints.blockedExitIps.includes(targetExitIp))
+          ) {
+            throw new Error(
+              "Этот прокси (или его выходной IP) уже используется другим активным аккаунтом этого же провайдера. 1 IP не может обслуживать 2 аккаунта одного сервиса."
+            )
+          }
+        }
+        if (nextProxyMode !== "direct" && (quota.stickyProxyId || quota.stickyExitIp)) {
+          const stickyExitIp =
+            (quota.stickyExitIp && quota.stickyExitIp.trim()) ||
+            (quota.stickyProxyId ? await this.proxies.getProxyKnownExitIpById(quota.stickyProxyId) : null)
+          const stickyConflicted =
+            (quota.stickyProxyId && constraints.usedProxyIds.includes(quota.stickyProxyId)) ||
+            Boolean(stickyExitIp && constraints.blockedExitIps.includes(stickyExitIp))
+          if (stickyConflicted) {
+            quota.stickyProxyId = null
+            quota.stickyProxyName = null
+            quota.stickyExitIp = null
+          }
+        }
+      }
 
-    await this.database.execute(
-      `INSERT INTO accounts (
-        id, owner_user_id, is_shared, provider, auth_type, label, email, tier,
-        credentials_enc, proxy_mode, proxy_id, models_json, quota_json, health_status,
-        priority, weight, enabled, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'healthy', ?, ?, ?, ?, ?)`,
-      [
-        id,
-        params.ownerUserId,
-        params.isShared ? 1 : 0,
-        params.provider,
-        authType,
-        params.label,
-        params.email || "",
-        params.tier || (authType === "api_key" ? "payg" : "pro"),
-        this.vault.encryptJson(params.credentials),
-        params.proxyMode || "auto",
-        params.proxyId ?? null,
-        JSON.stringify(defaultModels),
-        JSON.stringify(quota),
-        params.priority ?? defaultPriority,
-        params.weight ?? 100,
-        params.enabled === false ? 0 : 1,
-        now,
-        now,
-      ]
-    )
+      const isApiKey = authType === "api_key" || authType === "relay"
+      const defaultPriority = isApiKey ? 20 : 50
 
-    const created = (await this.getById(id))!
-    this.bus.publish({
-      type: "account.updated",
-      userId: created.ownerUserId,
-      payload: { action: "created", account: await this.sanitize(created) },
+      await this.database.execute(
+        `INSERT INTO accounts (
+          id, owner_user_id, is_shared, provider, auth_type, label, email, tier,
+          credentials_enc, proxy_mode, proxy_id, models_json, quota_json, health_status,
+          priority, weight, enabled, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'healthy', ?, ?, ?, ?, ?)`,
+        [
+          id,
+          params.ownerUserId,
+          params.isShared ? 1 : 0,
+          params.provider,
+          authType,
+          params.label,
+          params.email || "",
+          params.tier || (authType === "api_key" ? "payg" : "pro"),
+          this.vault.encryptJson(params.credentials),
+          nextProxyMode,
+          nextProxyId,
+          JSON.stringify(defaultModels),
+          JSON.stringify(quota),
+          params.priority ?? defaultPriority,
+          params.weight ?? 100,
+          nextEnabled ? 1 : 0,
+          now,
+          now,
+        ]
+      )
+
+      const created = (await this.getById(id))!
+      this.bus.publish({
+        type: "account.updated",
+        userId: created.ownerUserId,
+        payload: { action: "created", account: await this.sanitize(created) },
+      })
+      return created
     })
-    return created
   }
 
   async updateAccount(
+    id: string,
+    patch: Partial<{
+      label: string
+      email: string
+      tier: AccountTier
+      isShared: boolean
+      ownerUserId: string | null
+      credentials: Partial<AccountCredentials>
+      proxyMode: AccountRecord["proxyMode"]
+      proxyId: string | null
+      resetStickyProxy: boolean
+      monthlyBudgetUsd: number | null
+      models: string[]
+      quota: Partial<AccountQuotaState>
+      healthStatus: AccountHealthStatus
+      cooldownUntil: string | null
+      priority: number
+      weight: number
+      enabled: boolean
+      lastError: string
+    }>
+  ): Promise<AccountRecord | null> {
+    const initial = await this.getById(id)
+    if (!initial) return null
+    return this.withProviderPinLock(initial.provider, () => this.updateAccountCore(id, patch))
+  }
+
+  private async updateAccountCore(
     id: string,
     patch: Partial<{
       label: string
@@ -791,6 +899,7 @@ export class AccountManager {
 
     const nextProxyMode = patch.proxyMode ?? existing.proxyMode
     const nextProxyId = patch.proxyId === undefined ? existing.proxyId : patch.proxyId
+    const nextEnabled = patch.enabled === undefined ? existing.enabled : Boolean(patch.enabled)
     if (
       patch.resetStickyProxy ||
       nextProxyMode === "direct" ||
@@ -805,6 +914,37 @@ export class AccountManager {
       if (!explicitNewCountryLock) {
         mergedQuota.stickyCountry = null
         mergedQuota.stickyCountryLocked = false
+      }
+    }
+
+    const isLocalEndpoint = isLocalOrLanUrl(mergedCreds.baseUrl)
+    if (nextEnabled && !isLocalEndpoint) {
+      const constraints = await this.getSameServiceIpConstraints(existing.provider, existing.id)
+      const proxySettingsChanged =
+        patch.proxyMode !== undefined || patch.proxyId !== undefined || patch.enabled !== undefined
+      if (proxySettingsChanged && nextProxyMode === "specific" && nextProxyId) {
+        const targetExitIp = await this.proxies.getProxyKnownExitIpById(nextProxyId)
+        if (
+          constraints.usedProxyIds.includes(nextProxyId) ||
+          (targetExitIp && constraints.blockedExitIps.includes(targetExitIp))
+        ) {
+          throw new Error(
+            "Этот прокси (или его выходной IP) уже используется другим активным аккаунтом этого же провайдера. 1 IP не может обслуживать 2 аккаунта одного сервиса."
+          )
+        }
+      }
+      if (nextProxyMode !== "direct" && (mergedQuota.stickyProxyId || mergedQuota.stickyExitIp)) {
+        const stickyExitIp =
+          (mergedQuota.stickyExitIp && mergedQuota.stickyExitIp.trim()) ||
+          (mergedQuota.stickyProxyId ? await this.proxies.getProxyKnownExitIpById(mergedQuota.stickyProxyId) : null)
+        const stickyConflicted =
+          (mergedQuota.stickyProxyId && constraints.usedProxyIds.includes(mergedQuota.stickyProxyId)) ||
+          Boolean(stickyExitIp && constraints.blockedExitIps.includes(stickyExitIp))
+        if (stickyConflicted) {
+          mergedQuota.stickyProxyId = null
+          mergedQuota.stickyProxyName = null
+          mergedQuota.stickyExitIp = null
+        }
       }
     }
 
@@ -834,7 +974,7 @@ export class AccountManager {
         patch.cooldownUntil === undefined ? existing.cooldownUntil : patch.cooldownUntil,
         patch.priority ?? existing.priority,
         patch.weight ?? existing.weight,
-        patch.enabled === undefined ? (existing.enabled ? 1 : 0) : patch.enabled ? 1 : 0,
+        nextEnabled ? 1 : 0,
         patch.lastError ?? existing.lastError,
         now,
         id,
@@ -1222,120 +1362,274 @@ export class AccountManager {
     options?: { provenByModel?: boolean }
   ): Promise<void> {
     if (!proxy?.id) return
-    const acc = await this.getById(accountId)
-    if (!acc) return
-    const isGoogleAcc = isGoogleCloudCodeAccount(acc)
-    const isWesternGeoAcc =
-      isGoogleAcc ||
-      acc.provider === "claude" ||
-      acc.provider === "anthropic" ||
-      acc.provider === "openai" ||
-      acc.provider === "codex" ||
-      acc.provider === "copilot"
-    const restrictedCountries = new Set(["RU", "BY", "CN", "HK", "MO", "IR", "KP", "SY", "CU"])
+    const initial = await this.getById(accountId)
+    if (!initial) return
 
-    // Hard stickiness: never migrate the account to another proxy while the pinned node is genuinely alive AND
-    // not geo-blocked/cooled-down for this provider. Conversely, when a live model call (`provenByModel`) had
-    // to fail over off `stickyProxyId` onto another proxy, migrate immediately so subsequent calls don't stall!
-    if (acc.quota.stickyProxyId && acc.quota.stickyProxyId !== proxy.id) {
-      if (options?.provenByModel) {
-        // In auto mode, stickyProxyId has +100,000 priority and a fast-path short-circuit; the ONLY reason a real
-        // model response arrived via a different proxy is that stickyProxyId was dead, geo-blocked, or restricted!
-      } else {
-        const row = await this.database.queryOne<{
-          enabled: number
-          country: string | null
-          health_status: string
-          cooldown_until: string | null
-          verified_domains_json: string | null
-        }>("SELECT enabled, country, health_status, cooldown_until, verified_domains_json FROM proxies WHERE id = ?", [
-          acc.quota.stickyProxyId,
-        ])
-        const pinnedCountry = (row?.country || "").trim().toUpperCase()
-        const restrictedOrigin = Boolean(isWesternGeoAcc && pinnedCountry && restrictedCountries.has(pinnedCountry))
-        let domainBlockedOrCooled = false
-        if (row?.verified_domains_json) {
-          try {
-            const vd = JSON.parse(row.verified_domains_json) as Record<
-              string,
-              { ok?: boolean; cooldownUntil?: string | null }
-            >
-            const nowMs = Date.now()
-            if (isGoogleAcc) {
-              for (const k of [GOOGLE_GEO_CACHE_KEY, "daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com"]) {
-                const entry = vd[k]
-                if (entry && entry.ok === false && (!entry.cooldownUntil || Date.parse(entry.cooldownUntil) > nowMs)) {
-                  domainBlockedOrCooled = true
+    await this.withProviderPinLock(initial.provider, async () => {
+      const acc = await this.getById(accountId)
+      if (!acc || !acc.enabled || acc.proxyMode === "direct") return
+      if (isLocalOrLanUrl(acc.credentials.baseUrl)) return
+
+      const constraints = await this.getSameServiceIpConstraints(acc.provider, acc.id)
+      const resolvedExitIp =
+        (await this.proxies.getProxyKnownExitIpById(proxy.id)) ||
+        (acc.quota.stickyProxyId === proxy.id ? acc.quota.stickyExitIp || null : null)
+
+      // Strict 1-proxy / 1-exit-IP per provider: NEVER pin a proxy or exit IP already claimed by another active account!
+      if (
+        constraints.usedProxyIds.includes(proxy.id) ||
+        (resolvedExitIp && constraints.blockedExitIps.includes(resolvedExitIp))
+      ) {
+        return
+      }
+
+      const isGoogleAcc = isGoogleCloudCodeAccount(acc)
+      const isWesternGeoAcc =
+        isGoogleAcc ||
+        acc.provider === "claude" ||
+        acc.provider === "anthropic" ||
+        acc.provider === "openai" ||
+        acc.provider === "codex" ||
+        acc.provider === "copilot"
+      const restrictedCountries = new Set(["RU", "BY", "CN", "HK", "MO", "IR", "KP", "SY", "CU"])
+
+      // Hard stickiness: never migrate the account to another proxy while the pinned node is genuinely alive AND
+      // not conflicted with another active account of the same provider.
+      let pinnedConflicted = false
+      if (acc.quota.stickyProxyId && acc.quota.stickyProxyId !== proxy.id) {
+        const existingStickyExitIp =
+          (acc.quota.stickyExitIp && acc.quota.stickyExitIp.trim()) ||
+          (await this.proxies.getProxyKnownExitIpById(acc.quota.stickyProxyId))
+        pinnedConflicted =
+          constraints.usedProxyIds.includes(acc.quota.stickyProxyId) ||
+          Boolean(existingStickyExitIp && constraints.blockedExitIps.includes(existingStickyExitIp))
+
+        if (options?.provenByModel || pinnedConflicted) {
+          // Allow immediate migration when proven by live model failover OR when the previous sticky proxy
+          // conflicts with another active account of the same provider.
+        } else {
+          const row = await this.database.queryOne<{
+            enabled: number
+            country: string | null
+            health_status: string
+            cooldown_until: string | null
+            verified_domains_json: string | null
+          }>("SELECT enabled, country, health_status, cooldown_until, verified_domains_json FROM proxies WHERE id = ?", [
+            acc.quota.stickyProxyId,
+          ])
+          const pinnedCountry = (row?.country || "").trim().toUpperCase()
+          const restrictedOrigin = Boolean(isWesternGeoAcc && pinnedCountry && restrictedCountries.has(pinnedCountry))
+          let domainTransportFailed = false
+          if (row?.verified_domains_json) {
+            try {
+              const vd = JSON.parse(row.verified_domains_json) as Record<
+                string,
+                { ok?: boolean; statusCode?: number; cooldownUntil?: string | null }
+              >
+              const nowMs = Date.now()
+              if (isGoogleAcc) {
+                for (const k of [GOOGLE_GEO_CACHE_KEY, "daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com"]) {
+                  const entry = vd[k]
+                  if (
+                    entry &&
+                    entry.ok === false &&
+                    (entry.statusCode === 0 || (entry.statusCode ?? 0) >= 500) &&
+                    entry.cooldownUntil &&
+                    Date.parse(entry.cooldownUntil) > nowMs
+                  ) {
+                    domainTransportFailed = true
+                  }
                 }
               }
+            } catch {
+              // ignore
             }
-          } catch {
-            // ignore
+          }
+          const pinnedAlive =
+            !!row &&
+            row.enabled === 1 &&
+            row.health_status !== "blocked" &&
+            row.health_status !== "degraded" &&
+            !restrictedOrigin &&
+            !domainTransportFailed &&
+            !(row.cooldown_until && Date.parse(row.cooldown_until) > Date.now())
+          if (pinnedAlive) {
+            return
           }
         }
-        const pinnedAlive =
-          !!row &&
-          row.enabled === 1 &&
-          row.health_status !== "blocked" &&
-          row.health_status !== "degraded" &&
-          !restrictedOrigin &&
-          !domainBlockedOrCooled &&
-          !(row.cooldown_until && Date.parse(row.cooldown_until) > Date.now())
-        if (pinnedAlive) {
-          return
+      }
+      const lockedCountry =
+        acc.quota.stickyCountryLocked && acc.quota.stickyCountry
+          ? acc.quota.stickyCountry.trim().toUpperCase()
+          : ""
+      const existingCountry = (acc.quota.stickyCountry || "").trim().toUpperCase()
+      const incomingCountry = (proxy.country || "").trim().toUpperCase()
+      // NEVER pin a restricted-country proxy (e.g. RU/BY/CN) onto a Western geo-restricted AI account!
+      if (isWesternGeoAcc && incomingCountry && restrictedCountries.has(incomingCountry)) {
+        return
+      }
+      // NEVER overwrite a user-locked country with a proxy from a different country!
+      if (lockedCountry && incomingCountry && incomingCountry !== lockedCountry) {
+        return
+      }
+      // In "auto" ("🔒 1 страна · 1 прокси"), NEVER let background quota probes migrate an account
+      // out of its established non-restricted stickyCountry onto a random foreign country (unless resolving a collision)!
+      if (
+        !options?.provenByModel &&
+        !pinnedConflicted &&
+        acc.proxyMode === "auto" &&
+        existingCountry &&
+        !(isWesternGeoAcc && restrictedCountries.has(existingCountry)) &&
+        incomingCountry &&
+        incomingCountry !== existingCountry
+      ) {
+        return
+      }
+      const nextCountry =
+        lockedCountry ||
+        incomingCountry ||
+        (isWesternGeoAcc && existingCountry && restrictedCountries.has(existingCountry) ? null : existingCountry || null)
+      if (
+        acc.quota.stickyProxyId === proxy.id &&
+        acc.quota.stickyProxyName === proxy.name &&
+        acc.quota.stickyCountry === nextCountry &&
+        (acc.quota.stickyExitIp || null) === resolvedExitIp
+      ) {
+        return
+      }
+      await this.updateAccountCore(accountId, {
+        quota: {
+          stickyProxyId: proxy.id,
+          stickyProxyName: proxy.name,
+          stickyExitIp: resolvedExitIp,
+          stickyCountry: nextCountry,
+          stickyCountryLocked: Boolean(acc.quota.stickyCountryLocked),
+        },
+      })
+    })
+  }
+
+  /**
+   * Startup repair for strict 1-proxy / 1-exit-IP per provider isolation.
+   * Clears duplicate `stickyProxyId` / `stickyExitIp` bindings among enabled accounts of the same provider
+   * so previously colliding accounts automatically select fresh unique proxies.
+   */
+  async deduplicateSameServiceStickyProxies(): Promise<{ clearedCount: number }> {
+    const rows = await this.database.query<Record<string, unknown>>(
+      "SELECT * FROM accounts WHERE enabled = 1"
+    )
+    const byProvider = new Map<ProviderId, AccountRecord[]>()
+    for (const row of rows) {
+      const acc = this.mapRow(row)
+      if (acc.provider === "custom_openai" || acc.provider === "custom_anthropic" || acc.provider === "cliproxyapi") {
+        continue
+      }
+      if (isLocalOrLanUrl(acc.credentials.baseUrl)) continue
+      const list = byProvider.get(acc.provider) || []
+      list.push(acc)
+      byProvider.set(acc.provider, list)
+    }
+
+    let clearedCount = 0
+    const nowIso = new Date().toISOString()
+
+    for (const [provider, accounts] of byProvider.entries()) {
+      if (accounts.length <= 1) continue
+      accounts.sort((a, b) => {
+        const specA = a.proxyMode === "specific" && a.proxyId ? 0 : 1
+        const specB = b.proxyMode === "specific" && b.proxyId ? 0 : 1
+        if (specA !== specB) return specA - specB
+        if (b.priority !== a.priority) return b.priority - a.priority
+        const usedA = a.lastUsedAt ? Date.parse(a.lastUsedAt) || 0 : 0
+        const usedB = b.lastUsedAt ? Date.parse(b.lastUsedAt) || 0 : 0
+        if (usedB !== usedA) return usedB - usedA
+        const createdA = a.createdAt ? Date.parse(a.createdAt) || 0 : 0
+        const createdB = b.createdAt ? Date.parse(b.createdAt) || 0 : 0
+        if (createdA !== createdB) return createdA - createdB
+        return a.id.localeCompare(b.id)
+      })
+
+      const claimedProxyIds = new Set<string>()
+      const claimedExitIps = new Set<string>()
+
+      for (const acc of accounts) {
+        if (acc.proxyMode === "direct") {
+          const machineIp = this.proxies.getCachedMachineExitIp()
+          if (machineIp) claimedExitIps.add(machineIp)
+          continue
+        }
+
+        const boundProxyId = acc.proxyMode === "specific" ? acc.proxyId : acc.quota.stickyProxyId
+        const stickyIpRaw = acc.quota.stickyExitIp?.trim() || null
+        const resolvedIp = boundProxyId
+          ? (await this.proxies.getProxyKnownExitIpById(boundProxyId)) || stickyIpRaw
+          : stickyIpRaw
+
+        if (!boundProxyId && !resolvedIp) continue
+
+        const collides =
+          Boolean(boundProxyId && claimedProxyIds.has(boundProxyId)) ||
+          Boolean(resolvedIp && claimedExitIps.has(resolvedIp))
+
+        if (collides) {
+          if (acc.proxyMode === "specific") {
+            console.warn(
+              `[accounts] same-service specific proxy collision on provider=${provider} account=${acc.id} (${acc.label}) proxy=${boundProxyId || ""}${resolvedIp ? ` ip=${resolvedIp}` : ""}`
+            )
+            if (acc.quota.stickyProxyId || acc.quota.stickyProxyName || acc.quota.stickyExitIp) {
+              const nextQuota: AccountQuotaState = {
+                ...acc.quota,
+                stickyProxyId: null,
+                stickyProxyName: null,
+                stickyExitIp: null,
+              }
+              await this.database.execute(
+                "UPDATE accounts SET quota_json = ?, updated_at = ? WHERE id = ?",
+                [JSON.stringify(nextQuota), nowIso, acc.id]
+              )
+              clearedCount++
+            }
+          } else {
+            const nextQuota: AccountQuotaState = {
+              ...acc.quota,
+              stickyProxyId: null,
+              stickyProxyName: null,
+              stickyExitIp: null,
+            }
+            await this.database.execute(
+              "UPDATE accounts SET quota_json = ?, updated_at = ? WHERE id = ?",
+              [JSON.stringify(nextQuota), nowIso, acc.id]
+            )
+            clearedCount++
+          }
+          continue
+        }
+
+        if (boundProxyId) claimedProxyIds.add(boundProxyId)
+        if (resolvedIp) claimedExitIps.add(resolvedIp)
+
+        if (
+          acc.proxyMode === "specific" &&
+          acc.quota.stickyProxyId &&
+          acc.quota.stickyProxyId !== boundProxyId &&
+          claimedProxyIds.has(acc.quota.stickyProxyId)
+        ) {
+          const nextQuota: AccountQuotaState = {
+            ...acc.quota,
+            stickyProxyId: null,
+            stickyProxyName: null,
+            stickyExitIp: null,
+          }
+          await this.database.execute(
+            "UPDATE accounts SET quota_json = ?, updated_at = ? WHERE id = ?",
+            [JSON.stringify(nextQuota), nowIso, acc.id]
+          )
+          clearedCount++
         }
       }
     }
-    const lockedCountry =
-      acc.quota.stickyCountryLocked && acc.quota.stickyCountry
-        ? acc.quota.stickyCountry.trim().toUpperCase()
-        : ""
-    const existingCountry = (acc.quota.stickyCountry || "").trim().toUpperCase()
-    const incomingCountry = (proxy.country || "").trim().toUpperCase()
-    // NEVER pin a restricted-country proxy (e.g. RU/BY/CN) onto a Western geo-restricted AI account!
-    if (isWesternGeoAcc && incomingCountry && restrictedCountries.has(incomingCountry)) {
-      return
-    }
-    // NEVER overwrite a user-locked country with a proxy from a different country!
-    if (lockedCountry && incomingCountry && incomingCountry !== lockedCountry) {
-      return
-    }
-    // In "auto" ("🔒 1 страна · 1 прокси"), NEVER let background quota probes migrate an account
-    // out of its established non-restricted stickyCountry onto a random foreign country!
-    if (
-      !options?.provenByModel &&
-      acc.proxyMode === "auto" &&
-      existingCountry &&
-      !(isWesternGeoAcc && restrictedCountries.has(existingCountry)) &&
-      incomingCountry &&
-      incomingCountry !== existingCountry
-    ) {
-      return
-    }
-    const nextCountry =
-      lockedCountry ||
-      incomingCountry ||
-      (isWesternGeoAcc && existingCountry && restrictedCountries.has(existingCountry) ? null : existingCountry || null)
-    const resolvedExitIp =
-      (await this.proxies.getProxyKnownExitIpById(proxy.id)) ||
-      (acc.quota.stickyProxyId === proxy.id ? acc.quota.stickyExitIp || null : null)
-    if (
-      acc.quota.stickyProxyId === proxy.id &&
-      acc.quota.stickyProxyName === proxy.name &&
-      acc.quota.stickyCountry === nextCountry &&
-      (acc.quota.stickyExitIp || null) === resolvedExitIp
-    ) {
-      return
-    }
-    await this.updateAccount(accountId, {
-      quota: {
-        stickyProxyId: proxy.id,
-        stickyProxyName: proxy.name,
-        stickyExitIp: resolvedExitIp,
-        stickyCountry: nextCountry,
-        stickyCountryLocked: Boolean(acc.quota.stickyCountryLocked),
-      },
-    })
+
+    return { clearedCount }
   }
 
   /**
@@ -1456,6 +1750,25 @@ export class AccountManager {
     latencyMs: number
     error?: string
   }> {
+    const existing = this.inFlightRefreshes.get(accountId)
+    if (existing) return existing
+    const task = this.executeRefreshAccountQuotaAndModels(accountId).finally(() => {
+      if (this.inFlightRefreshes.get(accountId) === task) {
+        this.inFlightRefreshes.delete(accountId)
+      }
+    })
+    this.inFlightRefreshes.set(accountId, task)
+    return task
+  }
+
+  private async executeRefreshAccountQuotaAndModels(accountId: string): Promise<{
+    ok: boolean
+    account: Awaited<ReturnType<AccountManager["sanitize"]>> | null
+    discoveredModels: string[]
+    statusCode: number
+    latencyMs: number
+    error?: string
+  }> {
     let acc = await this.getById(accountId)
     if (!acc) {
       return {
@@ -1556,6 +1869,10 @@ export class AccountManager {
             return res
           } catch (err) {
             lastErr = err
+            const msgLower = err instanceof Error ? err.message.toLowerCase() : ""
+            if (/уникальным выходным ip|уникальным ip|1 ip не может обслуживать|1 ip может обслуживать/i.test(msgLower)) {
+              throw err
+            }
           }
         }
         if (lastRes) return lastRes
@@ -2506,17 +2823,13 @@ export class AccountManager {
               method: "GET",
               headers: claudeHeaders,
               timeoutMs: 8_000,
-              preferredProxyMode: acc.proxyMode,
-              preferredProxyId: acc.proxyId,
-              ownerUserId: acc.ownerUserId,
+              ...proxyRouteOpts,
             }),
             this.proxies.routedFetch("https://api.anthropic.com/api/oauth/usage", {
               method: "GET",
               headers: claudeHeaders,
               timeoutMs: 8_000,
-              preferredProxyMode: acc.proxyMode,
-              preferredProxyId: acc.proxyId,
-              ownerUserId: acc.ownerUserId,
+              ...proxyRouteOpts,
             }),
           ])
           if (profRes.response.ok) {
@@ -2619,9 +2932,7 @@ export class AccountManager {
             method: "GET",
             headers: whamHeaders,
             timeoutMs: 8_000,
-            preferredProxyMode: acc.proxyMode,
-            preferredProxyId: acc.proxyId,
-            ownerUserId: acc.ownerUserId,
+            ...proxyRouteOpts,
           })
           if (whamRes.response.ok) {
             const w = (await whamRes.response.json()) as {
@@ -2975,9 +3286,9 @@ export class AccountManager {
   }> {
     try {
       let effectiveProxyUrl: string | undefined
-      let resolvedProxyId: string | null = null
-      let resolvedProxyCountry: string | null = null
+      let resolvedProxy: { id: string; name: string; country?: string } | null = null
       if (acc.proxyMode !== "direct") {
+        const ipConstraints = await this.getSameServiceIpConstraints(acc.provider, acc.id)
         const preRoute = await this.proxies
           .resolveGoogleCleanRoute({
             preferredProxyMode: acc.proxyMode,
@@ -2985,13 +3296,19 @@ export class AccountManager {
             stickyProxyId: acc.quota.stickyProxyId,
             stickyCountry: acc.quota.stickyCountry,
             strictCountry: Boolean(acc.quota.stickyCountryLocked),
+            avoidProxyIds: ipConstraints.usedProxyIds,
+            blockedExitIps: ipConstraints.blockedExitIps,
+            blockDirectForSameService: ipConstraints.directUsed,
             ownerUserId: acc.ownerUserId,
           })
           .catch(() => null)
         if (preRoute?.effectiveProxyUrl) effectiveProxyUrl = preRoute.effectiveProxyUrl
         if (preRoute?.proxy) {
-          resolvedProxyId = preRoute.proxy.id
-          resolvedProxyCountry = preRoute.proxy.country || null
+          resolvedProxy = {
+            id: preRoute.proxy.id,
+            name: preRoute.proxy.name,
+            country: preRoute.proxy.country || undefined,
+          }
         }
       }
 
@@ -3239,10 +3556,6 @@ export class AccountManager {
         lastError: "",
         quota: {
           ...freshAcc.quota,
-          ...(resolvedProxyId && acc.proxyMode !== "direct" ? { stickyProxyId: resolvedProxyId } : {}),
-          ...(resolvedProxyCountry && !freshAcc.quota.stickyCountry && acc.proxyMode !== "direct"
-            ? { stickyCountry: resolvedProxyCountry }
-            : {}),
           subscriptionName: subscriptionName || freshAcc.quota.subscriptionName,
           overallRemainingPct: overallPct,
           fiveHourRemainingPct: avg5h,
@@ -3256,9 +3569,14 @@ export class AccountManager {
         },
       }))!
 
+      if (resolvedProxy && acc.proxyMode !== "direct") {
+        await this.pinStickyProxy(acc.id, resolvedProxy)
+      }
+      const finalAcc = (await this.getById(acc.id)) || updated
+
       return {
         ok: true,
-        account: await this.sanitize(updated),
+        account: await this.sanitize(finalAcc),
         discoveredModels: discovered,
         statusCode: 200,
         latencyMs: Date.now() - started,

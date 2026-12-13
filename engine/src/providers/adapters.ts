@@ -1452,7 +1452,10 @@ export async function invokeUpstreamChat(params: {
   } catch (err) {
     const altUrl = buildAlternateCloudCodeUrl(built.url)
     const msgLower = err instanceof Error ? err.message.toLowerCase() : ""
-    const isProxyPoolExhausted = msgLower.includes("all proxy") || msgLower.includes("failover budget")
+    const isProxyPoolExhausted =
+      msgLower.includes("all proxy") ||
+      msgLower.includes("failover budget") ||
+      /уникальным выходным ip|уникальным ip|1 ip не может обслуживать|1 ip может обслуживать/i.test(msgLower)
     if (!altUrl || params.signal?.aborted || isProxyPoolExhausted) throw err
     fetchRes = await params.proxies.routedFetch(altUrl, {
       method: "POST",
@@ -1679,7 +1682,10 @@ export async function* streamUpstreamChat(params: {
   } catch (err) {
     const altUrl = buildAlternateCloudCodeUrl(built.url)
     const msgLower = err instanceof Error ? err.message.toLowerCase() : ""
-    const isProxyPoolExhausted = msgLower.includes("all proxy") || msgLower.includes("failover budget")
+    const isProxyPoolExhausted =
+      msgLower.includes("all proxy") ||
+      msgLower.includes("failover budget") ||
+      /уникальным выходным ip|уникальным ip|1 ip не может обслуживать|1 ip может обслуживать/i.test(msgLower)
     if (!altUrl || params.signal?.aborted || isProxyPoolExhausted) throw err
     fetchRes = await params.proxies.routedFetch(altUrl, {
       method: "POST",

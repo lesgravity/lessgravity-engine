@@ -6,7 +6,7 @@ import { executePluginHooks } from "../plugins/hooks-runner.js"
 import type { PluginManager } from "../plugins/manager.js"
 import { PluginMcpRuntime } from "../plugins/mcp-client.js"
 import type { InstalledPlugin } from "../plugins/types.js"
-import { isSubscriptionBilling } from "../providers/catalog.js"
+import { isSubscriptionBilling, parseProviderModelRef } from "../providers/catalog.js"
 import { looksLikeSimpleChat, type OrchestratorStage } from "../providers/orchestrator.js"
 import { pricingRegistry, resolveEffectiveContextWindow } from "../providers/pricing.js"
 import type { GatewayRouter } from "../providers/router.js"
@@ -4613,28 +4613,16 @@ export class AgentSessionRunner {
       }
 
       const stepLatencyMs = Date.now() - stepStartedAt
-      const usedAccount = accountId
-        ? await this.database.queryOne<{ auth_type?: string; quota_json?: string }>(
-            "SELECT auth_type, quota_json FROM accounts WHERE id = ?",
-            [accountId]
-          )
-        : undefined
-      let accountCurrency = "USD"
-      if (usedAccount?.quota_json) {
-        try {
-          const q = JSON.parse(String(usedAccount.quota_json)) as { billing?: { balanceCurrency?: string } }
-          if (q.billing?.balanceCurrency) accountCurrency = q.billing.balanceCurrency
-        } catch {
-          // ignore
-        }
-      }
+      const accountCostCtx = accountId ? await this.router.getAccountCostContext(accountId) : null
+      const accountCurrency = accountCostCtx?.accountCurrency || "USD"
       const stepResolvedCost = provider
         ? pricingRegistry.resolveRequestCost({
             modelId: resolvedModel,
             provider,
-            authType: usedAccount?.auth_type,
+            authType: accountCostCtx?.authType,
             usage,
             accountCurrency,
+            baseUrl: accountCostCtx?.baseUrl,
           })
         : { costUsd: 0, costNative: 0, costCurrency: "USD", costSource: "estimated" as const }
       const stepCostUsd = stepResolvedCost.costUsd
@@ -4693,7 +4681,11 @@ export class AgentSessionRunner {
           ...usage,
           latencyMs: stepLatencyMs,
           finishReason: lastFinishReason,
-          billingMode: provider && isSubscriptionBilling(provider) ? "subscription" : "per_token",
+          billingMode:
+            stepResolvedCost.costSource === "subscription" ||
+            (provider && isSubscriptionBilling(provider, { authType: accountCostCtx?.authType }))
+              ? "subscription"
+              : "per_token",
           ...(isFinalStepOfRun ? { turnDurationMs: Date.now() - runStartedAt } : {}),
           ...(shouldRunReviewerPass || shouldAdvanceGraphStage ? { internalDraft: true } : {}),
           ...(thinkingSignatureAcc ? { thinkingSignature: thinkingSignatureAcc } : {}),
@@ -6277,10 +6269,10 @@ export class AgentSessionRunner {
       return { effectiveModel: raw }
     }
 
-    // Support explicit `provider:model` prefix
-    const colonIdx = raw.indexOf(":")
-    const explicitProvider = colonIdx > 0 ? raw.slice(0, colonIdx).trim().toLowerCase() : ""
-    const modelPart = colonIdx > 0 ? raw.slice(colonIdx + 1).trim() : raw
+    // Support explicit `provider:model` prefix while preserving colons inside local/GGUF/Ollama model IDs
+    const parsedRef = parseProviderModelRef(raw)
+    const explicitProvider = parsedRef.provider || ""
+    const modelPart = parsedRef.model
     const needle = modelPart.toLowerCase()
 
     const matchEntry = (m: (typeof catalog)[number]): boolean => {
@@ -6289,6 +6281,7 @@ export class AgentSessionRunner {
       }
       if (m.id.toLowerCase() === needle) return true
       if ((m.displayName || "").toLowerCase() === needle) return true
+      if (m.rawModelIds?.some((rawId) => rawId.toLowerCase() === needle)) return true
       if (m.effortVariants) {
         for (const variantId of Object.values(m.effortVariants)) {
           if (String(variantId || "").toLowerCase() === needle) return true

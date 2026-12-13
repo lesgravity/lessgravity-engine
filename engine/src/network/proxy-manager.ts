@@ -131,7 +131,7 @@ const GOOGLE_AI_HOSTS = new Set([
   "generativelanguage.googleapis.com",
 ])
 const GOOGLE_GEO_CACHE_TTL_MS = 30 * 60 * 1000
-const GOOGLE_REGION_PENALTY_SEC = 600
+const GOOGLE_PROVEN_TTL_MS = 60 * 60 * 1000
 const GEO_RESTRICTED_AI_HOSTS = [
   "googleapis.com",
   "anthropic.com",
@@ -270,13 +270,10 @@ const GEO_BLOCK_SIGNATURES = [
   "unsupported_country",
   "unsupported_location",
   "country, region, or territory not supported",
-  "access denied",
   "region not supported",
   "region is not supported",
   "not available in your country",
   "not currently available in your location",
-  "not eligible for antigravity",
-  "account is ineligible",
   "user location is not supported",
   "location is not supported",
   "cf-error-details",
@@ -466,17 +463,38 @@ export class ProxyManager {
         }
       }
     }
-    // Clear legacy false-positive `www.google.com` `(hl=ru)` blocks and legacy sing-box Reality errors on startup
+    // Recover all proxies previously poisoned by false geo/canary/WAF blocks (400/403/451/hl=/cloudflare/access denied)
+    const POISON_ERR_RE = /\(hl=|geo|canary|waf|403|400|451|location|region|country|cloudflare|access denied|eligible/i
     for (const p of existing) {
-      const gGeo = p.verifiedDomains[GOOGLE_GEO_CACHE_KEY]
-      if (gGeo?.blockedReason && /\(hl=/i.test(gGeo.blockedReason)) {
-        const cleaned = { ...p.verifiedDomains }
-        delete cleaned[GOOGLE_GEO_CACHE_KEY]
-        for (const h of GOOGLE_AI_HOSTS) {
-          if (cleaned[h]?.blockedReason && /\(hl=/i.test(cleaned[h].blockedReason!)) {
-            delete cleaned[h]
-          }
+      let vdChanged = false
+      const cleaned: Record<string, DomainVerification> = {}
+      for (const [k, v] of Object.entries(p.verifiedDomains || {})) {
+        const isPoisonEntry =
+          v &&
+          v.ok === false &&
+          (k === GOOGLE_GEO_CACHE_KEY ||
+            v.statusCode === 400 ||
+            v.statusCode === 403 ||
+            v.statusCode === 451 ||
+            (v.blockedReason ? POISON_ERR_RE.test(v.blockedReason) : false))
+        if (isPoisonEntry) {
+          vdChanged = true
+          continue
         }
+        cleaned[k] = v
+      }
+      const isPoisonedProxy =
+        p.healthStatus === "blocked" ||
+        (Boolean(p.cooldownUntil) && POISON_ERR_RE.test(p.lastError || "")) ||
+        (p.healthStatus === "degraded" && POISON_ERR_RE.test(p.lastError || ""))
+      if (isPoisonedProxy) {
+        await this.database.execute(
+          `UPDATE proxies
+           SET health_status = 'unchecked', cooldown_until = NULL, fail_count = 0, last_error = '', verified_domains_json = ?
+           WHERE id = ?`,
+          [JSON.stringify(cleaned), p.id]
+        )
+      } else if (vdChanged) {
         await this.database.execute(
           "UPDATE proxies SET verified_domains_json = ?, cooldown_until = NULL, fail_count = 0 WHERE id = ?",
           [JSON.stringify(cleaned), p.id]
@@ -1089,6 +1107,8 @@ export class ProxyManager {
                 ok: false,
                 statusCode: 0,
                 latencyMs: trace.latencyMs,
+                domainOnly: true,
+                domainCooldownSec: 60,
                 error: trace.error || "Proxy liveness probe timeout",
               }).catch(() => {})
             }
@@ -1337,11 +1357,8 @@ export class ProxyManager {
       const wrongLockedCountry = Boolean(strictCountry && pinnedCountry && pinnedCountry !== stickyCountry)
       const restrictedSticky = Boolean(geoRestrictedTarget && pinnedCountry && RESTRICTED_ORIGIN_COUNTRIES.has(pinnedCountry))
       const dc = pinned?.verifiedDomains[hostname]
-      const gGeo = isGoogleAiTarget ? pinned?.verifiedDomains[GOOGLE_GEO_CACHE_KEY] : undefined
-      const domainCooled = Boolean(dc?.cooldownUntil && Date.parse(dc.cooldownUntil) > nowMs)
-      const googleGeoCooled = Boolean(
-        isGoogleAiTarget && gGeo && !gGeo.ok && gGeo.cooldownUntil && Date.parse(gGeo.cooldownUntil) > nowMs
-      )
+      const isNonTransportStatus = dc?.statusCode === 400 || dc?.statusCode === 403 || dc?.statusCode === 451
+      const domainCooled = Boolean(dc?.cooldownUntil && !isNonTransportStatus && Date.parse(dc.cooldownUntil) > nowMs)
       const pinnedAlive =
         pinned &&
         pinned.enabled &&
@@ -1350,7 +1367,6 @@ export class ProxyManager {
         !wrongLockedCountry &&
         !restrictedSticky &&
         !domainCooled &&
-        !googleGeoCooled &&
         !(pinned.cooldownUntil && Date.parse(pinned.cooldownUntil) > nowMs) &&
         !(isSingboxProtocol(pinned.protocol) && !this.singbox.getStatus().running)
       if (pinnedAlive) {
@@ -1361,12 +1377,16 @@ export class ProxyManager {
       }
     }
 
-    if (matchedRule?.strategy === "direct" && options?.preferredProxyMode !== "pool") {
+    if (
+      matchedRule?.strategy === "direct" &&
+      options?.preferredProxyMode !== "pool" &&
+      !(options?.blockDirectForSameService && !isLoopbackTarget)
+    ) {
       return { mode: "direct", proxy: null, effectiveProxyUrl: null, forceIpv4, dohEnabled, matchedRule }
     }
     if (matchedRule?.strategy === "specific_proxy" && matchedRule.proxyId) {
       const bound = await this.getProxyById(matchedRule.proxyId)
-      if (bound && bound.enabled && !excluded.has(bound.id)) {
+      if (bound && bound.enabled && !excluded.has(bound.id) && !ipGuard.isBlocked(bound)) {
         const url = this.getEffectiveProxyUrl(bound)
         if (url) return { mode: "proxy", proxy: bound, effectiveProxyUrl: url, forceIpv4, dohEnabled, matchedRule }
       }
@@ -1421,11 +1441,8 @@ export class ProxyManager {
           return false
         }
         const dc = p.verifiedDomains[hostname]
-        if (dc?.cooldownUntil && new Date(dc.cooldownUntil).getTime() > now) return false
-        if (isGoogleAiTarget) {
-          const gGeo = p.verifiedDomains[GOOGLE_GEO_CACHE_KEY]
-          if (gGeo && !gGeo.ok && gGeo.cooldownUntil && new Date(gGeo.cooldownUntil).getTime() > now) return false
-        }
+        const isNonTransportStatus = dc?.statusCode === 400 || dc?.statusCode === 403 || dc?.statusCode === 451
+        if (dc?.cooldownUntil && !isNonTransportStatus && new Date(dc.cooldownUntil).getTime() > now) return false
         if (isSingboxProtocol(p.protocol) && !this.singbox.getStatus().running) return false
         return true
       })
@@ -1518,18 +1535,10 @@ export class ProxyManager {
         } else if (options?.preferredProxyMode === "auto") {
           // Mode "auto" ("🔒 1 страна · 1 прокси"): stay inside `stickyCountry` while it has usable
           // unique-IP proxies. Escape to another non-restricted country ONLY when:
-          //  1) Another country has an already Tier-0 model-proven route (`__google_proven__`), OR
-          //  2) `stickyCountry` has ZERO proxies with a unique IP (all occupied by another account of same service), OR
-          //  3) Caller explicitly enabled `allowCrossCountryFallback` after exhausting every `stickyCountry` node!
-          const provenElsewhere = isGoogleAiTarget
-            ? allCandidates.filter((p) => Boolean(p.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]?.ok))
-            : []
-          const sameCountryHasProven =
-            !isGoogleAiTarget || sameCountryNodes.some((p) => Boolean(p.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]?.ok))
-          if (sameCountryNodes.length > 0 && (provenElsewhere.length === 0 || sameCountryHasProven)) {
+          //  1) `stickyCountry` has ZERO proxies with a unique IP (all occupied by another account of same service), OR
+          //  2) Caller explicitly enabled `allowCrossCountryFallback` after exhausting every `stickyCountry` node!
+          if (sameCountryNodes.length > 0) {
             candidates = sameCountryNodes
-          } else if (provenElsewhere.length > 0) {
-            candidates = provenElsewhere
           } else if (!sameCountryHasAnyUniqueIpProxy && allCandidates.length > 0) {
             candidates = allCandidates
           } else if (geoRestrictedTarget) {
@@ -1559,10 +1568,16 @@ export class ProxyManager {
             if (options?.stickyProxyId && p.id === options.stickyProxyId) {
               s += 100_000
             }
-            // 1b. Tier-0 model-proven route ("proof beats speed"): a proxy that actually delivered
-            // a 200 OK model answer outranks merely probed or unchecked proxies.
-            if (isGoogleAiTarget && p.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]?.ok) {
-              s += 25_000
+            // 1b. Model-proven tie-breaker (60m TTL): helpful signal, never a single-proxy monopoly.
+            if (isGoogleAiTarget) {
+              const proven = p.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]
+              const provenFresh =
+                proven?.ok &&
+                proven.checkedAt &&
+                now - Date.parse(proven.checkedAt) < GOOGLE_PROVEN_TTL_MS
+              if (provenFresh) {
+                s += 2_000
+              }
             }
             // 2. Same-country failover: if pinned proxy or locked pool died, prefer same country
             const pCountry = (p.country || detectCountryFromName(p.name)).toUpperCase()
@@ -1586,8 +1601,8 @@ export class ProxyManager {
             if (dc?.ok) s += 1_500
             if (isGoogleAiTarget) {
               const gGeo = p.verifiedDomains[GOOGLE_GEO_CACHE_KEY]
-              if (gGeo?.ok) s += 3_000
-              else if (gGeo && !gGeo.ok) s -= 6_000
+              if (gGeo?.ok) s += 1_500
+              else if (gGeo && !gGeo.ok && gGeo.cooldownUntil && Date.parse(gGeo.cooldownUntil) > now) s -= 500
             }
             if (p.healthStatus === "healthy") s += 400
             if (p.healthStatus === "unchecked") s += 150
@@ -1706,8 +1721,8 @@ export class ProxyManager {
         Math.min(3600, baseCooldown * Math.pow(2, Math.min(4, Math.max(0, failCount - 1))))
       const until = new Date(now.getTime() + backoffSec * 1000).toISOString()
       domainCooldown = until
-      // Immediately cool down a dead/timed-out proxy on its FIRST hard transport failure (failCount >= 1)
-      // so subsequent chat requests never walk back into the exact same dead VPN routers!
+      // Immediately cool down a genuinely dead/timed-out proxy on a real request's hard transport failure
+      // (background warmup/canary probes pass `domainOnly: true` so they never globally degrade proxies!)
       if (!outcome.domainOnly && (isHardTransportFail || failCount >= 2)) cooldownUntil = until
     }
 
@@ -1791,56 +1806,19 @@ export class ProxyManager {
   }
 
   /**
-   * Penalizes a proxy that returned an actual regional refusal (`400 User location is not supported`,
-   * `403 UNSUPPORTED_LOCATION`, or `451`), clears any proven flag, and cuts pooled keep-alive tunnels.
+   * Safe no-op for legacy callers: regional/geo responses are account or bypass issues, NOT proxy failures.
+   * Only cuts pooled keep-alive tunnels without setting any cooldown or poisoning verifiedDomains.
    */
   async penalizeProxyGeoBlock(
     proxyId: string,
-    hostname: string,
-    statusCode: number,
-    latencyMs: number,
-    reason?: string
+    _hostname: string,
+    _statusCode: number,
+    _latencyMs: number,
+    _reason?: string
   ): Promise<void> {
     const proxy = await this.getProxyById(proxyId)
     if (!proxy) return
-    const exitIp = this.getKnownExitIp(proxy)
-    const siblingIds = exitIp ? await this.getSiblingProxyIdsByExitIp(proxyId, exitIp) : []
-    const targetIds = [proxyId, ...siblingIds]
-
-    const now = new Date()
-    const nowIso = now.toISOString()
-    const untilIso = new Date(now.getTime() + GOOGLE_REGION_PENALTY_SEC * 1000).toISOString()
-    const hostLower = hostname.toLowerCase()
-    const errMsg = (reason || `Geo-blocked (HTTP ${statusCode})`).slice(0, 220)
-    const entry: DomainVerification = {
-      ok: false,
-      statusCode,
-      latencyMs,
-      checkedAt: nowIso,
-      blockedReason: errMsg,
-      cooldownUntil: untilIso,
-    }
-
-    for (const pid of targetIds) {
-      const targetProxy = pid === proxyId ? proxy : await this.getProxyById(pid)
-      if (!targetProxy) continue
-      this.cutProxyTunnels(targetProxy)
-      const verified = { ...targetProxy.verifiedDomains }
-      verified[hostLower] = entry
-      if (GOOGLE_AI_HOSTS.has(hostLower) || hostLower === "upstream") {
-        delete verified[GOOGLE_PROVEN_CACHE_KEY]
-        verified[GOOGLE_GEO_CACHE_KEY] = entry
-        verified[GOOGLE_CLOUDCODE_HOST] = entry
-        verified[GOOGLE_CLOUDCODE_ALT_HOST] = entry
-        verified["generativelanguage.googleapis.com"] = entry
-      }
-      await this.database.execute(
-        `UPDATE proxies SET
-          verified_domains_json = ?, last_checked_at = ?, updated_at = ?
-         WHERE id = ?`,
-        [JSON.stringify(verified), nowIso, nowIso, pid]
-      )
-    }
+    this.cutProxyTunnels(proxy)
   }
 
   /**
@@ -1928,9 +1906,9 @@ export class ProxyManager {
    * 2. End-to-end TLS + HTTP `POST /v1internal:loadCodeAssist` reachability check against `daily-cloudcode-pa.googleapis.com`.
    */
   async probeProxyGoogleGeo(proxy: ProxyRecord, timeoutMs = 4500): Promise<GoogleGeoProbeResult> {
-    // Respect already model-proven proxies if checked recently
+    // Respect already model-proven proxies if checked recently (60m TTL)
     const proven = proxy.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]
-    if (proven?.ok && proven.checkedAt && Date.now() - Date.parse(proven.checkedAt) < GOOGLE_GEO_CACHE_TTL_MS) {
+    if (proven?.ok && proven.checkedAt && Date.now() - Date.parse(proven.checkedAt) < GOOGLE_PROVEN_TTL_MS) {
       return {
         ok: true,
         blocked: false,
@@ -1992,14 +1970,15 @@ export class ProxyManager {
       if (RESTRICTED_ORIGIN_COUNTRIES.has(exitCountry)) {
         return {
           ok: false,
-          blocked: true,
+          blocked: false,
           hl: exitCountry.toLowerCase(),
           latencyMs: Date.now() - started,
-          error: `Выходной регион прокси «${proxy.name}» (${exitCountry}${trace.ip ? `, ${trace.ip}` : ""}) не поддерживается Google`,
+          error: `Выходной регион прокси «${proxy.name}» (${exitCountry}${trace.ip ? `, ${trace.ip}` : ""}) относится к ограниченным регионам`,
         }
       }
 
-      // End-to-end TLS + HTTP carry verification against Google Cloud Code PA
+      // End-to-end TLS + HTTP connectivity verification against Google Cloud Code PA
+      // (connectivity only: any HTTP < 500 including 400/401/403/404/451 proves the proxy reaches Google cleanly!)
       const ccBudget = Math.max(1800, timeoutMs - (Date.now() - started))
       const { response: ccRes } = await this.executeSingleRoutedFetch(
         `https://${GOOGLE_CLOUDCODE_HOST}/v1internal:loadCodeAssist`,
@@ -2017,20 +1996,7 @@ export class ProxyManager {
           skipRecordOutcome: true,
         }
       )
-      const ccText = (await ccRes.text().catch(() => "")).slice(0, 2048).toLowerCase()
-      if (
-        ccRes.status === 451 ||
-        ccText.includes("user location is not supported") ||
-        ccText.includes("unsupported_location")
-      ) {
-        return {
-          ok: false,
-          blocked: true,
-          hl: exitCountry.toLowerCase(),
-          latencyMs: Date.now() - started,
-          error: `Google Cloud Code API отклонил регион прокси «${proxy.name}» (${exitCountry})`,
-        }
-      }
+      await ccRes.text().catch(() => "")
       if (ccRes.status >= 500) {
         return {
           ok: false,
@@ -2094,12 +2060,12 @@ export class ProxyManager {
     const markGoogleProbeOutcome = async (proxyId: string, probe: GoogleGeoProbeResult): Promise<void> => {
       const payload = {
         ok: probe.ok,
-        statusCode: probe.ok ? 200 : probe.blocked ? 451 : 0,
+        statusCode: probe.ok ? 200 : 0,
         latencyMs: probe.latencyMs,
-        blocked: probe.blocked,
+        blocked: false,
         error: probe.error,
         domainOnly: true,
-        domainCooldownSec: probe.blocked ? 1800 : 120,
+        domainCooldownSec: 60,
       }
       await this.recordProxyOutcome(proxyId, GOOGLE_GEO_CACHE_KEY, payload)
       await this.recordProxyOutcome(proxyId, GOOGLE_CLOUDCODE_HOST, payload)
@@ -2568,6 +2534,8 @@ export class ProxyManager {
             ok: false,
             statusCode: 0,
             latencyMs: trace.latencyMs,
+            domainOnly: true,
+            domainCooldownSec: 60,
             error: trace.error || "Proxy liveness timeout",
           }).catch(() => {})
         }
@@ -2608,7 +2576,11 @@ export class ProxyManager {
         excludeProxyIds: options.excludeProxyIds,
       })
       const specGuard = await this.buildSameServiceIpGuard(options)
-      if (route.proxy && specGuard.blockedIps.size > 0 && !this.getKnownExitIp(route.proxy)) {
+      if (
+        route.proxy &&
+        (specGuard.blockedIps.size > 0 || (options.avoidProxyIds && options.avoidProxyIds.length > 0)) &&
+        !this.getKnownExitIp(route.proxy)
+      ) {
         const tr = await this.probeExitTrace(route, 2600).catch(() => null)
         if (tr?.ok && tr.ip) {
           this.noteProxyExitIp(route.proxy.id, tr.ip)
@@ -2753,10 +2725,9 @@ export class ProxyManager {
     const triedExitIps = new Set<string>()
     const triedSmartDnsIps = new Set<string>()
     const triedCarrierIps = new Set<string>()
-    const triedCarrierProxyKeys = new Set<string>()
     const geoBlockedExitIps = new Set<string>()
-    let geoBlockedProxyCount = 0
     let timeoutFailuresOnSub = 0
+    let attemptCounter = 0
     let lastError: unknown = null
     let lastGeoBlockedResult: RoutedFetchResult | null = null
 
@@ -2801,17 +2772,64 @@ export class ProxyManager {
           headers: res.response.headers,
         })
         if (isGeo && route.proxy) {
-          geoBlockedProxyCount++
-          await this.penalizeProxyGeoBlock(
-            route.proxy.id,
-            hostname,
-            st,
-            res.latencyMs,
-            `Geo-blocked (HTTP ${st})`
-          )
-          markProxyAndSameExitTried(route.proxy, true)
-          lastGeoBlockedResult = { ...res, response: rebuilt }
-          return { ok: false, geoBlocked: true }
+          // Regional/geo refusal on a WORKING proxy: NEVER penalize the proxy and NEVER rotate to another proxy!
+          // For Google Cloud Code PA, try carrier-SNI ONCE in-place on the EXACT SAME proxy before returning directly.
+          if (
+            isGoogleCloudCodeHost &&
+            !route.carrierSni &&
+            parsedUrl.protocol === "https:" &&
+            !options.signal?.aborted
+          ) {
+            options.onProgress?.({
+              phase: "carrier_sni",
+              message: `Пробуем carrier-SNI через ${route.proxy.name}...`,
+              proxyName: route.proxy.name,
+              attempt: attemptCounter,
+            })
+            try {
+              this.cutProxyTunnels(route.proxy)
+              const carrierRes = await this.executeSingleRoutedFetch(
+                url,
+                { ...route, carrierSni: GOOGLE_CARRIER_SNI_HOST },
+                { ...attemptOpts, skipRecordOutcome: true }
+              )
+              const cSt = carrierRes.response.status
+              if (cSt >= 200 && cSt < 300) {
+                this.proxyRequiresCarrierSni.add(route.proxy.id)
+                if (isGenerationCall && !options.skipRecordOutcome) {
+                  this.markProxyProven(route.proxy.id, hostname, carrierRes.latencyMs, {
+                    carrierSni: GOOGLE_CARRIER_SNI_HOST,
+                  }).catch(() => {})
+                }
+                return { ok: true, result: carrierRes }
+              }
+              if (cSt !== 400 && cSt !== 403 && cSt !== 451) {
+                return { ok: true, result: carrierRes }
+              }
+              const cText = await carrierRes.response.text()
+              const cLower = cText.toLowerCase()
+              const cIsGeo = cSt === 451 || GEO_BLOCK_SIGNATURES.some((sig) => cLower.includes(sig))
+              if (!cIsGeo) {
+                this.proxyRequiresCarrierSni.add(route.proxy.id)
+                return {
+                  ok: true,
+                  result: {
+                    ...carrierRes,
+                    response: new Response(cText, {
+                      status: cSt,
+                      statusText: carrierRes.response.statusText,
+                      headers: carrierRes.response.headers,
+                    }),
+                  },
+                }
+              }
+            } catch {
+              // carrier-SNI failed on this proxy; return original response without rotating proxy
+            }
+          } else if (route.carrierSni && route.proxy) {
+            this.proxyRequiresCarrierSni.delete(route.proxy.id)
+          }
+          return { ok: true, result: { ...res, response: rebuilt } }
         }
         if (isGeo && route.smartDnsIp) {
           const fbKey = route.carrierSni ? `${hostLower}@carrier:${route.carrierSni}` : hostname
@@ -2851,7 +2869,6 @@ export class ProxyManager {
     // PHASE 1: Sticky / proven / known-healthy proxies (same-country first, then cross-country fallback
     // when `!strictCountry` and stickyCountry is exhausted — deduplicated by exit IP!)
     const maxPhase1Attempts = 10
-    let attemptCounter = 0
     let allowCrossCountry = false
     let ipIsolationError: unknown = null
     for (let attempt = 0; attempt < maxPhase1Attempts; attempt++) {
@@ -2912,8 +2929,12 @@ export class ProxyManager {
       }
 
       // Strict runtime exit-IP verification when another active account of the same provider owns exit IP(s)
-      // and this proxy's exit IP hasn't been probed yet: trace BEFORE sending any upstream request!
-      if (route.proxy && fetchIpGuard.blockedIps.size > 0 && !this.getKnownExitIp(route.proxy)) {
+      // or avoids specific proxy IDs and this proxy's exit IP hasn't been probed yet: trace BEFORE sending!
+      if (
+        route.proxy &&
+        (fetchIpGuard.blockedIps.size > 0 || (options.avoidProxyIds && options.avoidProxyIds.length > 0)) &&
+        !this.getKnownExitIp(route.proxy)
+      ) {
         const tr = await this.probeExitTrace(route, 2400).catch(() => null)
         if (tr?.ok && tr.ip) {
           this.noteProxyExitIp(route.proxy.id, tr.ip)
@@ -2986,49 +3007,6 @@ export class ProxyManager {
         if (outcome.ok) return outcome.result
         if (preAppliedCarrierSni && route.proxy) {
           this.proxyRequiresCarrierSni.delete(route.proxy.id)
-        }
-
-        // On Google Cloud Code PA geo-refusal, retry on the EXACT SAME proxy with Google ESF carrier-SNI
-        // (`servername: generativelanguage.googleapis.com` + `Host: daily-cloudcode-pa.googleapis.com`, strictly
-        // verified against Google's `*.googleapis.com` cert) BEFORE switching to another proxy!
-        const carrierKey = route.proxy ? this.getKnownExitIp(route.proxy) || route.proxy.id : ""
-        const shouldTryCarrierSni = Boolean(
-          !preAppliedCarrierSni &&
-            outcome.geoBlocked &&
-            route.proxy &&
-            isGoogleCloudCodeHost &&
-            hasBudget() &&
-            (/gemini/i.test(route.proxy.name) || !triedCarrierProxyKeys.has(carrierKey))
-        )
-        if (shouldTryCarrierSni && route.proxy) {
-          triedCarrierProxyKeys.add(carrierKey)
-          options.onProgress?.({
-            phase: "carrier_sni",
-            message: `Пробуем carrier-SNI через ${route.proxy.name}...`,
-            proxyName: route.proxy.name,
-            attempt: attemptCounter,
-          })
-          try {
-            const carrierOutcome = await runRouteAttempt(
-              { ...route, carrierSni: GOOGLE_CARRIER_SNI_HOST },
-              { ...options, skipRecordOutcome: true }
-            )
-            if (carrierOutcome.ok) {
-              if (carrierOutcome.result.response.status >= 200 && carrierOutcome.result.response.status < 300) {
-                this.proxyRequiresCarrierSni.add(route.proxy.id)
-                // Clear the geo-block penalty recorded by the pre-carrier-SNI attempt so this working
-                // proxy stays pinned and promoted to Tier-0 proven instead of getting benched for 30m!
-                if (!options.skipRecordOutcome) {
-                  await this.markProxyProven(route.proxy.id, hostname, carrierOutcome.result.latencyMs, {
-                    carrierSni: GOOGLE_CARRIER_SNI_HOST,
-                  }).catch(() => {})
-                }
-              }
-              return carrierOutcome.result
-            }
-          } catch {
-            // carrier-SNI failed on this router; proceed to next route
-          }
         }
       } catch (err) {
         lastError = err
@@ -3189,7 +3167,7 @@ export class ProxyManager {
       return {
         ...finalGeoBlocked,
         geoBlockExhausted: true,
-        geoBlockedProxyCount,
+        geoBlockedProxyCount: 0,
         geoBlockedUniqueIps: geoBlockedExitIps.size,
       }
     }
@@ -3450,8 +3428,7 @@ export class ProxyManager {
     const started = Date.now()
     const hostLower = parsed.hostname.toLowerCase()
 
-    // For Google AI endpoints (Antigravity / Gemini), unauthenticated GET returns HTTP 404 even from RU IPs.
-    // Always run real Google GeoIP verification (`hl != ru`) instead of marking 404 as healthy!
+    // For Google AI endpoints (Antigravity / Gemini), check connectivity only — NEVER write a 30m geo ban!
     if (proxyId && GOOGLE_AI_HOSTS.has(hostLower)) {
       const proxy = await this.getProxyById(proxyId)
       if (proxy) {
@@ -3461,16 +3438,16 @@ export class ProxyManager {
           statusCode: geo.ok ? 200 : geo.blocked ? 451 : 0,
           latencyMs: geo.latencyMs,
           checkedAt: new Date().toISOString(),
-          blockedReason: geo.ok ? undefined : geo.error || "Google GeoIP check failed",
+          blockedReason: geo.ok ? undefined : geo.error || "Google connectivity check failed",
         }
         const outcomePayload = {
           ok: geo.ok,
           statusCode: result.statusCode,
           latencyMs: geo.latencyMs,
-          blocked: geo.blocked,
+          blocked: false,
           error: result.blockedReason,
           domainOnly: true,
-          domainCooldownSec: geo.blocked ? 1800 : 120,
+          domainCooldownSec: 60,
         }
         await this.recordProxyOutcome(proxyId, GOOGLE_GEO_CACHE_KEY, outcomePayload)
         await this.recordProxyOutcome(proxyId, hostLower, outcomePayload)
@@ -3512,7 +3489,9 @@ export class ProxyManager {
           ok,
           statusCode: response.status,
           latencyMs,
-          blocked: isGeoBlocked,
+          blocked: false,
+          domainOnly: true,
+          domainCooldownSec: isGeoBlocked ? 0 : 60,
           error: result.blockedReason,
         })
       }
@@ -3532,6 +3511,9 @@ export class ProxyManager {
           ok: false,
           statusCode: 0,
           latencyMs,
+          blocked: false,
+          domainOnly: true,
+          domainCooldownSec: 60,
           error: message,
         })
       }

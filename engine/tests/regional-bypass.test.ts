@@ -296,7 +296,7 @@ describe("Regional bypass (Smart-DNS, Cloudflare exit-trace, proven routes & fai
         credentials: { accessToken: "ya29.test", projectId: "aicode-consumers" },
       })
 
-      // Simulate NL returning HTTP 400 User location is not supported -> penalize NL
+      // Simulate NL returning HTTP 400 User location is not supported -> regional errors MUST NOT ban/rotate healthy proxies!
       await proxies.penalizeProxyGeoBlock(
         nlBefore.id,
         "daily-cloudcode-pa.googleapis.com",
@@ -305,7 +305,7 @@ describe("Regional bypass (Smart-DNS, Cloudflare exit-trace, proven routes & fai
         "User location is not supported for the API use."
       )
 
-      // 1) resolveRoute MUST NOT short-circuit onto the geo-blocked stickyProxyId (NL); it MUST pick proven SE!
+      // 1) resolveRoute MUST keep the working stickyProxyId (NL) instead of unfairly rotating away on a regional error!
       const resolved = await proxies.resolveRoute(
         "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
         {
@@ -315,16 +315,15 @@ describe("Regional bypass (Smart-DNS, Cloudflare exit-trace, proven routes & fai
         }
       )
       assert.equal(resolved.mode, "proxy")
-      assert.equal(resolved.proxy?.id, seBefore.id)
+      assert.equal(resolved.proxy?.id, nlBefore.id)
 
-      // 2) pinStickyProxy({ provenByModel: true }) MUST migrate the account off geo-blocked NL onto proven SE!
+      // 2) pinStickyProxy({ provenByModel: true }) still migrates cleanly when a new model-proven proxy is explicitly pinned!
       await accounts.pinStickyProxy(acc.id, seAfterSync, { provenByModel: true })
       const accMigrated = (await accounts.getById(acc.id))!
       assert.equal(accMigrated.quota.stickyProxyId, seBefore.id)
       assert.equal(accMigrated.quota.stickyCountry, "SE")
 
-      // 3) Even if ALL foreign proxies are temporarily on cooldown, resolveRoute MUST NOT disappear them
-      // and leak onto raw Russian `direct` ("being last is the punishment; disappearing is not")!
+      // 3) Even after geo error callbacks, proxies NEVER disappear onto raw Russian `direct`!
       proxies.smartDns.resolveSubstitutedAddresses = async () => []
       await proxies.penalizeProxyGeoBlock(seBefore.id, "daily-cloudcode-pa.googleapis.com", 400, 120, "temp bench")
       const fallbackRoute = await proxies.resolveRoute(

@@ -406,7 +406,7 @@ describe("OAuth auto-refresh lifecycle & proxy failover regression suite", () =>
       const updated = await proxies.updateSubscription(added.subscriptionId, { autoUpdateMinutes: 15 })
       assert.equal(updated?.autoUpdateMinutes, 15)
 
-      // Exit-IP sibling propagation: penalizing Node A with shared exit IP 31.59.85.3 must also penalize Node B
+      // Regional errors must NOT poison working proxies or their same-exit-IP siblings
       const all = await proxies.listProxies()
       const nodeA = all.find((p) => p.name === "NL-Node-A")!
       const nodeB = all.find((p) => p.name === "NL-Node-B")!
@@ -419,8 +419,10 @@ describe("OAuth auto-refresh lifecycle & proxy failover regression suite", () =>
         120,
         "User location is not supported"
       )
+      const nodeAAfter = (await proxies.getProxyById(nodeA.id))!
       const nodeBAfter = (await proxies.getProxyById(nodeB.id))!
-      assert.equal(nodeBAfter.verifiedDomains["daily-cloudcode-pa.googleapis.com"]?.ok, false)
+      assert.notEqual(nodeAAfter.verifiedDomains["daily-cloudcode-pa.googleapis.com"]?.ok, false)
+      assert.notEqual(nodeBAfter.verifiedDomains["daily-cloudcode-pa.googleapis.com"]?.ok, false)
 
       // Smart-DNS: sibling Google /16 (142.251.150.2) must classify as passthrough when Google authoritative prefixes are present
       const unlocker = new SmartDnsUnlocker()

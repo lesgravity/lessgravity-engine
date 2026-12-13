@@ -420,7 +420,7 @@ class PricingRegistry {
 
     if (
       isSubscriptionBilling(params.provider, { authType: params.authType }) ||
-      isLocalOrLanUrl(params.baseUrl)
+      (params.provider === "custom_openai" && isLocalOrLanUrl(params.baseUrl))
     ) {
       return { costUsd: 0, costNative: 0, costCurrency: currency, costSource: "subscription" }
     }
