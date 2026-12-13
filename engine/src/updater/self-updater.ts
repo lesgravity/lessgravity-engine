@@ -5,6 +5,10 @@ import {
   dockerPullImageViaSocket,
   dockerSocketJson,
 } from "./docker-socket.js"
+import {
+  cleanupOldLessgravityDockerArtifacts,
+  type DockerCleanupResult,
+} from "./docker-cleanup.js"
 
 const DOCKER_IMAGE_REPO = "ghcr.io/lesgravity/lessgravity-engine"
 
@@ -140,6 +144,20 @@ export class ServerSelfUpdater {
   async isSupported(): Promise<boolean> {
     const self = await this.detectSelfContainer()
     return Boolean(self)
+  }
+
+  /**
+   * Safely prunes old/dangling `lessgravity-engine` Docker images and stale stopped
+   * rollback/updater containers while strictly keeping the active container's image
+   * and all unrelated Docker containers/images untouched.
+   */
+  async cleanupOldArtifacts(): Promise<DockerCleanupResult> {
+    const self = await this.detectSelfContainer().catch(() => null)
+    const keepImageIds = self?.Image ? [self.Image] : []
+    return await cleanupOldLessgravityDockerArtifacts({
+      socketPath: this.socketPath,
+      keepImageIds,
+    })
   }
 
   /**

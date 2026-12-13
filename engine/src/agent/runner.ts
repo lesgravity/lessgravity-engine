@@ -79,9 +79,11 @@ import {
   PC_BRIDGE_TOOLS,
   SANDBOX_TOOLS,
   SESSION_TEMP_TOOLS,
+  SUBAGENT_COLLAB_TOOLS,
   TERMINAL_TOOLS,
   WEB_TOOLS,
 } from "./tools.js"
+import { SubagentCollaborationHub } from "./subagent-hub.js"
 import { webFetchUrl, webSearchQuery } from "./web-tools.js"
 
 export interface ProjectRecord {
@@ -161,6 +163,7 @@ export class AgentSessionRunner {
   /** sessionId -> runId of the run that currently owns the session (guards stale runs from clobbering state) */
   private readonly activeRunIds = new Map<string, string>()
   private readonly syncingSessions = new Set<string>()
+  private readonly subagentHub = new SubagentCollaborationHub()
   /** sessionId -> last time a live context snapshot was published to the UI. */
   private readonly contextPublishAt = new Map<string, number>()
   /** sessionId -> active interactive agent questionnaire waiting on user response */
@@ -3616,6 +3619,8 @@ export class AgentSessionRunner {
 
     const activeTerminals = this.terminals.listForSession(session.id).filter((t) => t.status !== "closed")
     const customSubagents = this.extractCustomSubagents(session)
+    const subagentCatalog = await this.getCompactAvailableModelsForSubagents(auth).catch(() => [])
+    const recentSubagentRuns = this.subagentHub.listRuns(session.id, tempInfo.path).slice(0, 8)
 
     const localClientPlugins = this.sessionClientPlugins.get(session.id)
     const pluginCtx = this.plugins
@@ -3629,6 +3634,22 @@ export class AgentSessionRunner {
     const dynamicTail = [
       memoryContext,
       activePlan ? `CURRENT_EXECUTION_PLAN:\n${this.formatPlanMarkdown(activePlan).trim()}` : "",
+      subagentCatalog.length > 0
+        ? `AVAILABLE_MODELS_FOR_SUBAGENTS (omit \`model\` in agent_delegate/agent_delegate_parallel to inherit your own current model, or choose any ID below):\n${subagentCatalog
+            .map(
+              (m) =>
+                `  - ${m.id}${m.displayName && m.displayName !== m.id ? ` (${m.displayName})` : ""} [${m.providers.join("/")}${m.avgQuotaPct !== null ? `, quota=${m.avgQuotaPct}%` : ""}]`
+            )
+            .join("\n")}`
+        : "",
+      recentSubagentRuns.length > 0
+        ? `SESSION_SUBAGENT_RUNS (inspect with \`subagent_read_chat\` or coordinate with \`subagent_send_message\`):\n${recentSubagentRuns
+            .map(
+              (r) =>
+                `  - ${r.name} (id=${r.subagentId}, role=${r.role}, model=${r.model}, status=${r.status}, msgs=${r.messageCount})`
+            )
+            .join("\n")}`
+        : "",
       customSubagents.length > 0
         ? `SESSION_CUSTOM_SUBAGENTS (invoke via \`agent_delegate\` or \`agent_delegate_parallel\` with agent_name):\n${customSubagents
             .map(
@@ -4862,7 +4883,12 @@ export class AgentSessionRunner {
                 tc.name,
                 args,
                 signal,
-                { activePlugins, mcpLookup: mcpDiscovered.lookup, appliedGlobRuleIds }
+                {
+                  activePlugins,
+                  mcpLookup: mcpDiscovered.lookup,
+                  appliedGlobRuleIds,
+                  parentModel: resolvedModel || currentSession.model,
+                }
               )
               if (
                 toolResult &&
@@ -5084,6 +5110,10 @@ export class AgentSessionRunner {
       mcpLookup?: Map<string, Parameters<PluginMcpRuntime["invokeTool"]>[0]>
       appliedGlobRuleIds?: Set<string>
       isSubagent?: boolean
+      parentModel?: string
+      subagentId?: string
+      subagentName?: string
+      subagentRole?: string
     }
   ): Promise<unknown> {
     const collectGlobRules = (touchedPath: string): string[] => {
@@ -5418,7 +5448,130 @@ export class AgentSessionRunner {
             model: a.model || null,
           }))
         )
-      return { ok: true, customSubagents: custom, pluginSubagents: pluginAgents }
+      const tempDir = this.getSessionTempInfo(latestSess).path
+      const availableModels = await this.getCompactAvailableModelsForSubagents(auth).catch(() => [])
+      const runs = this.subagentHub.listRuns(session.id, tempDir)
+      return {
+        ok: true,
+        parentModel: runCtx?.parentModel || latestSess.model,
+        availableModels,
+        runs,
+        customSubagents: custom,
+        pluginSubagents: pluginAgents,
+      }
+    }
+
+    if (name === "subagent_read_chat") {
+      const target = String(args.subagent_id || args.agent_name || args.name || "").trim()
+      if (!target) {
+        return { ok: false, error: "subagent_id (or agent name) is required." }
+      }
+      const tempDir = this.getSessionTempInfo(session).path
+      return this.subagentHub.readChat(session.id, target, {
+        lastMessages: typeof args.last_messages === "number" ? args.last_messages : undefined,
+        offset: typeof args.offset === "number" ? args.offset : undefined,
+        includeToolOutputs: args.include_tool_outputs !== false,
+        storageDir: tempDir,
+      })
+    }
+
+    if (name === "subagent_send_message") {
+      const to = String(args.to || "").trim()
+      const message = String(args.message || "").trim()
+      if (!to || !message) {
+        return { ok: false, error: "Both 'to' and 'message' are required." }
+      }
+      const fromId = runCtx?.subagentId || "parent"
+      const fromName = runCtx?.subagentName || "coordinator"
+      const fromRole = runCtx?.subagentRole || "Parent Agent"
+      const tempDir = this.getSessionTempInfo(session).path
+      const sent = this.subagentHub.sendMessage(
+        {
+          sessionId: session.id,
+          fromId,
+          fromName,
+          fromRole,
+          to,
+          message,
+        },
+        tempDir
+      )
+      if (!sent.ok || !sent.deliveredMessage) {
+        return sent
+      }
+      this.bus.publish({
+        type: "session.subagent",
+        userId: session.userId,
+        sessionId: session.id,
+        payload: {
+          runId,
+          subagentId: fromId,
+          agent: fromName,
+          role: fromRole,
+          status: "message",
+          to: sent.deliveredMessage.to,
+          messagePreview: sent.deliveredMessage.message.slice(0, 220),
+        },
+      })
+      const waitSec =
+        typeof args.wait_for_reply_sec === "number" && Number.isFinite(args.wait_for_reply_sec)
+          ? Math.max(0, Math.min(15, args.wait_for_reply_sec))
+          : 0
+      let reply = null
+      if (waitSec > 0) {
+        reply = await this.subagentHub.waitForReply(
+          session.id,
+          fromId,
+          fromName,
+          sent.deliveredMessage.to,
+          waitSec * 1000,
+          signal
+        )
+      }
+      return {
+        ok: true,
+        messageId: sent.deliveredMessage.id,
+        from: fromName,
+        to: sent.deliveredMessage.to,
+        target: sent.resolvedTarget,
+        ...(reply
+          ? {
+              reply: {
+                fromId: reply.fromId,
+                fromName: reply.fromName,
+                fromRole: reply.fromRole,
+                message: reply.message,
+                timestamp: reply.timestamp,
+              },
+            }
+          : waitSec > 0
+            ? { reply: null, note: `No reply received within ${waitSec}s; message remains queued in peer inbox.` }
+            : {}),
+      }
+    }
+
+    if (name === "subagent_read_messages") {
+      const readerId = runCtx?.subagentId || "parent"
+      const tempDir = this.getSessionTempInfo(session).path
+      const msgs = this.subagentHub.readMessages(session.id, readerId, {
+        readerName: runCtx?.subagentName || "coordinator",
+        onlyUnread: Boolean(args.only_unread),
+        limit: typeof args.limit === "number" ? args.limit : 25,
+        storageDir: tempDir,
+      })
+      return {
+        ok: true,
+        count: msgs.length,
+        messages: msgs.map((m) => ({
+          id: m.id,
+          fromId: m.fromId,
+          fromName: m.fromName,
+          fromRole: m.fromRole,
+          to: m.to,
+          message: m.message,
+          timestamp: m.timestamp,
+        })),
+      }
     }
 
     if (name === "agent_delegate") {
@@ -5436,6 +5589,7 @@ export class AgentSessionRunner {
         role: typeof args.role === "string" ? args.role : undefined,
         systemPrompt: typeof args.system_prompt === "string" ? args.system_prompt : undefined,
         model: typeof args.model === "string" ? args.model : undefined,
+        parentModel: runCtx?.parentModel || session.model,
         effort: typeof args.effort === "string" ? (args.effort as EffortLevel) : undefined,
         toolPreset,
         allowedTools: Array.isArray(args.allowed_tools) ? args.allowed_tools.map(String) : undefined,
@@ -5456,29 +5610,51 @@ export class AgentSessionRunner {
         return { ok: false, error: "tasks array with 1-5 subagent task objects is required." }
       }
       const sliced = rawTasks.slice(0, 5)
+      const parentModel = runCtx?.parentModel || session.model
+      // Pre-assign stable subagent IDs & roster so all parallel teammates know each other immediately!
+      const prepared = sliced.map((item, idx) => {
+        const subagentId = generateId("srun")
+        const rawPreset = typeof item.tool_preset === "string" ? item.tool_preset.toLowerCase() : undefined
+        const toolPreset =
+          rawPreset && ["read_only", "research", "coding", "full"].includes(rawPreset)
+            ? (rawPreset as SubagentToolPreset)
+            : undefined
+        const role = typeof item.role === "string" && item.role.trim() ? item.role.trim() : `Subagent #${idx + 1}`
+        const agentName =
+          typeof item.agent_name === "string" && item.agent_name.trim()
+            ? item.agent_name.trim()
+            : role.toLowerCase().replace(/[^a-z0-9-]+/g, "-") || `subagent-${idx + 1}`
+        return { item, idx, subagentId, toolPreset, role, agentName }
+      })
+      const peerRoster = prepared.map((p) => ({
+        subagentId: p.subagentId,
+        name: p.agentName,
+        role: p.role,
+        taskPreview: String(p.item.task || "").trim().slice(0, 140),
+      }))
       const results = await Promise.all(
-        sliced.map((item, idx) => {
-          const rawPreset = typeof item.tool_preset === "string" ? item.tool_preset.toLowerCase() : undefined
-          const toolPreset =
-            rawPreset && ["read_only", "research", "coding", "full"].includes(rawPreset)
-              ? (rawPreset as SubagentToolPreset)
-              : undefined
-          return this.runDelegatedSubagent(auth, session, runId, {
-            task: String(item.task || ""),
-            agentName: typeof item.agent_name === "string" ? item.agent_name : undefined,
-            role: typeof item.role === "string" ? item.role : `Subagent #${idx + 1}`,
-            systemPrompt: typeof item.system_prompt === "string" ? item.system_prompt : undefined,
-            model: typeof item.model === "string" ? item.model : undefined,
-            effort: typeof item.effort === "string" ? (item.effort as EffortLevel) : undefined,
-            toolPreset,
-            allowedTools: Array.isArray(item.allowed_tools) ? item.allowed_tools.map(String) : undefined,
-            readonly: toolPreset ? toolPreset === "read_only" || toolPreset === "research" : item.readonly !== false,
-            contextFiles: Array.isArray(item.context_files) ? item.context_files.map(String) : undefined,
-            maxSteps: typeof item.max_steps === "number" ? item.max_steps : 10,
+        prepared.map((p) =>
+          this.runDelegatedSubagent(auth, session, runId, {
+            subagentId: p.subagentId,
+            task: String(p.item.task || ""),
+            agentName: typeof p.item.agent_name === "string" ? p.item.agent_name : undefined,
+            role: p.role,
+            systemPrompt: typeof p.item.system_prompt === "string" ? p.item.system_prompt : undefined,
+            model: typeof p.item.model === "string" ? p.item.model : undefined,
+            parentModel,
+            effort: typeof p.item.effort === "string" ? (p.item.effort as EffortLevel) : undefined,
+            toolPreset: p.toolPreset,
+            allowedTools: Array.isArray(p.item.allowed_tools) ? p.item.allowed_tools.map(String) : undefined,
+            readonly: p.toolPreset
+              ? p.toolPreset === "read_only" || p.toolPreset === "research"
+              : p.item.readonly !== false,
+            contextFiles: Array.isArray(p.item.context_files) ? p.item.context_files.map(String) : undefined,
+            maxSteps: typeof p.item.max_steps === "number" ? p.item.max_steps : 10,
             activePlugins: runCtx?.activePlugins || [],
+            peerRoster,
             signal,
           })
-        })
+        )
       )
       return {
         ok: results.every((r) => r.ok),
@@ -6055,20 +6231,115 @@ export class AgentSessionRunner {
   }
 
   /**
-   * Runs an isolated subagent loop (own clean context window, max 15 steps, depth=1) to offload
-   * heavy exploration/analysis, invoke model-created custom subagents (`subagent_create` or inline),
-   * or invoke specialized plugin agents (`agents/*.md`).
+   * Returns a concise, live list of ready models available to the user for subagent delegation.
+   */
+  private async getCompactAvailableModelsForSubagents(auth: AuthContext): Promise<
+    Array<{
+      id: string
+      displayName: string
+      providers: string[]
+      avgQuotaPct: number | null
+    }>
+  > {
+    const catalog = await this.router.getUnifiedModelCatalog(auth)
+    return catalog
+      .filter((m) => m.accountsReady > 0 && m.id && m.id !== "auto")
+      .slice(0, 24)
+      .map((m) => ({
+        id: m.id,
+        displayName: m.displayName || m.id,
+        providers: m.providers,
+        avgQuotaPct: typeof m.avgQuotaPct === "number" ? Math.round(m.avgQuotaPct) : null,
+      }))
+  }
+
+  /**
+   * Resolves a subagent's requested model against the user's live available model catalog.
+   * - If unspecified (or "inherit" / "self"), inherits the parent agent's own active model.
+   * - Supports exact ID, `provider:model`, case-insensitive match, or displayName match.
+   * - If an unavailable/typo model is requested, falls back gracefully to `parentModel` with a note.
+   */
+  private async resolveSubagentModelSelection(
+    auth: AuthContext,
+    requestedModel: string | undefined,
+    parentModel: string
+  ): Promise<{ effectiveModel: string; fallbackNote?: string }> {
+    const raw = String(requestedModel || "").trim()
+    if (!raw || /^(?:inherit|self|same|default|parent)$/i.test(raw)) {
+      return { effectiveModel: parentModel }
+    }
+    if (raw === "auto") {
+      return { effectiveModel: "auto" }
+    }
+
+    const catalog = await this.router.getUnifiedModelCatalog(auth).catch(() => [])
+    if (catalog.length === 0) {
+      return { effectiveModel: raw }
+    }
+
+    // Support explicit `provider:model` prefix
+    const colonIdx = raw.indexOf(":")
+    const explicitProvider = colonIdx > 0 ? raw.slice(0, colonIdx).trim().toLowerCase() : ""
+    const modelPart = colonIdx > 0 ? raw.slice(colonIdx + 1).trim() : raw
+    const needle = modelPart.toLowerCase()
+
+    const matchEntry = (m: (typeof catalog)[number]): boolean => {
+      if (explicitProvider && !m.providers.some((p) => p.toLowerCase() === explicitProvider)) {
+        return false
+      }
+      if (m.id.toLowerCase() === needle) return true
+      if ((m.displayName || "").toLowerCase() === needle) return true
+      if (m.effortVariants) {
+        for (const variantId of Object.values(m.effortVariants)) {
+          if (String(variantId || "").toLowerCase() === needle) return true
+        }
+      }
+      return false
+    }
+
+    const readyHit = catalog.find((m) => m.accountsReady > 0 && matchEntry(m))
+    if (readyHit) {
+      return {
+        effectiveModel: explicitProvider ? `${explicitProvider}:${readyHit.id}` : readyHit.id,
+      }
+    }
+
+    const anyHit = catalog.find(matchEntry)
+    if (anyHit) {
+      return {
+        effectiveModel: explicitProvider ? `${explicitProvider}:${anyHit.id}` : anyHit.id,
+      }
+    }
+
+    // Check if an account supports wildcard models (e.g. openrouter / custom_openai / cliproxyapi)
+    const hasWildcard = catalog.some((m) => m.providers.includes("openrouter") || m.providers.includes("cliproxyapi"))
+    if (hasWildcard && explicitProvider) {
+      return { effectiveModel: raw }
+    }
+
+    return {
+      effectiveModel: parentModel,
+      fallbackNote: `Requested model '${raw}' is not currently available; inherited parent model '${parentModel}'.`,
+    }
+  }
+
+  /**
+   * Runs a collaborating subagent loop (own clean context window, max 15 steps, depth=1) with
+   * live model selection, peer chat inspection (`subagent_read_chat`), and live peer messaging
+   * (`subagent_send_message` / `subagent_read_messages`).
    */
   private async runDelegatedSubagent(
     auth: AuthContext,
     session: SessionRecord,
     parentRunId: string,
     opts: {
+      subagentId?: string
       task: string
       agentName?: string
       role?: string
       systemPrompt?: string
       model?: string
+      parentModel?: string
       effort?: EffortLevel
       toolPreset?: SubagentToolPreset
       allowedTools?: string[]
@@ -6076,6 +6347,7 @@ export class AgentSessionRunner {
       contextFiles?: string[]
       maxSteps: number
       activePlugins: InstalledPlugin[]
+      peerRoster?: Array<{ subagentId: string; name: string; role: string; taskPreview: string }>
       signal?: AbortSignal
     }
   ): Promise<{
@@ -6084,14 +6356,16 @@ export class AgentSessionRunner {
     agent: string
     role: string
     model: string
+    modelFallbackNote?: string
     toolPreset: SubagentToolPreset
     steps: number
     durationMs: number
     report: string
     error?: string
   }> {
-    const subagentId = generateId("srun")
+    const subagentId = opts.subagentId || generateId("srun")
     const startedAt = Date.now()
+    const defaultParentModel = (opts.parentModel || session.model || "auto").trim() || "auto"
     const task = opts.task.trim()
     if (!task) {
       return {
@@ -6099,7 +6373,7 @@ export class AgentSessionRunner {
         subagentId,
         agent: "subagent",
         role: opts.role || "Subagent",
-        model: opts.model || session.model,
+        model: opts.model || defaultParentModel,
         toolPreset: opts.toolPreset || "read_only",
         steps: 0,
         durationMs: 0,
@@ -6145,6 +6419,7 @@ export class AgentSessionRunner {
             ? new Set(pluginAgentHit.agent.tools.map((t) => t.toLowerCase()))
             : null
 
+    const collabToolNames = new Set(SUBAGENT_COLLAB_TOOLS.map((t) => t.name))
     const readOnlyFileTools = new Set([
       "sandbox_list_files",
       "sandbox_read_file",
@@ -6157,6 +6432,7 @@ export class AgentSessionRunner {
       "sandbox_git_diff",
       "session_temp_read",
       "session_temp_list",
+      ...collabToolNames,
     ])
     const researchTools = new Set([...readOnlyFileTools, "web_search", "web_fetch"])
     const basePool: CanonicalToolDefinition[] = [
@@ -6165,23 +6441,73 @@ export class AgentSessionRunner {
       ...(effectivePreset === "full"
         ? SESSION_TEMP_TOOLS
         : SESSION_TEMP_TOOLS.filter((t) => t.name === "session_temp_read" || t.name === "session_temp_list")),
+      ...SUBAGENT_COLLAB_TOOLS,
     ]
     const subTools = basePool.filter((t) => {
       if (effectivePreset === "read_only" && !readOnlyFileTools.has(t.name)) return false
       if (effectivePreset === "research" && !researchTools.has(t.name)) return false
       if (effectivePreset === "coding" && (t.name === "web_search" || t.name === "web_fetch")) return false
-      if (explicitAllowed && !explicitAllowed.has(t.name.toLowerCase())) return false
+      // Keep collaboration tools enabled even when an explicit tool whitelist is set unless they aren't desired
+      if (explicitAllowed && !collabToolNames.has(t.name) && !explicitAllowed.has(t.name.toLowerCase())) return false
       return true
     })
+
+    const requestedModel = opts.model || customHit?.model || pluginAgentHit?.agent.model
+    const modelSel = await this.resolveSubagentModelSelection(auth, requestedModel, defaultParentModel)
+    const subModel = modelSel.effectiveModel
+    const subEffort = opts.effort || (customHit?.effort || undefined)
+    let resolvedSubModel = subModel
+    let finalReport = ""
+    let stepsDone = 0
+
+    const tempDir = this.getSessionTempInfo(latestSess).path
+    this.subagentHub.registerRun(
+      {
+        sessionId: session.id,
+        subagentId,
+        agentName: agentLabel,
+        role: roleLabel,
+        model: subModel,
+        requestedModel: requestedModel || undefined,
+        toolPreset: effectivePreset,
+        maxSteps,
+        task,
+      },
+      tempDir
+    )
+
+    const teammates = (opts.peerRoster || []).filter((p) => p.subagentId !== subagentId)
+    const existingOtherRuns = this.subagentHub
+      .listRuns(session.id, tempDir)
+      .filter((r) => r.subagentId !== subagentId && !teammates.some((t) => t.subagentId === r.subagentId))
+      .slice(0, 6)
+
+    const peerCollaborationSection = [
+      `YOUR_IDENTITY: subagentId=${subagentId}, name="${agentLabel}", role="${roleLabel}", model="${subModel}"`,
+      "TEAM_COLLABORATION: You can inspect other subagents' chats/findings via `subagent_read_chat(subagent_id=...)`, list all active/completed subagents via `subagent_list`, and coordinate in real time via `subagent_send_message(to=..., message=...)` or `subagent_read_messages`. Incoming peer messages are automatically delivered to you between steps.",
+      teammates.length > 0
+        ? `ACTIVE_PARALLEL_TEAMMATES:\n${teammates
+            .map((p) => `  - ${p.name} (id=${p.subagentId}, role="${p.role}"): ${p.taskPreview}`)
+            .join("\n")}`
+        : "",
+      existingOtherRuns.length > 0
+        ? `PREVIOUS_SUBAGENT_CHATS_IN_SESSION:\n${existingOtherRuns
+            .map((r) => `  - ${r.name} (id=${r.subagentId}, role="${r.role}", status=${r.status}): ${r.taskPreview}`)
+            .join("\n")}`
+        : "",
+    ]
+      .filter(Boolean)
+      .join("\n")
 
     const subSystem = [
       opts.systemPrompt?.trim() ||
         customHit?.systemPrompt ||
         pluginAgentHit?.agent.systemPrompt ||
-        `You are a focused specialist subagent (${roleLabel}) running inside Lessgravity Engine. Complete the assigned subtask thoroughly using the available tools, then return a concise, high-signal report with exact file paths and line numbers.`,
+        `You are a focused specialist subagent (${roleLabel}) running inside Lessgravity Engine. Complete the assigned subtask thoroughly using the available tools, collaborate with teammates when helpful, and return a concise, high-signal report with exact file paths and line numbers.`,
       isReadonlyMode
         ? "MODE: READ-ONLY. Inspect, search, and analyze; do not modify files."
         : "MODE: WORKSPACE EXECUTION. Complete the focused edit/check cleanly inside the sandbox.",
+      peerCollaborationSection,
       opts.contextFiles && opts.contextFiles.length > 0
         ? `PRIORITY_FILES_TO_INSPECT: ${opts.contextFiles.join(", ")}`
         : "",
@@ -6193,11 +6519,6 @@ export class AgentSessionRunner {
       { role: "system", content: subSystem },
       { role: "user", content: task },
     ]
-    const subModel = opts.model || customHit?.model || pluginAgentHit?.agent.model || session.model
-    const subEffort = opts.effort || (customHit?.effort || undefined)
-    let resolvedSubModel = subModel
-    let finalReport = ""
-    let stepsDone = 0
 
     this.bus.publish({
       type: "session.subagent",
@@ -6217,9 +6538,27 @@ export class AgentSessionRunner {
       },
     })
 
+    const injectIncomingPeerMessages = () => {
+      const incoming = this.subagentHub.drainUnreadFor(session.id, subagentId, agentLabel)
+      if (incoming.length === 0) return
+      const formatted = incoming
+        .map(
+          (m) =>
+            `[PEER MESSAGE from ${m.fromName} (${m.fromRole}, id=${m.fromId}, to=${m.to})]: ${m.message}`
+        )
+        .join("\n")
+      messages.push({ role: "user", content: formatted })
+    }
+
     try {
       for (let s = 0; s < maxSteps; s++) {
         if (opts.signal?.aborted) {
+          this.subagentHub.updateRunProgress(session.id, subagentId, {
+            status: "error",
+            step: stepsDone,
+            model: resolvedSubModel,
+            error: "Subagent cancelled",
+          })
           this.bus.publish({
             type: "session.subagent",
             userId: session.userId,
@@ -6243,6 +6582,7 @@ export class AgentSessionRunner {
             agent: agentLabel,
             role: roleLabel,
             model: resolvedSubModel,
+            ...(modelSel.fallbackNote ? { modelFallbackNote: modelSel.fallbackNote } : {}),
             toolPreset: effectivePreset,
             steps: stepsDone,
             durationMs: Date.now() - startedAt,
@@ -6250,13 +6590,18 @@ export class AgentSessionRunner {
             error: "Subagent cancelled",
           }
         }
+        injectIncomingPeerMessages()
         stepsDone = s + 1
+        this.subagentHub.updateRunProgress(session.id, subagentId, {
+          step: stepsDone,
+          model: resolvedSubModel,
+        })
         this.publishStage(
           session.userId,
           session.id,
           parentRunId,
           "tool_running",
-          `Субагент (${roleLabel}) · шаг ${stepsDone}/${maxSteps}...`
+          `Субагент (${roleLabel} · ${resolvedSubModel}) · шаг ${stepsDone}/${maxSteps}...`
         )
         this.bus.publish({
           type: "session.subagent",
@@ -6287,7 +6632,10 @@ export class AgentSessionRunner {
           "agent_session",
           opts.signal
         )
-        if (res.resolvedModel) resolvedSubModel = res.resolvedModel
+        if (res.resolvedModel) {
+          resolvedSubModel = res.resolvedModel
+          this.subagentHub.updateRunProgress(session.id, subagentId, { model: resolvedSubModel })
+        }
         finalReport = (res.content || "").trim()
         const calls = res.toolCalls || []
         messages.push({
@@ -6297,21 +6645,53 @@ export class AgentSessionRunner {
           thinkingSignature: res.thinkingSignature,
           toolCalls: calls.length > 0 ? calls : undefined,
         })
-        if (calls.length === 0) break
+        this.subagentHub.appendTranscript(session.id, subagentId, {
+          role: "assistant",
+          content: res.content || "",
+          toolCalls: calls.map((tc) => ({
+            id: tc.id,
+            name: tc.name,
+            argumentsPreview: String(tc.arguments || "").slice(0, 300),
+          })),
+        })
+        if (calls.length === 0) {
+          // Check once if a teammate sent a message while we were generating; if so, give one chance to incorporate it!
+          const latePeerMsgs = this.subagentHub.drainUnreadFor(session.id, subagentId, agentLabel)
+          if (latePeerMsgs.length > 0 && s + 1 < maxSteps) {
+            const formatted = latePeerMsgs
+              .map(
+                (m) =>
+                  `[PEER MESSAGE from ${m.fromName} (${m.fromRole}, id=${m.fromId}, to=${m.to})]: ${m.message}`
+              )
+              .join("\n")
+            messages.push({
+              role: "user",
+              content: `${formatted}\n\n(Incorporate or answer this teammate message if relevant, then finalize your report.)`,
+            })
+            continue
+          }
+          break
+        }
 
         for (const tc of calls) {
           let parsedArgs: Record<string, unknown> = {}
           try {
             parsedArgs = JSON.parse(tc.arguments || "{}") as Record<string, unknown>
           } catch (err) {
+            const errStr = JSON.stringify({
+              ok: false,
+              error: `Invalid JSON arguments: ${err instanceof Error ? err.message : String(err)}`,
+            })
             messages.push({
               role: "tool",
               toolCallId: tc.id,
               toolName: tc.name,
-              content: JSON.stringify({
-                ok: false,
-                error: `Invalid JSON arguments: ${err instanceof Error ? err.message : String(err)}`,
-              }),
+              content: errStr,
+            })
+            this.subagentHub.appendTranscript(session.id, subagentId, {
+              role: "tool",
+              toolName: tc.name,
+              content: errStr,
             })
             continue
           }
@@ -6329,23 +6709,43 @@ export class AgentSessionRunner {
                 tc.name,
                 parsedArgs,
                 opts.signal,
-                { activePlugins: opts.activePlugins, isSubagent: true }
+                {
+                  activePlugins: opts.activePlugins,
+                  isSubagent: true,
+                  parentModel: defaultParentModel,
+                  subagentId,
+                  subagentName: agentLabel,
+                  subagentRole: roleLabel,
+                }
               )
             } catch (err) {
               toolOut = { ok: false, error: err instanceof Error ? err.message : String(err) }
             }
           }
           const rawStr = typeof toolOut === "string" ? toolOut : JSON.stringify(toolOut)
+          const trimmedOut = trimToolResultForPrompt(rawStr, 0)
           messages.push({
             role: "tool",
             toolCallId: tc.id,
             toolName: tc.name,
-            content: trimToolResultForPrompt(rawStr, 0),
+            content: trimmedOut,
+          })
+          this.subagentHub.appendTranscript(session.id, subagentId, {
+            role: "tool",
+            toolName: tc.name,
+            content: trimmedOut,
           })
         }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
+      this.subagentHub.updateRunProgress(session.id, subagentId, {
+        status: "error",
+        step: stepsDone,
+        model: resolvedSubModel,
+        error: msg,
+        summary: finalReport.slice(0, 1000) || undefined,
+      })
       this.bus.publish({
         type: "session.subagent",
         userId: session.userId,
@@ -6369,6 +6769,7 @@ export class AgentSessionRunner {
         agent: agentLabel,
         role: roleLabel,
         model: resolvedSubModel,
+        ...(modelSel.fallbackNote ? { modelFallbackNote: modelSel.fallbackNote } : {}),
         toolPreset: effectivePreset,
         steps: stepsDone,
         durationMs: Date.now() - startedAt,
@@ -6379,6 +6780,12 @@ export class AgentSessionRunner {
 
     const reportText = finalReport.slice(0, 16_000) || "(subagent completed without text summary)"
     const durationMs = Date.now() - startedAt
+    this.subagentHub.updateRunProgress(session.id, subagentId, {
+      status: "completed",
+      step: stepsDone,
+      model: resolvedSubModel,
+      summary: reportText.slice(0, 2000),
+    })
     this.bus.publish({
       type: "session.subagent",
       userId: session.userId,
@@ -6404,6 +6811,7 @@ export class AgentSessionRunner {
       agent: agentLabel,
       role: roleLabel,
       model: resolvedSubModel,
+      ...(modelSel.fallbackNote ? { modelFallbackNote: modelSel.fallbackNote } : {}),
       toolPreset: effectivePreset,
       steps: stepsDone,
       durationMs,

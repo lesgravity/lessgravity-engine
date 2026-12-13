@@ -1,0 +1,550 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { generateId } from "../security/crypto.js"
+
+export interface SubagentTranscriptEntry {
+  index: number
+  timestamp: string
+  role: "user" | "assistant" | "tool" | "peer_message"
+  content: string
+  toolName?: string
+  toolCalls?: Array<{ id: string; name: string; argumentsPreview: string }>
+  fromId?: string
+  fromName?: string
+  fromRole?: string
+}
+
+export interface SubagentRunRecord {
+  subagentId: string
+  sessionId: string
+  agentName: string
+  role: string
+  model: string
+  requestedModel?: string
+  toolPreset: string
+  status: "running" | "completed" | "error"
+  step: number
+  maxSteps: number
+  task: string
+  startedAt: string
+  finishedAt?: string
+  summary?: string
+  error?: string
+  transcript: SubagentTranscriptEntry[]
+}
+
+export interface SubagentPeerMessage {
+  id: string
+  sessionId: string
+  fromId: string
+  fromName: string
+  fromRole: string
+  /** Target subagentId, agentName, or "all" (broadcast to all peers & parent). */
+  to: string
+  message: string
+  timestamp: string
+  readBy: string[]
+}
+
+interface SessionSubagentState {
+  runs: Map<string, SubagentRunRecord>
+  messages: SubagentPeerMessage[]
+  storagePath?: string
+  loadedFromDisk?: boolean
+  messageWaiters: Set<(msg: SubagentPeerMessage) => void>
+}
+
+const MAX_RUNS_PER_SESSION = 25
+const MAX_ENTRIES_PER_RUN = 80
+const MAX_MESSAGES_PER_SESSION = 120
+
+function normKey(s: string): string {
+  return String(s || "").trim().toLowerCase()
+}
+
+function truncate(text: string, maxChars: number): string {
+  const s = String(text || "")
+  if (s.length <= maxChars) return s
+  return `${s.slice(0, maxChars)}\n... [truncated ${s.length - maxChars} chars]`
+}
+
+/**
+ * Per-session collaboration hub for subagents:
+ *  - Tracks live & historical subagent runs and full transcripts (persisted to `temp/<sessionId>/subagents/hub.json`)
+ *  - Enables any subagent (or the parent agent) to read any sibling/previous subagent's chat (`readChat`)
+ *  - Enables live peer-to-peer and broadcast messaging (`sendMessage`, `drainUnreadFor`, `waitForReply`)
+ */
+export class SubagentCollaborationHub {
+  private readonly sessions = new Map<string, SessionSubagentState>()
+
+  private getState(sessionId: string, storageDir?: string): SessionSubagentState {
+    let st = this.sessions.get(sessionId)
+    if (!st) {
+      st = {
+        runs: new Map(),
+        messages: [],
+        storagePath: storageDir ? join(storageDir, "subagents", "hub.json") : undefined,
+        loadedFromDisk: false,
+        messageWaiters: new Set(),
+      }
+      this.sessions.set(sessionId, st)
+    } else if (storageDir && !st.storagePath) {
+      st.storagePath = join(storageDir, "subagents", "hub.json")
+    }
+
+    if (st.storagePath && !st.loadedFromDisk) {
+      st.loadedFromDisk = true
+      this.hydrateFromDisk(st)
+    }
+    return st
+  }
+
+  private hydrateFromDisk(st: SessionSubagentState): void {
+    if (!st.storagePath || !existsSync(st.storagePath)) return
+    try {
+      const raw = JSON.parse(readFileSync(st.storagePath, "utf8")) as {
+        runs?: SubagentRunRecord[]
+        messages?: SubagentPeerMessage[]
+      }
+      if (Array.isArray(raw.runs)) {
+        for (const r of raw.runs) {
+          if (!r?.subagentId || st.runs.has(r.subagentId)) continue
+          // Any run that was persisted as "running" from a previous process is no longer live
+          st.runs.set(r.subagentId, {
+            ...r,
+            status: r.status === "running" ? "completed" : r.status,
+            transcript: Array.isArray(r.transcript) ? r.transcript : [],
+          })
+        }
+      }
+      if (Array.isArray(raw.messages)) {
+        const existingIds = new Set(st.messages.map((m) => m.id))
+        for (const m of raw.messages) {
+          if (m?.id && !existingIds.has(m.id)) {
+            st.messages.push({
+              ...m,
+              readBy: Array.isArray(m.readBy) ? m.readBy : [],
+            })
+          }
+        }
+      }
+    } catch {
+      // ignore corrupted disk snapshot
+    }
+  }
+
+  private persist(st: SessionSubagentState): void {
+    if (!st.storagePath) return
+    try {
+      mkdirSync(dirname(st.storagePath), { recursive: true })
+      const runsArr = Array.from(st.runs.values()).slice(-MAX_RUNS_PER_SESSION)
+      const msgsArr = st.messages.slice(-MAX_MESSAGES_PER_SESSION)
+      writeFileSync(
+        st.storagePath,
+        JSON.stringify({ runs: runsArr, messages: msgsArr }, null, 2),
+        "utf8"
+      )
+    } catch {
+      // non-fatal
+    }
+  }
+
+  registerRun(
+    params: {
+      sessionId: string
+      subagentId: string
+      agentName: string
+      role: string
+      model: string
+      requestedModel?: string
+      toolPreset: string
+      maxSteps: number
+      task: string
+    },
+    storageDir?: string
+  ): SubagentRunRecord {
+    const st = this.getState(params.sessionId, storageDir)
+    const record: SubagentRunRecord = {
+      subagentId: params.subagentId,
+      sessionId: params.sessionId,
+      agentName: params.agentName,
+      role: params.role,
+      model: params.model,
+      requestedModel: params.requestedModel,
+      toolPreset: params.toolPreset,
+      status: "running",
+      step: 0,
+      maxSteps: params.maxSteps,
+      task: truncate(params.task, 4000),
+      startedAt: new Date().toISOString(),
+      transcript: [
+        {
+          index: 1,
+          timestamp: new Date().toISOString(),
+          role: "user",
+          content: truncate(params.task, 4000),
+        },
+      ],
+    }
+    st.runs.set(record.subagentId, record)
+    if (st.runs.size > MAX_RUNS_PER_SESSION) {
+      const oldestKey = st.runs.keys().next().value
+      if (oldestKey) st.runs.delete(oldestKey)
+    }
+    this.persist(st)
+    return record
+  }
+
+  updateRunProgress(
+    sessionId: string,
+    subagentId: string,
+    patch: Partial<Pick<SubagentRunRecord, "step" | "model" | "status" | "summary" | "error" | "finishedAt">>
+  ): void {
+    const st = this.sessions.get(sessionId)
+    const rec = st?.runs.get(subagentId)
+    if (!st || !rec) return
+    Object.assign(rec, patch)
+    if (patch.status === "completed" || patch.status === "error") {
+      rec.finishedAt = patch.finishedAt || new Date().toISOString()
+    }
+    this.persist(st)
+  }
+
+  appendTranscript(
+    sessionId: string,
+    subagentId: string,
+    entry: Omit<SubagentTranscriptEntry, "index" | "timestamp">
+  ): void {
+    const st = this.sessions.get(sessionId)
+    const rec = st?.runs.get(subagentId)
+    if (!st || !rec) return
+    const nextIdx = (rec.transcript[rec.transcript.length - 1]?.index || 0) + 1
+    rec.transcript.push({
+      index: nextIdx,
+      timestamp: new Date().toISOString(),
+      role: entry.role,
+      content: truncate(entry.content, entry.role === "tool" ? 2400 : 6000),
+      ...(entry.toolName ? { toolName: entry.toolName } : {}),
+      ...(entry.toolCalls && entry.toolCalls.length > 0 ? { toolCalls: entry.toolCalls } : {}),
+      ...(entry.fromId ? { fromId: entry.fromId } : {}),
+      ...(entry.fromName ? { fromName: entry.fromName } : {}),
+      ...(entry.fromRole ? { fromRole: entry.fromRole } : {}),
+    })
+    if (rec.transcript.length > MAX_ENTRIES_PER_RUN) {
+      // Keep the initial task + most recent turns
+      rec.transcript = [rec.transcript[0], ...rec.transcript.slice(-(MAX_ENTRIES_PER_RUN - 1))]
+    }
+    this.persist(st)
+  }
+
+  listRuns(sessionId: string, storageDir?: string): Array<{
+    subagentId: string
+    name: string
+    role: string
+    model: string
+    toolPreset: string
+    status: "running" | "completed" | "error"
+    step: number
+    maxSteps: number
+    taskPreview: string
+    summaryPreview?: string
+    messageCount: number
+    startedAt: string
+    finishedAt?: string
+  }> {
+    const st = this.getState(sessionId, storageDir)
+    return Array.from(st.runs.values())
+      .slice()
+      .reverse()
+      .map((r) => ({
+        subagentId: r.subagentId,
+        name: r.agentName,
+        role: r.role,
+        model: r.model,
+        toolPreset: r.toolPreset,
+        status: r.status,
+        step: r.step,
+        maxSteps: r.maxSteps,
+        taskPreview: r.task.slice(0, 180),
+        ...(r.summary ? { summaryPreview: r.summary.slice(0, 240) } : {}),
+        messageCount: r.transcript.length,
+        startedAt: r.startedAt,
+        ...(r.finishedAt ? { finishedAt: r.finishedAt } : {}),
+      }))
+  }
+
+  /**
+   * Resolves a target subagent by exact `subagentId`, exact `agentName` (latest matching run),
+   * or case-insensitive role/name match.
+   */
+  resolveRun(sessionId: string, target: string, storageDir?: string): SubagentRunRecord | null {
+    const st = this.getState(sessionId, storageDir)
+    const raw = String(target || "").trim()
+    if (!raw) return null
+    const exact = st.runs.get(raw)
+    if (exact) return exact
+
+    const needle = normKey(raw)
+    const allNewestFirst = Array.from(st.runs.values()).reverse()
+    return (
+      allNewestFirst.find((r) => normKey(r.agentName) === needle) ||
+      allNewestFirst.find((r) => normKey(r.role) === needle) ||
+      allNewestFirst.find((r) => normKey(r.agentName).includes(needle) || normKey(r.role).includes(needle)) ||
+      null
+    )
+  }
+
+  readChat(
+    sessionId: string,
+    target: string,
+    opts?: { lastMessages?: number; offset?: number; includeToolOutputs?: boolean; storageDir?: string }
+  ): {
+    ok: boolean
+    error?: string
+    subagent?: {
+      subagentId: string
+      name: string
+      role: string
+      model: string
+      status: string
+      step: number
+      maxSteps: number
+      task: string
+      summary?: string
+      startedAt: string
+      finishedAt?: string
+    }
+    totalMessages?: number
+    returnedMessages?: number
+    messages?: SubagentTranscriptEntry[]
+  } {
+    const rec = this.resolveRun(sessionId, target, opts?.storageDir)
+    if (!rec) {
+      const available = this.listRuns(sessionId, opts?.storageDir)
+        .slice(0, 8)
+        .map((r) => `${r.name} (${r.subagentId}, ${r.status})`)
+      return {
+        ok: false,
+        error:
+          available.length > 0
+            ? `Subagent '${target}' not found. Available runs: ${available.join(", ")}`
+            : `Subagent '${target}' not found (no subagent runs recorded in this session yet).`,
+      }
+    }
+
+    const includeTools = opts?.includeToolOutputs !== false
+    const filtered = includeTools
+      ? rec.transcript
+      : rec.transcript.filter((m) => m.role !== "tool")
+
+    const limit = Math.max(1, Math.min(60, Math.round(opts?.lastMessages ?? 25)))
+    let slice: SubagentTranscriptEntry[]
+    if (typeof opts?.offset === "number" && Number.isFinite(opts.offset) && opts.offset >= 0) {
+      const start = Math.floor(opts.offset)
+      slice = filtered.slice(start, start + limit)
+    } else {
+      slice = filtered.slice(-limit)
+    }
+
+    return {
+      ok: true,
+      subagent: {
+        subagentId: rec.subagentId,
+        name: rec.agentName,
+        role: rec.role,
+        model: rec.model,
+        status: rec.status,
+        step: rec.step,
+        maxSteps: rec.maxSteps,
+        task: rec.task,
+        ...(rec.summary ? { summary: rec.summary } : {}),
+        startedAt: rec.startedAt,
+        ...(rec.finishedAt ? { finishedAt: rec.finishedAt } : {}),
+      },
+      totalMessages: filtered.length,
+      returnedMessages: slice.length,
+      messages: slice,
+    }
+  }
+
+  sendMessage(
+    params: {
+      sessionId: string
+      fromId: string
+      fromName: string
+      fromRole: string
+      to: string
+      message: string
+    },
+    storageDir?: string
+  ): {
+    ok: boolean
+    error?: string
+    deliveredMessage?: SubagentPeerMessage
+    resolvedTarget?: { subagentId: string; name: string; status: string } | "all"
+  } {
+    const text = String(params.message || "").trim()
+    const rawTo = String(params.to || "").trim()
+    if (!text) return { ok: false, error: "message is required" }
+    if (!rawTo) return { ok: false, error: "to is required (subagentId, agent name, or 'all')" }
+
+    const st = this.getState(params.sessionId, storageDir)
+    let normalizedTo = rawTo
+    let resolvedTarget: { subagentId: string; name: string; status: string } | "all" = "all"
+
+    if (normKey(rawTo) === "all" || rawTo === "*") {
+      normalizedTo = "all"
+      resolvedTarget = "all"
+    } else {
+      const found = this.resolveRun(params.sessionId, rawTo, storageDir)
+      if (found) {
+        normalizedTo = found.subagentId
+        resolvedTarget = { subagentId: found.subagentId, name: found.agentName, status: found.status }
+      } else {
+        // Still allow sending to a named peer (e.g. parent or a sibling starting up)
+        normalizedTo = rawTo
+        resolvedTarget = { subagentId: rawTo, name: rawTo, status: "unknown" }
+      }
+    }
+
+    const msg: SubagentPeerMessage = {
+      id: generateId("smsg"),
+      sessionId: params.sessionId,
+      fromId: params.fromId,
+      fromName: params.fromName,
+      fromRole: params.fromRole,
+      to: normalizedTo,
+      message: truncate(text, 4000),
+      timestamp: new Date().toISOString(),
+      readBy: [params.fromId],
+    }
+
+    st.messages.push(msg)
+    if (st.messages.length > MAX_MESSAGES_PER_SESSION) {
+      st.messages = st.messages.slice(-MAX_MESSAGES_PER_SESSION)
+    }
+
+    // Record in target's transcript immediately if it's a known run
+    if (resolvedTarget !== "all" && st.runs.has(resolvedTarget.subagentId)) {
+      this.appendTranscript(params.sessionId, resolvedTarget.subagentId, {
+        role: "peer_message",
+        content: `[From ${params.fromName} (${params.fromRole})]: ${msg.message}`,
+        fromId: params.fromId,
+        fromName: params.fromName,
+        fromRole: params.fromRole,
+      })
+    }
+
+    this.persist(st)
+
+    for (const listener of Array.from(st.messageWaiters)) {
+      try {
+        listener(msg)
+      } catch {
+        // isolate waiter errors
+      }
+    }
+
+    return { ok: true, deliveredMessage: msg, resolvedTarget }
+  }
+
+  private matchesRecipient(msg: SubagentPeerMessage, recipientId: string, recipientName?: string): boolean {
+    if (msg.fromId === recipientId) return false
+    const t = normKey(msg.to)
+    if (t === "all" || t === "*") return true
+    if (t === normKey(recipientId)) return true
+    if (recipientName && t === normKey(recipientName)) return true
+    return false
+  }
+
+  /**
+   * Drains all unread messages addressed to `subagentId` / `agentName` or `"all"`
+   * and marks them read by `subagentId`.
+   */
+  drainUnreadFor(sessionId: string, subagentId: string, agentName?: string): SubagentPeerMessage[] {
+    const st = this.sessions.get(sessionId)
+    if (!st) return []
+    const unread: SubagentPeerMessage[] = []
+    for (const msg of st.messages) {
+      if (msg.readBy.includes(subagentId)) continue
+      if (!this.matchesRecipient(msg, subagentId, agentName)) continue
+      msg.readBy.push(subagentId)
+      unread.push(msg)
+    }
+    if (unread.length > 0) {
+      this.persist(st)
+    }
+    return unread
+  }
+
+  readMessages(
+    sessionId: string,
+    readerId: string,
+    opts?: { readerName?: string; onlyUnread?: boolean; limit?: number; storageDir?: string }
+  ): SubagentPeerMessage[] {
+    const st = this.getState(sessionId, opts?.storageDir)
+    const limit = Math.max(1, Math.min(50, Math.round(opts?.limit ?? 25)))
+    const list = opts?.onlyUnread
+      ? st.messages.filter(
+          (m) =>
+            !m.readBy.includes(readerId) &&
+            (readerId === "parent" || this.matchesRecipient(m, readerId, opts?.readerName))
+        )
+      : st.messages
+    const slice = list.slice(-limit)
+    let changed = false
+    for (const m of slice) {
+      if (!m.readBy.includes(readerId)) {
+        m.readBy.push(readerId)
+        changed = true
+      }
+    }
+    if (changed) this.persist(st)
+    return slice
+  }
+
+  /**
+   * Optionally waits up to `timeoutMs` for a reply from `expectedSenderIdOrName` (or any peer when `"all"`).
+   */
+  waitForReply(
+    sessionId: string,
+    waiterId: string,
+    waiterName: string,
+    expectedTarget: string,
+    timeoutMs: number,
+    signal?: AbortSignal
+  ): Promise<SubagentPeerMessage | null> {
+    const st = this.getState(sessionId)
+    const clampedMs = Math.max(200, Math.min(15_000, timeoutMs))
+    const targetNorm = normKey(expectedTarget)
+
+    return new Promise((resolve) => {
+      let settled = false
+      const done = (msg: SubagentPeerMessage | null) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        st.messageWaiters.delete(onMsg)
+        signal?.removeEventListener("abort", onAbort)
+        resolve(msg)
+      }
+      const onAbort = () => done(null)
+      const onMsg = (msg: SubagentPeerMessage) => {
+        if (!this.matchesRecipient(msg, waiterId, waiterName)) return
+        if (
+          targetNorm !== "all" &&
+          targetNorm !== "*" &&
+          normKey(msg.fromId) !== targetNorm &&
+          normKey(msg.fromName) !== targetNorm
+        ) {
+          return
+        }
+        if (!msg.readBy.includes(waiterId)) msg.readBy.push(waiterId)
+        done(msg)
+      }
+      const timer = setTimeout(() => done(null), clampedMs)
+      st.messageWaiters.add(onMsg)
+      signal?.addEventListener("abort", onAbort, { once: true })
+    })
+  }
+}

@@ -15,6 +15,12 @@ import { validateTunnelTarget, type ProxyManager } from "../network/proxy-manage
 import type { AccountManager } from "../providers/accounts.js"
 import { canonicalModelKey, cleanBaseDisplayName, parseEffortVariant } from "../providers/antigravity-client.js"
 import { BUILTIN_MODEL_CATALOG, PROVIDER_META } from "../providers/catalog.js"
+import {
+  discoverLocalApiServers,
+  isLocalOrLanUrl,
+  localEndpointEquivalenceKey,
+  normalizeLocalOpenAiBaseUrl,
+} from "../providers/local-api-discovery.js"
 import type { OAuthManager } from "../providers/oauth.js"
 import { pricingRegistry } from "../providers/pricing.js"
 import type { GatewayRouter } from "../providers/router.js"
@@ -1026,6 +1032,177 @@ export function registerAdminAndManagementRoutes(
       results.push(await accounts.refreshAccountQuotaAndModels(acc.id))
     }
     return { refreshed: results.length, results }
+  })
+
+  app.post("/api/accounts/discover-local", { preHandler: authService.requireAuth }, async (req) => {
+    const body = (req.body || {}) as {
+      extraUrls?: string[]
+      extraPorts?: number[]
+      timeoutMs?: number
+    }
+    const visible = await accounts.listVisibleAccounts(req.auth!)
+    const existingAccounts = visible.map((a) => ({
+      id: a.id,
+      provider: a.provider,
+      baseUrl: a.credentials.baseUrl || null,
+    }))
+    return await discoverLocalApiServers({
+      extraUrls: Array.isArray(body.extraUrls) ? body.extraUrls.map(String) : undefined,
+      extraPorts: Array.isArray(body.extraPorts) ? body.extraPorts.map(Number) : undefined,
+      timeoutMs: typeof body.timeoutMs === "number" ? body.timeoutMs : undefined,
+      existingAccounts,
+    })
+  })
+
+  app.post("/api/accounts/connect-local", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const auth = req.auth!
+    if (auth.role !== "admin" && !auth.quotas.canAddOwnAccounts) {
+      return reply.code(403).send({ error: { message: "Your API key cannot add custom accounts" } })
+    }
+    const body = (req.body || {}) as {
+      servers?: Array<{
+        baseUrl: string
+        label?: string
+        name?: string
+        software?: string
+        provider?: ProviderId
+        apiKey?: string
+        models?: string[]
+        isShared?: boolean
+      }>
+      baseUrl?: string
+      label?: string
+      name?: string
+      software?: string
+      provider?: ProviderId
+      apiKey?: string
+      models?: string[]
+      isShared?: boolean
+    }
+
+    const items =
+      Array.isArray(body.servers) && body.servers.length > 0
+        ? body.servers
+        : body.baseUrl
+          ? [
+              {
+                baseUrl: body.baseUrl,
+                label: body.label,
+                name: body.name,
+                software: body.software,
+                provider: body.provider,
+                apiKey: body.apiKey,
+                models: body.models,
+                isShared: body.isShared,
+              },
+            ]
+          : []
+
+    if (items.length === 0) {
+      return reply.code(400).send({ error: { message: "baseUrl or servers[] is required" } })
+    }
+
+    const visible = await accounts.listVisibleAccounts(auth)
+    const connected: unknown[] = []
+    const updated: unknown[] = []
+    const errors: string[] = []
+
+    for (const item of items.slice(0, 12)) {
+      try {
+        const normalizedUrl = normalizeLocalOpenAiBaseUrl(item.baseUrl)
+        if (!isLocalOrLanUrl(normalizedUrl)) {
+          errors.push(`URL '${item.baseUrl}' is not a local/LAN endpoint`)
+          continue
+        }
+        const provider: ProviderId =
+          item.provider && PROVIDER_META[item.provider]
+            ? item.provider
+            : item.software === "cliproxyapi"
+              ? "cliproxyapi"
+              : "custom_openai"
+        const isShared = auth.role === "admin" ? item.isShared !== false : false
+        const ownerUserId = auth.role === "admin" && isShared ? null : auth.userId
+        const urlObj = new URL(normalizedUrl)
+        const defaultLabel = `${item.label || item.name || "Local API"} (:${urlObj.port || "80"})`
+        const label =
+          item.label?.trim() ||
+          (item.name && item.name.includes(":") ? item.name.trim() : defaultLabel)
+        const cleanModels = Array.isArray(item.models)
+          ? Array.from(new Set(item.models.map(String).map((s) => s.trim()).filter(Boolean)))
+          : []
+        const effectiveApiKey = (item.apiKey || "").trim() || "local"
+
+        const equivKey = localEndpointEquivalenceKey(normalizedUrl)
+        const existing = equivKey
+          ? visible.find((a) => localEndpointEquivalenceKey(a.credentials.baseUrl) === equivKey)
+          : undefined
+
+        if (existing) {
+          await accounts.updateAccount(existing.id, {
+            credentials: { baseUrl: normalizedUrl, apiKey: effectiveApiKey },
+            proxyMode: "direct",
+            proxyId: null,
+            tier: "free",
+            enabled: true,
+            ...(cleanModels.length > 0 ? { models: cleanModels } : {}),
+          })
+          const refreshed = await accounts.refreshAccountQuotaAndModels(existing.id).catch(() => null)
+          updated.push(refreshed?.account || (await accounts.sanitize((await accounts.getById(existing.id))!)))
+          continue
+        }
+
+        const created = await accounts.createAccount({
+          ownerUserId,
+          isShared,
+          provider,
+          authType: provider === "cliproxyapi" ? "relay" : "api_key",
+          label,
+          tier: "free",
+          credentials: {
+            baseUrl: normalizedUrl,
+            apiKey: effectiveApiKey,
+          },
+          proxyMode: "direct",
+          proxyId: null,
+          models: cleanModels.length > 0 ? cleanModels : undefined,
+          quota: {
+            subscriptionName: `Local API · ${item.software || "OpenAI"}`,
+            overallRemainingPct: 100,
+            fiveHourRemainingPct: 100,
+            weeklyRemainingPct: 100,
+            source: "live_api",
+          },
+          enabled: true,
+        })
+
+        let finalSanitized = await accounts.sanitize(created)
+        try {
+          const refreshed = await accounts.refreshAccountQuotaAndModels(created.id)
+          if (refreshed.account) finalSanitized = refreshed.account
+        } catch {
+          // keep initial discovered models if refresh probe fails
+        }
+
+        await database.addAuditLog({
+          actorUserId: auth.userId,
+          action: "account.connect_local",
+          targetType: "account",
+          targetId: created.id,
+          details: { provider, label: created.label, baseUrl: normalizedUrl, models: finalSanitized.models.length },
+          ipAddress: req.ip,
+        })
+        connected.push(finalSanitized)
+      } catch (err) {
+        errors.push(`${item.baseUrl}: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+
+    return {
+      ok: connected.length > 0 || updated.length > 0,
+      connected,
+      updated,
+      errors,
+    }
   })
 
   app.post("/api/accounts/import", { preHandler: authService.requireAuth }, async (req, reply) => {

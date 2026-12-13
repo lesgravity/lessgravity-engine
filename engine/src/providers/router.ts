@@ -1176,11 +1176,12 @@ export class GatewayRouter {
     err: unknown,
     excludeProxyIds: string[],
     userId?: string,
-    opts?: { capacityRetryCount?: number }
+    opts?: { capacityRetryCount?: number; geoPatchRetried?: boolean }
   ): Promise<{
     retrySameAccount: boolean
     retryDelayMs?: number
     isCapacityRetry?: boolean
+    isGeoPatchRetry?: boolean
     stopRotating?: boolean
     refreshedAccount?: AccountRecord
     parsed: ParsedUpstreamError
@@ -1306,9 +1307,47 @@ export class GatewayRouter {
         return { retrySameAccount: false, parsed }
       }
 
-      // 4. Geo-block on proxy -> cut pooled tunnels, penalize proxy for this provider's gate host, and retry same account
-      // ONLY if routedFetch hasn't ALREADY exhausted all distinct proxy exits & Smart-DNS!
+      // 4. Regional / local eligibility refusal:
+      //    a) For Antigravity accounts with an active provider plugin, FIRST verify/re-apply the local
+      //       `agy` / `extension.js` geo-gate patch (do NOT blame or rotate the user's VPN/proxy!).
+      //    b) Never penalize/rotate away from a user's explicit `specific` proxy or plugin-managed hub!
+      //    c) Only penalize/rotate pool proxies when `proxyMode === "auto"` and NOT plugin-managed.
       if (parsed.kind === "geo_block") {
+        if (account.provider === "antigravity" && !opts?.geoPatchRetried) {
+          const plugin = this.pluginRuntime?.findActiveProviderPluginForUserId(
+            userId ?? account.ownerUserId,
+            account.provider
+          )
+          if (plugin && this.pluginRuntime?.matchDeclaredRoute(plugin, "POST", "/geo-patch/reapply")) {
+            const patchRes = await this.pluginRuntime
+              .invokeHttpRoute(
+                plugin,
+                {
+                  method: "POST",
+                  path: "/geo-patch/reapply",
+                  query: {},
+                  headers: {},
+                  body: { accountId: account.id },
+                  actor: null,
+                },
+                12_000
+              )
+              .catch(() => null)
+            const patchBody = (patchRes?.body && typeof patchRes.body === "object" ? patchRes.body : {}) as {
+              patchedNow?: boolean
+              restarted?: boolean
+            }
+            if (patchBody.patchedNow || patchBody.restarted) {
+              return { retrySameAccount: true, isGeoPatchRetry: true, parsed }
+            }
+          }
+        }
+
+        // Preserve user-selected explicit proxy/VPN and plugin-managed hubs — never penalize or thrash proxies!
+        if (account.proxyMode === "specific" || account.credentials.pluginManaged) {
+          return { retrySameAccount: false, parsed }
+        }
+
         if (err.route.proxy) {
           excludeProxyIds.push(err.route.proxy.id)
           const gateHost = isGoogleCloudCodeAccount(account) ? "daily-cloudcode-pa.googleapis.com" : "upstream"
@@ -1412,6 +1451,7 @@ export class GatewayRouter {
 
       let capacityRetries = 0
       let nonCapacityRetries = 0
+      let geoPatchRetried = false
       for (let attempt = 0; attempt < 6; attempt++) {
         try {
           const ipConstraints = await this.accounts.getSameServiceIpConstraints(account.provider, account.id)
@@ -1497,6 +1537,7 @@ export class GatewayRouter {
             authType: account.authType,
             usage: response.usage,
             accountCurrency: account.quota.billing?.balanceCurrency,
+            baseUrl: account.credentials.baseUrl,
           })
           await this.accounts.recordUsage(
             account.id,
@@ -1530,8 +1571,13 @@ export class GatewayRouter {
           retries++
           const recovery = await this.handleAccountError(account, resolvedModel, err, excludeProxyIds, auth.userId, {
             capacityRetryCount: capacityRetries,
+            geoPatchRetried,
           })
           if (recovery.retrySameAccount) {
+            if (recovery.isGeoPatchRetry) {
+              geoPatchRetried = true
+              continue
+            }
             if (recovery.isCapacityRetry && capacityRetries < 3) {
               capacityRetries++
               await this.sleepAbortable(recovery.retryDelayMs || 1500, signal)
@@ -1640,6 +1686,7 @@ export class GatewayRouter {
 
       let capacityRetries = 0
       let nonCapacityRetries = 0
+      let geoPatchRetried = false
       for (let attempt = 0; attempt < 6; attempt++) {
         try {
           const prevFail = failedAttempts[failedAttempts.length - 1]
@@ -1772,6 +1819,7 @@ export class GatewayRouter {
             authType: account.authType,
             usage,
             accountCurrency: account.quota.billing?.balanceCurrency,
+            baseUrl: account.credentials.baseUrl,
           })
           await this.accounts.recordUsage(
             account.id,
@@ -1820,8 +1868,18 @@ export class GatewayRouter {
           }
           const recovery = await this.handleAccountError(account, resolvedModel, err, excludeProxyIds, auth.userId, {
             capacityRetryCount: capacityRetries,
+            geoPatchRetried,
           })
           if (recovery.retrySameAccount) {
+            if (recovery.isGeoPatchRetry) {
+              geoPatchRetried = true
+              onStage?.({
+                phase: "retrying",
+                label: "Применён локальный гео-патч Antigravity — повтор запроса...",
+                detail: `${resolvedModel} · ${account.label}`,
+              })
+              continue
+            }
             if (recovery.isCapacityRetry && capacityRetries < 3) {
               capacityRetries++
               const waitSec = Math.max(1, Math.round((recovery.retryDelayMs || 1500) / 1000))

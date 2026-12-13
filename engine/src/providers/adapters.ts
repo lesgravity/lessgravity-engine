@@ -8,6 +8,7 @@ import {
   resolveCloudCodeBaseUrl,
 } from "./antigravity-client.js"
 import { findModelDef, PROVIDER_META } from "./catalog.js"
+import { isLocalOrLanUrl } from "./local-api-discovery.js"
 import type {
   AccountRateLimitSnapshot,
   AccountRecord,
@@ -606,9 +607,16 @@ export function formatFriendlyFailureMessage(
 
   const allGeoBlocked = attempts.every((a) => a.parsed.kind === "geo_block")
   if (allGeoBlocked) {
+    const looksLocalEligibility = attempts.some((a) =>
+      /ineligible|not eligible|unsupported_location/i.test(a.parsed.rawSummary)
+    )
     return [
-      `Google отклонил регион всех проверенных прокси/маршрутов для модели «${requestedModel}» (User location is not supported).`,
-      `Текущие выходные IP VPN/прокси попали в региональный фильтр Google. Обновите подписку прокси, выберите прокси другого провайдера/страны или переключитесь на другую модель (например, Claude).`,
+      looksLocalEligibility
+        ? `Google Antigravity отклонил запрос проверкой доступности региона/тарифа для модели «${requestedModel}».`
+        : `Google Cloud Code отклонил регион для модели «${requestedModel}» (User location is not supported).`,
+      looksLocalEligibility
+        ? `Если используется плагин lessgravity-antigravity-fix — нажмите «Проверить и применить гео-патч agy» в разделе «Плагины» (или обновите плагин до v1.3+).`
+        : `Проверьте активный гео-патч плагина Antigravity или маршрут выхода для cloudcode-pa.googleapis.com.`,
       ...summaryLines,
     ].join("\n")
   }
@@ -1379,12 +1387,7 @@ function extractOpenAiInputTokens(u: Record<string, unknown>, fallback = 0): num
 }
 
 function isLoopbackHttpUrl(rawUrl: string): boolean {
-  try {
-    const h = new URL(rawUrl).hostname.toLowerCase()
-    return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]"
-  } catch {
-    return false
-  }
+  return isLocalOrLanUrl(rawUrl)
 }
 
 export async function invokeUpstreamChat(params: {

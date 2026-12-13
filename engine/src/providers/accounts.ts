@@ -20,6 +20,7 @@ import {
   refreshAntigravityHubVersionIfStale,
 } from "./antigravity-client.js"
 import { PROVIDER_META, TIER_RANK } from "./catalog.js"
+import { isLocalOrLanUrl } from "./local-api-discovery.js"
 import { parseCopilotUserQuota, type CopilotUserResponseRaw } from "./copilot-quota.js"
 import { pricingRegistry } from "./pricing.js"
 import type {
@@ -1349,6 +1350,11 @@ export class AccountManager {
     provider: ProviderId,
     excludeAccountId: string
   ): Promise<{ usedProxyIds: string[]; blockedExitIps: string[]; directUsed: boolean }> {
+    // Local/custom OpenAI-compatible & relay endpoints are independent servers (Ollama, LM Studio,
+    // llama.cpp, vLLM, etc.) — never apply cloud subscription 1-IP-per-service exclusivity to them!
+    if (provider === "custom_openai" || provider === "custom_anthropic" || provider === "cliproxyapi") {
+      return { usedProxyIds: [], blockedExitIps: [], directUsed: false }
+    }
     const rows = await this.database.query<{
       id: string
       proxy_mode: string
@@ -1487,13 +1493,16 @@ export class AccountManager {
     const meta = PROVIDER_META[acc.provider]
     const baseUrl = (acc.credentials.baseUrl || meta.defaultBaseUrl).replace(/\/+$/, "")
     const started = Date.now()
-    const ipConstraints = await this.getSameServiceIpConstraints(acc.provider, acc.id)
+    const isLocalEndpoint = isLocalOrLanUrl(acc.credentials.baseUrl)
+    const ipConstraints = isLocalEndpoint
+      ? { usedProxyIds: [], blockedExitIps: [], directUsed: false }
+      : await this.getSameServiceIpConstraints(acc.provider, acc.id)
     const proxyRouteOpts = {
-      preferredProxyMode: acc.proxyMode,
-      preferredProxyId: acc.proxyId,
-      stickyProxyId: acc.quota.stickyProxyId,
-      stickyCountry: acc.quota.stickyCountry,
-      strictCountry: Boolean(acc.quota.stickyCountryLocked),
+      preferredProxyMode: isLocalEndpoint ? ("direct" as const) : acc.proxyMode,
+      preferredProxyId: isLocalEndpoint ? null : acc.proxyId,
+      stickyProxyId: isLocalEndpoint ? null : acc.quota.stickyProxyId,
+      stickyCountry: isLocalEndpoint ? null : acc.quota.stickyCountry,
+      strictCountry: isLocalEndpoint ? false : Boolean(acc.quota.stickyCountryLocked),
       avoidProxyIds: ipConstraints.usedProxyIds,
       blockedExitIps: ipConstraints.blockedExitIps,
       blockDirectForSameService: ipConstraints.directUsed,

@@ -277,6 +277,7 @@ export function registerUpdateRoutes(
   let autoCheckInflight: Promise<{ triggered: boolean; reason: string; targetVersion?: string }> | null = null
   let autoInitialTimer: ReturnType<typeof setTimeout> | null = null
   let autoIntervalTimer: ReturnType<typeof setInterval> | null = null
+  let bootCleanupTimer: ReturnType<typeof setTimeout> | null = null
 
   /**
    * Server-side autonomous auto-update check (runs on the Engine itself, independent of any open Admin UI!).
@@ -360,6 +361,25 @@ export function registerUpdateRoutes(
   }
 
   if (env.logLevel !== "silent") {
+    // Clean up old/dangling lessgravity-engine images & stopped rollback containers shortly after boot
+    // (15s delay lets the detached swap-self --rm helper exit first so the previous image is unreferenced).
+    bootCleanupTimer = setTimeout(() => {
+      bootCleanupTimer = null
+      selfUpdater
+        .cleanupOldArtifacts()
+        .then((res) => {
+          if (res.removedContainers.length > 0 || res.removedImages.length > 0) {
+            const mb = (res.reclaimedBytes / (1024 * 1024)).toFixed(0)
+            console.log(
+              `[updates] Docker cleanup: removed ${res.removedContainers.length} old container(s) and ` +
+                `${res.removedImages.length} old engine image(s) (~${mb} MB freed)`
+            )
+          }
+        })
+        .catch(() => {})
+    }, 15_000)
+    bootCleanupTimer.unref()
+
     autoInitialTimer = setTimeout(() => {
       autoInitialTimer = null
       runAutoUpdateCheck().catch(() => {})
@@ -373,6 +393,10 @@ export function registerUpdateRoutes(
   }
 
   const stopAutoUpdateLoop = () => {
+    if (bootCleanupTimer) {
+      clearTimeout(bootCleanupTimer)
+      bootCleanupTimer = null
+    }
     if (autoInitialTimer) {
       clearTimeout(autoInitialTimer)
       autoInitialTimer = null
@@ -541,6 +565,10 @@ export function registerUpdateRoutes(
       serverAutoUpdatePolicy: updated.serverAutoUpdatePolicy,
       pinnedServerVersion: updated.pinnedServerVersion,
     }
+  })
+
+  app.post("/api/updates/cleanup-docker", { preHandler: authService.requireAdmin }, async () => {
+    return await selfUpdater.cleanupOldArtifacts()
   })
 
   app.post("/api/updates/plan-server", { preHandler: authService.requireAdmin }, async (req) => {

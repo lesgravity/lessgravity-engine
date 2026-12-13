@@ -1,6 +1,7 @@
 import type { EngineDatabase } from "../db/database.js"
 import { parseEffortVariant } from "./antigravity-client.js"
 import { isSubscriptionBilling, resolveContextWindow, resolveModelPricingPer1M } from "./catalog.js"
+import { isLocalOrLanUrl } from "./local-api-discovery.js"
 import type { CanonicalUsage, CostSource, ProviderId } from "./types.js"
 
 /**
@@ -411,12 +412,16 @@ class PricingRegistry {
     authType?: string | null
     usage: CanonicalUsage
     accountCurrency?: string | null
+    baseUrl?: string | null
   }): ResolvedRequestCost {
     const currency = ((params.accountCurrency || "USD").toUpperCase() === "RMB"
       ? "CNY"
       : (params.accountCurrency || "USD").toUpperCase())
 
-    if (isSubscriptionBilling(params.provider, { authType: params.authType })) {
+    if (
+      isSubscriptionBilling(params.provider, { authType: params.authType }) ||
+      isLocalOrLanUrl(params.baseUrl)
+    ) {
       return { costUsd: 0, costNative: 0, costCurrency: currency, costSource: "subscription" }
     }
 

@@ -824,7 +824,8 @@ export const DELEGATION_TOOLS: CanonicalToolDefinition[] = [
         },
         model: {
           type: "string",
-          description: "Optional model ID (or provider:model) to run this subagent on; defaults to current session model",
+          description:
+            "Optional model ID (or provider:model) from AVAILABLE_MODELS_FOR_SUBAGENTS / subagent_list. Omit to inherit the parent agent's own active model.",
         },
         effort: {
           type: "string",
@@ -852,16 +853,85 @@ export const DELEGATION_TOOLS: CanonicalToolDefinition[] = [
   },
   {
     name: "subagent_list",
-    description: "List all custom subagents created in this session and all available plugin subagents.",
+    description:
+      "List active & completed subagent runs in this session (with their IDs, roles, models, statuses), custom/plugin subagents, the parent agent's current model, and the live catalog of available models you can assign to subagents.",
     parameters: {
       type: "object",
       properties: {},
     },
   },
   {
+    name: "subagent_read_chat",
+    description:
+      "Read the live or completed chat transcript (task, reasoning/outputs, tool calls, peer messages, and findings) of another subagent in this session. Enables subagents and the parent agent to inspect each other's work directly.",
+    parameters: {
+      type: "object",
+      properties: {
+        subagent_id: {
+          type: "string",
+          description: "Target subagent ID (e.g. 'srun_...'), agent name, or role from subagent_list / peer roster",
+        },
+        last_messages: {
+          type: "number",
+          description: "Number of most recent transcript entries to return (default 25, max 60)",
+        },
+        offset: {
+          type: "number",
+          description: "Optional 0-based start offset into the transcript instead of reading from the end",
+        },
+        include_tool_outputs: {
+          type: "boolean",
+          description: "Whether to include trimmed tool outputs alongside messages (default true)",
+        },
+      },
+      required: ["subagent_id"],
+    },
+  },
+  {
+    name: "subagent_send_message",
+    description:
+      "Send a real-time collaboration message to another running subagent (by subagent_id or agent name) or broadcast to 'all' teammates in this session. Messages are automatically delivered into the recipient's active context on their next step.",
+    parameters: {
+      type: "object",
+      properties: {
+        to: {
+          type: "string",
+          description: "Recipient subagent_id, agent name, or 'all' to broadcast to every peer in this session",
+        },
+        message: {
+          type: "string",
+          description: "Concise finding, question, interface contract, or coordination note to share",
+        },
+        wait_for_reply_sec: {
+          type: "number",
+          description: "Optional seconds (1-15) to wait for a live reply from the target peer before continuing",
+        },
+      },
+      required: ["to", "message"],
+    },
+  },
+  {
+    name: "subagent_read_messages",
+    description:
+      "Read collaboration messages exchanged between subagents (and broadcasts) in this session.",
+    parameters: {
+      type: "object",
+      properties: {
+        only_unread: {
+          type: "boolean",
+          description: "If true, return only messages not yet read by this agent (default false)",
+        },
+        limit: {
+          type: "number",
+          description: "Max messages to return (default 25, max 50)",
+        },
+      },
+    },
+  },
+  {
     name: "agent_delegate",
     description:
-      "Delegate a focused subtask to an isolated subagent with its own clean context window. You can invoke a session-created custom subagent (`subagent_create`), a plugin agent (`AVAILABLE_PLUGIN_AGENTS`), OR define a custom ad-hoc subagent inline by specifying `role`/`system_prompt`/`model`/`tool_preset`. Returns a concise structured report without bloating main context.",
+      "Delegate a focused subtask to a subagent with its own clean context window. You can pick any available model from AVAILABLE_MODELS_FOR_SUBAGENTS / subagent_list (or omit `model` to inherit your own current model). Subagents can inspect each other's chats via `subagent_read_chat` and collaborate via `subagent_send_message`.",
     parameters: {
       type: "object",
       properties: {
@@ -880,7 +950,8 @@ export const DELEGATION_TOOLS: CanonicalToolDefinition[] = [
         },
         model: {
           type: "string",
-          description: "Optional model ID (or provider:model) to run this subagent on",
+          description:
+            "Optional model ID (or provider:model) from AVAILABLE_MODELS_FOR_SUBAGENTS. Omit to inherit your own current model.",
         },
         effort: {
           type: "string",
@@ -917,13 +988,13 @@ export const DELEGATION_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "agent_delegate_parallel",
     description:
-      "Spawn 2 to 5 independent isolated subagents concurrently and return all of their reports together. Ideal for parallel codebase exploration, multi-angle reviews, or splitting independent modules.",
+      "Spawn 2 to 5 collaborating subagents concurrently (each optionally on a different available model, defaulting to your own current model) and return all reports together. Sibling subagents automatically receive each other's roster and can read each other's chats (`subagent_read_chat`) and coordinate in real time (`subagent_send_message`).",
     parameters: {
       type: "object",
       properties: {
         tasks: {
           type: "array",
-          description: "Array of 2-5 independent subagent task specifications to execute in parallel",
+          description: "Array of 2-5 subagent task specifications to execute in parallel (they can read each other's chats and exchange messages)",
           items: {
             type: "object",
             properties: {
@@ -931,7 +1002,11 @@ export const DELEGATION_TOOLS: CanonicalToolDefinition[] = [
               agent_name: { type: "string", description: "Optional saved/plugin subagent name" },
               role: { type: "string", description: "Optional inline role title" },
               system_prompt: { type: "string", description: "Optional inline system prompt" },
-              model: { type: "string", description: "Optional model ID" },
+              model: {
+                type: "string",
+                description:
+                  "Optional model ID (or provider:model) from AVAILABLE_MODELS_FOR_SUBAGENTS; defaults to parent agent's own model",
+              },
               effort: { type: "string", enum: ["minimal", "low", "medium", "high", "xhigh", "max"] },
               tool_preset: { type: "string", enum: ["read_only", "research", "coding", "full"] },
               readonly: { type: "boolean" },
@@ -946,6 +1021,10 @@ export const DELEGATION_TOOLS: CanonicalToolDefinition[] = [
     },
   },
 ]
+
+export const SUBAGENT_COLLAB_TOOLS: CanonicalToolDefinition[] = DELEGATION_TOOLS.filter((t) =>
+  ["subagent_list", "subagent_read_chat", "subagent_send_message", "subagent_read_messages"].includes(t.name)
+)
 
 const TOOL_STAGE_LABELS: Record<string, { label: string; detailKey?: string }> = {
   pc_run_command: { label: "Выполняется команда на ПК...", detailKey: "command" },
@@ -995,7 +1074,10 @@ const TOOL_STAGE_LABELS: Record<string, { label: string; detailKey?: string }> =
   web_search: { label: "Поиск в интернете...", detailKey: "query" },
   web_fetch: { label: "Чтение веб-страницы...", detailKey: "url" },
   subagent_create: { label: "Создание субагента...", detailKey: "name" },
-  subagent_list: { label: "Список субагентов..." },
+  subagent_list: { label: "Список субагентов и моделей..." },
+  subagent_read_chat: { label: "Чтение чата субагента...", detailKey: "subagent_id" },
+  subagent_send_message: { label: "Сообщение субагенту...", detailKey: "to" },
+  subagent_read_messages: { label: "Чтение сообщений субагентов..." },
   agent_delegate: { label: "Запуск субагента...", detailKey: "agent_name" },
   agent_delegate_parallel: { label: "Параллельный запуск субагентов..." },
 }
