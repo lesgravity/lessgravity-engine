@@ -850,9 +850,14 @@ export function buildOpenAIBody(
   if (stream) body.stream_options = { include_usage: true }
   // Ask OpenRouter to include exact server-billed USD cost inside `usage.cost`
   if (provider === "openrouter") body.usage = { include: true }
+  // Preserve prefix KV cache across turns on local llama.cpp / OpenAI-compatible runtimes
+  if (provider === "custom_openai" && isLocalOrLanUrl(baseUrl)) {
+    body.cache_prompt = true
+  }
 
   // OpenAI o1/o3/o4 reasoning models reject non-default temperature/top_p and require max_completion_tokens
   const isStrictOSeries = /(?:^|\/)(?:o1|o3|o4)/i.test(lowerModel)
+  const isTinyMaxTokens = req.maxTokens !== undefined && req.maxTokens <= 128
   if (req.temperature !== undefined && !isStrictOSeries) body.temperature = req.temperature
   if (req.topP !== undefined && !isStrictOSeries) body.top_p = req.topP
   if (req.maxTokens !== undefined) {
@@ -860,7 +865,7 @@ export function buildOpenAIBody(
     else body.max_tokens = req.maxTokens
   }
   if (req.stop && req.stop.length > 0 && !isStrictOSeries) body.stop = req.stop
-  if (req.reasoningEffort && supportsReasoningEffort) {
+  if (req.reasoningEffort && supportsReasoningEffort && !isTinyMaxTokens) {
     body.reasoning_effort = req.reasoningEffort === "max" ? "high" : req.reasoningEffort
   }
   if (req.tools && req.tools.length > 0) {
@@ -882,7 +887,53 @@ export function buildOpenAIBody(
   return body
 }
 
-export function buildAnthropicBody(req: CanonicalChatRequest, upstreamModel: string, stream: boolean) {
+const SAFE_FORWARDED_ANTHROPIC_BETAS = new Set([
+  "prompt-caching-2024-07-31",
+  "interleaved-thinking-2025-05-14",
+  "fine-grained-tool-streaming-2025-05-14",
+  "token-efficient-tools-2025-02-19",
+  "extended-cache-ttl-2025-04-11",
+  "output-128k-2025-02-19",
+  "pdfs-2024-09-25",
+])
+
+function supportsAnthropicThinking(
+  upstreamModel: string,
+  provider?: AccountRecord["provider"]
+): boolean {
+  const def = findModelDef(upstreamModel, provider)
+  if (def) return def.supportsThinking
+  const lower = (upstreamModel || "").trim().toLowerCase()
+  if (!lower) return false
+  // Legacy Claude 2 / 3 / 3.5 and non-thinking GLM-4 models reject `thinking` blocks
+  if (/claude-(?:2|instant|3-(?:opus|sonnet|haiku)|3[.-]5-)/i.test(lower)) return false
+  if (/^glm-4(?:-|$)/i.test(lower)) return false
+  if (/claude-3[.-]7/i.test(lower)) return true
+  if (/claude-(?:opus|sonnet|haiku)-[4-9]/i.test(lower) || /claude-[4-9]/i.test(lower)) return true
+  if (/glm-(?:4\.[5-9]|[5-9])/i.test(lower)) return true
+  if (/thinking|reasoner|(?:^|[-_/])r1(?:$|[-_/])/i.test(lower)) return true
+  return false
+}
+
+function supportsAnthropicAdaptiveThinking(
+  upstreamModel: string,
+  provider?: AccountRecord["provider"]
+): boolean {
+  if (provider === "zcode") return false
+  const lower = (upstreamModel || "").trim().toLowerCase()
+  if (!lower) return false
+  return (
+    /claude-(?:opus|sonnet|haiku)-(?:4[.-](?:[6-9]|\d{2})|[5-9])/i.test(lower) ||
+    /claude-(?:4[.-](?:[6-9]|\d{2})|[5-9])/i.test(lower)
+  )
+}
+
+export function buildAnthropicBody(
+  req: CanonicalChatRequest,
+  upstreamModel: string,
+  stream: boolean,
+  provider?: AccountRecord["provider"]
+) {
   const normId = createToolIdNormalizer(64)
   const systemParts: string[] = []
   const messages: Array<{ role: "user" | "assistant"; content: Array<Record<string, unknown>> }> = []
@@ -1076,11 +1127,21 @@ export function buildAnthropicBody(req: CanonicalChatRequest, upstreamModel: str
   const forcesToolUse =
     req.toolChoice === "required" ||
     (typeof req.toolChoice === "object" && req.toolChoice !== null && Boolean(req.toolChoice.name))
+  const isTinyMaxTokens = req.maxTokens !== undefined && req.maxTokens <= 128
+  const modelSupportsThinking = supportsAnthropicThinking(upstreamModel, provider)
+  const modelSupportsAdaptive = supportsAnthropicAdaptiveThinking(upstreamModel, provider)
 
-  // Only enable Anthropic extended/adaptive thinking when allowed and history has no unsigned cross-model tool turns
+  // Only enable Anthropic extended/adaptive thinking when allowed, model supports it, not a tiny probe/warmup call,
+  // and history has no unsigned cross-model tool turns.
   let thinkingEnabled = false
-  if (req.thinkingMode !== "disabled" && !hasUnsignedAssistantToolTurn && !forcesToolUse) {
-    if (req.thinkingMode === "adaptive") {
+  if (
+    req.thinkingMode !== "disabled" &&
+    !isTinyMaxTokens &&
+    modelSupportsThinking &&
+    !hasUnsignedAssistantToolTurn &&
+    !forcesToolUse
+  ) {
+    if (req.thinkingMode === "adaptive" && modelSupportsAdaptive) {
       body.thinking = { type: "adaptive" }
       thinkingEnabled = true
       if (req.reasoningEffort) {
@@ -1110,6 +1171,9 @@ export function buildAnthropicBody(req: CanonicalChatRequest, upstreamModel: str
           max: 32000,
         }
         budget = budgetByEffort[req.reasoningEffort] || 10000
+      } else if (req.thinkingMode === "adaptive") {
+        // Degrade adaptive thinking request to standard budget thinking on thinking-capable non-adaptive models
+        budget = 10000
       }
       if (budget > 0) {
         body.thinking = { type: "enabled", budget_tokens: budget }
@@ -1385,7 +1449,10 @@ function buildUpstreamRequest(
     }
     addBeta(headers["anthropic-beta"] || headers["Anthropic-Beta"])
 
-    const isPlainApiKey = account.provider !== "zcode" && Boolean(account.credentials.apiKey)
+    const isTinyMaxTokens = req.maxTokens !== undefined && req.maxTokens <= 128
+    const modelSupportsThinking = supportsAnthropicThinking(upstreamModel, account.provider)
+    const isNonAnthropicRelay = account.provider === "zcode"
+
     if (account.provider === "zcode") {
       const zToken = account.credentials.accessToken || account.credentials.apiKey || ""
       if (zToken) {
@@ -1396,21 +1463,35 @@ function buildUpstreamRequest(
       headers["x-api-key"] = account.credentials.apiKey
     } else if (account.credentials.accessToken) {
       headers.Authorization = `Bearer ${account.credentials.accessToken}`
-      addBeta("oauth-2025-04-20,interleaved-thinking-2025-05-14")
+      addBeta("oauth-2025-04-20")
+      if (modelSupportsThinking && !isTinyMaxTokens && req.thinkingMode !== "disabled") {
+        addBeta("interleaved-thinking-2025-05-14")
+      }
     }
 
-    if (req.anthropicBeta) {
+    // Never blindly forward proprietary/unsupported Claude Code `anthropic-beta` flags that break
+    // upstream Anthropic API keys, ZCode, or custom relays. Keep only safe/standard allowlisted flags.
+    if (req.anthropicBeta && !isNonAnthropicRelay) {
       for (const part of req.anthropicBeta.split(",")) {
         const trimmed = part.trim()
         if (!trimmed) continue
-        // Never send oauth-* beta header when authenticating via plain API key
-        if (isPlainApiKey && /^oauth-/i.test(trimmed)) continue
-        betaTokens.add(trimmed)
+        const normalized = trimmed.toLowerCase()
+        if (!SAFE_FORWARDED_ANTHROPIC_BETAS.has(normalized)) continue
+        if (
+          normalized === "interleaved-thinking-2025-05-14" &&
+          (!modelSupportsThinking || isTinyMaxTokens || req.thinkingMode === "disabled")
+        ) {
+          continue
+        }
+        betaTokens.add(normalized)
       }
     }
+
+    delete headers["Anthropic-Beta"]
     if (betaTokens.size > 0) {
-      delete headers["Anthropic-Beta"]
       headers["anthropic-beta"] = Array.from(betaTokens).join(",")
+    } else {
+      delete headers["anthropic-beta"]
     }
 
     const anthUrl = baseUrl.endsWith("/v1/messages")
@@ -1421,7 +1502,7 @@ function buildUpstreamRequest(
     return {
       url: anthUrl,
       headers,
-      body: JSON.stringify(buildAnthropicBody(req, upstreamModel, stream)),
+      body: JSON.stringify(buildAnthropicBody(req, upstreamModel, stream, account.provider)),
       family,
     }
   }
@@ -1435,8 +1516,9 @@ function buildUpstreamRequest(
       hasEffortSuffix ||
       /thinking|gemini-4|gemini-3|gemini-2\.5-(pro|flash(?!-lite))|claude-(opus|sonnet)/i.test(upstreamModel)
     const genCfg = (geminiPayload.generationConfig as Record<string, unknown>) || {}
+    const isTinyMaxTokens = req.maxTokens !== undefined && req.maxTokens <= 128
 
-    if (req.thinkingMode === "disabled") {
+    if (req.thinkingMode === "disabled" || isTinyMaxTokens) {
       delete genCfg.thinkingConfig
       geminiPayload.generationConfig = genCfg
     } else if (hasEffortSuffix && !/gpt-oss/i.test(upstreamModel)) {

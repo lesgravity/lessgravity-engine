@@ -18,6 +18,7 @@ import { loadEnv, type EngineEnv } from "./config/env.js"
 import { ENGINE_VERSION } from "./config/version.js"
 import { EngineDatabase } from "./db/database.js"
 import { EventBus } from "./events/bus.js"
+import { registerGatewayMcpRoutes } from "./gateway/mcp-routes.js"
 import { registerGatewayRoutes } from "./gateway/routes.js"
 import { HarnessManager } from "./harnesses/manager.js"
 import { ProxyManager } from "./network/proxy-manager.js"
@@ -200,6 +201,7 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
   }))
 
   registerGatewayRoutes(app, authService, router)
+  registerGatewayMcpRoutes(app, { authService, agentRunner: sessions })
   registerAdminAndManagementRoutes(app, {
     env,
     database,

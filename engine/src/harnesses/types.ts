@@ -80,6 +80,7 @@ export interface HarnessNativePlugin {
   updateAvailable: boolean
   tags?: string[]
   components?: HarnessNativePluginComponentsCount
+  isDefaultPlugin?: boolean
   createdAt: string
   updatedAt: string
 }

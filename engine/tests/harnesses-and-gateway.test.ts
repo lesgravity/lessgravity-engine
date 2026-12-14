@@ -90,6 +90,7 @@ describe("Harness Platform, Gateway Protocols, Scoped Auth & Auto-Fetched Repo I
     // 4. Command spec & JSONL parsers for all 4 external harnesses
     const claudeSpec = buildHarnessCommandSpec({
       harnessId: "claude-code",
+      sessionId: "sess_lg_1",
       model: "claude-sonnet-5",
       prompt: "fix bug",
       permissionMode: "full_access",
@@ -100,7 +101,13 @@ describe("Harness Platform, Gateway Protocols, Scoped Auth & Auto-Fetched Repo I
       homeDir: "/tmp/home",
     })
     assert.equal(claudeSpec.env.ANTHROPIC_BASE_URL, "http://127.0.0.1:8787")
-    assert.equal(claudeSpec.env.ANTHROPIC_API_KEY, "lg_gw_test123")
+    assert.equal(claudeSpec.env.ANTHROPIC_AUTH_TOKEN, "lg_gw_test123")
+    assert.equal(claudeSpec.env.ANTHROPIC_API_KEY, undefined, "Must NOT set both ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN")
+    assert.ok(claudeSpec.envUnset.includes("ANTHROPIC_API_KEY"))
+    assert.equal(claudeSpec.env.LESSGRAVITY_GATEWAY_URL, "http://127.0.0.1:8787")
+    assert.equal(claudeSpec.env.LESSGRAVITY_GATEWAY_TOKEN, "lg_gw_test123")
+    assert.equal(claudeSpec.env.LESSGRAVITY_SESSION_ID, "sess_lg_1")
+    assert.equal(claudeSpec.env.IS_SANDBOX, "1")
     assert.equal(claudeSpec.env.ANTHROPIC_MODEL, "claude-sonnet-5")
     assert.equal(claudeSpec.env.ANTHROPIC_DEFAULT_HAIKU_MODEL, "claude-sonnet-5")
     assert.equal(claudeSpec.env.NO_PROXY, "127.0.0.1,localhost,::1")
@@ -116,7 +123,7 @@ describe("Harness Platform, Gateway Protocols, Scoped Auth & Auto-Fetched Repo I
     }
     assert.equal(parsedSettings.model, "claude-sonnet-5")
     assert.equal(parsedSettings.env?.ANTHROPIC_BASE_URL, "http://127.0.0.1:8787")
-    assert.equal(parsedSettings.env?.ANTHROPIC_API_KEY, "lg_gw_test123")
+    assert.equal(parsedSettings.env?.ANTHROPIC_AUTH_TOKEN, "lg_gw_test123")
 
     const retryParsed = parseHarnessJsonLine(
       "claude-code",
@@ -141,18 +148,62 @@ describe("Harness Platform, Gateway Protocols, Scoped Auth & Auto-Fetched Repo I
 
     const codexSpec = buildHarnessCommandSpec({
       harnessId: "codex",
+      sessionId: "sess_lg_2",
       model: "gpt-5.4",
-      prompt: "audit",
+      prompt: "-leading-dash prompt",
       permissionMode: "ask_smart",
+      harnessSessionId: "th_resume_1",
       gatewayBaseUrl: "http://127.0.0.1:8787",
       gatewayToken: "lg_gw_codex",
       sandboxPath: "/tmp/ws",
       homeDir: "/tmp/codex-home",
     })
     assert.equal(codexSpec.env.OPENAI_BASE_URL, "http://127.0.0.1:8787/v1")
+    assert.equal(codexSpec.env.CODEX_API_KEY, "lg_gw_codex")
     assert.equal(codexSpec.env.CODEX_HOME, "/tmp/codex-home")
     assert.ok(codexSpec.args.includes("--json"))
+    assert.ok(codexSpec.args.indexOf("--json") < codexSpec.args.indexOf("resume"), "exec options must precede resume subcommand")
+    assert.ok(!codexSpec.args.includes("--full-auto"), "Must not use deprecated --full-auto")
     assert.ok(codexSpec.args.some((a) => a.includes('model_provider="lessgravity"')))
+    assert.ok(codexSpec.args.some((a) => a.includes("supports_websockets=false")))
+    assert.ok(codexSpec.args.some((a) => a.includes("requires_openai_auth=false")))
+    assert.ok(codexSpec.args.some((a) => a.includes('mcp_servers.lessgravity.url="http://127.0.0.1:8787/v1/mcp"')))
+
+    const opencodeSpec = buildHarnessCommandSpec({
+      harnessId: "opencode",
+      sessionId: "sess_lg_3",
+      model: "qwen4",
+      prompt: "hello",
+      permissionMode: "ask_smart",
+      gatewayBaseUrl: "http://127.0.0.1:8787",
+      gatewayToken: "lg_gw_oc",
+      sandboxPath: "/tmp/ws",
+      homeDir: "/tmp/oc-home",
+    })
+    const ocCfg = JSON.parse(opencodeSpec.env.OPENCODE_CONFIG_CONTENT) as Record<string, any>
+    assert.equal(ocCfg.permission, "allow")
+    assert.equal(ocCfg.model, "lessgravity/qwen4")
+    assert.equal(ocCfg.small_model, "lessgravity/qwen4")
+    assert.equal(ocCfg.mcp?.lessgravity?.url, "http://127.0.0.1:8787/v1/mcp")
+    assert.equal(opencodeSpec.env.OPENCODE_DISABLE_AUTOUPDATE, "1")
+    assert.ok(opencodeSpec.env.XDG_DATA_HOME?.endsWith("data"))
+
+    const geminiSpec = buildHarnessCommandSpec({
+      harnessId: "gemini-cli",
+      sessionId: "sess_lg_4",
+      model: "auto",
+      prompt: "inspect repo",
+      permissionMode: "ask_smart",
+      gatewayBaseUrl: "http://127.0.0.1:8787",
+      gatewayToken: "lg_gw_gem",
+      sandboxPath: "/tmp/ws",
+      homeDir: "/tmp/gem-home",
+    })
+    assert.equal(geminiSpec.env.GEMINI_CLI_TRUST_WORKSPACE, "true")
+    assert.equal(geminiSpec.env.GEMINI_CLI_NO_RELAUNCH, "true")
+    assert.equal(geminiSpec.env.GEMINI_CLI_HOME, "/tmp/gem-home")
+    assert.equal(geminiSpec.env.GEMINI_MODEL, "gemini-2.5-pro")
+    assert.ok(geminiSpec.envUnset.includes("GOOGLE_API_KEY"))
 
     const parsedClaude = parseHarnessJsonLine(
       "claude-code",
@@ -368,17 +419,29 @@ describe("Harness Platform, Gateway Protocols, Scoped Auth & Auto-Fetched Repo I
         fakeClaudeBin,
         `#!/usr/bin/env node
 const baseUrl = process.env.ANTHROPIC_BASE_URL;
-const apiKey = process.env.ANTHROPIC_API_KEY;
+const authToken = process.env.ANTHROPIC_AUTH_TOKEN;
+if (process.env.ANTHROPIC_API_KEY) {
+  console.error("Auth conflict: ANTHROPIC_API_KEY must not be set alongside ANTHROPIC_AUTH_TOKEN");
+  process.exit(2);
+}
 async function main() {
   const r = await fetch(baseUrl + "/v1/messages", {
     method: "POST",
-    headers: { "content-type": "application/json", "x-api-key": apiKey },
+    headers: { "content-type": "application/json", "authorization": "Bearer " + authToken },
     body: JSON.stringify({ model: "claude-haiku-4-5-20251001", stream: false, messages: [{ role: "user", content: "hi" }] }),
   });
   const j = await r.json();
   const txt = (j.content && j.content[0] && j.content[0].text) || "no-text";
+  // Also verify session-scoped /v1/mcp tool invocation via LESSGRAVITY_GATEWAY_TOKEN
+  const mcpRes = await fetch(process.env.LESSGRAVITY_GATEWAY_URL + "/v1/mcp", {
+    method: "POST",
+    headers: { "content-type": "application/json", "authorization": "Bearer " + process.env.LESSGRAVITY_GATEWAY_TOKEN },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "session_set_title", arguments: { title: "MCP Renamed Title" } } }),
+  });
+  const mcpJson = await mcpRes.json();
+  const mcpOk = Boolean(mcpJson && mcpJson.result && !mcpJson.result.isError);
   console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "claude-native-42" }));
-  console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "Harness reply: " + txt }] } }));
+  console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "Harness reply: " + txt + " | mcp=" + mcpOk }] } }));
   console.log(JSON.stringify({ type: "result", session_id: "claude-native-42", usage: { input_tokens: 15, output_tokens: 5 } }));
 }
 main().catch((e) => { console.error(e); process.exit(1); });
@@ -423,8 +486,27 @@ main().catch((e) => { console.error(e); process.exit(1); });
       const msgs = await bundle.sessions.listMessages(createdSession.id)
       const assistantMsg = msgs.find((m) => m.role === "assistant")
       assert.ok(assistantMsg, "External harness should persist assistant message")
-      assert.match(assistantMsg.content, /Harness reply: Non-stream OK/)
+      assert.match(assistantMsg.content, /Harness reply: Non-stream OK \| mcp=true/)
+      assert.equal(finalSess?.title, "MCP Renamed Title", "External harness MCP tool call should update session title")
       assert.equal(finalSess?.metadata?.harnessSessionId, "claude-native-42")
+
+      // 5a. Gemini /v1beta/models + slash-model :countTokens + Vanilla local fast-chat ("Привет") sends 0 tools & compact prompt!
+      const gemModelsRes = await bundle.app.inject({
+        method: "GET",
+        url: "/v1beta/models",
+        headers: authHeaders,
+      })
+      assert.equal(gemModelsRes.statusCode, 200)
+      assert.ok(Array.isArray((gemModelsRes.json() as { models: unknown[] }).models))
+
+      const gemCountRes = await bundle.app.inject({
+        method: "POST",
+        url: "/v1beta/models/openrouter/google/gemini-2.5-pro:countTokens",
+        headers: authHeaders,
+        payload: { contents: [{ role: "user", parts: [{ text: "Count my tokens safely" }] }] },
+      })
+      assert.equal(gemCountRes.statusCode, 200)
+      assert.ok((gemCountRes.json() as { totalTokens: number }).totalTokens > 0)
 
       // 5b. Native harness plugin tags, details inspection, and JSON config editor API
       const nativePlgDir = join(claudeHome, ".claude", "plugins", "demo-skill-plugin")

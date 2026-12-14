@@ -1,9 +1,14 @@
 import type { WebSocket } from "ws"
 import type { EngineDatabase } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
-import type { PcHarnessExecSpec } from "../harnesses/adapter.js"
+import type { PcHarnessExecSpec as BasePcHarnessExecSpec } from "../harnesses/adapter.js"
 import type { PcHarnessAvailability } from "../harnesses/types.js"
 import { generateId } from "../security/crypto.js"
+
+export interface PcHarnessExecSpec extends BasePcHarnessExecSpec {
+  envUnset?: string[]
+  defaultPluginRepo?: string
+}
 
 export interface ConnectedPcClient {
   clientId: string
@@ -15,9 +20,25 @@ export interface ConnectedPcClient {
   appDataDir: string
   capabilities: string[]
   engineOrigin?: string | null
+  serverUrl?: string | null
   connectedAt: string
   lastHeartbeatAt: string
   socket: WebSocket
+}
+
+function normalizeVerifiedServerUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null
+  const trimmed = raw.trim().replace(/\/+$/, "")
+  if (!trimmed || /[\s\r\n\0]/.test(trimmed)) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null
+    if (!parsed.hostname || parsed.username || parsed.password) return null
+    const cleanPath = parsed.pathname.replace(/\/+$/, "")
+    return `${parsed.origin}${cleanPath}`
+  } catch {
+    return null
+  }
 }
 
 export interface PcBridgeScannedLocalApi {
@@ -150,7 +171,11 @@ export class PcBridgeHub {
     private readonly bus: EventBus
   ) {}
 
-  registerConnection(userId: string, socket: WebSocket, meta?: { engineOrigin?: string | null }): void {
+  registerConnection(
+    userId: string,
+    socket: WebSocket,
+    meta?: { engineOrigin?: string | null; serverUrl?: string | null }
+  ): void {
     let registeredClientId: string | null = null
 
     socket.on("message", (raw) => {
@@ -160,6 +185,8 @@ export class PcBridgeHub {
           const clientId = String(msg.clientId || generateId("pc"))
           registeredClientId = clientId
           const now = new Date().toISOString()
+          const verifiedServerUrl =
+            normalizeVerifiedServerUrl(msg.serverUrl) ?? normalizeVerifiedServerUrl(meta?.serverUrl)
           const client: ConnectedPcClient = {
             clientId,
             userId,
@@ -170,6 +197,7 @@ export class PcBridgeHub {
             appDataDir: String(msg.appDataDir || ""),
             capabilities: Array.isArray(msg.capabilities) ? msg.capabilities.map(String) : [],
             engineOrigin: meta?.engineOrigin || null,
+            serverUrl: verifiedServerUrl,
             connectedAt: now,
             lastHeartbeatAt: now,
             socket,
@@ -283,6 +311,7 @@ export class PcBridgeHub {
       homeDir: c.homeDir,
       appDataDir: c.appDataDir,
       capabilities: c.capabilities,
+      ...(c.serverUrl ? { serverUrl: c.serverUrl } : {}),
       connectedAt: c.connectedAt,
       lastHeartbeatAt: c.lastHeartbeatAt,
     }
@@ -324,7 +353,8 @@ export class PcBridgeHub {
 
   getEngineOriginForUser(userId: string): string | null {
     const client = this.getActiveClientForUser(userId)
-    return client?.engineOrigin || null
+    if (!client) return null
+    return client.serverUrl || client.engineOrigin?.replace(/\/+$/, "") || null
   }
 
   private getHarnessClientForUser(userId: string): ConnectedPcClient | null {
@@ -428,6 +458,13 @@ export class PcBridgeHub {
       })
 
       try {
+        const envUnset = Array.isArray(spec.envUnset)
+          ? spec.envUnset.map((k) => String(k || "").trim()).filter(Boolean)
+          : undefined
+        const defaultPluginRepo =
+          typeof spec.defaultPluginRepo === "string" && spec.defaultPluginRepo.trim()
+            ? spec.defaultPluginRepo.trim()
+            : undefined
         targetClient.socket.send(
           JSON.stringify({
             type: "harness_run",
@@ -438,6 +475,8 @@ export class PcBridgeHub {
             command: spec.command,
             args: spec.args,
             env: spec.env,
+            ...(envUnset && envUnset.length > 0 ? { envUnset } : {}),
+            ...(defaultPluginRepo ? { defaultPluginRepo } : {}),
             cwd: spec.cwd,
           })
         )

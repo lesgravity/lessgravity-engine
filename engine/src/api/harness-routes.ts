@@ -222,9 +222,22 @@ export function registerHarnessRoutes(app: FastifyInstance, deps: HarnessRoutesD
         return reply.code(400).send({ error: { message: "repoUrl is required" } })
       }
       try {
+        let allowPcOnly = false
+        if (!(await harnesses.isHarnessInstalled(id)) && pcBridge?.checkPcHarnesses) {
+          try {
+            const pcMap = await Promise.race([
+              pcBridge.checkPcHarnesses(auth.userId),
+              new Promise<undefined>((res) => setTimeout(() => res(undefined), 3_000)),
+            ])
+            if (pcMap?.[id]?.installed) allowPcOnly = true
+          } catch {
+            // ignore
+          }
+        }
         const plugin = await harnesses.installHarnessPlugin(id, {
           repoUrl: body.repoUrl.trim(),
           ref: body.ref?.trim() || undefined,
+          allowPcOnly,
         })
         if (database) {
           await database.addAuditLog({

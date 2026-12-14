@@ -3595,15 +3595,55 @@ export class AgentSessionRunner {
     return lines.join("\n")
   }
 
+  private async isLocalOnlyModel(auth: AuthContext, modelRef: string): Promise<boolean> {
+    try {
+      const catalog = await this.router.getUnifiedModelCatalog(auth)
+      const norm = String(modelRef || "").trim().toLowerCase()
+      if (!norm || norm === "auto") return false
+      const hit = catalog.find(
+        (m) =>
+          m.id.toLowerCase() === norm ||
+          (m.displayName || "").toLowerCase() === norm
+      )
+      if (!hit) return false
+      return hit.providers.length === 1 && hit.providers[0] === "custom_openai"
+    } catch {
+      return false
+    }
+  }
+
   private async buildEnvironmentSystemPrompt(
     auth: AuthContext,
     session: SessionRecord,
-    orchestratorStage?: OrchestratorStage | null
+    orchestratorStage?: OrchestratorStage | null,
+    opts?: { compactFastChat?: boolean; isLocalModel?: boolean }
   ): Promise<string> {
+    const effectiveAgent = await this.database.getEffectiveAgentSettings(session.userId)
+    const personalPrefix =
+      effectiveAgent.customSystemPromptPrefix &&
+      effectiveAgent.customSystemPromptPrefix !== effectiveAgent.globalSystemPromptPrefix
+        ? effectiveAgent.customSystemPromptPrefix
+        : ""
+    const { project, rootPath } = await this.getResolvedProjectRoot(session)
+
+    // Ultra-lean prompt for trivial conversational turns (e.g. "Привет"):
+    // avoids 6,000+ token prefill overhead on local LLMs and saves tokens on all providers!
+    if (opts?.compactFastChat) {
+      const fastParts = [
+        effectiveAgent.globalSystemPromptPrefix,
+        personalPrefix,
+        project?.defaultSystemPrompt && project.defaultSystemPrompt !== session.systemPrompt
+          ? project.defaultSystemPrompt
+          : "",
+        session.systemPrompt,
+        "You are Lessgravity AI assistant. Reply naturally, clearly, and concisely in the user's language.",
+      ].filter(Boolean)
+      return fastParts.join("\n\n")
+    }
+
     const settings = this.database.getSettings()
     const clients = this.pcBridge.getClientsForUser(session.userId)
     const pcOnline = clients.length > 0 && settings.allowPcBridge && auth.quotas.canUsePcBridge
-    const { project, rootPath } = await this.getResolvedProjectRoot(session)
     const tempInfo = this.getSessionTempInfo(session)
     const memoryContext = this.buildTempMemoryContext(session)
     const activePlan = this.extractSessionPlan(session)
@@ -3625,15 +3665,22 @@ export class AgentSessionRunner {
       settings.sandboxStrictIsolation !== false
     )
 
-    const engineeringDiscipline = [
-      "ENGINEERING_DISCIPLINE (TOKEN-EFFICIENT):",
-      "1. Explore smartly & save tokens: map unfamiliar files with `sandbox_file_outline`/`pc_file_outline` and locate symbols with `grep(output_mode='files'|'count')` BEFORE full reads. For large or minified files (up to 64MB!), NEVER dump the whole file — use `read_file(pattern=...)` (match-centered snippets!), `read_file(ranges=[...])`, `head_lines`/`tail_lines`, or `read_files` to read up to 8 related files in ONE call.",
-      "2. Surgical minimal edits: prefer `edit_file` (supports `old_text`->`new_text`, `start_line`+`end_line`, `insert_after`/`insert_before`, `insert_at_line`, `regex: true`) or `apply_patch` (atomic multi-edit) instead of rewriting whole files. Never leave dead code, placeholders, or hardcoded hacks.",
-      "3. Verify cleanly: run builds/tests in a persistent terminal (`terminal_open` + `terminal_exec`), using `filter_pattern` / `tail_lines` on noisy commands so you never dump megabytes of logs into context. Report actual observed results; never fabricate paths or outputs.",
-      "4. Anti-thrashing: if an edit or command fails twice with the same error, stop and diagnose the root cause (re-read failing lines, inspect diff/status, or ask via `session_ask_user`) rather than retrying identically.",
-      "5. Workspace workflow matrix: use `sandbox_*` for fast autonomous work on synced/sandbox files; use `followg_project_inspect` + `followg_sync_paths` to pull only relevant project folders from PC; use `pc_*` or `terminal_open(target='pc')` for direct local PC execution/verification; use `subagent_create`, `agent_delegate`, and `agent_delegate_parallel` to isolate heavy exploration/reviews in subagents without bloating your main context.",
-      "6. Safety & scope: never run destructive commands (`rm -rf`, force pushes, dropping data) without explicit user intent. Always match the user's language in explanations and plans.",
-    ].join("\n")
+    const engineeringDiscipline = opts?.isLocalModel
+      ? [
+          "ENGINEERING_DISCIPLINE:",
+          "1. Read minimally (use outlines/grep/line ranges before full reads) and make surgical minimal edits (`edit_file`/`apply_patch`).",
+          "2. Run commands in persistent terminals (`terminal_open` + `terminal_exec`) and report real observed outputs.",
+          "3. Match the user's language and avoid destructive commands without explicit confirmation.",
+        ].join("\n")
+      : [
+          "ENGINEERING_DISCIPLINE (TOKEN-EFFICIENT):",
+          "1. Explore smartly & save tokens: map unfamiliar files with `sandbox_file_outline`/`pc_file_outline` and locate symbols with `grep(output_mode='files'|'count')` BEFORE full reads. For large or minified files (up to 64MB!), NEVER dump the whole file — use `read_file(pattern=...)` (match-centered snippets!), `read_file(ranges=[...])`, `head_lines`/`tail_lines`, or `read_files` to read up to 8 related files in ONE call.",
+          "2. Surgical minimal edits: prefer `edit_file` (supports `old_text`->`new_text`, `start_line`+`end_line`, `insert_after`/`insert_before`, `insert_at_line`, `regex: true`) or `apply_patch` (atomic multi-edit) instead of rewriting whole files. Never leave dead code, placeholders, or hardcoded hacks.",
+          "3. Verify cleanly: run builds/tests in a persistent terminal (`terminal_open` + `terminal_exec`), using `filter_pattern` / `tail_lines` on noisy commands so you never dump megabytes of logs into context. Report actual observed results; never fabricate paths or outputs.",
+          "4. Anti-thrashing: if an edit or command fails twice with the same error, stop and diagnose the root cause (re-read failing lines, inspect diff/status, or ask via `session_ask_user`) rather than retrying identically.",
+          "5. Workspace workflow matrix: use `sandbox_*` for fast autonomous work on synced/sandbox files; use `followg_project_inspect` + `followg_sync_paths` to pull only relevant project folders from PC; use `pc_*` or `terminal_open(target='pc')` for direct local PC execution/verification; use `subagent_create`, `agent_delegate`, and `agent_delegate_parallel` to isolate heavy exploration/reviews in subagents without bloating your main context.",
+          "6. Safety & scope: never run destructive commands (`rm -rf`, force pushes, dropping data) without explicit user intent. Always match the user's language in explanations and plans.",
+        ].join("\n")
 
     const projectSection = rootPath
       ? [
@@ -3646,16 +3693,21 @@ export class AgentSessionRunner {
           .join("\n")
       : ""
 
-    const staticWorkflowRules = [
-      "PLAN & QUESTIONS: For multi-step engineering tasks, call `session_update_plan` FIRST (3–8 steps, mark step 1 `in_progress`, keep statuses current, mark all done before final reply). Use `session_ask_user` sparingly when genuine ambiguity exists.",
-      "SESSION TITLE: If this session still has a generic placeholder title ('Новая сессия', 'New Session', 'Сессия №N'), call `session_set_title` once with a crisp 2–5 word title in the user's language.",
-      "STRICT SERVER SANDBOX ISOLATION: On the server, you can ONLY access files and run commands strictly inside YOUR session sandbox workspace. Host paths (/data, /app, /etc, /root, other sessions) and server secrets are inaccessible.",
-      "PERSISTENT MULTI-TERMINAL WORKFLOW (PREFERRED OVER `sandbox_run_command`): Always prefer opening a persistent named terminal (`terminal_open`) and reusing it with `terminal_exec` for builds, tests, git, scripts, package installs, and diagnostics. `terminal_exec` IMMEDIATELY returns the command's output, `commandIndex`, `exitCode`, and updated `cwd` in a single call — DO NOT waste an extra `terminal_read` call after `terminal_exec` unless a background process is still running. When inspecting history, use `terminal_read` by command index (`command_index: 1` from top, `command_index: -1` for latest, `last_commands: 3`, `order: 'asc' | 'desc'`).",
-      `SESSION_TEMP_DIR: ${tempInfo.path} (visible in Explorer as 'temp/')`,
-      "PERSONAL TEMP MEMORY: Files written via `session_temp_*` live in THIS session's isolated folder `temp/<sessionId>/` (e.g. `MEMORY.md` for architecture, verified commands, key file paths). Only `.followg`/`.ignoreg` are project-shared.",
-      "SMART SYNC (temp/.followg & temp/.ignoreg): `.ignoreg` excludes build artifacts/junk; `.followg` tracks project files strictly inside PROJECT_ROOT_PATH for bidirectional sync (PC writes/deletes follow session PC_ACCESS_POLICY).",
-      "Your session and sandbox files persist on the server even if the user shuts down their computer.",
-    ].join("\n")
+    const staticWorkflowRules = opts?.isLocalModel
+      ? [
+          "WORKFLOW: Use `terminal_open` + `terminal_exec` for shell commands (returns output immediately). Server sandbox access is restricted strictly to your session workspace.",
+          `SESSION_TEMP_DIR: ${tempInfo.path} (personal memory notes in temp/).`,
+        ].join("\n")
+      : [
+          "PLAN & QUESTIONS: For multi-step engineering tasks, call `session_update_plan` FIRST (3–8 steps, mark step 1 `in_progress`, keep statuses current, mark all done before final reply). Use `session_ask_user` sparingly when genuine ambiguity exists.",
+          "SESSION TITLE: If this session still has a generic placeholder title ('Новая сессия', 'New Session', 'Сессия №N'), call `session_set_title` once with a crisp 2–5 word title in the user's language.",
+          "STRICT SERVER SANDBOX ISOLATION: On the server, you can ONLY access files and run commands strictly inside YOUR session sandbox workspace. Host paths (/data, /app, /etc, /root, other sessions) and server secrets are inaccessible.",
+          "PERSISTENT MULTI-TERMINAL WORKFLOW (PREFERRED OVER `sandbox_run_command`): Always prefer opening a persistent named terminal (`terminal_open`) and reusing it with `terminal_exec` for builds, tests, git, scripts, package installs, and diagnostics. `terminal_exec` IMMEDIATELY returns the command's output, `commandIndex`, `exitCode`, and updated `cwd` in a single call — DO NOT waste an extra `terminal_read` call after `terminal_exec` unless a background process is still running. When inspecting history, use `terminal_read` by command index (`command_index: 1` from top, `command_index: -1` for latest, `last_commands: 3`, `order: 'asc' | 'desc'`).",
+          `SESSION_TEMP_DIR: ${tempInfo.path} (visible in Explorer as 'temp/')`,
+          "PERSONAL TEMP MEMORY: Files written via `session_temp_*` live in THIS session's isolated folder `temp/<sessionId>/` (e.g. `MEMORY.md` for architecture, verified commands, key file paths). Only `.followg`/`.ignoreg` are project-shared.",
+          "SMART SYNC (temp/.followg & temp/.ignoreg): `.ignoreg` excludes build artifacts/junk; `.followg` tracks project files strictly inside PROJECT_ROOT_PATH for bidirectional sync (PC writes/deletes follow session PC_ACCESS_POLICY).",
+          "Your session and sandbox files persist on the server even if the user shuts down their computer.",
+        ].join("\n")
 
     const pcSection = pcOnline
       ? [
@@ -3669,15 +3721,17 @@ export class AgentSessionRunner {
 
     const activeTerminals = this.terminals.listForSession(session.id).filter((t) => t.status !== "closed")
     const customSubagents = this.extractCustomSubagents(session)
-    const subagentCatalog = await this.getCompactAvailableModelsForSubagents(auth).catch(() => [])
+    const subagentCatalog = opts?.isLocalModel
+      ? []
+      : await this.getCompactAvailableModelsForSubagents(auth).catch(() => [])
     const recentSubagentRuns = this.subagentHub.listRuns(session.id, tempInfo.path).slice(0, 8)
 
     const pluginCtx = this.plugins
       ? await this.plugins.buildPromptContextForUser(auth).catch(() => ({ promptSection: "", skillCount: 0 }))
       : { promptSection: "", skillCount: 0 }
 
-    // Dynamic tail blocks placed AFTER the static prefix so KV prompt caches (Anthropic/DeepSeek/OpenAI)
-    // keep high prefix hit rates even when orchestrator roles, plans, or terminals change!
+    // Dynamic tail blocks placed AFTER the static prefix so KV prompt caches (llama.cpp/Anthropic/DeepSeek/OpenAI)
+    // keep high prefix hit rates! Never embed volatile live `quota=XX%` numbers here (they churn KV cache every turn).
     const dynamicTail = [
       memoryContext,
       activePlan ? `CURRENT_EXECUTION_PLAN:\n${this.formatPlanMarkdown(activePlan).trim()}` : "",
@@ -3685,7 +3739,7 @@ export class AgentSessionRunner {
         ? `AVAILABLE_MODELS_FOR_SUBAGENTS (omit \`model\` in agent_delegate/agent_delegate_parallel to inherit your own current model, or choose any ID below):\n${subagentCatalog
             .map(
               (m) =>
-                `  - ${m.id}${m.displayName && m.displayName !== m.id ? ` (${m.displayName})` : ""} [${m.providers.join("/")}${m.avgQuotaPct !== null ? `, quota=${m.avgQuotaPct}%` : ""}]`
+                `  - ${m.id}${m.displayName && m.displayName !== m.id ? ` (${m.displayName})` : ""} [${m.providers.join("/")}]`
             )
             .join("\n")}`
         : "",
@@ -3717,12 +3771,6 @@ export class AgentSessionRunner {
       .filter(Boolean)
       .join("\n\n")
 
-    const effectiveAgent = await this.database.getEffectiveAgentSettings(session.userId)
-    const personalPrefix =
-      effectiveAgent.customSystemPromptPrefix &&
-      effectiveAgent.customSystemPromptPrefix !== effectiveAgent.globalSystemPromptPrefix
-        ? effectiveAgent.customSystemPromptPrefix
-        : ""
     const parts = [
       effectiveAgent.globalSystemPromptPrefix,
       personalPrefix,
@@ -4168,6 +4216,122 @@ export class AgentSessionRunner {
    * Lessgravity's session persistence, live WebSocket UI bridge, scoped gateway auth, sandbox/PC target,
    * cancellation, and pull-message queue.
    */
+  /**
+   * Lists Lessgravity's native platform MCP tools exposed to external harnesses via `/v1/mcp`
+   * (called by the default `lesgravity/lessgravity-harness-plugin` stdio bridge or native HTTP MCP).
+   * Intentionally exposes ONLY Lessgravity-native capabilities (memory, execution plans, interactive UI
+   * questions, subagent orchestration, PC project sync, persistent terminals, web tools) without
+   * duplicating each harness's own native file/edit/shell tools.
+   */
+  async listHarnessMcpTools(
+    auth: AuthContext,
+    sessionId: string
+  ): Promise<Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>> {
+    const session = await this.getSession(sessionId)
+    if (!session) throw new Error("Session not found")
+    if (session.userId !== auth.userId && auth.role !== "admin") {
+      throw new Error("Forbidden")
+    }
+    const settings = this.database.getSettings()
+    const pcOnline =
+      this.pcBridge.isPcOnlineForUser(session.userId) &&
+      settings.allowPcBridge &&
+      auth.quotas.canUsePcBridge
+
+    const defs: CanonicalToolDefinition[] = [
+      ...SESSION_TEMP_TOOLS,
+      ...DELEGATION_TOOLS,
+      ...WEB_TOOLS,
+    ]
+    if (auth.quotas.canUseSandbox || pcOnline) {
+      defs.push(...TERMINAL_TOOLS)
+    }
+    if (pcOnline) {
+      defs.push(...FOLLOWG_SYNC_TOOLS)
+    }
+    const seen = new Set<string>()
+    const out: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> = []
+    for (const d of defs) {
+      if (seen.has(d.name)) continue
+      seen.add(d.name)
+      out.push({
+        name: d.name,
+        description: d.description || "",
+        inputSchema:
+          d.parameters && typeof d.parameters === "object"
+            ? d.parameters
+            : { type: "object", properties: {} },
+      })
+    }
+    return out
+  }
+
+  /**
+   * Executes a Lessgravity platform MCP tool on behalf of an external harness session (`/v1/mcp`).
+   */
+  async callHarnessMcpTool(
+    auth: AuthContext,
+    sessionId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal
+  ): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> {
+    const allowedTools = await this.listHarnessMcpTools(auth, sessionId)
+    if (!allowedTools.some((t) => t.name === toolName)) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({ ok: false, error: `Tool '${toolName}' is not available on Lessgravity MCP` }),
+          },
+        ],
+        isError: true,
+      }
+    }
+    const session = await this.getSession(sessionId)
+    if (!session) {
+      return {
+        content: [{ type: "text", text: JSON.stringify({ ok: false, error: "Session not found" }) }],
+        isError: true,
+      }
+    }
+    const runId = this.activeRunIds.get(sessionId) || generateId("mcp")
+    const toolCallId = generateId("mcptc")
+    try {
+      const result = await this.executeToolCall(
+        auth,
+        session,
+        runId,
+        toolCallId,
+        toolName,
+        args && typeof args === "object" ? args : {},
+        signal,
+        { parentModel: session.model }
+      )
+      const isErr = Boolean(
+        result && typeof result === "object" && (result as Record<string, unknown>).ok === false
+      )
+      const text = typeof result === "string" ? result : JSON.stringify(result, null, 2)
+      return {
+        content: [{ type: "text", text }],
+        ...(isErr ? { isError: true } : {}),
+      }
+    } catch (err) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          },
+        ],
+        isError: true,
+      }
+    }
+  }
+
   private async executeExternalHarnessRun(
     auth: AuthContext,
     session: SessionRecord,
@@ -4194,6 +4358,10 @@ export class AgentSessionRunner {
           `Харнесс «${harnessId}» не установлен на сервере Engine. Установите его в разделе «Плагины и Харнессы» или переключитесь на Vanilla.`
         )
       }
+      // Sync linked project files into sandbox workspace before launching sandbox harness
+      if (session.projectId && !session.metadata?.projectAutoSynced) {
+        await this.maybeAutoSyncProjectSession(sessionId).catch(() => {})
+      }
     } else if (!this.pcBridge.isPcOnlineForUser(session.userId)) {
       throw new Error(
         `Для запуска «${harnessId}» на ПК требуется активное подключение PC Bridge (Lessgravity Desktop).`
@@ -4202,7 +4370,7 @@ export class AgentSessionRunner {
 
     const msgs = await this.listMessages(sessionId)
     const latestUserMsg = [...msgs].reverse().find((m) => m.role === "user")
-    const promptText = latestUserMsg?.content?.trim() || "Продолжай выполнение текущей задачи."
+    const basePromptText = latestUserMsg?.content?.trim() || "Продолжай выполнение текущей задачи."
     const { rootPath: pcRootPath } = await this.getResolvedProjectRoot(session)
     const permMode = (session.metadata?.permissionMode as PcPermissionMode | undefined) || "ask_smart"
     const previousHarnessSessionId =
@@ -4210,8 +4378,30 @@ export class AgentSessionRunner {
         ? session.metadata.harnessSessionId.trim()
         : null
 
+    // Build effective prompt: preserve attachments note + compact prior Vanilla history when switching mid-session
+    const promptSegments: string[] = []
+    if (!previousHarnessSessionId && latestUserMsg) {
+      const priorMsgs = msgs
+        .filter((m) => m.id !== latestUserMsg.id && (m.role === "user" || m.role === "assistant") && m.content.trim())
+        .slice(-6)
+      if (priorMsgs.length > 0) {
+        const digest = priorMsgs
+          .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content.trim().slice(0, 600)}`)
+          .join("\n")
+        promptSegments.push(`<prior_session_context>\n${digest}\n</prior_session_context>`)
+      }
+    }
+    promptSegments.push(basePromptText)
+    if (latestUserMsg?.attachments && latestUserMsg.attachments.length > 0) {
+      const attNotes = latestUserMsg.attachments.map(
+        (a) => `- ${a.name || "attachment"} (${a.mimeType || "file"}${a.size ? `, ${a.size}B` : ""})`
+      )
+      promptSegments.push(`[Прикреплённые вложения к сообщению:\n${attNotes.join("\n")}]`)
+    }
+    const promptText = promptSegments.join("\n\n")
+
     // Mint a strictly gateway-only ephemeral session token pinned to this session's model & effort
-    // so Engine's unified Gateway Router authoritatively controls model/account/proxy routing!
+    // so Engine's unified Gateway Router authoritatively controls model/account/proxy routing & `/v1/mcp`!
     const sessionEffort =
       typeof session.metadata?.reasoningEffort === "string" && session.metadata.reasoningEffort.trim()
         ? session.metadata.reasoningEffort.trim()
@@ -4220,7 +4410,7 @@ export class AgentSessionRunner {
       userId: session.userId,
       sessionId,
       harnessId,
-      ttlMs: 30 * 60 * 1000,
+      ttlMs: 120 * 60 * 1000,
       sessionModel: session.model || "auto",
       sessionReasoningEffort: sessionEffort,
       enforceSessionModel: true,
@@ -4289,18 +4479,21 @@ export class AgentSessionRunner {
             payload: { runId, toolCallId: res.id, name: res.name, result: res.result },
           })
         },
-        onHarnessSessionId: (nativeId) => {
-          if (nativeId && nativeId !== previousHarnessSessionId) {
-            this.patchSessionMetadata(sessionId, { harnessSessionId: nativeId }).catch(() => {})
-          }
-        },
       })
 
-      if (result.harnessSessionId && result.harnessSessionId !== previousHarnessSessionId) {
+      // Only persist native harnessSessionId AFTER a successful turn so a failed Turn 1
+      // never poisons Turn 2 with a broken `--resume <id>`!
+      const turnFailed = Boolean(result.error && result.exitCode !== 0 && !result.text.trim())
+      if (!turnFailed && result.harnessSessionId && result.harnessSessionId !== previousHarnessSessionId) {
         await this.patchSessionMetadata(sessionId, { harnessSessionId: result.harnessSessionId })
       }
 
       if (!signal.aborted) {
+        // On pure fatal error with no text, throw directly so `launchBackgroundRun` records ONE clean error bubble (no duplicates!)
+        if (turnFailed) {
+          throw new Error(result.error!)
+        }
+
         const mappedToolCalls: CanonicalToolCall[] = result.toolCalls.map((tc) => ({
           id: tc.id,
           name: tc.name,
@@ -4358,9 +4551,6 @@ export class AgentSessionRunner {
           })
         }
 
-        if (result.error && result.exitCode !== 0 && !result.text.trim()) {
-          throw new Error(result.error)
-        }
         finishedNaturally = true
       }
     } finally {
@@ -4647,22 +4837,42 @@ export class AgentSessionRunner {
         )
       }
 
-      // On trivial `fast` conversational turns, attach only light tools (~4.5K token savings per turn!)
-      const isFastChatTurn = activeStage?.role === "fast" || (isSimpleChat && !hasPlan && step === 0 && !activeStage)
-      const tools: CanonicalToolDefinition[] = isFastChatTurn ? [...LIGHT_CHAT_TOOLS] : [...SESSION_TEMP_TOOLS, ...WEB_TOOLS, ...DELEGATION_TOOLS]
+      // On trivial `fast` conversational turns (e.g. "Привет"), use a compact conversational prompt (~100 tokens)
+      // and ZERO heavy tool schemas so local LLMs (llama.cpp/Ollama/Qwen4) reply in ~0.5-2s instead of 60-120s
+      // and NEVER trigger a `session_set_title` tool call that blows up step 1 into 53 tools (16K+ uncached tokens)!
+      const isTrivialDirectChat = isSimpleChat && !hasPlan && !activeStage
+      const isFastChatTurn = activeStage?.role === "fast" || isTrivialDirectChat
+      const targetModelForStep = orchResolved ? orchResolved.stage.model : currentSession.model
+      const isLocalModel = await this.isLocalOnlyModel(auth, targetModelForStep)
+      const wantsPcTools =
+        pcOnline &&
+        (!isLocalModel ||
+          Boolean(currentSession.projectId || currentSession.metadata?.workingDir) ||
+          /(?:пк|компьютер|локальн|диск|папк|finder|mac|windows|desktop|\/users\/|c:\\)/i.test(
+            latestUserMsg?.content || ""
+          ))
+
+      const tools: CanonicalToolDefinition[] = isTrivialDirectChat
+        ? []
+        : isFastChatTurn
+          ? [...LIGHT_CHAT_TOOLS]
+          : [...SESSION_TEMP_TOOLS, ...WEB_TOOLS, ...(isLocalModel ? [] : DELEGATION_TOOLS)]
       if (!isFastChatTurn) {
         if (auth.quotas.canUseSandbox) tools.push(...SANDBOX_TOOLS, ...TERMINAL_TOOLS)
         else if (pcOnline) tools.push(...TERMINAL_TOOLS)
-        if (pcOnline) tools.push(...FOLLOWG_SYNC_TOOLS, ...PC_BRIDGE_TOOLS)
+        if (wantsPcTools) tools.push(...FOLLOWG_SYNC_TOOLS, ...PC_BRIDGE_TOOLS)
         if (mcpDiscovered.definitions.length > 0) tools.push(...mcpDiscovered.definitions)
       }
 
       const history = await this.listMessages(sessionId)
       const contextView = this.buildContextView(currentSession, history)
-      const promptCacheKey = `${activeStage?.nodeId || activeStage?.role || "default"}:${pcOnline ? 1 : 0}`
+      const promptCacheKey = `${activeStage?.nodeId || activeStage?.role || "default"}:${pcOnline ? 1 : 0}:${isTrivialDirectChat ? "fast" : isLocalModel ? "local" : "full"}`
       let systemPromptContent = pinnedSystemPrompts.get(promptCacheKey)
       if (!systemPromptContent) {
-        systemPromptContent = await this.buildEnvironmentSystemPrompt(auth, currentSession, activeStage)
+        systemPromptContent = await this.buildEnvironmentSystemPrompt(auth, currentSession, activeStage, {
+          compactFastChat: isTrivialDirectChat,
+          isLocalModel,
+        })
         pinnedSystemPrompts.set(promptCacheKey, systemPromptContent)
       }
       const canonicalMessages: CanonicalMessage[] = [

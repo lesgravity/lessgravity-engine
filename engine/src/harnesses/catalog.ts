@@ -1,5 +1,14 @@
 import type { HarnessCatalogEntry, HarnessId } from "./types.js"
 
+/**
+ * Default cross-harness integration plugin repository on GitHub.
+ * Provides native manifests for all 4 external harnesses (Claude Code, Codex, OpenCode, Gemini CLI),
+ * shared Agent Skills, and a zero-dep stdio MCP bridge into Lessgravity Engine's session-scoped `/v1/mcp`.
+ */
+export const DEFAULT_LESSGRAVITY_HARNESS_PLUGIN_REPO =
+  "https://github.com/lesgravity/lessgravity-harness-plugin"
+export const DEFAULT_LESSGRAVITY_HARNESS_PLUGIN_SLUG = "lesgravity-lessgravity-harness-plugin"
+
 const VANILLA_BADGE_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none"><defs><linearGradient id="lg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse"><stop stop-color="#6366F1"/><stop offset="1" stop-color="#A855F7"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#lg)"/><path d="M22 18v24c0 2.2 1.8 4 4 4h18v-7H29V18h-7z" fill="#fff"/><circle cx="43" cy="23" r="5" fill="#E0E7FF"/></svg>`
 
 const CLAUDE_FALLBACK_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none"><rect width="64" height="64" rx="16" fill="#D97757"/><path d="M32 14l4.5 13.5L50 32l-13.5 4.5L32 50l-4.5-13.5L14 32l13.5-4.5L32 14z" fill="#FFF7ED"/></svg>`

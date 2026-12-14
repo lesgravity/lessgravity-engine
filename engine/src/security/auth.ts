@@ -47,6 +47,7 @@ export interface AuthContext {
   apiKeyId: string | null
   scopes: string[]
   quotas: UserQuotas
+  gatewayOnly?: boolean
   ephemeralSessionId?: string
   ephemeralModel?: string
   ephemeralReasoningEffort?: string
@@ -193,10 +194,11 @@ export class AuthService {
         id: string
         username: string
         display_name: string
+        role: string
         enabled: number
         quotas_json: string
       }>(
-        "SELECT id, username, display_name, enabled, quotas_json FROM users WHERE id = ?",
+        "SELECT id, username, display_name, role, enabled, quotas_json FROM users WHERE id = ?",
         [entry.userId]
       )
       if (userRow && !userRow.enabled) {
@@ -218,14 +220,24 @@ export class AuthService {
         }
       }
 
+      const resolvedUserId = userRow?.id || entry.userId
+      const resolvedRole: "admin" | "user" = userRow
+        ? userRow.role === "admin"
+          ? "admin"
+          : "user"
+        : resolvedUserId === "admin"
+          ? "admin"
+          : "user"
+
       return {
-        userId: userRow?.id || entry.userId,
+        userId: resolvedUserId,
         username: userRow?.username || entry.userId,
         displayName: userRow?.display_name || `Harness (${entry.harnessId})`,
-        role: "user",
-        isMasterAdmin: false,
+        role: resolvedRole,
+        isMasterAdmin: resolvedUserId === "admin",
         apiKeyId: `ephemeral:${entry.harnessId}:${entry.sessionId}`,
         scopes: ["gateway_only"],
+        gatewayOnly: true,
         quotas,
         ephemeralSessionId: entry.sessionId,
         ...(entry.sessionModel ? { ephemeralModel: entry.sessionModel } : {}),
@@ -340,7 +352,7 @@ export class AuthService {
       })
       return
     }
-    if (auth.scopes.includes("gateway_only") && !auth.scopes.includes("*")) {
+    if ((auth.gatewayOnly || auth.scopes.includes("gateway_only")) && !auth.scopes.includes("*")) {
       if (!isGatewayEndpointUrl(req.url)) {
         reply.code(403).send({
           error: {
@@ -358,6 +370,7 @@ export class AuthService {
     await this.requireAuth(req, reply)
     if (reply.sent) return
     if (
+      req.auth?.gatewayOnly ||
       req.auth?.scopes.includes("gateway_only") ||
       (!req.auth?.isMasterAdmin && req.auth?.role !== "admin")
     ) {

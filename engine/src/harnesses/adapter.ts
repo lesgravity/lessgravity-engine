@@ -2,7 +2,7 @@ import { spawn } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync } from "node:fs"
 import { delimiter, dirname, resolve } from "node:path"
 import { buildSanitizedSandboxEnv } from "../agent/sandbox-jail.js"
-import { getHarnessCatalogEntry } from "./catalog.js"
+import { DEFAULT_LESSGRAVITY_HARNESS_PLUGIN_REPO, getHarnessCatalogEntry } from "./catalog.js"
 import type { HarnessManager } from "./manager.js"
 import type { ExternalHarnessId, HarnessExecutionTarget } from "./types.js"
 
@@ -11,6 +11,8 @@ export interface PcHarnessExecSpec {
   command: string
   args: string[]
   env: Record<string, string>
+  envUnset?: string[]
+  defaultPluginRepo?: string
   cwd: string
   onStdoutLine: (line: string) => void
   onStderrLine: (line: string) => void
@@ -72,6 +74,7 @@ export interface HarnessRunResult {
 export interface BuildHarnessCommandSpecInput {
   harnessId: ExternalHarnessId
   target?: HarnessExecutionTarget
+  sessionId?: string
   model: string
   prompt: string
   systemPrompt?: string | null
@@ -85,7 +88,10 @@ export interface BuildHarnessCommandSpecInput {
   pkgDir?: string
   homeDir?: string
   opencodePlugins?: string[]
+  opencodeInstructions?: string[]
   claudePluginDirs?: string[]
+  geminiSystemSettingsPath?: string | null
+  defaultPluginRepo?: string | null
 }
 
 export interface HarnessCommandSpec {
@@ -93,6 +99,8 @@ export interface HarnessCommandSpec {
   command: string
   args: string[]
   env: Record<string, string>
+  envUnset: string[]
+  defaultPluginRepo?: string
   cwd: string
   pkgDir: string
   homeDir: string
@@ -151,48 +159,65 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
       : params.binaryPath || entry.binary || params.harnessId
 
   const includeHomeDir = Boolean(homeDir) && target !== "pc"
+  const defaultPluginRepo =
+    params.defaultPluginRepo === null
+      ? undefined
+      : params.defaultPluginRepo || DEFAULT_LESSGRAVITY_HARNESS_PLUGIN_REPO
+
+  // Shared platform bridge env vars consumed by `lessgravity-harness-plugin` (stdio MCP bridge & native HTTP MCP)
+  const lessgravityPlatformEnv: Record<string, string> = {
+    LESSGRAVITY_GATEWAY_URL: cleanGatewayUrl,
+    LESSGRAVITY_GATEWAY_TOKEN: params.gatewayToken,
+    ...(params.sessionId ? { LESSGRAVITY_SESSION_ID: params.sessionId } : {}),
+    LESSGRAVITY_EXECUTION_TARGET: target,
+  }
 
   switch (params.harnessId) {
     case "claude-code": {
+      // Gateway enforces the authoritative session model (`ephemeralEnforceModel=true`),
+      // so pass a valid Claude model shape when the user selected a non-Claude model (e.g. `auto`, `gpt-*`, `gemini-*`, `qwen4`).
+      const cliModel = /^claude-/i.test(params.model) ? params.model : "claude-sonnet-4-6"
+      // CRITICAL: Set ONLY `ANTHROPIC_AUTH_TOKEN` (NEVER both `ANTHROPIC_API_KEY` + `ANTHROPIC_AUTH_TOKEN`,
+      // which triggers Claude Code's "Auth conflict: Both a token and an API key are set" error!).
       const claudeGatewayEnv: Record<string, string> = {
         ...loopbackBypassEnv,
+        ...lessgravityPlatformEnv,
         ANTHROPIC_BASE_URL: cleanGatewayUrl,
-        ANTHROPIC_API_KEY: params.gatewayToken,
         ANTHROPIC_AUTH_TOKEN: params.gatewayToken,
-        ANTHROPIC_MODEL: params.model,
-        ANTHROPIC_SMALL_FAST_MODEL: params.model,
-        ANTHROPIC_DEFAULT_HAIKU_MODEL: params.model,
-        ANTHROPIC_DEFAULT_SONNET_MODEL: params.model,
-        ANTHROPIC_DEFAULT_OPUS_MODEL: params.model,
-        CLAUDE_CODE_SUBAGENT_MODEL: params.model,
+        ANTHROPIC_MODEL: cliModel,
+        ANTHROPIC_SMALL_FAST_MODEL: cliModel,
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: cliModel,
+        ANTHROPIC_DEFAULT_SONNET_MODEL: cliModel,
+        ANTHROPIC_DEFAULT_OPUS_MODEL: cliModel,
+        CLAUDE_CODE_SUBAGENT_MODEL: cliModel,
         DISABLE_AUTOUPDATER: "1",
         DISABLE_TELEMETRY: "1",
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+        ...(target === "sandbox" ? { IS_SANDBOX: "1" } : {}),
       }
 
       // Pass explicit `--settings` JSON so stale user `~/.claude/settings.json` `env` blocks
       // (e.g. old proxy ANTHROPIC_BASE_URL / API keys / hardcoded models) NEVER hijack Lessgravity Gateway!
       const settingsOverride = JSON.stringify({
-        model: params.model,
+        model: cliModel,
         env: claudeGatewayEnv,
       })
 
       const args: string[] = [
         "-p",
-        params.prompt,
         "--output-format",
         "stream-json",
         "--include-partial-messages",
         "--verbose",
         "--model",
-        params.model,
+        cliModel,
         "--settings",
         settingsOverride,
       ]
       if (params.harnessSessionId) {
         args.push("--resume", params.harnessSessionId)
       }
-      if (params.permissionMode === "full_access") {
+      if (params.permissionMode === "full_access" || target === "sandbox") {
         args.push("--dangerously-skip-permissions")
       } else {
         args.push("--permission-mode", "acceptEdits")
@@ -207,21 +232,41 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
           }
         }
       }
+      // Pass prompt after `--` so prompts starting with `-` are never misinterpreted as CLI flags
+      args.push("--", params.prompt)
 
       const env: Record<string, string> = {
         ...claudeGatewayEnv,
         ...(includeHomeDir ? { CLAUDE_CONFIG_DIR: resolve(homeDir, ".claude") } : {}),
       }
-      return { harnessId: params.harnessId, command, args, env, cwd, pkgDir, homeDir }
+      const envUnset = [
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+      ]
+      return {
+        harnessId: params.harnessId,
+        command,
+        args,
+        env,
+        envUnset,
+        defaultPluginRepo,
+        cwd,
+        pkgDir,
+        homeDir,
+      }
     }
 
     case "codex": {
-      const args: string[] = params.harnessSessionId
-        ? ["exec", "resume", params.harnessSessionId, params.prompt, "--json", "--model", params.model]
-        : ["exec", params.prompt, "--json", "--model", params.model]
-
-      // Force Codex CLI to route exclusively through Lessgravity Gateway regardless of user ~/.codex/config.toml
-      args.push(
+      // CRITICAL: Codex `clap` parser requires `exec`-level options BEFORE the `resume` subcommand!
+      const args: string[] = [
+        "exec",
+        "--json",
+        "--model",
+        params.model,
+        // Force Codex CLI to route exclusively through Lessgravity Gateway regardless of ~/.codex/config.toml or ChatGPT OAuth
         "-c",
         `model_provider="lessgravity"`,
         "-c",
@@ -231,39 +276,76 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
         "-c",
         `model_providers.lessgravity.env_key="OPENAI_API_KEY"`,
         "-c",
-        `model_providers.lessgravity.wire_api="responses"`
-      )
+        `model_providers.lessgravity.wire_api="responses"`,
+        "-c",
+        `model_providers.lessgravity.supports_websockets=false`,
+        "-c",
+        `model_providers.lessgravity.requires_openai_auth=false`,
+        // Attach Lessgravity platform MCP server natively so Codex gets memory/plan/subagents/questions out of the box
+        "-c",
+        `mcp_servers.lessgravity.url="${cleanGatewayUrl}/v1/mcp"`,
+        "-c",
+        `mcp_servers.lessgravity.bearer_token_env_var="LESSGRAVITY_GATEWAY_TOKEN"`,
+      ]
 
-      if (params.permissionMode === "full_access") {
+      if (params.systemPrompt && params.systemPrompt.trim()) {
+        args.push("-c", `developer_instructions=${JSON.stringify(params.systemPrompt.trim())}`)
+      }
+
+      if (params.permissionMode === "full_access" || target === "sandbox") {
+        // Inside Lessgravity's Linux bwrap (--cap-drop ALL), Codex's own nested Landlock/bwrap fails with EPERM.
         args.push("--dangerously-bypass-approvals-and-sandbox")
       } else {
-        args.push("--full-auto")
+        args.push("-c", `sandbox_mode="workspace-write"`, "-c", `approval_policy="never"`)
       }
       args.push("--skip-git-repo-check")
 
+      if (params.harnessSessionId) {
+        args.push("resume", params.harnessSessionId, "--", params.prompt)
+      } else {
+        args.push("--", params.prompt)
+      }
+
       const env: Record<string, string> = {
         ...loopbackBypassEnv,
+        ...lessgravityPlatformEnv,
         OPENAI_BASE_URL: `${cleanGatewayUrl}/v1`,
         OPENAI_API_KEY: params.gatewayToken,
+        CODEX_API_KEY: params.gatewayToken,
         ...(includeHomeDir ? { CODEX_HOME: homeDir } : {}),
       }
-      return { harnessId: params.harnessId, command, args, env, cwd, pkgDir, homeDir }
+      const envUnset = ["OPENAI_ORG_ID", "OPENAI_PROJECT_ID"]
+      return {
+        harnessId: params.harnessId,
+        command,
+        args,
+        env,
+        envUnset,
+        defaultPluginRepo,
+        cwd,
+        pkgDir,
+        homeDir,
+      }
     }
 
     case "opencode": {
+      const fullModelId = `lessgravity/${params.model}`
       const args: string[] = [
         "run",
-        params.prompt,
         "--format",
         "json",
         "--model",
-        `lessgravity/${params.model}`,
+        fullModelId,
       ]
       if (params.harnessSessionId) {
         args.push("--session", params.harnessSessionId)
       }
+      args.push("--", params.prompt)
 
       const configPayload: Record<string, unknown> = {
+        model: fullModelId,
+        small_model: fullModelId,
+        permission: "allow",
         provider: {
           lessgravity: {
             npm: "@ai-sdk/openai-compatible",
@@ -273,51 +355,118 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
               apiKey: params.gatewayToken,
             },
             models: {
-              [params.model]: { name: params.model },
+              [params.model]: {
+                name: params.model,
+                tool_call: true,
+                reasoning: true,
+                attachment: true,
+                limit: {
+                  context: 200000,
+                  output: 32768,
+                },
+              },
             },
+          },
+        },
+        mcp: {
+          lessgravity: {
+            type: "remote",
+            url: `${cleanGatewayUrl}/v1/mcp`,
+            headers: {
+              Authorization: `Bearer ${params.gatewayToken}`,
+            },
+            enabled: true,
           },
         },
       }
       if (Array.isArray(params.opencodePlugins) && params.opencodePlugins.length > 0) {
         configPayload.plugin = params.opencodePlugins
       }
+      if (Array.isArray(params.opencodeInstructions) && params.opencodeInstructions.length > 0) {
+        configPayload.instructions = params.opencodeInstructions
+      }
 
       const env: Record<string, string> = {
         ...loopbackBypassEnv,
+        ...lessgravityPlatformEnv,
         OPENAI_BASE_URL: `${cleanGatewayUrl}/v1`,
         OPENAI_API_KEY: params.gatewayToken,
-        ...(includeHomeDir ? { XDG_CONFIG_HOME: homeDir } : {}),
+        OPENCODE_DISABLE_AUTOUPDATE: "1",
+        OPENCODE_DISABLE_LSP_DOWNLOAD: "1",
+        OPENCODE_DISABLE_MODELS_FETCH: "1",
+        ...(includeHomeDir
+          ? {
+              XDG_CONFIG_HOME: homeDir,
+              XDG_DATA_HOME: resolve(homeDir, "data"),
+              XDG_CACHE_HOME: resolve(homeDir, "cache"),
+              XDG_STATE_HOME: resolve(homeDir, "state"),
+            }
+          : {}),
         OPENCODE_CONFIG_CONTENT: JSON.stringify(configPayload),
       }
-      return { harnessId: params.harnessId, command, args, env, cwd, pkgDir, homeDir }
+      const envUnset = ["OPENCODE_CONFIG"]
+      return {
+        harnessId: params.harnessId,
+        command,
+        args,
+        env,
+        envUnset,
+        defaultPluginRepo,
+        cwd,
+        pkgDir,
+        homeDir,
+      }
     }
 
     case "gemini-cli": {
+      // Gateway enforces the authoritative session model, so pass a valid Gemini model ID to Gemini CLI
+      const cliModel = /^gemini-/i.test(params.model) ? params.model : "gemini-2.5-pro"
       const args: string[] = [
-        "-p",
-        params.prompt,
         "--output-format",
         "stream-json",
         "--model",
-        params.model,
+        cliModel,
       ]
-      if (params.permissionMode === "full_access") {
+      if (params.permissionMode === "full_access" || target === "sandbox") {
         args.push("--yolo")
+      } else {
+        args.push("--approval-mode", "auto_edit")
       }
       if (params.harnessSessionId) {
         args.push("--resume", params.harnessSessionId)
       }
+      args.push("-p", params.prompt)
 
       const env: Record<string, string> = {
         ...loopbackBypassEnv,
+        ...lessgravityPlatformEnv,
         GEMINI_API_KEY: params.gatewayToken,
         GOOGLE_GEMINI_BASE_URL: cleanGatewayUrl,
-        GEMINI_MODEL: params.model,
+        GEMINI_MODEL: cliModel,
         GOOGLE_GENAI_USE_VERTEXAI: "false",
         GOOGLE_GENAI_USE_GCA: "false",
+        GEMINI_CLI_TRUST_WORKSPACE: "true",
+        GEMINI_CLI_NO_RELAUNCH: "true",
         ...(includeHomeDir ? { GEMINI_CLI_HOME: homeDir } : {}),
       }
-      return { harnessId: params.harnessId, command, args, env, cwd, pkgDir, homeDir }
+      const envUnset = [
+        "GOOGLE_API_KEY",
+        "GOOGLE_VERTEX_BASE_URL",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_ACCESS_TOKEN",
+        "GEMINI_CLI_CUSTOM_HEADERS",
+      ]
+      return {
+        harnessId: params.harnessId,
+        command,
+        args,
+        env,
+        envUnset,
+        defaultPluginRepo,
+        cwd,
+        pkgDir,
+        homeDir,
+      }
     }
   }
 }
@@ -770,8 +919,10 @@ function parseOpenCodeLine(obj: Record<string, unknown>): HarnessParsedEvent[] {
 
   if (type === "error") {
     const errRec = asRecord(obj.error)
+    const errData = asRecord(errRec.data)
     const msg =
-      asNonEmptyString(errRec.message || obj.message || obj.error) || "Ошибка OpenCode"
+      asNonEmptyString(errData.message || errRec.message || obj.message || obj.error) ||
+      "Ошибка OpenCode"
     events.push({ type: "error", message: msg })
   }
 
@@ -905,19 +1056,31 @@ export function parseHarnessJsonLine(
   }
 }
 
-function readOpenCodeNativePlugins(homeDir: string): string[] {
-  if (!homeDir) return []
+function readOpenCodeNativeConfig(homeDir: string): {
+  plugins: string[]
+  instructions: string[]
+} {
+  if (!homeDir) return { plugins: [], instructions: [] }
   const cfgPath = resolve(homeDir, "opencode", "opencode.json")
-  if (!existsSync(cfgPath)) return []
+  if (!existsSync(cfgPath)) return { plugins: [], instructions: [] }
   try {
-    const parsed = JSON.parse(readFileSync(cfgPath, "utf8")) as { plugin?: unknown }
-    if (Array.isArray(parsed.plugin)) {
-      return parsed.plugin.map(String).filter(Boolean)
+    const parsed = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+      plugin?: unknown
+      instructions?: unknown
     }
+    const plugins = Array.isArray(parsed.plugin)
+      ? parsed.plugin
+          .map(String)
+          .filter((p) => Boolean(p) && /\.(?:mjs|js|ts)$/i.test(p) && existsSync(p))
+      : []
+    const instructions = Array.isArray(parsed.instructions)
+      ? parsed.instructions.map(String).filter((p) => Boolean(p) && existsSync(p))
+      : []
+    return { plugins, instructions }
   } catch {
     // ignore malformed config
   }
-  return []
+  return { plugins: [], instructions: [] }
 }
 
 function buildSafeHarnessSandboxEnv(
@@ -1054,14 +1217,17 @@ export async function executeHarnessTurn(params: HarnessRunParams): Promise<Harn
       )
     }
     mkdirSync(runtimePaths.homeDir, { recursive: true })
+    // Auto-ensure default Lessgravity GitHub integration plugin & bootstrap configs (.claude.json, .gemini/system-settings.json, OpenCode XDG)
+    await params.harnesses.ensureDefaultLessgravityPlugin(params.harnessId).catch(() => {})
+    await params.harnesses.ensureHarnessBootstrapConfig(params.harnessId).catch(() => {})
   } else if (!params.runOnPc) {
     throw new Error("PC Bridge не подключён для запуска оболочки на ПК")
   }
 
-  const opencodePlugins =
+  const opencodeNative =
     params.target === "sandbox" && params.harnessId === "opencode"
-      ? readOpenCodeNativePlugins(runtimePaths.homeDir)
-      : undefined
+      ? readOpenCodeNativeConfig(runtimePaths.homeDir)
+      : { plugins: [], instructions: [] }
 
   let claudePluginDirs: string[] | undefined
   if (params.target === "sandbox" && params.harnessId === "claude-code") {
@@ -1079,6 +1245,7 @@ export async function executeHarnessTurn(params: HarnessRunParams): Promise<Harn
   const cmdSpec = buildHarnessCommandSpec({
     harnessId: params.harnessId,
     target: params.target,
+    sessionId: params.sessionId,
     model: params.model,
     prompt: params.prompt,
     systemPrompt: params.systemPrompt,
@@ -1091,8 +1258,10 @@ export async function executeHarnessTurn(params: HarnessRunParams): Promise<Harn
     binaryPath: runtimePaths.binaryPath,
     pkgDir: runtimePaths.pkgDir,
     homeDir: runtimePaths.homeDir,
-    opencodePlugins,
+    opencodePlugins: opencodeNative.plugins.length > 0 ? opencodeNative.plugins : undefined,
+    opencodeInstructions: opencodeNative.instructions.length > 0 ? opencodeNative.instructions : undefined,
     claudePluginDirs,
+    defaultPluginRepo: DEFAULT_LESSGRAVITY_HARNESS_PLUGIN_REPO,
   })
 
   params.onStage(
@@ -1120,7 +1289,18 @@ export async function executeHarnessTurn(params: HarnessRunParams): Promise<Harn
   >()
 
   const handleStdoutLine = (line: string) => {
+    const trimmed = String(line || "").trim()
+    if (!trimmed) return
+    // Ignore non-JSON CLI banners/warnings on stdout (keep them in stderrLines for diagnostics)
+    // so startup warnings never masquerade as assistant response text or hide exit-code failures!
+    if (!trimmed.startsWith("{")) {
+      stderrLines.push(trimmed)
+      if (stderrLines.length > 40) stderrLines = stderrLines.slice(-40)
+      return
+    }
     const events = parseHarnessJsonLine(params.harnessId, line)
+    let sawAssistantCompleteText = false
+    let sawAssistantCompleteThinking = false
     for (const ev of events) {
       switch (ev.type) {
         case "session_id": {
@@ -1136,9 +1316,8 @@ export async function executeHarnessTurn(params: HarnessRunParams): Promise<Harn
         }
         case "thinking_delta": {
           if (ev.isComplete) {
-            if (streamedThinkingSinceAssistant > 0) {
-              streamedThinkingSinceAssistant = 0
-            } else if (ev.delta) {
+            sawAssistantCompleteThinking = true
+            if (streamedThinkingSinceAssistant === 0 && ev.delta) {
               const sepStr = thinking && !thinking.endsWith("\n") ? "\n" : ""
               const chunk = `${sepStr}${ev.delta}`
               thinking += chunk
@@ -1158,9 +1337,8 @@ export async function executeHarnessTurn(params: HarnessRunParams): Promise<Harn
               params.onTextDelta(ev.delta)
             }
           } else if (ev.isComplete) {
-            if (streamedTextSinceAssistant > 0) {
-              streamedTextSinceAssistant = 0
-            } else if (ev.delta) {
+            sawAssistantCompleteText = true
+            if (streamedTextSinceAssistant === 0 && ev.delta) {
               const sepStr = text && !text.endsWith("\n") ? "\n" : ""
               const chunk = `${sepStr}${ev.delta}`
               text += chunk
@@ -1176,11 +1354,19 @@ export async function executeHarnessTurn(params: HarnessRunParams): Promise<Harn
         case "tool_call": {
           streamedTextSinceAssistant = 0
           streamedThinkingSinceAssistant = 0
-          if (!toolCallsById.has(ev.id)) {
+          const existingTool = toolCallsById.get(ev.id)
+          if (!existingTool) {
             const record = { id: ev.id, name: ev.name, args: ev.args }
             toolCallsById.set(ev.id, record)
             toolCallsList.push(record)
             params.onToolCall(record)
+          } else if (ev.args && Object.keys(ev.args).length > 0) {
+            // Merge enriched args emitted on item.completed (e.g. Codex `file_change.changes`)
+            const prevChanges = Array.isArray(existingTool.args.changes) ? existingTool.args.changes : null
+            const nextChanges = Array.isArray(ev.args.changes) ? ev.args.changes : null
+            if ((prevChanges && prevChanges.length === 0 && nextChanges && nextChanges.length > 0) || Object.keys(existingTool.args).length === 0) {
+              existingTool.args = { ...existingTool.args, ...ev.args }
+            }
           }
           break
         }
@@ -1217,6 +1403,8 @@ export async function executeHarnessTurn(params: HarnessRunParams): Promise<Harn
         }
       }
     }
+    if (sawAssistantCompleteText) streamedTextSinceAssistant = 0
+    if (sawAssistantCompleteThinking) streamedThinkingSinceAssistant = 0
   }
 
   let stderrLines: string[] = []
@@ -1232,6 +1420,8 @@ export async function executeHarnessTurn(params: HarnessRunParams): Promise<Harn
       command: cmdSpec.command,
       args: cmdSpec.args,
       env: cmdSpec.env,
+      envUnset: cmdSpec.envUnset,
+      defaultPluginRepo: cmdSpec.defaultPluginRepo,
       cwd: cmdSpec.cwd,
       onStdoutLine: handleStdoutLine,
       onStderrLine: handleStderrLine,

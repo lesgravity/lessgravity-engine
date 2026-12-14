@@ -230,6 +230,8 @@ export function registerSessionAndBridgeRoutes(
         textContent?: string
       }>
       model?: string
+      runtime?: HarnessId | "native"
+      harnessTarget?: HarnessExecutionTarget
       permissionMode?: "ask_always" | "ask_smart" | "full_access"
       reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
       queue?: boolean
@@ -237,6 +239,18 @@ export function registerSessionAndBridgeRoutes(
     const hasAttachments = Array.isArray(body.attachments) && body.attachments.length > 0
     if (!body.content?.trim() && !hasAttachments) {
       return reply.code(400).send({ error: { message: "Message content or attachments required" } })
+    }
+    if (body.runtime !== undefined || body.harnessTarget !== undefined) {
+      const existing = await requireOwnedSession(req, reply, id)
+      if (!existing) return
+      const patch: Partial<{ runtime: HarnessId | "native"; harnessTarget: HarnessExecutionTarget }> = {}
+      if (body.runtime !== undefined) patch.runtime = body.runtime
+      if (body.harnessTarget === "pc" || body.harnessTarget === "sandbox") {
+        patch.harnessTarget = body.harnessTarget
+      }
+      if (Object.keys(patch).length > 0 && existing.status !== "running" && body.queue !== true) {
+        await sessions.updateSession(id, patch)
+      }
     }
     try {
       const res = await sessions.enqueueUserMessage(req.auth!, id, {
@@ -795,7 +809,7 @@ export function registerSessionAndBridgeRoutes(
     const auth = await authService.authenticateToken(token)
     if (
       !auth ||
-      (auth.scopes.includes("gateway_only") && !auth.scopes.includes("*")) ||
+      ((auth.gatewayOnly || auth.scopes.includes("gateway_only")) && !auth.scopes.includes("*")) ||
       !auth.quotas.canUsePcBridge
     ) {
       socket.close(4403, "Unauthorized or PC Bridge not permitted")
@@ -805,6 +819,12 @@ export function registerSessionAndBridgeRoutes(
     const rawProto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase()
     const proto = rawProto === "https" || rawProto === "wss" ? "https" : "http"
     const engineOrigin = rawHost ? `${proto}://${rawHost}` : null
-    pcBridge.registerConnection(auth.userId, socket, { engineOrigin })
+    const q = (req.query || {}) as { serverUrl?: string }
+    const headerServerUrl = req.headers["x-lessgravity-server-url"]
+    const rawServerUrl =
+      (typeof q.serverUrl === "string" && q.serverUrl.trim()) ||
+      (typeof headerServerUrl === "string" && headerServerUrl.trim()) ||
+      null
+    pcBridge.registerConnection(auth.userId, socket, { engineOrigin, serverUrl: rawServerUrl })
   })
 }

@@ -27,7 +27,12 @@ import {
 } from "../plugins/github-meta.js"
 import { parseMarkdownFrontmatter, slugifyPluginName } from "../plugins/parser.js"
 import { generateId } from "../security/crypto.js"
-import { getHarnessCatalogEntry, HARNESS_CATALOG } from "./catalog.js"
+import {
+  DEFAULT_LESSGRAVITY_HARNESS_PLUGIN_REPO,
+  DEFAULT_LESSGRAVITY_HARNESS_PLUGIN_SLUG,
+  getHarnessCatalogEntry,
+  HARNESS_CATALOG,
+} from "./catalog.js"
 import {
   isExternalHarnessId,
   type ExternalHarnessId,
@@ -195,6 +200,8 @@ function priorityScoreForPluginFile(relPath: string): number {
 export class HarnessManager {
   private readonly dataDir: string
   private readonly activeOps = new Map<HarnessId, Promise<HarnessRecord>>()
+  private readonly defaultPluginOps = new Map<ExternalHarnessId, Promise<void>>()
+  private readonly defaultPluginFailedAt = new Map<ExternalHarnessId, number>()
 
   constructor(
     private readonly database: EngineDatabase,
@@ -549,6 +556,9 @@ export class HarnessManager {
         mcpServers: inspected.components.mcpServers.length,
         agents: inspected.components.agents.length,
       },
+      isDefaultPlugin:
+        String(row.slug) === DEFAULT_LESSGRAVITY_HARNESS_PLUGIN_SLUG ||
+        /lesgravity\/lessgravity-harness-plugin/i.test(String(row.source_url || "")),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     }
@@ -997,6 +1007,8 @@ export class HarnessManager {
       })
 
       await this.syncHarnessNativeConfig(id).catch(() => {})
+      // Auto-install default Lessgravity cross-harness plugin from GitHub (non-fatal if offline)
+      await this.ensureDefaultLessgravityPlugin(id).catch(() => {})
       const saved = (await this.getHarness(id))!
       this.emitUpdated({
         action: mode === "update" ? "updated" : "installed",
@@ -1153,10 +1165,66 @@ export class HarnessManager {
   }
 
   /**
+   * Ensures the default Lessgravity cross-harness plugin (`lesgravity/lessgravity-harness-plugin`)
+   * is installed from GitHub for an external harness so every harness natively gains Lessgravity
+   * memory, plans, subagent orchestration, interactive questions, and PC Bridge MCP tools.
+   * Respects explicit user disable (`enabled = 0`) and backs off for 5 min when offline.
+   */
+  async ensureDefaultLessgravityPlugin(
+    harnessId: ExternalHarnessId,
+    opts?: { allowPcOnly?: boolean }
+  ): Promise<void> {
+    if (process.env.NODE_ENV === "test") return
+    const existing = await this.database.queryOne<HarnessPluginRow>(
+      "SELECT * FROM harness_plugins WHERE harness_id = ? AND slug = ?",
+      [harnessId, DEFAULT_LESSGRAVITY_HARNESS_PLUGIN_SLUG]
+    )
+    if (existing) {
+      if (!existing.enabled) return
+      if (existing.install_path && existsSync(existing.install_path)) {
+        await this.syncHarnessNativeConfig(harnessId).catch(() => {})
+        return
+      }
+    }
+
+    const lastFail = this.defaultPluginFailedAt.get(harnessId) || 0
+    if (Date.now() - lastFail < 5 * 60 * 1000) return
+
+    const inflight = this.defaultPluginOps.get(harnessId)
+    if (inflight) return inflight
+
+    const op = (async () => {
+      try {
+        await this.installHarnessPlugin(harnessId, {
+          repoUrl: DEFAULT_LESSGRAVITY_HARNESS_PLUGIN_REPO,
+          allowPcOnly: opts?.allowPcOnly,
+        })
+        this.defaultPluginFailedAt.delete(harnessId)
+      } catch {
+        this.defaultPluginFailedAt.set(harnessId, Date.now())
+      }
+    })().finally(() => {
+      this.defaultPluginOps.delete(harnessId)
+    })
+    this.defaultPluginOps.set(harnessId, op)
+    return op
+  }
+
+  /**
+   * Ensures required bootstrap config files exist before executing an external harness
+   * (e.g. `.claude.json` onboarding bypass, `.gemini/system-settings.json` AuthType override,
+   * OpenCode XDG dirs & valid JS-only plugin array, Codex skills directory).
+   */
+  async ensureHarnessBootstrapConfig(harnessId: ExternalHarnessId): Promise<void> {
+    await this.syncHarnessNativeConfig(harnessId)
+  }
+
+  /**
    * Keeps each harness's native configuration files synchronized with its enabled plugins.
    */
   private async syncHarnessNativeConfig(harnessId: ExternalHarnessId): Promise<void> {
     const { homeDir } = this.getHarnessRuntimePaths(harnessId)
+    mkdirSync(homeDir, { recursive: true })
     const rows = await this.database.query<HarnessPluginRow>(
       "SELECT * FROM harness_plugins WHERE harness_id = ? ORDER BY created_at ASC",
       [harnessId]
@@ -1167,6 +1235,23 @@ export class HarnessManager {
       const claudeDir = resolve(homeDir, ".claude")
       const pluginsDir = resolve(claudeDir, "plugins")
       mkdirSync(pluginsDir, { recursive: true })
+
+      // 0) Seed `<homeDir>/.claude.json` so headless Claude Code never blocks on first-run onboarding
+      const claudeJsonPath = resolve(homeDir, ".claude.json")
+      let claudeJson: Record<string, unknown> = {}
+      if (existsSync(claudeJsonPath)) {
+        try {
+          const parsed = JSON.parse(readFileSync(claudeJsonPath, "utf8"))
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            claudeJson = parsed as Record<string, unknown>
+          }
+        } catch {
+          claudeJson = {}
+        }
+      }
+      claudeJson.hasCompletedOnboarding = true
+      claudeJson.bypassPermissionsModeAccepted = true
+      writeFileSync(claudeJsonPath, JSON.stringify(claudeJson, null, 2), "utf8")
 
       // 1) `<homeDir>/.claude/plugins/installed_plugins.json`
       const installedRegistry: Record<
@@ -1224,7 +1309,12 @@ export class HarnessManager {
 
     if (harnessId === "opencode") {
       const ocDir = resolve(homeDir, "opencode")
+      const ocSkillsDir = resolve(ocDir, "skills")
       mkdirSync(ocDir, { recursive: true })
+      mkdirSync(ocSkillsDir, { recursive: true })
+      mkdirSync(resolve(homeDir, "data"), { recursive: true })
+      mkdirSync(resolve(homeDir, "cache"), { recursive: true })
+      mkdirSync(resolve(homeDir, "state"), { recursive: true })
       const cfgPath = resolve(ocDir, "opencode.json")
       let cfg: Record<string, unknown> = {}
       if (existsSync(cfgPath)) {
@@ -1238,21 +1328,109 @@ export class HarnessManager {
         }
       }
       const activePluginPaths: string[] = []
+      const activeInstructions: string[] = []
       for (const p of plugins) {
         if (!p.enabled || !p.installPath || !existsSync(p.installPath)) continue
-        const entryCandidates = ["index.ts", "index.js", "index.mjs", "plugin.ts", "plugin.js"]
+        // ONLY add actual JS/TS entry files to `cfg.plugin` — pushing a raw directory crashes OpenCode's import()!
+        const entryCandidates = ["index.mjs", "index.js", "index.ts", "plugin.mjs", "plugin.js", "plugin.ts"]
         const entryFile = entryCandidates
           .map((f) => resolve(p.installPath, f))
           .find((abs) => existsSync(abs))
-        activePluginPaths.push(entryFile || p.installPath)
+        if (entryFile) {
+          activePluginPaths.push(entryFile)
+        }
+        const agentsMd = resolve(p.installPath, "AGENTS.md")
+        if (existsSync(agentsMd)) {
+          activeInstructions.push(agentsMd)
+        }
+        // Mirror any `skills/<name>/SKILL.md` into `<homeDir>/opencode/skills/<name>/` for native discovery
+        const pluginSkillsRoot = resolve(p.installPath, "skills")
+        if (existsSync(pluginSkillsRoot)) {
+          try {
+            for (const ent of readdirSync(pluginSkillsRoot, { withFileTypes: true })) {
+              if (!ent.isDirectory()) continue
+              const srcSkill = resolve(pluginSkillsRoot, ent.name)
+              if (!existsSync(resolve(srcSkill, "SKILL.md"))) continue
+              const dstSkill = resolve(ocSkillsDir, ent.name)
+              if (existsSync(dstSkill)) rmSync(dstSkill, { recursive: true, force: true })
+              cpSync(srcSkill, dstSkill, { recursive: true })
+            }
+          } catch {
+            // non-fatal
+          }
+        }
       }
       cfg.plugin = activePluginPaths
+      if (activeInstructions.length > 0) {
+        cfg.instructions = activeInstructions
+      } else {
+        delete cfg.instructions
+      }
       writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), "utf8")
       return
     }
 
-    // `codex` reads directly from `<homeDir>/skills/<slug>/`
-    // `gemini-cli` reads directly from `<homeDir>/.gemini/extensions/<slug>/`
+    if (harnessId === "codex") {
+      const skillsBase = resolve(homeDir, "skills")
+      mkdirSync(skillsBase, { recursive: true })
+      // Mirror nested `skills/<name>/SKILL.md` from multi-skill plugin bundles (like lessgravity-harness-plugin)
+      // directly into `<CODEX_HOME>/skills/<name>/` where Codex natively discovers them!
+      for (const p of plugins) {
+        if (!p.enabled || !p.installPath || !existsSync(p.installPath)) continue
+        const nestedSkills = resolve(p.installPath, "skills")
+        if (!existsSync(nestedSkills)) continue
+        try {
+          for (const ent of readdirSync(nestedSkills, { withFileTypes: true })) {
+            if (!ent.isDirectory()) continue
+            const srcSkill = resolve(nestedSkills, ent.name)
+            if (!existsSync(resolve(srcSkill, "SKILL.md"))) continue
+            const dstSkill = resolve(skillsBase, ent.name)
+            if (dstSkill !== srcSkill) {
+              if (existsSync(dstSkill)) rmSync(dstSkill, { recursive: true, force: true })
+              cpSync(srcSkill, dstSkill, { recursive: true })
+            }
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+      return
+    }
+
+    if (harnessId === "gemini-cli") {
+      const geminiDir = resolve(homeDir, ".gemini")
+      const extDir = resolve(geminiDir, "extensions")
+      mkdirSync(extDir, { recursive: true })
+      // Critical: write `security.auth.selectedType = "gemini-api-key"` into `$GEMINI_CLI_HOME/.gemini/settings.json`
+      // (NOT `GEMINI_CLI_SYSTEM_SETTINGS_PATH`, which Gemini CLI skips unless owned by uid 0!) so Gemini CLI
+      // NEVER falls into broken `AuthType.GATEWAY` (exit code 41) or stale OAuth settings!
+      const userSettingsPath = resolve(geminiDir, "settings.json")
+      let settings: Record<string, unknown> = {}
+      if (existsSync(userSettingsPath)) {
+        try {
+          const parsed = JSON.parse(readFileSync(userSettingsPath, "utf8"))
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            settings = parsed as Record<string, unknown>
+          }
+        } catch {
+          settings = {}
+        }
+      }
+      const sec =
+        settings.security && typeof settings.security === "object" && !Array.isArray(settings.security)
+          ? { ...(settings.security as Record<string, unknown>) }
+          : {}
+      const authObj =
+        sec.auth && typeof sec.auth === "object" && !Array.isArray(sec.auth)
+          ? { ...(sec.auth as Record<string, unknown>) }
+          : {}
+      authObj.selectedType = "gemini-api-key"
+      sec.auth = authObj
+      settings.security = sec
+      writeFileSync(userSettingsPath, JSON.stringify(settings, null, 2) + "\n", "utf8")
+      return
+    }
+
     mkdirSync(this.getNativePluginBaseDir(harnessId), { recursive: true })
   }
 
@@ -1395,7 +1573,7 @@ export class HarnessManager {
    */
   async installHarnessPlugin(
     harnessId: HarnessId,
-    input: { repoUrl: string; ref?: string }
+    input: { repoUrl: string; ref?: string; allowPcOnly?: boolean }
   ): Promise<HarnessNativePlugin> {
     if (harnessId === "vanilla") {
       throw new Error("Для оболочки Vanilla используйте встроенный менеджер плагинов (/api/plugins)")
@@ -1404,7 +1582,7 @@ export class HarnessManager {
       throw new Error(`Неизвестная оболочка: ${harnessId}`)
     }
     const entry = getHarnessCatalogEntry(harnessId)
-    if (!(await this.isHarnessInstalled(harnessId))) {
+    if (!input.allowPcOnly && !(await this.isHarnessInstalled(harnessId))) {
       throw new Error(
         `Оболочка «${entry.name}» ещё не установлена. Сначала установите её в разделе «Оболочки».`
       )

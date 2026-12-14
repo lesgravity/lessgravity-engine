@@ -372,9 +372,56 @@ function parseOpenAITools(rawTools: unknown): CanonicalToolDefinition[] | undefi
         description: raw.description ? String(raw.description) : undefined,
         parameters: (raw.parameters as Record<string, unknown>) || { type: "object", properties: {} },
       })
+    } else if (raw.type === "custom" && typeof raw.name === "string" && raw.name) {
+      const format = raw.format && typeof raw.format === "object" ? (raw.format as Record<string, unknown>) : undefined
+      const rawParams =
+        raw.parameters && typeof raw.parameters === "object" && !Array.isArray(raw.parameters)
+          ? (raw.parameters as Record<string, unknown>)
+          : {
+              type: "object",
+              properties: {
+                input: {
+                  type: "string",
+                  ...(format && typeof format.type === "string"
+                    ? { description: `Raw ${String(format.syntax || format.type)} input payload` }
+                    : {}),
+                },
+              },
+              required: ["input"],
+            }
+      let description = typeof raw.description === "string" ? raw.description : ""
+      if (!description && format && typeof format.definition === "string" && format.definition.trim()) {
+        description = `Custom tool (${String(format.syntax || format.type || "text")}):\n${format.definition.slice(0, 1500)}`
+      }
+      defs.push({
+        name: raw.name,
+        description: description || undefined,
+        parameters: rawParams,
+      })
     }
   }
   return defs.length > 0 ? defs : undefined
+}
+
+function extractCustomToolInput(rawArguments: string): string {
+  const trimmed = (rawArguments || "").trim()
+  if (!trimmed) return ""
+  try {
+    const parsed = JSON.parse(trimmed)
+    if (typeof parsed === "string") return parsed
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>
+      if (typeof obj.input === "string") return obj.input
+      if (typeof obj.patch === "string") return obj.patch
+      const keys = Object.keys(obj)
+      if (keys.length === 1 && typeof obj[keys[0]] === "string") {
+        return obj[keys[0]] as string
+      }
+    }
+  } catch {
+    // Already raw non-JSON text payload
+  }
+  return rawArguments
 }
 
 function parseResponsesInput(rawInput: unknown): CanonicalMessage[] {
@@ -420,13 +467,28 @@ function parseResponsesInput(rawInput: unknown): CanonicalMessage[] {
       continue
     }
 
-    if (itemType === "function_call") {
+    if (itemType === "function_call" || itemType === "custom_tool_call") {
       const callId = String(item.call_id || item.id || generateId("call"))
       const name = String(item.name || "")
-      const args =
-        typeof item.arguments === "string"
-          ? item.arguments
-          : JSON.stringify(item.arguments ?? {})
+      let args: string
+      if (itemType === "custom_tool_call") {
+        if (typeof item.input === "string") {
+          args = JSON.stringify({ input: item.input })
+        } else if (item.input !== undefined && item.input !== null) {
+          args = JSON.stringify(
+            typeof item.input === "object" && !Array.isArray(item.input) ? item.input : { input: item.input }
+          )
+        } else if (typeof item.arguments === "string") {
+          args = item.arguments
+        } else {
+          args = JSON.stringify(item.arguments ?? { input: "" })
+        }
+      } else {
+        args =
+          typeof item.arguments === "string"
+            ? item.arguments
+            : JSON.stringify(item.arguments ?? {})
+      }
       if (name) toolNameByCallId.set(callId, name)
 
       const tc: CanonicalToolCall = { id: callId, name, arguments: args }
@@ -449,7 +511,7 @@ function parseResponsesInput(rawInput: unknown): CanonicalMessage[] {
       continue
     }
 
-    if (itemType === "function_call_output") {
+    if (itemType === "function_call_output" || itemType === "custom_tool_call_output") {
       const callId = String(item.call_id || item.id || "")
       let content: CanonicalMessage["content"] = ""
       if (typeof item.output === "string") {
@@ -813,6 +875,123 @@ function estimateAnthropicInputTokens(body: Record<string, unknown>): number {
   return Math.ceil(chars / 3.5) + mediaTokens
 }
 
+function isClearlyNonAdaptiveAnthropicTarget(model: string): boolean {
+  const lower = (model || "").trim().toLowerCase()
+  if (!lower || lower === "auto") return false
+  if (
+    /^(?:zcode|openai|codex|deepseek|glm|gemini|antigravity|openrouter|copilot|xai|kimi|custom_openai|cliproxyapi):/i.test(
+      lower
+    )
+  ) {
+    return true
+  }
+  if (lower.includes("/")) return true
+  if (/^(?:gpt-|o[134](?:-|$)|deepseek|glm-|gemini-|qwen|llama|mistral|mixtral|grok|kimi|moonshot)/i.test(lower)) {
+    return true
+  }
+  if (/claude-(?:2|instant|3-(?:opus|sonnet|haiku)|3[.-]5-|3[.-]7-)/i.test(lower)) return true
+  if (/claude-(?:opus|sonnet|haiku)-4[.-][0-5](?:$|-)/i.test(lower)) return true
+  return false
+}
+
+function estimateGeminiInputTokens(rawBody: Record<string, unknown>): number {
+  const body =
+    rawBody.generateContentRequest && typeof rawBody.generateContentRequest === "object"
+      ? (rawBody.generateContentRequest as Record<string, unknown>)
+      : rawBody
+  let chars = 0
+  let mediaTokens = 0
+
+  const countPart = (part: unknown): void => {
+    if (typeof part === "string") {
+      chars += part.length
+      return
+    }
+    if (!part || typeof part !== "object") return
+    const p = part as Record<string, unknown>
+    if (typeof p.text === "string") chars += p.text.length
+    if (typeof p.thought === "string") chars += p.thought.length
+    const inlineData = (p.inlineData || p.inline_data) as Record<string, unknown> | undefined
+    if (inlineData && typeof inlineData === "object") {
+      const mime = String(inlineData.mimeType || inlineData.mime_type || "").toLowerCase()
+      mediaTokens += mime === "application/pdf" ? 2000 : 1600
+    }
+    const fileData = (p.fileData || p.file_data) as Record<string, unknown> | undefined
+    if (fileData && typeof fileData === "object") {
+      mediaTokens += 1600
+    }
+    const fnCall = (p.functionCall || p.function_call) as Record<string, unknown> | undefined
+    if (fnCall && typeof fnCall === "object") {
+      chars += String(fnCall.name || "").length + 16
+      if (fnCall.args !== undefined) {
+        try {
+          chars += JSON.stringify(fnCall.args).length
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const fnResp = (p.functionResponse || p.function_response) as Record<string, unknown> | undefined
+    if (fnResp && typeof fnResp === "object") {
+      chars += String(fnResp.name || "").length + 16
+      if (fnResp.response !== undefined) {
+        try {
+          chars +=
+            typeof fnResp.response === "string"
+              ? fnResp.response.length
+              : JSON.stringify(fnResp.response).length
+        } catch {
+          // ignore
+        }
+      }
+      if (Array.isArray(fnResp.parts)) {
+        for (const sub of fnResp.parts) countPart(sub)
+      }
+    }
+  }
+
+  const sysInstr = (body.systemInstruction || body.system_instruction) as Record<string, unknown> | string | undefined
+  if (typeof sysInstr === "string") {
+    chars += sysInstr.length
+  } else if (sysInstr && typeof sysInstr === "object" && Array.isArray(sysInstr.parts)) {
+    for (const p of sysInstr.parts) countPart(p)
+  }
+
+  if (Array.isArray(body.contents)) {
+    for (const c of body.contents as Array<Record<string, unknown>>) {
+      if (!c || typeof c !== "object") continue
+      chars += 12
+      if (Array.isArray(c.parts)) {
+        for (const p of c.parts) countPart(p)
+      }
+    }
+  }
+
+  if (Array.isArray(body.tools)) {
+    for (const t of body.tools as Array<Record<string, unknown>>) {
+      if (!t || typeof t !== "object") continue
+      const decls = (t.functionDeclarations || t.function_declarations) as
+        | Array<Record<string, unknown>>
+        | undefined
+      if (!Array.isArray(decls)) continue
+      for (const fd of decls) {
+        if (!fd || typeof fd !== "object") continue
+        chars += String(fd.name || "").length + String(fd.description || "").length + 24
+        const params = fd.parameters || fd.parametersJsonSchema
+        if (params !== undefined) {
+          try {
+            chars += JSON.stringify(params).length
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  }
+
+  return Math.max(1, Math.ceil(chars / 3.5) + mediaTokens)
+}
+
 function parseGeminiRequest(
   model: string,
   body: Record<string, unknown>
@@ -905,12 +1084,61 @@ function parseGeminiRequest(
               ? fnResp.id
               : dequeueCallId(name) || generateId("call")
           const resp = fnResp.response
-          const contentStr = typeof resp === "string" ? resp : JSON.stringify(resp ?? {})
+          const fnParts = Array.isArray(fnResp.parts) ? (fnResp.parts as Array<Record<string, unknown>>) : []
+
+          const respContentParts: CanonicalContentPart[] = []
+          let respHasMedia = false
+          if (resp !== undefined && resp !== null) {
+            const respStr = typeof resp === "string" ? resp : JSON.stringify(resp)
+            if (respStr && (respStr !== "{}" || fnParts.length === 0)) {
+              respContentParts.push({ type: "text", text: respStr })
+            }
+          }
+          for (const sub of fnParts) {
+            if (!sub || typeof sub !== "object") continue
+            if (typeof sub.text === "string" && sub.text) {
+              respContentParts.push({ type: "text", text: sub.text })
+            }
+            const subInline = (sub.inlineData || sub.inline_data) as Record<string, unknown> | undefined
+            if (subInline && typeof subInline === "object") {
+              const data = typeof subInline.data === "string" ? subInline.data : ""
+              const mimeType = String(subInline.mimeType || subInline.mime_type || "image/png")
+              if (data) {
+                respContentParts.push({
+                  type: "image_url",
+                  url: `data:${mimeType};base64,${data}`,
+                  mimeType,
+                })
+                respHasMedia = true
+              }
+            }
+            const subFile = (sub.fileData || sub.file_data) as Record<string, unknown> | undefined
+            if (subFile && typeof subFile === "object") {
+              const fileUri = String(subFile.fileUri || subFile.file_uri || "")
+              const mimeType = String(subFile.mimeType || subFile.mime_type || "")
+              if (fileUri) {
+                respContentParts.push({
+                  type: "text",
+                  text: `[file:${fileUri}${mimeType ? ` (${mimeType})` : ""}]`,
+                })
+              }
+            }
+          }
+
+          let finalToolContent: CanonicalMessage["content"]
+          if (respHasMedia) {
+            finalToolContent = respContentParts
+          } else if (respContentParts.length > 0) {
+            finalToolContent = respContentParts.map((cp) => (cp.type === "text" ? cp.text : "")).join("\n")
+          } else {
+            finalToolContent = typeof resp === "string" ? resp : JSON.stringify(resp ?? {})
+          }
+
           messages.push({
             role: "tool",
             toolCallId: id,
             toolName: name,
-            content: contentStr,
+            content: finalToolContent,
           })
         }
       }
@@ -1294,6 +1522,15 @@ export function registerGatewayRoutes(
     }
     messages.push(...parseResponsesInput(body.input))
 
+    const customToolNames = new Set<string>()
+    if (Array.isArray(body.tools)) {
+      for (const rawTool of body.tools as Array<Record<string, unknown>>) {
+        if (rawTool && typeof rawTool === "object" && rawTool.type === "custom" && typeof rawTool.name === "string" && rawTool.name) {
+          customToolNames.add(rawTool.name)
+        }
+      }
+    }
+
     const reasoningObj = body.reasoning as Record<string, unknown> | undefined
     const canonical: CanonicalChatRequest = {
       model,
@@ -1320,7 +1557,7 @@ export function registerGatewayRoutes(
       let textItem: { id: string; outputIndex: number; text: string } | null = null
       const toolItems = new Map<
         number,
-        { id: string; callId: string; name: string; arguments: string; outputIndex: number; closed: boolean }
+        { id: string; callId: string; name: string; arguments: string; outputIndex: number; closed: boolean; isCustom: boolean }
       >()
       let latestUsage: CanonicalUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 }
       let finishReason: "stop" | "tool_calls" | "length" = "stop"
@@ -1418,6 +1655,35 @@ export function registerGatewayRoutes(
         for (const ti of toolItems.values()) {
           if (ti.closed) continue
           ti.closed = true
+          if (ti.isCustom) {
+            const finalInput = extractCustomToolInput(ti.arguments)
+            if (finalInput) {
+              writeEvent("response.custom_tool_call_input.delta", {
+                item_id: ti.id,
+                output_index: ti.outputIndex,
+                delta: finalInput,
+              })
+            }
+            writeEvent("response.custom_tool_call_input.done", {
+              item_id: ti.id,
+              output_index: ti.outputIndex,
+              input: finalInput,
+            })
+            const doneItem = {
+              id: ti.id,
+              type: "custom_tool_call",
+              call_id: ti.callId,
+              name: ti.name,
+              input: finalInput,
+              status: "completed",
+            }
+            writeEvent("response.output_item.done", {
+              output_index: ti.outputIndex,
+              item: doneItem,
+            })
+            completedOutputItems.push(doneItem)
+            continue
+          }
           const finalArgs = ti.arguments || "{}"
           writeEvent("response.function_call_arguments.done", {
             item_id: ti.id,
@@ -1510,21 +1776,31 @@ export function registerGatewayRoutes(
             let ti = toolItems.get(chunk.index)
             if (!ti) {
               const outputIndex = nextOutputIndex++
-              const id = generateId("fc")
               const callId = chunk.id || generateId("call")
               const name = chunk.name || "tool"
-              ti = { id, callId, name, arguments: "", outputIndex, closed: false }
+              const isCustom = customToolNames.has(name)
+              const id = generateId(isCustom ? "ctc" : "fc")
+              ti = { id, callId, name, arguments: "", outputIndex, closed: false, isCustom }
               toolItems.set(chunk.index, ti)
               writeEvent("response.output_item.added", {
                 output_index: outputIndex,
-                item: {
-                  id,
-                  type: "function_call",
-                  call_id: callId,
-                  name,
-                  arguments: "",
-                  status: "in_progress",
-                },
+                item: isCustom
+                  ? {
+                      id,
+                      type: "custom_tool_call",
+                      call_id: callId,
+                      name,
+                      input: "",
+                      status: "in_progress",
+                    }
+                  : {
+                      id,
+                      type: "function_call",
+                      call_id: callId,
+                      name,
+                      arguments: "",
+                      status: "in_progress",
+                    },
               })
             } else {
               if (chunk.name && !ti.name) ti.name = chunk.name
@@ -1532,11 +1808,13 @@ export function registerGatewayRoutes(
             }
             if (chunk.argumentsDelta) {
               ti.arguments += chunk.argumentsDelta
-              writeEvent("response.function_call_arguments.delta", {
-                item_id: ti.id,
-                output_index: ti.outputIndex,
-                delta: chunk.argumentsDelta,
-              })
+              if (!ti.isCustom) {
+                writeEvent("response.function_call_arguments.delta", {
+                  item_id: ti.id,
+                  output_index: ti.outputIndex,
+                  delta: chunk.argumentsDelta,
+                })
+              }
             }
           } else if (chunk.type === "done") {
             finishReason = chunk.finishReason
@@ -1621,14 +1899,25 @@ export function registerGatewayRoutes(
         })
       }
       for (const tc of result.toolCalls) {
-        output.push({
-          id: generateId("fc"),
-          type: "function_call",
-          call_id: tc.id,
-          name: tc.name,
-          arguments: tc.arguments || "{}",
-          status: "completed",
-        })
+        if (customToolNames.has(tc.name)) {
+          output.push({
+            id: generateId("ctc"),
+            type: "custom_tool_call",
+            call_id: tc.id,
+            name: tc.name,
+            input: extractCustomToolInput(tc.arguments),
+            status: "completed",
+          })
+        } else {
+          output.push({
+            id: generateId("fc"),
+            type: "function_call",
+            call_id: tc.id,
+            name: tc.name,
+            arguments: tc.arguments || "{}",
+            status: "completed",
+          })
+        }
       }
 
       const finalStatus = result.finishReason === "length" ? "incomplete" : "completed"
@@ -1701,14 +1990,33 @@ export function registerGatewayRoutes(
 
     const thinking = body.thinking as { type?: string; budget_tokens?: number } | undefined
     const outputConfig = body.output_config as { effort?: string } | undefined
-    const thinkingMode: CanonicalChatRequest["thinkingMode"] =
-      thinking?.type === "adaptive"
-        ? "adaptive"
-        : thinking?.type === "enabled"
-          ? "enabled"
-          : thinking?.type === "disabled"
-            ? "disabled"
-            : undefined
+    const maxTokens = typeof body.max_tokens === "number" ? body.max_tokens : 8192
+    const isTinyProbe = typeof body.max_tokens === "number" && body.max_tokens <= 128
+    const explicitThinkingDisabled = thinking?.type === "disabled"
+
+    let thinkingMode: CanonicalChatRequest["thinkingMode"]
+    let thinkingBudget: number | undefined
+    let reasoningEffort: EffortLevel | undefined
+
+    if (isTinyProbe || explicitThinkingDisabled) {
+      // Never force thinking or session reasoningEffort on tiny warmup/probe calls (e.g. max_tokens: 1)
+      // or when the caller explicitly requested thinking.type === "disabled".
+      thinkingMode = "disabled"
+      thinkingBudget = undefined
+      reasoningEffort = undefined
+    } else {
+      if (thinking?.type === "adaptive") {
+        // Avoid forwarding incompatible `thinking: { type: "adaptive" }` to non-adaptive models/providers;
+        // leave thinkingMode undefined so downstream adapters map reasoningEffort safely for their provider.
+        thinkingMode = isClearlyNonAdaptiveAnthropicTarget(model) ? undefined : "adaptive"
+      } else if (thinking?.type === "enabled") {
+        thinkingMode = "enabled"
+        if (typeof thinking.budget_tokens === "number" && thinking.budget_tokens > 0) {
+          thinkingBudget = thinking.budget_tokens
+        }
+      }
+      reasoningEffort = resolveGatewayEffectiveEffort(req.auth!, normalizeEffortLevel(outputConfig?.effort))
+    }
 
     const rawBeta = req.headers["anthropic-beta"]
     const anthropicBeta = Array.isArray(rawBeta)
@@ -1723,17 +2031,14 @@ export function registerGatewayRoutes(
       systemBlocks,
       tools: tools && tools.length > 0 ? tools : undefined,
       toolChoice: parseAnthropicToolChoice(body.tool_choice),
-      maxTokens: typeof body.max_tokens === "number" ? body.max_tokens : 8192,
+      maxTokens,
       temperature: typeof body.temperature === "number" ? body.temperature : undefined,
       topP: typeof body.top_p === "number" ? body.top_p : undefined,
       stop: Array.isArray(body.stop_sequences) ? body.stop_sequences.map(String) : undefined,
       stream: Boolean(body.stream),
-      thinkingBudget:
-        thinking?.type === "enabled" && typeof thinking.budget_tokens === "number"
-          ? thinking.budget_tokens
-          : undefined,
+      thinkingBudget,
       thinkingMode,
-      reasoningEffort: resolveGatewayEffectiveEffort(req.auth!, normalizeEffortLevel(outputConfig?.effort)),
+      reasoningEffort,
       anthropicBeta,
       signal: ac.signal,
     }
@@ -2062,13 +2367,86 @@ export function registerGatewayRoutes(
     }
   })
 
-  // 5. Google Gemini API compatibility (/v1beta/models/:modelAction) — Gemini CLI compatible!
-  app.post("/v1beta/models/:modelAction", { preHandler: authService.requireAuth }, async (req, reply) => {
-    const { modelAction } = req.params as { modelAction: string }
+  // 5a. Google Gemini Models List (GET /v1beta/models & GET /v1beta/models/*) — Gemini CLI compatible!
+  const formatGeminiModelEntry = (m: {
+    id: string
+    displayName?: string
+    family?: string
+    owned_by?: string
+    providers?: string[]
+    contextWindow?: number
+    maxOutputTokens?: number
+  }) => ({
+    name: m.id.startsWith("models/") ? m.id : `models/${m.id}`,
+    baseModelId: m.id.replace(/^models\//, ""),
+    version: "001",
+    displayName: m.displayName || m.id,
+    description: `${m.family || m.owned_by || "lessgravity"}${m.providers?.length ? ` (${m.providers.join(", ")})` : ""}`,
+    inputTokenLimit: m.contextWindow || 200_000,
+    outputTokenLimit: m.maxOutputTokens || 8192,
+    supportedGenerationMethods: ["generateContent", "streamGenerateContent", "countTokens"],
+  })
+
+  app.get("/v1beta/models", { preHandler: authService.requireAuth }, async (req) => {
+    const catalog = await router.getUnifiedModelCatalog(req.auth!)
+    return {
+      models: catalog.map((m) => formatGeminiModelEntry(m)),
+    }
+  })
+
+  app.get("/v1beta/models/*", { preHandler: authService.requireAuth }, async (req) => {
+    const rawStar = String((req.params as Record<string, string>)["*"] || "").trim()
+    let decodedId = rawStar
+    try {
+      decodedId = decodeURIComponent(rawStar)
+    } catch {
+      // keep rawStar
+    }
+    const cleanId = decodedId.replace(/^models\//, "")
+    const effectiveId = resolveGatewayEffectiveModel(req.auth!, cleanId)
+    const catalog = await router.getUnifiedModelCatalog(req.auth!)
+    const matched = catalog.find((m) => m.id === cleanId || m.id === effectiveId)
+    if (matched) {
+      return formatGeminiModelEntry(matched)
+    }
+    return formatGeminiModelEntry({ id: cleanId || effectiveId })
+  })
+
+  // 5b. Google Gemini API compatibility (POST /v1beta/models/*) — supports slash-containing model IDs & :countTokens!
+  const GEMINI_MODEL_ACTIONS = new Set([
+    "generateContent",
+    "streamGenerateContent",
+    "countTokens",
+    "embedContent",
+    "batchEmbedContents",
+  ])
+
+  app.post("/v1beta/models/*", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const rawStar = String((req.params as Record<string, string>)["*"] || "").trim()
+    let modelAction = rawStar
+    try {
+      modelAction = decodeURIComponent(rawStar)
+    } catch {
+      // keep rawStar
+    }
     const lastColonIdx = modelAction.lastIndexOf(":")
-    const requestedModel = lastColonIdx > 0 ? modelAction.slice(0, lastColonIdx) : modelAction
+    const maybeAction = lastColonIdx > 0 ? modelAction.slice(lastColonIdx + 1) : ""
+    const hasExplicitAction =
+      lastColonIdx > 0 &&
+      (GEMINI_MODEL_ACTIONS.has(maybeAction) || /Content$|Tokens$/.test(maybeAction))
+    const requestedModel = (hasExplicitAction ? modelAction.slice(0, lastColonIdx) : modelAction).replace(
+      /^models\//,
+      ""
+    )
+    const action = hasExplicitAction ? maybeAction : "generateContent"
+    const body = (req.body || {}) as Record<string, unknown>
+
+    // Fast local token counter for Gemini CLI (:countTokens) — NEVER dispatch to upstream chat!
+    if (action === "countTokens") {
+      return { totalTokens: estimateGeminiInputTokens(body) }
+    }
+
     const model = resolveGatewayEffectiveModel(req.auth!, requestedModel)
-    const action = lastColonIdx > 0 ? modelAction.slice(lastColonIdx + 1) : "generateContent"
     const isStreamAction = action === "streamGenerateContent"
     const query = (req.query || {}) as Record<string, unknown>
     const isSse = String(query.alt || "").toLowerCase() === "sse"
@@ -2085,12 +2463,17 @@ export function registerGatewayRoutes(
       })
     }
 
-    const body = (req.body || {}) as Record<string, unknown>
     const { controller: ac, cleanup: cleanupAbort } = createRequestAbortController(req, reply)
     const parsedGemini = parseGeminiRequest(model, body)
+    const isTinyProbe = parsedGemini.maxTokens !== undefined && parsedGemini.maxTokens <= 128
+    const disableThinking = parsedGemini.thinkingMode === "disabled" || isTinyProbe
     const canonical: CanonicalChatRequest = {
       ...parsedGemini,
-      reasoningEffort: resolveGatewayEffectiveEffort(req.auth!, parsedGemini.reasoningEffort),
+      thinkingMode: disableThinking ? "disabled" : parsedGemini.thinkingMode,
+      thinkingBudget: disableThinking ? undefined : parsedGemini.thinkingBudget,
+      reasoningEffort: disableThinking
+        ? undefined
+        : resolveGatewayEffectiveEffort(req.auth!, parsedGemini.reasoningEffort),
       stream: isStreamAction,
       signal: ac.signal,
     }

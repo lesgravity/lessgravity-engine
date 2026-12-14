@@ -10,6 +10,7 @@ import {
   readdirSync,
   readlinkSync,
   realpathSync,
+  writeFileSync,
 } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { StringDecoder } from "node:string_decoder"
@@ -1212,6 +1213,64 @@ export function computeSandboxSubdirDepth(visibleRoot: string, currentCwd: strin
   return rel.split("/").filter(Boolean).length
 }
 
+function chmodHarnessTreeBestEffort(rootDir: string, maxDepth = 5): void {
+  const walk = (dir: string, depth: number) => {
+    try {
+      chmodSync(dir, 0o777)
+    } catch {
+      // ignore
+    }
+    if (depth >= maxDepth) return
+    let entries
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const ent of entries) {
+      if (ent.isSymbolicLink()) continue
+      const full = join(dir, ent.name)
+      if (ent.isDirectory()) {
+        walk(full, depth + 1)
+      } else if (ent.isFile()) {
+        try {
+          const st = lstatSync(full)
+          const isExec = (st.mode & 0o111) !== 0 || /\.(?:sh|mjs|cjs|js)$/i.test(ent.name)
+          chmodSync(full, isExec ? 0o777 : 0o666)
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  walk(rootDir, 0)
+}
+
+function ensureSyntheticHarnessPasswdFile(): string | null {
+  try {
+    const p = "/tmp/.lessgravity-harness-passwd"
+    if (!existsSync(p)) {
+      writeFileSync(
+        p,
+        "root:x:0:0:root:/root:/bin/sh\nsandbox:x:1000:1000:Lessgravity Sandbox:/workspace:/bin/sh\n",
+        { mode: 0o644 }
+      )
+    }
+    return p
+  } catch {
+    return null
+  }
+}
+
+function rewritePathPrefix(value: string, fromDir: string, toDir: string): string {
+  if (!value || !fromDir || !toDir || fromDir === toDir) return value
+  if (value === fromDir) return toDir
+  if (value.startsWith(`${fromDir}${sep}`)) {
+    return `${toDir}${value.slice(fromDir.length)}`
+  }
+  return value
+}
+
 /**
  * Executes an installed external harness CLI inside the session workspace jail.
  * On Linux with bubblewrap: mounts `/workspace` (session workspace), mounts ONLY this
@@ -1226,17 +1285,31 @@ export async function runJailedHarnessProcess(
 ): Promise<{ exitCode: number; stderr: string }> {
   mkdirSync(spec.cwd, { recursive: true })
   const workspaceReal = realpathSync(spec.cwd)
-  const harnessesBase = resolve(opts.dataDir, "harnesses")
-  const pkgReal = spec.pkgDir && existsSync(spec.pkgDir) ? realpathSync(spec.pkgDir) : ""
-  const homeReal = spec.homeDir ? (mkdirSync(spec.homeDir, { recursive: true }), realpathSync(spec.homeDir)) : ""
+  const harnessesBaseRaw = resolve(opts.dataDir, "harnesses")
+  const harnessesBase = existsSync(harnessesBaseRaw) ? realpathSync(harnessesBaseRaw) : harnessesBaseRaw
+  const pkgRaw = spec.pkgDir ? resolve(spec.pkgDir) : ""
+  const homeRaw = spec.homeDir ? resolve(spec.homeDir) : ""
+  const pkgReal = pkgRaw && existsSync(pkgRaw) ? realpathSync(pkgRaw) : ""
+  const homeReal = homeRaw ? (mkdirSync(homeRaw, { recursive: true }), realpathSync(homeRaw)) : ""
 
   const isUnderHarnessesRoot = (p: string) =>
     Boolean(p) && (p === harnessesBase || p.startsWith(`${harnessesBase}${sep}`))
 
-  let spawnCommand = spec.command
-  let spawnArgs = [...spec.args]
+  // Normalize symlinked pkgDir / homeDir prefixes in command, args, and env so bwrap bind mounts always match!
+  const normalizePathStr = (val: string): string => {
+    let out = val
+    if (pkgRaw && pkgReal) out = rewritePathPrefix(out, pkgRaw, pkgReal)
+    if (homeRaw && homeReal) out = rewritePathPrefix(out, homeRaw, homeReal)
+    return out
+  }
+
+  let spawnCommand = normalizePathStr(spec.command)
+  let spawnArgs = spec.args.map((a) => normalizePathStr(a))
   let spawnCwd = workspaceReal
-  let spawnEnv: Record<string, string> = { ...spec.env }
+  let spawnEnv: Record<string, string> = {}
+  for (const [k, v] of Object.entries(spec.env)) {
+    spawnEnv[k] = typeof v === "string" ? normalizePathStr(v) : v
+  }
   let spawnUid: number | undefined
   let spawnGid: number | undefined
 
@@ -1249,17 +1322,7 @@ export async function runJailedHarnessProcess(
         if (harnessParent && isUnderHarnessesRoot(harnessParent)) chmodSync(harnessParent, 0o755)
         if (pkgReal && isUnderHarnessesRoot(pkgReal)) chmodSync(pkgReal, 0o755)
         if (homeReal && isUnderHarnessesRoot(homeReal)) {
-          chmodSync(homeReal, 0o777)
-          for (const sub of [".claude", ".gemini", "opencode", "skills"]) {
-            const subPath = join(homeReal, sub)
-            if (existsSync(subPath)) {
-              try {
-                chmodSync(subPath, 0o777)
-              } catch {
-                // ignore
-              }
-            }
-          }
+          chmodHarnessTreeBestEffort(homeReal, 5)
         }
       } catch {
         // non-fatal best effort
@@ -1270,6 +1333,10 @@ export async function runJailedHarnessProcess(
     const probe = probeBubblewrap()
     if (probe.available) {
       const bwrapArgs = [...buildBwrapBaseArgs(workspaceReal, probe, false)]
+      const syntheticPasswd = ensureSyntheticHarnessPasswdFile()
+      if (syntheticPasswd) {
+        bwrapArgs.push("--ro-bind", syntheticPasswd, "/etc/passwd")
+      }
       if (pkgReal && isUnderHarnessesRoot(pkgReal)) {
         bwrapArgs.push("--ro-bind", pkgReal, pkgReal)
       }
@@ -1277,8 +1344,8 @@ export async function runJailedHarnessProcess(
         bwrapArgs.push("--bind", homeReal, homeReal)
       }
       // Inject ONLY the explicitly prepared harness env vars (never host secrets!),
-      // while preserving virtual bwrap paths (`/workspace`, `/tmp`) for HOME/PWD/TMPDIR.
-      for (const [key, val] of Object.entries(spec.env)) {
+      // keeping harness dotfiles in isolated `homeReal` (never polluting `/workspace`) while PWD stays `/workspace`.
+      for (const [key, val] of Object.entries(spawnEnv)) {
         if (typeof val !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue
         if (key === "HOME" || key === "PWD" || key === "TMPDIR") continue
         if (val === "" && /^(?:HTTP|HTTPS|ALL)_PROXY$/i.test(key)) {
@@ -1287,12 +1354,29 @@ export async function runJailedHarnessProcess(
         }
         bwrapArgs.push("--setenv", key, val)
       }
-      bwrapArgs.push("--setenv", "HOME", "/workspace", "--setenv", "PWD", "/workspace", "--setenv", "TMPDIR", "/tmp")
-      bwrapArgs.push("--", spec.command, ...spec.args)
+      const virtualHome = homeReal && isUnderHarnessesRoot(homeReal) ? homeReal : "/workspace"
+      bwrapArgs.push(
+        "--setenv",
+        "HOME",
+        virtualHome,
+        "--setenv",
+        "USER",
+        "sandbox",
+        "--setenv",
+        "LOGNAME",
+        "sandbox",
+        "--setenv",
+        "PWD",
+        "/workspace",
+        "--setenv",
+        "TMPDIR",
+        "/tmp"
+      )
+      bwrapArgs.push("--", spawnCommand, ...spawnArgs)
       spawnCommand = "bwrap"
       spawnArgs = bwrapArgs
       spawnCwd = workspaceReal
-      spawnEnv = buildSanitizedSandboxEnv(workspaceReal, "/workspace")
+      spawnEnv = buildSanitizedSandboxEnv(workspaceReal, virtualHome)
       if (probe.useUserNs && uidGid) {
         spawnUid = uidGid.uid
         spawnGid = uidGid.gid
@@ -1300,6 +1384,9 @@ export async function runJailedHarnessProcess(
     } else if (uidGid) {
       spawnUid = uidGid.uid
       spawnGid = uidGid.gid
+      if (homeReal && isUnderHarnessesRoot(homeReal)) {
+        spawnEnv.HOME = homeReal
+      }
       for (const key of Object.keys(spawnEnv)) {
         if (spawnEnv[key] === "" && /^(?:HTTP|HTTPS|ALL)_PROXY$/i.test(key)) {
           delete spawnEnv[key]
