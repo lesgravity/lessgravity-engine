@@ -1,4 +1,4 @@
-import type { FastifyInstance } from "fastify"
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import type { EngineDatabase } from "../db/database.js"
 import type { PluginManager } from "../plugins/manager.js"
 import { slugifyPluginName } from "../plugins/parser.js"
@@ -40,6 +40,29 @@ export function registerPluginRoutes(
   }
 ): void {
   const { authService, plugins, pluginRuntime, database } = deps
+
+  const requirePluginAccess = async (
+    req: FastifyRequest,
+    reply: FastifyReply,
+    pluginId: string,
+    requireWrite: boolean,
+    forbiddenMessage = "Forbidden"
+  ): Promise<InstalledPlugin | null> => {
+    const existing = await plugins.getById(pluginId)
+    if (!existing) {
+      reply.code(404).send({ error: { message: "Plugin not found" } })
+      return null
+    }
+    const auth = req.auth!
+    const allowed = requireWrite
+      ? auth.role === "admin" || existing.ownerUserId === auth.userId
+      : existing.scope === "global" || existing.ownerUserId === auth.userId || auth.role === "admin"
+    if (!allowed) {
+      reply.code(403).send({ error: { message: forbiddenMessage } })
+      return null
+    }
+    return existing
+  }
 
   app.get("/api/plugins", { preHandler: authService.requireAuth }, async (req) => {
     const query = (req.query || {}) as { includeFiles?: string }
@@ -172,23 +195,15 @@ export function registerPluginRoutes(
 
   app.post("/api/plugins/:id/check-update", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const existing = await plugins.getById(id)
-    if (!existing) return reply.code(404).send({ error: { message: "Plugin not found" } })
-    const canSee =
-      existing.scope === "global" ||
-      existing.ownerUserId === req.auth!.userId ||
-      req.auth!.role === "admin"
-    if (!canSee) return reply.code(403).send({ error: { message: "Forbidden" } })
+    const existing = await requirePluginAccess(req, reply, id, false)
+    if (!existing) return reply
     return await plugins.checkPluginUpdate(id)
   })
 
   app.post("/api/plugins/:id/update", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const existing = await plugins.getById(id)
-    if (!existing) return reply.code(404).send({ error: { message: "Plugin not found" } })
-    if (req.auth!.role !== "admin" && existing.ownerUserId !== req.auth!.userId) {
-      return reply.code(403).send({ error: { message: "Cannot update another user's or shared plugin" } })
-    }
+    const existing = await requirePluginAccess(req, reply, id, true, "Cannot update another user's or shared plugin")
+    if (!existing) return reply
     try {
       const result = await plugins.updatePluginFromSource(id)
       await database.addAuditLog({
@@ -211,11 +226,8 @@ export function registerPluginRoutes(
 
   app.patch("/api/plugins/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const existing = await plugins.getById(id)
-    if (!existing) return reply.code(404).send({ error: { message: "Plugin not found" } })
-    if (req.auth!.role !== "admin" && existing.ownerUserId !== req.auth!.userId) {
-      return reply.code(403).send({ error: { message: "Cannot edit another user's or shared plugin" } })
-    }
+    const existing = await requirePluginAccess(req, reply, id, true, "Cannot edit another user's or shared plugin")
+    if (!existing) return reply
     const updated = await plugins.updatePlugin(id, (req.body || {}) as never)
     return { plugin: updated ? stripHeavyFiles(updated, false) : null }
   })
@@ -226,15 +238,8 @@ export function registerPluginRoutes(
    */
   app.patch("/api/plugins/:id/user-settings", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const existing = await plugins.getById(id)
-    if (!existing) return reply.code(404).send({ error: { message: "Plugin not found" } })
-    const canSee =
-      existing.scope === "global" ||
-      existing.ownerUserId === req.auth!.userId ||
-      req.auth!.role === "admin"
-    if (!canSee) {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const existing = await requirePluginAccess(req, reply, id, false)
+    if (!existing) return reply
     const body = (req.body || {}) as {
       enabledOverride?: boolean | null
       settingsValues?: Record<string, unknown>
@@ -245,11 +250,8 @@ export function registerPluginRoutes(
 
   app.post("/api/plugins/:id/skills", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const existing = await plugins.getById(id)
-    if (!existing) return reply.code(404).send({ error: { message: "Plugin not found" } })
-    if (req.auth!.role !== "admin" && existing.ownerUserId !== req.auth!.userId) {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const existing = await requirePluginAccess(req, reply, id, true)
+    if (!existing) return reply
     const body = (req.body || {}) as Partial<PluginSkill>
     if (!body.name?.trim() || !body.content?.trim()) {
       return reply.code(400).send({ error: { message: "Skill name and content are required" } })
@@ -271,13 +273,8 @@ export function registerPluginRoutes(
   // --- Server Runtime Lifecycle Controls (start / stop / restart / logs) ---
   app.get("/api/plugins/:id/runtime", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const existing = await plugins.getById(id)
-    if (!existing) return reply.code(404).send({ error: { message: "Plugin not found" } })
-    const canSee =
-      existing.scope === "global" ||
-      existing.ownerUserId === req.auth!.userId ||
-      req.auth!.role === "admin"
-    if (!canSee) return reply.code(403).send({ error: { message: "Forbidden" } })
+    const existing = await requirePluginAccess(req, reply, id, false)
+    if (!existing) return reply
     const status = pluginRuntime ? pluginRuntime.getStatusForPlugin(existing) : { state: "idle", restarts: 0 }
     const canReadLogs = req.auth!.role === "admin" || existing.ownerUserId === req.auth!.userId
     return {
@@ -288,11 +285,8 @@ export function registerPluginRoutes(
 
   app.post("/api/plugins/:id/runtime/:action", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id, action } = req.params as { id: string; action: string }
-    const existing = await plugins.getById(id)
-    if (!existing) return reply.code(404).send({ error: { message: "Plugin not found" } })
-    if (req.auth!.role !== "admin" && existing.ownerUserId !== req.auth!.userId) {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const existing = await requirePluginAccess(req, reply, id, true)
+    if (!existing) return reply
     if (!pluginRuntime) {
       return reply.code(503).send({ error: { message: "Plugin runtime host unavailable" } })
     }
@@ -310,13 +304,8 @@ export function registerPluginRoutes(
   // --- Declarative Plugin UI Actions (called from Settings -> Plugin panel) ---
   app.post("/api/plugins/:id/action", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const existing = await plugins.getById(id)
-    if (!existing) return reply.code(404).send({ error: { message: "Plugin not found" } })
-    const canUse =
-      existing.scope === "global" ||
-      existing.ownerUserId === req.auth!.userId ||
-      req.auth!.role === "admin"
-    if (!canUse) return reply.code(403).send({ error: { message: "Forbidden" } })
+    const existing = await requirePluginAccess(req, reply, id, false)
+    if (!existing) return reply
     if (!pluginRuntime) {
       return reply.code(503).send({ error: { message: "Plugin runtime host unavailable" } })
     }
@@ -431,11 +420,8 @@ export function registerPluginRoutes(
 
   app.delete("/api/plugins/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const existing = await plugins.getById(id)
-    if (!existing) return reply.code(404).send({ error: { message: "Plugin not found" } })
-    if (req.auth!.role !== "admin" && existing.ownerUserId !== req.auth!.userId) {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const existing = await requirePluginAccess(req, reply, id, true)
+    if (!existing) return reply
     await plugins.deletePlugin(id)
     await database.addAuditLog({
       actorUserId: req.auth!.userId,

@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
   chmodSync,
@@ -12,6 +12,8 @@ import {
   realpathSync,
 } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { StringDecoder } from "node:string_decoder"
+import type { SandboxHarnessExecSpec } from "../harnesses/adapter.js"
 
 export type SandboxIsolationMode = "bwrap" | "uid_jail" | "restricted_shell"
 
@@ -1208,4 +1210,164 @@ export function computeSandboxSubdirDepth(visibleRoot: string, currentCwd: strin
   const rel = relative(rootNorm, cwdNorm).replace(/\\/g, "/")
   if (!rel || rel === "." || rel.startsWith("..")) return 0
   return rel.split("/").filter(Boolean).length
+}
+
+/**
+ * Executes an installed external harness CLI inside the session workspace jail.
+ * On Linux with bubblewrap: mounts `/workspace` (session workspace), mounts ONLY this
+ * harness's `pkgDir` read-only and `homeDir` read-write (keeping `/data/pgdata`,
+ * `/data/plugins`, `.admin.env`, `/app`, and all sibling workspaces invisible), passes
+ * ONLY whitelisted harness gateway env vars, and drops all privileges.
+ * Falls back cleanly to uid_jail (Linux) or sanitized `spawn` (macOS/Windows).
+ */
+export async function runJailedHarnessProcess(
+  spec: SandboxHarnessExecSpec,
+  opts: { dataDir: string }
+): Promise<{ exitCode: number; stderr: string }> {
+  mkdirSync(spec.cwd, { recursive: true })
+  const workspaceReal = realpathSync(spec.cwd)
+  const harnessesBase = resolve(opts.dataDir, "harnesses")
+  const pkgReal = spec.pkgDir && existsSync(spec.pkgDir) ? realpathSync(spec.pkgDir) : ""
+  const homeReal = spec.homeDir ? (mkdirSync(spec.homeDir, { recursive: true }), realpathSync(spec.homeDir)) : ""
+
+  const isUnderHarnessesRoot = (p: string) =>
+    Boolean(p) && (p === harnessesBase || p.startsWith(`${harnessesBase}${sep}`))
+
+  let spawnCommand = spec.command
+  let spawnArgs = [...spec.args]
+  let spawnCwd = workspaceReal
+  let spawnEnv: Record<string, string> = { ...spec.env }
+  let spawnUid: number | undefined
+  let spawnGid: number | undefined
+
+  if (process.platform === "linux") {
+    // Ensure unprivileged workspace UID can traverse `/data/harnesses/<id>/pkg` and read/write `home`.
+    if (isLinuxRoot()) {
+      try {
+        if (existsSync(harnessesBase)) chmodSync(harnessesBase, 0o711)
+        const harnessParent = pkgReal ? dirname(pkgReal) : homeReal ? dirname(homeReal) : ""
+        if (harnessParent && isUnderHarnessesRoot(harnessParent)) chmodSync(harnessParent, 0o755)
+        if (pkgReal && isUnderHarnessesRoot(pkgReal)) chmodSync(pkgReal, 0o755)
+        if (homeReal && isUnderHarnessesRoot(homeReal)) chmodSync(homeReal, 0o777)
+      } catch {
+        // non-fatal best effort
+      }
+    }
+
+    const uidGid = prepareWorkspaceJailPermissions(workspaceReal)
+    const probe = probeBubblewrap()
+    if (probe.available) {
+      const bwrapArgs = [...buildBwrapBaseArgs(workspaceReal, probe, false)]
+      if (pkgReal && isUnderHarnessesRoot(pkgReal)) {
+        bwrapArgs.push("--ro-bind", pkgReal, pkgReal)
+      }
+      if (homeReal && isUnderHarnessesRoot(homeReal)) {
+        bwrapArgs.push("--bind", homeReal, homeReal)
+      }
+      // Inject ONLY the explicitly prepared harness env vars (never host secrets!)
+      for (const [key, val] of Object.entries(spec.env)) {
+        if (typeof val !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue
+        bwrapArgs.push("--setenv", key, val)
+      }
+      bwrapArgs.push("--", spec.command, ...spec.args)
+      spawnCommand = "bwrap"
+      spawnArgs = bwrapArgs
+      spawnCwd = workspaceReal
+      spawnEnv = buildSanitizedSandboxEnv(workspaceReal, "/workspace")
+      if (probe.useUserNs && uidGid) {
+        spawnUid = uidGid.uid
+        spawnGid = uidGid.gid
+      }
+    } else if (uidGid) {
+      spawnUid = uidGid.uid
+      spawnGid = uidGid.gid
+    }
+  }
+
+  return new Promise<{ exitCode: number; stderr: string }>((resolveRun, rejectRun) => {
+    let settled = false
+    const isWin = process.platform === "win32"
+    const child = spawn(spawnCommand, spawnArgs, {
+      cwd: spawnCwd,
+      env: spawnEnv,
+      shell: false,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: !isWin,
+      ...(typeof spawnUid === "number" ? { uid: spawnUid, gid: spawnGid } : {}),
+    })
+
+    const outDec = new StringDecoder("utf8")
+    const errDec = new StringDecoder("utf8")
+    let outBuf = ""
+    let errBuf = ""
+    let stderrCollected = ""
+
+    const flushLines = (buf: string, emit: (line: string) => void): string => {
+      let rest = buf
+      let nl = rest.indexOf("\n")
+      while (nl !== -1) {
+        const line = rest.slice(0, nl).replace(/\r$/, "")
+        rest = rest.slice(nl + 1)
+        if (line.length > 0) emit(line)
+        nl = rest.indexOf("\n")
+      }
+      return rest
+    }
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      outBuf = flushLines(outBuf + outDec.write(chunk), spec.onStdoutLine)
+    })
+    child.stderr?.on("data", (chunk: Buffer) => {
+      const text = errDec.write(chunk)
+      if (stderrCollected.length < 32_000) stderrCollected += text
+      errBuf = flushLines(errBuf + text, spec.onStderrLine)
+    })
+
+    let killTimer: ReturnType<typeof setTimeout> | null = null
+    const terminate = () => {
+      try {
+        if (!isWin && child.pid) process.kill(-child.pid, "SIGTERM")
+        else child.kill("SIGTERM")
+      } catch {
+        // already exited
+      }
+      killTimer = setTimeout(() => {
+        try {
+          if (!isWin && child.pid) process.kill(-child.pid, "SIGKILL")
+          else child.kill("SIGKILL")
+        } catch {
+          // ignore
+        }
+      }, 2000)
+    }
+
+    if (spec.signal.aborted) terminate()
+    else spec.signal.addEventListener("abort", terminate, { once: true })
+
+    const cleanup = () => {
+      if (killTimer) clearTimeout(killTimer)
+      spec.signal.removeEventListener("abort", terminate)
+    }
+
+    child.on("error", (err) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      rejectRun(err)
+    })
+
+    child.on("close", (code) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      const tailOut = (outBuf + outDec.end()).replace(/\r$/, "")
+      if (tailOut.length > 0) spec.onStdoutLine(tailOut)
+      const tailErr = (errBuf + errDec.end()).replace(/\r$/, "")
+      if (tailErr.length > 0) {
+        if (stderrCollected.length < 32_000) stderrCollected += tailErr
+        spec.onStderrLine(tailErr)
+      }
+      resolveRun({ exitCode: typeof code === "number" ? code : 1, stderr: stderrCollected })
+    })
+  })
 }

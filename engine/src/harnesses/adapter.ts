@@ -1,0 +1,1172 @@
+import { spawn } from "node:child_process"
+import { existsSync, mkdirSync, readFileSync } from "node:fs"
+import { delimiter, dirname, resolve } from "node:path"
+import { buildSanitizedSandboxEnv } from "../agent/sandbox-jail.js"
+import { getHarnessCatalogEntry } from "./catalog.js"
+import type { HarnessManager } from "./manager.js"
+import type { ExternalHarnessId, HarnessExecutionTarget } from "./types.js"
+
+export interface PcHarnessExecSpec {
+  harnessId: ExternalHarnessId
+  command: string
+  args: string[]
+  env: Record<string, string>
+  cwd: string
+  onStdoutLine: (line: string) => void
+  onStderrLine: (line: string) => void
+}
+
+export interface SandboxHarnessExecSpec {
+  harnessId: ExternalHarnessId
+  command: string
+  args: string[]
+  env: Record<string, string>
+  cwd: string
+  pkgDir: string
+  homeDir: string
+  signal: AbortSignal
+  onStdoutLine: (line: string) => void
+  onStderrLine: (line: string) => void
+}
+
+export interface HarnessRunParams {
+  harnessId: ExternalHarnessId
+  target: HarnessExecutionTarget
+  sessionId: string
+  runId: string
+  userId: string
+  model: string
+  reasoningEffort?: string | null
+  prompt: string
+  systemPrompt?: string | null
+  sandboxPath: string
+  pcWorkingDir?: string | null
+  permissionMode: "ask_always" | "ask_smart" | "full_access"
+  harnessSessionId?: string | null
+  gatewayBaseUrl: string
+  gatewayToken: string
+  signal: AbortSignal
+  harnesses: HarnessManager
+  onStage: (phase: string, label: string, detail?: string) => void
+  onThinkingDelta: (delta: string) => void
+  onTextDelta: (delta: string) => void
+  onToolCall: (call: { id: string; name: string; args: Record<string, unknown> }) => void
+  onToolResult: (res: { id: string; name: string; result: unknown }) => void
+  onHarnessSessionId?: (nativeId: string) => void
+  /** Optional PC Bridge executor (required when `target === "pc"`). */
+  runOnPc?: (spec: PcHarnessExecSpec) => Promise<{ exitCode: number; stderr: string }>
+  /** Optional sandbox jail executor hook (e.g. Linux bubblewrap RO/RW bind mounts wired in Wave 2). */
+  spawnSandbox?: (spec: SandboxHarnessExecSpec) => Promise<{ exitCode: number; stderr: string }>
+}
+
+export interface HarnessRunResult {
+  text: string
+  thinking: string
+  toolCalls: Array<{ id: string; name: string; args: Record<string, unknown>; result?: unknown }>
+  usage: { inputTokens: number; outputTokens: number; cachedTokens?: number }
+  harnessSessionId?: string | null
+  exitCode: number
+  error?: string
+}
+
+export interface BuildHarnessCommandSpecInput {
+  harnessId: ExternalHarnessId
+  target?: HarnessExecutionTarget
+  model: string
+  prompt: string
+  systemPrompt?: string | null
+  permissionMode: "ask_always" | "ask_smart" | "full_access"
+  harnessSessionId?: string | null
+  gatewayBaseUrl: string
+  gatewayToken: string
+  sandboxPath?: string
+  pcWorkingDir?: string | null
+  binaryPath?: string | null
+  pkgDir?: string
+  homeDir?: string
+  opencodePlugins?: string[]
+}
+
+export interface HarnessCommandSpec {
+  harnessId: ExternalHarnessId
+  command: string
+  args: string[]
+  env: Record<string, string>
+  cwd: string
+  pkgDir: string
+  homeDir: string
+}
+
+export type HarnessParsedEvent =
+  | { type: "session_id"; sessionId: string }
+  | { type: "stage"; phase: string; label: string; detail?: string }
+  | { type: "thinking_delta"; delta: string; isComplete?: boolean }
+  | { type: "text_delta"; delta: string; isComplete?: boolean; source?: "stream" | "assistant" | "result" }
+  | { type: "tool_call"; id: string; name: string; args: Record<string, unknown> }
+  | { type: "tool_result"; id: string; name: string; result: unknown; isError?: boolean }
+  | { type: "usage"; inputTokens: number; outputTokens: number; cachedTokens?: number }
+  | { type: "error"; message: string }
+
+/**
+ * Pure, unit-testable builder that maps a Lessgravity run request into the exact
+ * CLI invocation (binary, flags, and Lessgravity-gateway environment variables)
+ * for any supported external harness.
+ */
+export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): HarnessCommandSpec {
+  const entry = getHarnessCatalogEntry(params.harnessId)
+  const target: HarnessExecutionTarget = params.target || "sandbox"
+  const cleanGatewayUrl = String(params.gatewayBaseUrl || "http://127.0.0.1:8787").replace(/\/+$/, "")
+  const pkgDir = params.pkgDir || ""
+  const homeDir = params.homeDir || ""
+  const cwd = target === "pc" ? params.pcWorkingDir || "." : params.sandboxPath || "."
+  const command =
+    target === "pc"
+      ? entry.binary || params.harnessId
+      : params.binaryPath || entry.binary || params.harnessId
+
+  const includeHomeDir = Boolean(homeDir) && target !== "pc"
+
+  switch (params.harnessId) {
+    case "claude-code": {
+      const args: string[] = [
+        "-p",
+        params.prompt,
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        params.model,
+      ]
+      if (params.harnessSessionId) {
+        args.push("--resume", params.harnessSessionId)
+      }
+      if (params.permissionMode === "full_access") {
+        args.push("--dangerously-skip-permissions")
+      } else {
+        args.push("--permission-mode", "acceptEdits")
+      }
+      if (params.systemPrompt && params.systemPrompt.trim()) {
+        args.push("--append-system-prompt", params.systemPrompt.trim())
+      }
+
+      const env: Record<string, string> = {
+        ANTHROPIC_BASE_URL: cleanGatewayUrl,
+        ANTHROPIC_API_KEY: params.gatewayToken,
+        ANTHROPIC_AUTH_TOKEN: params.gatewayToken,
+        ...(includeHomeDir ? { CLAUDE_CONFIG_DIR: homeDir } : {}),
+        DISABLE_AUTOUPDATER: "1",
+        DISABLE_TELEMETRY: "1",
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      }
+      return { harnessId: params.harnessId, command, args, env, cwd, pkgDir, homeDir }
+    }
+
+    case "codex": {
+      const args: string[] = params.harnessSessionId
+        ? ["exec", "resume", params.harnessSessionId, params.prompt, "--json", "--model", params.model]
+        : ["exec", params.prompt, "--json", "--model", params.model]
+
+      if (params.permissionMode === "full_access") {
+        args.push("--dangerously-bypass-approvals-and-sandbox")
+      } else {
+        args.push("--full-auto")
+      }
+      args.push("--skip-git-repo-check")
+
+      const env: Record<string, string> = {
+        OPENAI_BASE_URL: `${cleanGatewayUrl}/v1`,
+        OPENAI_API_KEY: params.gatewayToken,
+        ...(includeHomeDir ? { CODEX_HOME: homeDir } : {}),
+      }
+      return { harnessId: params.harnessId, command, args, env, cwd, pkgDir, homeDir }
+    }
+
+    case "opencode": {
+      const args: string[] = [
+        "run",
+        params.prompt,
+        "--format",
+        "json",
+        "--model",
+        `lessgravity/${params.model}`,
+      ]
+      if (params.harnessSessionId) {
+        args.push("--session", params.harnessSessionId)
+      }
+
+      const configPayload: Record<string, unknown> = {
+        provider: {
+          lessgravity: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Lessgravity",
+            options: {
+              baseURL: `${cleanGatewayUrl}/v1`,
+              apiKey: params.gatewayToken,
+            },
+            models: {
+              [params.model]: { name: params.model },
+            },
+          },
+        },
+      }
+      if (Array.isArray(params.opencodePlugins) && params.opencodePlugins.length > 0) {
+        configPayload.plugin = params.opencodePlugins
+      }
+
+      const env: Record<string, string> = {
+        OPENAI_BASE_URL: `${cleanGatewayUrl}/v1`,
+        OPENAI_API_KEY: params.gatewayToken,
+        ...(includeHomeDir ? { XDG_CONFIG_HOME: homeDir } : {}),
+        OPENCODE_CONFIG_CONTENT: JSON.stringify(configPayload),
+      }
+      return { harnessId: params.harnessId, command, args, env, cwd, pkgDir, homeDir }
+    }
+
+    case "gemini-cli": {
+      const args: string[] = [
+        "-p",
+        params.prompt,
+        "--output-format",
+        "stream-json",
+        "--model",
+        params.model,
+      ]
+      if (params.permissionMode === "full_access") {
+        args.push("--yolo")
+      }
+      if (params.harnessSessionId) {
+        args.push("--resume", params.harnessSessionId)
+      }
+
+      const env: Record<string, string> = {
+        GEMINI_API_KEY: params.gatewayToken,
+        GOOGLE_GEMINI_BASE_URL: cleanGatewayUrl,
+        ...(includeHomeDir ? { GEMINI_CLI_HOME: homeDir } : {}),
+      }
+      return { harnessId: params.harnessId, command, args, env, cwd, pkgDir, homeDir }
+    }
+  }
+}
+
+function asRecord(val: unknown): Record<string, unknown> {
+  return val && typeof val === "object" && !Array.isArray(val) ? (val as Record<string, unknown>) : {}
+}
+
+function asNonEmptyString(val: unknown): string {
+  return typeof val === "string" ? val : ""
+}
+
+function extractTextFromContentParts(content: unknown): string {
+  if (typeof content === "string") return content
+  if (!Array.isArray(content)) return ""
+  const parts: string[] = []
+  for (const item of content) {
+    if (typeof item === "string") {
+      parts.push(item)
+    } else if (item && typeof item === "object") {
+      const rec = item as Record<string, unknown>
+      if (typeof rec.text === "string") parts.push(rec.text)
+      else if (typeof rec.content === "string") parts.push(rec.content)
+    }
+  }
+  return parts.join("")
+}
+
+function parseClaudeCodeLine(obj: Record<string, unknown>): HarnessParsedEvent[] {
+  const events: HarnessParsedEvent[] = []
+  const type = asNonEmptyString(obj.type)
+
+  const sessionId = asNonEmptyString(obj.session_id)
+  if (sessionId) {
+    events.push({ type: "session_id", sessionId })
+  }
+
+  if (type === "system") {
+    const subtype = asNonEmptyString(obj.subtype)
+    events.push({
+      type: "stage",
+      phase: subtype || "init",
+      label: subtype === "init" ? "Claude Code инициализирован" : `Claude Code: ${subtype || "system"}`,
+    })
+    return events
+  }
+
+  if (type === "stream_event") {
+    const ev = asRecord(obj.event)
+    const evType = asNonEmptyString(ev.type)
+    if (evType === "content_block_delta") {
+      const delta = asRecord(ev.delta)
+      const deltaType = asNonEmptyString(delta.type)
+      if (deltaType === "text_delta" && typeof delta.text === "string" && delta.text) {
+        events.push({ type: "text_delta", delta: delta.text, source: "stream" })
+      } else if (deltaType === "thinking_delta" && typeof delta.thinking === "string" && delta.thinking) {
+        events.push({ type: "thinking_delta", delta: delta.thinking })
+      }
+    } else if (evType === "message_delta") {
+      const usage = asRecord(ev.usage)
+      const outTok = Number(usage.output_tokens || 0)
+      if (outTok > 0) {
+        events.push({
+          type: "usage",
+          inputTokens: Number(usage.input_tokens || 0),
+          outputTokens: outTok,
+        })
+      }
+    }
+    return events
+  }
+
+  if (type === "assistant") {
+    const message = asRecord(obj.message)
+    const blocks = Array.isArray(message.content) ? message.content : []
+    for (let i = 0; i < blocks.length; i++) {
+      const block = asRecord(blocks[i])
+      const bType = asNonEmptyString(block.type)
+      if (bType === "thinking") {
+        const thinking = asNonEmptyString(block.thinking || block.text)
+        if (thinking) {
+          events.push({ type: "thinking_delta", delta: thinking, isComplete: true })
+        }
+      } else if (bType === "text") {
+        const text = asNonEmptyString(block.text)
+        if (text) {
+          events.push({ type: "text_delta", delta: text, isComplete: true, source: "assistant" })
+        }
+      } else if (bType === "tool_use") {
+        const id = asNonEmptyString(block.id) || `claude_tool_${i}`
+        const name = asNonEmptyString(block.name) || "tool"
+        events.push({
+          type: "tool_call",
+          id,
+          name,
+          args: asRecord(block.input),
+        })
+      }
+    }
+
+    const usage = asRecord(message.usage)
+    const inTok = Number(usage.input_tokens || 0)
+    const outTok = Number(usage.output_tokens || 0)
+    const cachedTok =
+      Number(usage.cache_read_input_tokens || 0) + Number(usage.cache_creation_input_tokens || 0)
+    if (inTok > 0 || outTok > 0 || cachedTok > 0) {
+      events.push({
+        type: "usage",
+        inputTokens: inTok,
+        outputTokens: outTok,
+        cachedTokens: cachedTok,
+      })
+    }
+    return events
+  }
+
+  if (type === "user") {
+    const message = asRecord(obj.message)
+    const blocks = Array.isArray(message.content) ? message.content : []
+    for (const rawBlock of blocks) {
+      const block = asRecord(rawBlock)
+      if (block.type === "tool_result") {
+        const id = asNonEmptyString(block.tool_use_id || block.id)
+        const content =
+          typeof block.content === "string"
+            ? block.content
+            : Array.isArray(block.content)
+              ? extractTextFromContentParts(block.content)
+              : block.content
+        events.push({
+          type: "tool_result",
+          id,
+          name: asNonEmptyString(block.name),
+          result: content,
+          isError: Boolean(block.is_error),
+        })
+      }
+    }
+    return events
+  }
+
+  if (type === "result") {
+    const usage = asRecord(obj.usage)
+    const inTok = Number(usage.input_tokens || 0)
+    const outTok = Number(usage.output_tokens || 0)
+    const cachedTok =
+      Number(usage.cache_read_input_tokens || 0) + Number(usage.cache_creation_input_tokens || 0)
+    if (inTok > 0 || outTok > 0 || cachedTok > 0) {
+      events.push({
+        type: "usage",
+        inputTokens: inTok,
+        outputTokens: outTok,
+        cachedTokens: cachedTok,
+      })
+    }
+    const isError = Boolean(obj.is_error) || obj.subtype === "error" || obj.subtype === "error_during_execution"
+    if (isError) {
+      const msg =
+        asNonEmptyString(obj.result) ||
+        asNonEmptyString(obj.error) ||
+        (Array.isArray(obj.errors) ? obj.errors.map(String).join("; ") : "") ||
+        "Ошибка выполнения Claude Code"
+      events.push({ type: "error", message: msg })
+    } else if (typeof obj.result === "string" && obj.result.trim()) {
+      events.push({ type: "text_delta", delta: obj.result, isComplete: true, source: "result" })
+    }
+    return events
+  }
+
+  if (type === "error") {
+    const errRec = asRecord(obj.error)
+    const msg = asNonEmptyString(errRec.message || obj.message || obj.error) || "Ошибка Claude Code"
+    events.push({ type: "error", message: msg })
+  }
+
+  return events
+}
+
+function parseCodexLine(obj: Record<string, unknown>): HarnessParsedEvent[] {
+  const events: HarnessParsedEvent[] = []
+  const type = asNonEmptyString(obj.type)
+
+  if (type === "thread.started") {
+    const threadId = asNonEmptyString(obj.thread_id)
+    if (threadId) events.push({ type: "session_id", sessionId: threadId })
+    events.push({ type: "stage", phase: "init", label: "OpenAI Codex сессия запущена" })
+    return events
+  }
+
+  if (type === "turn.started") {
+    events.push({ type: "stage", phase: "thinking", label: "Codex анализирует задачу" })
+    return events
+  }
+
+  if (type === "item.started") {
+    const item = asRecord(obj.item)
+    const itemType = asNonEmptyString(item.type)
+    const id = asNonEmptyString(item.id) || `codex_item_${Date.now()}`
+
+    if (itemType === "command_execution") {
+      events.push({
+        type: "tool_call",
+        id,
+        name: "shell",
+        args: { command: asNonEmptyString(item.command) },
+      })
+    } else if (itemType === "file_change") {
+      events.push({
+        type: "tool_call",
+        id,
+        name: "file_change",
+        args: { changes: Array.isArray(item.changes) ? item.changes : [] },
+      })
+    } else if (itemType === "mcp_tool_call") {
+      const server = asNonEmptyString(item.server)
+      const tool = asNonEmptyString(item.tool) || "mcp_tool"
+      events.push({
+        type: "tool_call",
+        id,
+        name: server ? `${server}:${tool}` : tool,
+        args: asRecord(item.arguments),
+      })
+    } else if (itemType === "web_search") {
+      events.push({
+        type: "tool_call",
+        id,
+        name: "web_search",
+        args: { query: asNonEmptyString(item.query) },
+      })
+    }
+    return events
+  }
+
+  if (type === "item.updated") {
+    const item = asRecord(obj.item)
+    const itemType = asNonEmptyString(item.type)
+    const delta = asNonEmptyString(obj.delta || item.delta)
+    if (delta) {
+      if (itemType === "agent_message") {
+        events.push({ type: "text_delta", delta, source: "stream" })
+      } else if (itemType === "reasoning") {
+        events.push({ type: "thinking_delta", delta })
+      }
+    }
+    return events
+  }
+
+  if (type === "item.completed") {
+    const item = asRecord(obj.item)
+    const itemType = asNonEmptyString(item.type)
+    const id = asNonEmptyString(item.id) || `codex_item_${Date.now()}`
+
+    if (itemType === "agent_message") {
+      const text = asNonEmptyString(item.text) || extractTextFromContentParts(item.content)
+      if (text) {
+        events.push({ type: "text_delta", delta: text, isComplete: true, source: "assistant" })
+      }
+    } else if (itemType === "reasoning") {
+      const text =
+        asNonEmptyString(item.text) ||
+        extractTextFromContentParts(item.summary) ||
+        extractTextFromContentParts(item.content)
+      if (text) {
+        events.push({ type: "thinking_delta", delta: text, isComplete: true })
+      }
+    } else if (itemType === "command_execution") {
+      const exitCode = typeof item.exit_code === "number" ? item.exit_code : 0
+      const isErr = item.status === "failed" || exitCode !== 0
+      events.push({
+        type: "tool_call",
+        id,
+        name: "shell",
+        args: { command: asNonEmptyString(item.command) },
+      })
+      events.push({
+        type: "tool_result",
+        id,
+        name: "shell",
+        result: {
+          command: asNonEmptyString(item.command),
+          output: asNonEmptyString(item.aggregated_output || item.output),
+          exitCode,
+          status: asNonEmptyString(item.status) || (isErr ? "failed" : "completed"),
+        },
+        isError: isErr,
+      })
+    } else if (itemType === "file_change") {
+      events.push({
+        type: "tool_call",
+        id,
+        name: "file_change",
+        args: { changes: Array.isArray(item.changes) ? item.changes : [] },
+      })
+      events.push({
+        type: "tool_result",
+        id,
+        name: "file_change",
+        result: {
+          changes: Array.isArray(item.changes) ? item.changes : [],
+          status: asNonEmptyString(item.status) || "completed",
+        },
+        isError: item.status === "failed",
+      })
+    } else if (itemType === "mcp_tool_call") {
+      const server = asNonEmptyString(item.server)
+      const tool = asNonEmptyString(item.tool) || "mcp_tool"
+      const fullName = server ? `${server}:${tool}` : tool
+      events.push({
+        type: "tool_call",
+        id,
+        name: fullName,
+        args: asRecord(item.arguments),
+      })
+      events.push({
+        type: "tool_result",
+        id,
+        name: fullName,
+        result: item.error ?? item.result ?? null,
+        isError: item.status === "failed" || Boolean(item.error),
+      })
+    } else if (itemType === "error") {
+      events.push({
+        type: "error",
+        message: asNonEmptyString(item.message) || "Ошибка OpenAI Codex",
+      })
+    }
+    return events
+  }
+
+  if (type === "turn.completed") {
+    const usage = asRecord(obj.usage)
+    const inTok = Number(usage.input_tokens || 0)
+    const outTok = Number(usage.output_tokens || 0)
+    const cachedTok = Number(usage.cached_input_tokens || 0)
+    if (inTok > 0 || outTok > 0 || cachedTok > 0) {
+      events.push({
+        type: "usage",
+        inputTokens: inTok,
+        outputTokens: outTok,
+        cachedTokens: cachedTok,
+      })
+    }
+    return events
+  }
+
+  if (type === "turn.failed" || type === "error") {
+    const errRec = asRecord(obj.error)
+    const msg = asNonEmptyString(errRec.message || obj.message) || "Ошибка OpenAI Codex"
+    events.push({ type: "error", message: msg })
+  }
+
+  return events
+}
+
+function parseOpenCodeLine(obj: Record<string, unknown>): HarnessParsedEvent[] {
+  const events: HarnessParsedEvent[] = []
+  const type = asNonEmptyString(obj.type)
+  const part = asRecord(obj.part)
+
+  const sessionId = asNonEmptyString(obj.sessionID || obj.session_id || part.sessionID)
+  if (sessionId) {
+    events.push({ type: "session_id", sessionId })
+  }
+
+  if (type === "session" || type === "step_start") {
+    events.push({
+      type: "stage",
+      phase: type === "session" ? "init" : "thinking",
+      label: type === "session" ? "OpenCode сессия подключена" : "OpenCode выполняет шаг",
+    })
+    return events
+  }
+
+  if (type === "text") {
+    const text = asNonEmptyString(part.text || obj.text)
+    if (text) {
+      events.push({ type: "text_delta", delta: text, source: "stream" })
+    }
+    return events
+  }
+
+  if (type === "reasoning") {
+    const text = asNonEmptyString(part.text || obj.text)
+    if (text) {
+      events.push({ type: "thinking_delta", delta: text })
+    }
+    return events
+  }
+
+  if (type === "tool_use") {
+    const id = asNonEmptyString(part.callID || part.id || obj.id) || `opencode_tool_${Date.now()}`
+    const name = asNonEmptyString(part.tool || obj.tool) || "tool"
+    const state = asRecord(part.state)
+    const args = asRecord(state.input || part.input)
+    events.push({ type: "tool_call", id, name, args })
+
+    const status = asNonEmptyString(state.status)
+    if (
+      status === "completed" ||
+      status === "error" ||
+      state.output !== undefined ||
+      state.error !== undefined
+    ) {
+      events.push({
+        type: "tool_result",
+        id,
+        name,
+        result: state.error !== undefined ? state.error : state.output,
+        isError: status === "error" || Boolean(state.error),
+      })
+    }
+    return events
+  }
+
+  if (type === "step_finish") {
+    const tokens = asRecord(part.tokens || obj.tokens)
+    const cache = asRecord(tokens.cache)
+    const inTok = Number(tokens.input || 0)
+    const outTok = Number(tokens.output || 0) + Number(tokens.reasoning || 0)
+    const cachedTok = Number(cache.read || 0) + Number(cache.write || 0)
+    if (inTok > 0 || outTok > 0 || cachedTok > 0) {
+      events.push({
+        type: "usage",
+        inputTokens: inTok,
+        outputTokens: outTok,
+        cachedTokens: cachedTok,
+      })
+    }
+    return events
+  }
+
+  if (type === "error") {
+    const errRec = asRecord(obj.error)
+    const msg =
+      asNonEmptyString(errRec.message || obj.message || obj.error) || "Ошибка OpenCode"
+    events.push({ type: "error", message: msg })
+  }
+
+  return events
+}
+
+function parseGeminiCliLine(obj: Record<string, unknown>): HarnessParsedEvent[] {
+  const events: HarnessParsedEvent[] = []
+  const type = asNonEmptyString(obj.type)
+
+  const sessionId = asNonEmptyString(obj.session_id)
+  if (sessionId) {
+    events.push({ type: "session_id", sessionId })
+  }
+
+  if (type === "init") {
+    events.push({ type: "stage", phase: "init", label: "Gemini CLI подключён" })
+    return events
+  }
+
+  if (type === "message") {
+    const role = asNonEmptyString(obj.role)
+    if (!role || role === "assistant" || role === "model") {
+      const thought = asNonEmptyString(obj.thought || obj.thinking)
+      if (thought) {
+        events.push({ type: "thinking_delta", delta: thought })
+      }
+      const text =
+        typeof obj.content === "string" ? obj.content : extractTextFromContentParts(obj.content)
+      if (text) {
+        const isDelta = obj.delta !== false
+        events.push({
+          type: "text_delta",
+          delta: text,
+          isComplete: !isDelta,
+          source: isDelta ? "stream" : "assistant",
+        })
+      }
+    }
+    return events
+  }
+
+  if (type === "tool_use") {
+    const id = asNonEmptyString(obj.tool_id || obj.id) || `gemini_tool_${Date.now()}`
+    const name = asNonEmptyString(obj.tool_name || obj.name) || "tool"
+    const args = asRecord(obj.parameters || obj.args || obj.input)
+    events.push({ type: "tool_call", id, name, args })
+    return events
+  }
+
+  if (type === "tool_result") {
+    const id = asNonEmptyString(obj.tool_id || obj.id)
+    const name = asNonEmptyString(obj.tool_name || obj.name)
+    const isErr = obj.status === "error" || Boolean(obj.error)
+    events.push({
+      type: "tool_result",
+      id,
+      name,
+      result: obj.error !== undefined ? obj.error : obj.output !== undefined ? obj.output : obj.result,
+      isError: isErr,
+    })
+    return events
+  }
+
+  if (type === "result") {
+    const stats = asRecord(obj.stats || obj.usage)
+    const inTok = Number(stats.input_tokens || stats.prompt_tokens || 0)
+    const outTok = Number(stats.output_tokens || stats.completion_tokens || 0)
+    const cachedTok = Number(stats.cached || stats.cached_tokens || 0)
+    if (inTok > 0 || outTok > 0 || cachedTok > 0) {
+      events.push({
+        type: "usage",
+        inputTokens: inTok,
+        outputTokens: outTok,
+        cachedTokens: cachedTok,
+      })
+    }
+    if (obj.status === "error" || obj.error) {
+      const errRec = asRecord(obj.error)
+      const msg = asNonEmptyString(errRec.message || obj.error) || "Ошибка Gemini CLI"
+      events.push({ type: "error", message: msg })
+    }
+    return events
+  }
+
+  if (type === "error") {
+    const errRec = asRecord(obj.error)
+    const msg = asNonEmptyString(errRec.message || obj.message || obj.error) || "Ошибка Gemini CLI"
+    events.push({ type: "error", message: msg })
+  }
+
+  return events
+}
+
+/**
+ * Pure, unit-testable parser for NDJSON stdout lines produced by all 4 external CLI harnesses.
+ * Non-JSON stdout lines fall back gracefully to `text_delta` so output is never silently lost.
+ */
+export function parseHarnessJsonLine(
+  harnessId: ExternalHarnessId,
+  line: string
+): HarnessParsedEvent[] {
+  const trimmed = String(line || "").trim()
+  if (!trimmed) return []
+
+  if (!trimmed.startsWith("{")) {
+    return [{ type: "text_delta", delta: `${line}\n`, source: "stream" }]
+  }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    return [{ type: "text_delta", delta: `${line}\n`, source: "stream" }]
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return [{ type: "text_delta", delta: `${line}\n`, source: "stream" }]
+  }
+
+  const obj = parsed as Record<string, unknown>
+  switch (harnessId) {
+    case "claude-code":
+      return parseClaudeCodeLine(obj)
+    case "codex":
+      return parseCodexLine(obj)
+    case "opencode":
+      return parseOpenCodeLine(obj)
+    case "gemini-cli":
+      return parseGeminiCliLine(obj)
+  }
+}
+
+function readOpenCodeNativePlugins(homeDir: string): string[] {
+  if (!homeDir) return []
+  const cfgPath = resolve(homeDir, "opencode", "opencode.json")
+  if (!existsSync(cfgPath)) return []
+  try {
+    const parsed = JSON.parse(readFileSync(cfgPath, "utf8")) as { plugin?: unknown }
+    if (Array.isArray(parsed.plugin)) {
+      return parsed.plugin.map(String).filter(Boolean)
+    }
+  } catch {
+    // ignore malformed config
+  }
+  return []
+}
+
+function buildSafeHarnessSandboxEnv(
+  sandboxPath: string,
+  pkgDir: string,
+  harnessEnv: Record<string, string>
+): Record<string, string> {
+  // Strictly allowlisted env — NEVER leaks LESSGRAVITY_ADMIN_KEY, DATABASE_URL, or ENCRYPTION_SECRET
+  const baseEnv = buildSanitizedSandboxEnv(sandboxPath)
+  const pathParts: string[] = []
+  if (pkgDir) {
+    pathParts.push(resolve(pkgDir, "node_modules", ".bin"))
+  }
+  const nodeBinDir = dirname(process.execPath)
+  if (nodeBinDir && !baseEnv.PATH.split(delimiter).includes(nodeBinDir)) {
+    pathParts.push(nodeBinDir)
+  }
+  pathParts.push(baseEnv.PATH)
+
+  return {
+    ...baseEnv,
+    PATH: pathParts.filter(Boolean).join(delimiter),
+    ...harnessEnv,
+  }
+}
+
+function spawnDefaultSandboxProcess(spec: SandboxHarnessExecSpec): Promise<{
+  exitCode: number
+  stderr: string
+}> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    if (spec.signal.aborted) {
+      resolvePromise({ exitCode: 130, stderr: "Aborted before start" })
+      return
+    }
+
+    mkdirSync(spec.cwd, { recursive: true })
+    const child = spawn(spec.command, spec.args, {
+      cwd: spec.cwd,
+      env: spec.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+
+    let stdoutBuf = ""
+    let stderrBuf = ""
+    let stderrTail = ""
+    let settled = false
+    let killTimer: ReturnType<typeof setTimeout> | null = null
+
+    const onAbort = () => {
+      try {
+        child.kill("SIGTERM")
+      } catch {
+        // ignore
+      }
+      killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL")
+        } catch {
+          // ignore
+        }
+      }, 2_000)
+      killTimer.unref?.()
+    }
+
+    spec.signal.addEventListener("abort", onAbort, { once: true })
+
+    const cleanup = () => {
+      spec.signal.removeEventListener("abort", onAbort)
+      if (killTimer) {
+        clearTimeout(killTimer)
+        killTimer = null
+      }
+    }
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdoutBuf += chunk.toString("utf8")
+      const lines = stdoutBuf.split(/\r?\n/)
+      stdoutBuf = lines.pop() ?? ""
+      for (const line of lines) {
+        spec.onStdoutLine(line)
+      }
+    })
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      const text = chunk.toString("utf8")
+      stderrTail = (stderrTail + text).slice(-16_000)
+      stderrBuf += text
+      const lines = stderrBuf.split(/\r?\n/)
+      stderrBuf = lines.pop() ?? ""
+      for (const line of lines) {
+        if (line.trim()) spec.onStderrLine(line)
+      }
+    })
+
+    child.on("error", (err) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      rejectPromise(err)
+    })
+
+    child.on("close", (code, sig) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      if (stdoutBuf.trim()) {
+        spec.onStdoutLine(stdoutBuf)
+        stdoutBuf = ""
+      }
+      if (stderrBuf.trim()) {
+        spec.onStderrLine(stderrBuf)
+        stderrBuf = ""
+      }
+      const exitCode = typeof code === "number" ? code : sig ? 130 : 1
+      resolvePromise({ exitCode, stderr: stderrTail })
+    })
+  })
+}
+
+/**
+ * Executes a single turn of an external CLI harness (either in the isolated server sandbox
+ * or on the user's local PC via PC Bridge), piping all native NDJSON events seamlessly
+ * into Lessgravity's standard streaming callbacks.
+ */
+export async function executeHarnessTurn(params: HarnessRunParams): Promise<HarnessRunResult> {
+  const entry = getHarnessCatalogEntry(params.harnessId)
+  const runtimePaths = params.harnesses.getHarnessRuntimePaths(params.harnessId)
+
+  if (params.target === "sandbox") {
+    if (!runtimePaths.binaryPath || !existsSync(runtimePaths.binaryPath)) {
+      throw new Error(
+        `Оболочка «${entry.name}» не установлена на сервере. Установите её в разделе «Плагины → Оболочки».`
+      )
+    }
+    mkdirSync(runtimePaths.homeDir, { recursive: true })
+  } else if (!params.runOnPc) {
+    throw new Error("PC Bridge не подключён для запуска оболочки на ПК")
+  }
+
+  const opencodePlugins =
+    params.target === "sandbox" && params.harnessId === "opencode"
+      ? readOpenCodeNativePlugins(runtimePaths.homeDir)
+      : undefined
+
+  const cmdSpec = buildHarnessCommandSpec({
+    harnessId: params.harnessId,
+    target: params.target,
+    model: params.model,
+    prompt: params.prompt,
+    systemPrompt: params.systemPrompt,
+    permissionMode: params.permissionMode,
+    harnessSessionId: params.harnessSessionId,
+    gatewayBaseUrl: params.gatewayBaseUrl,
+    gatewayToken: params.gatewayToken,
+    sandboxPath: params.sandboxPath,
+    pcWorkingDir: params.pcWorkingDir,
+    binaryPath: runtimePaths.binaryPath,
+    pkgDir: runtimePaths.pkgDir,
+    homeDir: runtimePaths.homeDir,
+    opencodePlugins,
+  })
+
+  params.onStage(
+    "harness_start",
+    `Запуск ${entry.name}`,
+    params.target === "pc" ? "PC Bridge" : "Песочница"
+  )
+
+  let text = ""
+  let thinking = ""
+  let streamedTextSinceAssistant = 0
+  let streamedThinkingSinceAssistant = 0
+  let harnessSessionId: string | null = params.harnessSessionId || null
+  let lastError: string | undefined
+  const usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 }
+  const toolCallsList: Array<{
+    id: string
+    name: string
+    args: Record<string, unknown>
+    result?: unknown
+  }> = []
+  const toolCallsById = new Map<
+    string,
+    { id: string; name: string; args: Record<string, unknown>; result?: unknown }
+  >()
+
+  const handleStdoutLine = (line: string) => {
+    const events = parseHarnessJsonLine(params.harnessId, line)
+    for (const ev of events) {
+      switch (ev.type) {
+        case "session_id": {
+          if (ev.sessionId && ev.sessionId !== harnessSessionId) {
+            harnessSessionId = ev.sessionId
+            params.onHarnessSessionId?.(ev.sessionId)
+          }
+          break
+        }
+        case "stage": {
+          params.onStage(ev.phase, ev.label, ev.detail)
+          break
+        }
+        case "thinking_delta": {
+          if (ev.isComplete) {
+            if (streamedThinkingSinceAssistant > 0) {
+              streamedThinkingSinceAssistant = 0
+            } else if (ev.delta) {
+              const sepStr = thinking && !thinking.endsWith("\n") ? "\n" : ""
+              const chunk = `${sepStr}${ev.delta}`
+              thinking += chunk
+              params.onThinkingDelta(chunk)
+            }
+          } else if (ev.delta) {
+            thinking += ev.delta
+            streamedThinkingSinceAssistant += ev.delta.length
+            params.onThinkingDelta(ev.delta)
+          }
+          break
+        }
+        case "text_delta": {
+          if (ev.source === "result") {
+            if (!text.trim() && ev.delta) {
+              text += ev.delta
+              params.onTextDelta(ev.delta)
+            }
+          } else if (ev.isComplete) {
+            if (streamedTextSinceAssistant > 0) {
+              streamedTextSinceAssistant = 0
+            } else if (ev.delta) {
+              const sepStr = text && !text.endsWith("\n") ? "\n" : ""
+              const chunk = `${sepStr}${ev.delta}`
+              text += chunk
+              params.onTextDelta(chunk)
+            }
+          } else if (ev.delta) {
+            text += ev.delta
+            streamedTextSinceAssistant += ev.delta.length
+            params.onTextDelta(ev.delta)
+          }
+          break
+        }
+        case "tool_call": {
+          streamedTextSinceAssistant = 0
+          streamedThinkingSinceAssistant = 0
+          if (!toolCallsById.has(ev.id)) {
+            const record = { id: ev.id, name: ev.name, args: ev.args }
+            toolCallsById.set(ev.id, record)
+            toolCallsList.push(record)
+            params.onToolCall(record)
+          }
+          break
+        }
+        case "tool_result": {
+          const existing = ev.id ? toolCallsById.get(ev.id) : undefined
+          const resolvedName = ev.name || existing?.name || "tool"
+          if (existing) {
+            existing.result = ev.result
+          }
+          params.onToolResult({
+            id: ev.id,
+            name: resolvedName,
+            result: ev.result,
+          })
+          break
+        }
+        case "usage": {
+          // Many CLIs report cumulative or final usage on `result`, while others report per-step usage.
+          // Taking max for Claude/Gemini result snapshots and summing per-turn steps cleanly:
+          if (params.harnessId === "claude-code" || params.harnessId === "gemini-cli") {
+            usage.inputTokens = Math.max(usage.inputTokens, ev.inputTokens)
+            usage.outputTokens = Math.max(usage.outputTokens, ev.outputTokens)
+            usage.cachedTokens = Math.max(usage.cachedTokens, ev.cachedTokens || 0)
+          } else {
+            usage.inputTokens += ev.inputTokens
+            usage.outputTokens += ev.outputTokens
+            usage.cachedTokens += ev.cachedTokens || 0
+          }
+          break
+        }
+        case "error": {
+          lastError = ev.message
+          break
+        }
+      }
+    }
+  }
+
+  let stderrLines: string[] = []
+  const handleStderrLine = (line: string) => {
+    stderrLines.push(line)
+    if (stderrLines.length > 40) stderrLines = stderrLines.slice(-40)
+  }
+
+  let execOutcome: { exitCode: number; stderr: string }
+  if (params.target === "pc") {
+    execOutcome = await params.runOnPc!({
+      harnessId: params.harnessId,
+      command: cmdSpec.command,
+      args: cmdSpec.args,
+      env: cmdSpec.env,
+      cwd: cmdSpec.cwd,
+      onStdoutLine: handleStdoutLine,
+      onStderrLine: handleStderrLine,
+    })
+  } else {
+    const safeEnv = buildSafeHarnessSandboxEnv(params.sandboxPath, cmdSpec.pkgDir, cmdSpec.env)
+    const sandboxSpec: SandboxHarnessExecSpec = {
+      harnessId: params.harnessId,
+      command: cmdSpec.command,
+      args: cmdSpec.args,
+      env: safeEnv,
+      cwd: cmdSpec.cwd,
+      pkgDir: cmdSpec.pkgDir,
+      homeDir: cmdSpec.homeDir,
+      signal: params.signal,
+      onStdoutLine: handleStdoutLine,
+      onStderrLine: handleStderrLine,
+    }
+    execOutcome = params.spawnSandbox
+      ? await params.spawnSandbox(sandboxSpec)
+      : await spawnDefaultSandboxProcess(sandboxSpec)
+  }
+
+  if (execOutcome.exitCode !== 0 && !lastError) {
+    const stderrSummary = (execOutcome.stderr || stderrLines.join("\n"))
+      .trim()
+      .split("\n")
+      .slice(-6)
+      .join(" | ")
+      .slice(0, 500)
+    lastError = params.signal.aborted
+      ? "Выполнение остановлено пользователем"
+      : `${entry.name} завершился с кодом ${execOutcome.exitCode}${stderrSummary ? `: ${stderrSummary}` : ""}`
+  }
+
+  return {
+    text,
+    thinking,
+    toolCalls: toolCallsList,
+    usage,
+    harnessSessionId,
+    exitCode: execOutcome.exitCode,
+    ...(lastError ? { error: lastError } : {}),
+  }
+}

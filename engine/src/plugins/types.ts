@@ -6,13 +6,11 @@
  *  2. Execution Runtime (`runtime`: `"sandbox"` | `"server"` | `"desktop"` | `"cross-platform"`)
  *  3. Declarative Capabilities & Permissions (`agent`, `service`, `provider`, `routes`, `events`, `desktop`, `ui`)
  *
- * Fully backward-compatible with Claude Code plugins & skills
- * (`.claude-plugin/plugin.json`, `skills/<name>/SKILL.md`, `commands/<name>.md`,
- * `agents/<name>.md`, `.mcp.json`, `hooks/hooks.json`).
+ * Strictly manages native Lessgravity plugins (`lessgravity-plugin.json`).
  */
 
-export type PluginFormat = "lessgravity" | "claude-code"
-export type PluginSource = "builtin" | "local" | "claude-local" | "github" | "custom"
+export type PluginFormat = "lessgravity"
+export type PluginSource = "builtin" | "local" | "github" | "custom"
 
 /**
  * WHERE the plugin executes — authored by the plugin developer in `lessgravity-plugin.json`.
@@ -44,15 +42,12 @@ export type PluginPermission =
   | "sessions:write"
   | "messages:send"
   | "models:read"
-  | "accounts:read"
   | "providers:intercept"
   | "events:subscribe"
   | "network:outbound"
   | "storage:kv"
   | "routes:register"
   | "desktop:assets"
-  | "desktop:sidecar"
-  | "sandbox:exec"
 
 export type PluginSettingFieldType =
   | "string"
@@ -232,8 +227,6 @@ export interface PluginManifest {
   minClientVersion?: string
   /** Declarative settings rendered in the Settings window's Plugins section */
   settingsSchema?: PluginSettingField[]
-  /** Optional raw Claude Code metadata preserved verbatim */
-  claudeMetadata?: Record<string, unknown>
 }
 
 export interface PluginRuntimeLogEntry {
@@ -275,6 +268,8 @@ export interface InstalledPlugin {
   version: string
   description: string
   author: string
+  /** Resolved display icon URL (`https://...` or safe `data:image/...`), auto-fetched from repo or local bundle. */
+  iconUrl?: string | null
   format: PluginFormat
   source: PluginSource
   sourceUrl: string
@@ -312,7 +307,7 @@ export interface InstalledPlugin {
 }
 
 export interface PluginImportBundle {
-  /** Raw relative-path -> UTF-8 text map (e.g. "lessgravity-plugin.json", "server/index.mjs", ".claude-plugin/plugin.json", "skills/foo/SKILL.md", ".mcp.json") */
+  /** Raw relative-path -> UTF-8 text map (e.g. "lessgravity-plugin.json", "server/index.mjs", "skills/foo/SKILL.md", "rules/style.md", ".mcp.json") */
   files?: Record<string, string>
   /** Or a pre-structured Lessgravity plugin payload */
   slug?: string
@@ -320,6 +315,7 @@ export interface PluginImportBundle {
   version?: string
   description?: string
   author?: string
+  iconUrl?: string | null
   format?: PluginFormat
   source?: PluginSource
   sourceUrl?: string

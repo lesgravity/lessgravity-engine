@@ -395,6 +395,16 @@ export interface CanonicalToolCall {
   thoughtSignature?: string
 }
 
+export interface CanonicalSystemBlock {
+  type: "text"
+  text: string
+  cacheControl?: { type: "ephemeral"; ttl?: string }
+}
+
+export type CanonicalThinkingBlock =
+  | { type: "thinking"; thinking: string; signature?: string }
+  | { type: "redacted_thinking"; data: string }
+
 export interface CanonicalMessage {
   role: "system" | "user" | "assistant" | "tool"
   content:
@@ -405,14 +415,18 @@ export interface CanonicalMessage {
       >
   thinking?: string
   thinkingSignature?: string
+  redactedThinking?: string[]
+  thinkingBlocks?: CanonicalThinkingBlock[]
   toolCalls?: CanonicalToolCall[]
   toolCallId?: string
   toolName?: string
+  toolError?: boolean
 }
 
 export interface CanonicalChatRequest {
   model: string
   messages: CanonicalMessage[]
+  systemBlocks?: CanonicalSystemBlock[]
   tools?: CanonicalToolDefinition[]
   toolChoice?: "auto" | "none" | "required" | { name: string }
   temperature?: number
@@ -421,7 +435,10 @@ export interface CanonicalChatRequest {
   stop?: string[]
   stream?: boolean
   thinkingBudget?: number
+  thinkingMode?: "enabled" | "adaptive" | "disabled"
   reasoningEffort?: EffortLevel
+  anthropicBeta?: string
+  signal?: AbortSignal
   overrideFallbackModels?: string[]
   overrideProvider?: string
   overrideStrategy?: "highest_quota" | "tiered_priority" | "round_robin" | "lowest_latency"
@@ -454,6 +471,8 @@ export interface CanonicalChatResponse {
   content: string
   thinking?: string
   thinkingSignature?: string
+  redactedThinking?: string[]
+  thinkingBlocks?: CanonicalThinkingBlock[]
   toolCalls: CanonicalToolCall[]
   finishReason: "stop" | "tool_calls" | "length" | "error"
   usage: CanonicalUsage
@@ -473,8 +492,8 @@ export type CanonicalStreamChunk =
       proxyId: string | null
       proxyName: string
     }
-  | { type: "thinking"; delta: string }
-  | { type: "thinking_signature"; signature: string; isDelta?: boolean }
+  | { type: "thinking"; delta: string; thinkingIndex?: number; redactedThinkingData?: string }
+  | { type: "thinking_signature"; signature: string; isDelta?: boolean; thinkingIndex?: number }
   | { type: "text"; delta: string }
   | {
       type: "tool_call_delta"

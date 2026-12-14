@@ -212,8 +212,7 @@ export function estimateMessageTokens(
   let content = msg.content || ""
   if (opts?.applyPromptCaps) {
     if (msg.role === "tool") {
-      const recency = opts.toolRecencyIndex ?? 99
-      content = trimToolResultForPrompt(content, recency)
+      content = trimToolResultCacheStable(content)
     } else if (content.length > CONTEXT_COMPACT_DEFAULTS.maxMessageChars) {
       content = trimForPrompt(content, CONTEXT_COMPACT_DEFAULTS.maxMessageChars)
     }

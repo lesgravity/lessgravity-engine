@@ -1,3 +1,4 @@
+import { isIP } from "node:net"
 import type { FastifyInstance } from "fastify"
 import type { PcBridgeHub } from "../agent/pc-bridge.js"
 import type { AgentSessionRunner } from "../agent/runner.js"
@@ -29,6 +30,106 @@ import type { GatewayRouter } from "../providers/router.js"
 import type { AccountTier, ProviderId } from "../providers/types.js"
 import type { AuthContext, AuthService } from "../security/auth.js"
 import { generateId, generateUserApiKey } from "../security/crypto.js"
+
+function escapeHtml(input: string): string {
+  return String(input)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+}
+
+function decodeMappedIpv4FromIpv6(host: string): string | null {
+  const lower = host.toLowerCase()
+  if (!lower.startsWith("::ffff:")) return null
+  const rest = lower.slice(7)
+  if (isIP(rest) === 4) return rest
+  const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(rest)
+  if (!hexMatch) return null
+  const hi = parseInt(hexMatch[1], 16)
+  const lo = parseInt(hexMatch[2], 16)
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
+}
+
+function isIpv4CloudMetadata(ip: string): boolean {
+  const parts = ip.split(".").map((x) => Number(x))
+  return parts.length === 4 && parts[0] === 169 && parts[1] === 254
+}
+
+function isIpv4PrivateOrLocal(ip: string): boolean {
+  const parts = ip.split(".").map((x) => Number(x))
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true
+  const [a, b] = parts
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 169 && b === 254) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 168) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  if (a >= 224) return true
+  return false
+}
+
+function validateProbeCanaryUrl(
+  rawUrl: string,
+  isAdmin: boolean
+): { ok: true; url: URL } | { ok: false; message: string } {
+  let parsed: URL
+  try {
+    parsed = new URL(String(rawUrl || "").trim())
+  } catch {
+    return { ok: false, message: "Malformed canaryUrl" }
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, message: "Only http:// and https:// canaryUrl protocols are allowed" }
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "")
+  if (!host) {
+    return { ok: false, message: "Invalid canaryUrl hostname" }
+  }
+
+  const mappedV4 = decodeMappedIpv4FromIpv6(host)
+
+  // Unconditionally block cloud metadata endpoints (AWS/GCP/Azure IMDS / link-local 169.254.0.0/16)
+  if (
+    host === "metadata.google.internal" ||
+    host === "metadata.goog" ||
+    host === "fd00:ec2::254" ||
+    (isIP(host) === 4 && isIpv4CloudMetadata(host)) ||
+    (mappedV4 !== null && isIpv4CloudMetadata(mappedV4))
+  ) {
+    return { ok: false, message: "Blocked cloud metadata canaryUrl host (SSRF protection)" }
+  }
+
+  if (!isAdmin) {
+    if (
+      host === "localhost" ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local") ||
+      host.endsWith(".internal") ||
+      host === "host.docker.internal"
+    ) {
+      return { ok: false, message: "Blocked private/local canaryUrl host (SSRF protection)" }
+    }
+    if (isIP(host) === 4 && isIpv4PrivateOrLocal(host)) {
+      return { ok: false, message: "Blocked private/loopback IP canaryUrl (SSRF protection)" }
+    }
+    if (isIP(host) === 6) {
+      if (
+        host === "::1" ||
+        host === "::" ||
+        host.startsWith("fe80:") ||
+        host.startsWith("fc") ||
+        host.startsWith("fd") ||
+        (mappedV4 !== null && isIpv4PrivateOrLocal(mappedV4))
+      ) {
+        return { ok: false, message: "Blocked private/loopback IPv6 canaryUrl (SSRF protection)" }
+      }
+    }
+  }
+
+  return { ok: true, url: parsed }
+}
 
 export function registerAdminAndManagementRoutes(
   app: FastifyInstance,
@@ -1021,9 +1122,17 @@ export function registerAdminAndManagementRoutes(
   })
 
   app.post("/api/accounts/:id/refresh", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const auth = req.auth!
     const { id } = req.params as { id: string }
     const existing = await accounts.getById(id)
     if (!existing) return reply.code(404).send({ error: { message: "Account not found" } })
+    const canRefresh =
+      auth.role === "admin" ||
+      existing.ownerUserId === auth.userId ||
+      (existing.isShared && existing.ownerUserId === null && auth.quotas.canUseSharedAccounts)
+    if (!canRefresh) {
+      return reply.code(403).send({ error: { message: "Cannot refresh another user's account" } })
+    }
     return await accounts.refreshAccountQuotaAndModels(id)
   })
 
@@ -1618,13 +1727,22 @@ export function registerAdminAndManagementRoutes(
   app.get("/api/accounts/oauth/callback", async (req, reply) => {
     const q = req.query as { code?: string; state?: string; error?: string }
     if (q.error || !q.code || !q.state) {
-      return reply.type("text/html").send(`<html><body style="font-family:sans-serif;background:#09090d;color:#fff;padding:40px"><h2>OAuth Error</h2><p>${q.error || "Missing code/state"}</p></body></html>`)
+      const safeError = escapeHtml(q.error || "Missing code/state")
+      return reply
+        .type("text/html; charset=utf-8")
+        .send(`<html><body style="font-family:sans-serif;background:#09090d;color:#fff;padding:40px"><h2>OAuth Error</h2><p>${safeError}</p></body></html>`)
     }
     try {
       await oauth.completeFlow({ state: q.state, code: q.code })
-      return reply.type("text/html").send(`<html><body style="font-family:sans-serif;background:#09090d;color:#fff;padding:40px"><h2>Account Connected to Lessgravity Engine!</h2><p>You can close this tab and return to Lessgravity.</p><script>setTimeout(()=>window.close(),1000)</script></body></html>`)
+      return reply
+        .type("text/html; charset=utf-8")
+        .send(`<html><body style="font-family:sans-serif;background:#09090d;color:#fff;padding:40px"><h2>Account Connected to Lessgravity Engine!</h2><p>You can close this tab and return to Lessgravity.</p><script>setTimeout(()=>window.close(),1000)</script></body></html>`)
     } catch (err) {
-      return reply.code(400).type("text/html").send(`<html><body style="font-family:sans-serif;background:#09090d;color:#fff;padding:40px"><h2>Exchange Failed</h2><p>${err instanceof Error ? err.message : String(err)}</p></body></html>`)
+      const safeMsg = escapeHtml(err instanceof Error ? err.message : String(err))
+      return reply
+        .code(400)
+        .type("text/html; charset=utf-8")
+        .send(`<html><body style="font-family:sans-serif;background:#09090d;color:#fff;padding:40px"><h2>Exchange Failed</h2><p>${safeMsg}</p></body></html>`)
     }
   })
 
@@ -1790,17 +1908,34 @@ export function registerAdminAndManagementRoutes(
     return { ok: true }
   })
 
-  app.post("/api/proxies/:id/probe", { preHandler: authService.requireAuth }, async (req) => {
+  app.post("/api/proxies/:id/probe", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const auth = req.auth!
     const { id } = req.params as { id: string }
     const body = (req.body || {}) as { canaryUrl?: string }
     const proxyId = id === "direct" ? null : id
-    const rules = (await proxies.listBypassRules()).filter((r) => r.enabled && r.canaryUrl)
 
-    if (body.canaryUrl) {
-      const result = await proxies.probeProxyCanary(proxyId, body.canaryUrl)
-      return { results: [{ domain: new URL(body.canaryUrl).hostname, result }] }
+    if (proxyId !== null) {
+      const existing = await proxies.getProxyById(proxyId)
+      if (!existing) return reply.code(404).send({ error: { message: "Proxy not found" } })
+      if (
+        auth.role !== "admin" &&
+        existing.ownerUserId !== null &&
+        existing.ownerUserId !== auth.userId
+      ) {
+        return reply.code(403).send({ error: { message: "Forbidden" } })
+      }
     }
 
+    if (body.canaryUrl) {
+      const check = validateProbeCanaryUrl(body.canaryUrl, auth.role === "admin")
+      if (!check.ok) {
+        return reply.code(400).send({ error: { message: check.message } })
+      }
+      const result = await proxies.probeProxyCanary(proxyId, check.url.toString())
+      return { results: [{ domain: check.url.hostname, result }] }
+    }
+
+    const rules = (await proxies.listBypassRules()).filter((r) => r.enabled && r.canaryUrl)
     const results = []
     for (const r of rules.slice(0, 6)) {
       results.push({ domain: r.domainPattern, result: await proxies.probeProxyCanary(proxyId, r.canaryUrl) })
@@ -2324,6 +2459,20 @@ export function registerAdminAndManagementRoutes(
       userId: null,
       payload: { settings: updated },
     })
+    if (
+      patch.pluginUpdateCheckIntervalMin !== undefined ||
+      patch.serverPluginAutoUpdate !== undefined
+    ) {
+      bus.publish({
+        type: "plugins.updated",
+        userId: null,
+        payload: {
+          action: "settings_changed",
+          pluginUpdateCheckIntervalMin: updated.pluginUpdateCheckIntervalMin,
+          serverPluginAutoUpdate: updated.serverPluginAutoUpdate,
+        },
+      })
+    }
     return { settings: updated }
   })
 

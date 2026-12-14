@@ -227,7 +227,7 @@ describe("Token-Efficient Tools & Transient Capacity 429 Resilience", () => {
         headers: { Authorization: "Bearer lg-test-cap-429-key" },
         payload: { model: "overload-only", messages: [{ role: "user", content: "ping" }] },
       })
-      assert.equal(resCap.statusCode, 502)
+      assert.equal(resCap.statusCode, 429)
       assert.equal(alwaysOverloadHits, 4, "1 initial attempt + 3 transient capacity retries = 4 hits")
       assert.match(resCap.body, /квота аккаунта НЕ исчерпана/i)
       const afterCap = await bundle.accounts.getById(accCap.id)
@@ -260,7 +260,7 @@ describe("Token-Efficient Tools & Transient Capacity 429 Resilience", () => {
         headers: { Authorization: "Bearer lg-test-cap-429-key" },
         payload: { model: "quota-only", messages: [{ role: "user", content: "ping" }] },
       })
-      assert.equal(resQuota.statusCode, 502)
+      assert.equal(resQuota.statusCode, 429)
       assert.equal(quotaHits, 1, "Real QUOTA_EXHAUSTED must NOT waste retries on the same account")
       const afterQuota = await bundle.accounts.getById(accQuota.id)
       assert.equal(afterQuota?.quota.perModel?.["quota-only"]?.remainingPct, 0, "Real QUOTA_EXHAUSTED MUST zero model quota")

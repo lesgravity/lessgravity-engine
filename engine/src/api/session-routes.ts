@@ -1,5 +1,11 @@
 import { basename, extname } from "node:path"
-import type { FastifyInstance } from "fastify"
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
+import type { PcBridgeHub } from "../agent/pc-bridge.js"
+import type { AgentSessionRunner, SessionRecord } from "../agent/runner.js"
+import type { SandboxManager } from "../agent/sandbox.js"
+import type { EventBus } from "../events/bus.js"
+import type { HarnessExecutionTarget, HarnessId } from "../harnesses/types.js"
+import type { AuthService } from "../security/auth.js"
 
 const RAW_FILE_MIME_TYPES: Record<string, string> = {
   ".png": "image/png",
@@ -38,11 +44,6 @@ function guessRawMimeType(filePath: string): string {
   const ext = extname(filePath).toLowerCase()
   return RAW_FILE_MIME_TYPES[ext] || "application/octet-stream"
 }
-import type { PcBridgeHub } from "../agent/pc-bridge.js"
-import type { AgentSessionRunner } from "../agent/runner.js"
-import type { SandboxManager } from "../agent/sandbox.js"
-import type { EventBus } from "../events/bus.js"
-import type { AuthService } from "../security/auth.js"
 
 export function registerSessionAndBridgeRoutes(
   app: FastifyInstance,
@@ -55,6 +56,23 @@ export function registerSessionAndBridgeRoutes(
   }
 ): void {
   const { authService, sessions, sandbox, pcBridge, bus } = deps
+
+  async function requireOwnedSession(
+    req: FastifyRequest,
+    reply: FastifyReply,
+    id: string
+  ): Promise<SessionRecord | null> {
+    const session = await sessions.getSession(id)
+    if (!session) {
+      reply.code(404).send({ error: { message: "Session not found" } })
+      return null
+    }
+    if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
+      reply.code(403).send({ error: { message: "Forbidden" } })
+      return null
+    }
+    return session
+  }
 
   // --- Prompt Enhancer (rewrites draft prompt using the user's selected model/orchestrator) ---
   app.post("/api/prompt/enhance", { preHandler: authService.requireAuth }, async (req, reply) => {
@@ -143,6 +161,8 @@ export function registerSessionAndBridgeRoutes(
       title?: string
       projectId?: string | null
       model?: string
+      runtime?: HarnessId | "native"
+      harnessTarget?: HarnessExecutionTarget
       systemPrompt?: string
       permissionMode?: "ask_always" | "ask_smart" | "full_access"
       reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
@@ -156,11 +176,8 @@ export function registerSessionAndBridgeRoutes(
 
   app.get("/api/sessions/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const session = await sessions.getSession(id)
-    if (!session) return reply.code(404).send({ error: { message: "Session not found" } })
-    if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
     const q = req.query as { afterSeq?: string }
     const messages = await sessions.listMessages(id, Number(q.afterSeq || 0))
     const pendingApprovals = (
@@ -185,22 +202,16 @@ export function registerSessionAndBridgeRoutes(
 
   app.patch("/api/sessions/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const existing = await sessions.getSession(id)
-    if (!existing) return reply.code(404).send({ error: { message: "Session not found" } })
-    if (existing.userId !== req.auth!.userId && req.auth!.role !== "admin") {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const existing = await requireOwnedSession(req, reply, id)
+    if (!existing) return
     const updated = await sessions.updateSession(id, (req.body || {}) as never)
     return { session: updated }
   })
 
   app.delete("/api/sessions/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const existing = await sessions.getSession(id)
-    if (!existing) return reply.code(404).send({ error: { message: "Session not found" } })
-    if (existing.userId !== req.auth!.userId && req.auth!.role !== "admin") {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const existing = await requireOwnedSession(req, reply, id)
+    if (!existing) return
     await sessions.deleteSession(id)
     return { ok: true }
   })
@@ -222,7 +233,6 @@ export function registerSessionAndBridgeRoutes(
       permissionMode?: "ask_always" | "ask_smart" | "full_access"
       reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
       queue?: boolean
-      clientPlugins?: unknown[]
     }
     const hasAttachments = Array.isArray(body.attachments) && body.attachments.length > 0
     if (!body.content?.trim() && !hasAttachments) {
@@ -236,7 +246,6 @@ export function registerSessionAndBridgeRoutes(
         permissionMode: body.permissionMode,
         reasoningEffort: body.reasoningEffort,
         queue: body.queue,
-        clientPlugins: Array.isArray(body.clientPlugins) ? (body.clientPlugins as never) : undefined,
       })
       return res
     } catch (err) {
@@ -247,11 +256,8 @@ export function registerSessionAndBridgeRoutes(
   // --- Pull Message Queue (follow-ups queued while agent is running) ---
   app.get("/api/sessions/:id/queue", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const session = await sessions.getSession(id)
-    if (!session) return reply.code(404).send({ error: { message: "Session not found" } })
-    if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
     return { queue: await sessions.getQueuedMessages(id) }
   })
 
@@ -316,11 +322,8 @@ export function registerSessionAndBridgeRoutes(
 
   app.post("/api/sessions/:id/stop", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const session = await sessions.getSession(id)
-    if (!session) return reply.code(404).send({ error: { message: "Session not found" } })
-    if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
     // Force-release the session even if the AbortController is already gone (e.g. after a restart):
     // stopRun() always resets status -> idle and cancels pending PC approvals/RPCs.
     const stopped = await sessions.stopRun(id, { markInterrupted: true })
@@ -355,11 +358,8 @@ export function registerSessionAndBridgeRoutes(
   // --- Context window: fill meter + manual compaction (auto-compaction runs inside the agent loop) ---
   app.get("/api/sessions/:id/usage", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const session = await sessions.getSession(id)
-    if (!session) return reply.code(404).send({ error: { message: "Session not found" } })
-    if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
     try {
       const usage = await sessions.getSessionUsageStats(id)
       const context = await sessions.getContextStatus(req.auth!, session)
@@ -371,21 +371,15 @@ export function registerSessionAndBridgeRoutes(
 
   app.get("/api/sessions/:id/context", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const session = await sessions.getSession(id)
-    if (!session) return reply.code(404).send({ error: { message: "Session not found" } })
-    if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
     return { context: await sessions.getContextStatus(req.auth!, session) }
   })
 
   app.post("/api/sessions/:id/context/compact", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const session = await sessions.getSession(id)
-    if (!session) return reply.code(404).send({ error: { message: "Session not found" } })
-    if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
     const body = (req.body || {}) as { mode?: "manual" | "auto" }
     try {
       const res = await sessions.compactContext(req.auth!, id, { mode: body.mode === "auto" ? "auto" : "manual" })
@@ -404,14 +398,12 @@ export function registerSessionAndBridgeRoutes(
       model?: string
       permissionMode?: "ask_always" | "ask_smart" | "full_access"
       reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-      clientPlugins?: unknown[]
     }
     try {
       return await sessions.continueSession(req.auth!, id, {
         model: body.model,
         permissionMode: body.permissionMode,
         reasoningEffort: body.reasoningEffort,
-        clientPlugins: Array.isArray(body.clientPlugins) ? (body.clientPlugins as never) : undefined,
       })
     } catch (err) {
       return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
@@ -482,11 +474,8 @@ export function registerSessionAndBridgeRoutes(
 
   app.get("/api/sessions/:id/files/raw", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const session = await sessions.getSession(id)
-    if (!session) return reply.code(404).send({ error: { message: "Session not found" } })
-    if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
     const q = req.query as { path?: string; download?: string }
     if (!q.path?.trim()) {
       return reply.code(400).send({ error: { message: "Query parameter 'path' is required" } })
@@ -508,11 +497,8 @@ export function registerSessionAndBridgeRoutes(
 
   app.get("/api/sessions/:id/files", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const session = await sessions.getSession(id)
-    if (!session) return reply.code(404).send({ error: { message: "Session not found" } })
-    if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
     const q = req.query as { path?: string }
     if (q.path) {
       try {
@@ -526,11 +512,8 @@ export function registerSessionAndBridgeRoutes(
 
   app.put("/api/sessions/:id/files", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const session = await sessions.getSession(id)
-    if (!session) return reply.code(404).send({ error: { message: "Session not found" } })
-    if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
     const body = (req.body || {}) as { path?: string; content?: string }
     if (!body.path?.trim()) {
       return reply.code(400).send({ error: { message: "File path is required" } })
@@ -544,11 +527,8 @@ export function registerSessionAndBridgeRoutes(
 
   app.delete("/api/sessions/:id/files", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const session = await sessions.getSession(id)
-    if (!session) return reply.code(404).send({ error: { message: "Session not found" } })
-    if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
     const q = req.query as { path?: string }
     if (!q.path?.trim()) {
       return reply.code(400).send({ error: { message: "Query parameter 'path' is required" } })
@@ -562,31 +542,22 @@ export function registerSessionAndBridgeRoutes(
 
   app.get("/api/sessions/:id/followg", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const session = await sessions.getSession(id)
-    if (!session) return reply.code(404).send({ error: { message: "Session not found" } })
-    if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
     return await sessions.getFollowgInfo(session)
   })
 
   app.post("/api/sessions/:id/followg/sync", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const session = await sessions.getSession(id)
-    if (!session) return reply.code(404).send({ error: { message: "Session not found" } })
-    if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
     return await sessions.syncFollowgForSession(session.id, { manual: true })
   })
 
   app.get("/api/sessions/:id/diff", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const session = await sessions.getSession(id)
-    if (!session) return reply.code(404).send({ error: { message: "Session not found" } })
-    if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
     return sandbox.getGitDiff(session.sandboxPath)
   })
 
@@ -627,21 +598,15 @@ export function registerSessionAndBridgeRoutes(
   // --- Session Persistent Terminals (sandbox jailed OR PC Bridge) ---
   app.get("/api/sessions/:id/terminals", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const session = await sessions.getSession(id)
-    if (!session) return reply.code(404).send({ error: { message: "Session not found" } })
-    if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
     return { terminals: sessions.terminals.listForSession(id) }
   })
 
   app.post("/api/sessions/:id/terminals", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const session = await sessions.getSession(id)
-    if (!session) return reply.code(404).send({ error: { message: "Session not found" } })
-    if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
     const body = (req.body || {}) as { name?: string; target?: "sandbox" | "pc"; cwd?: string }
     const target = body.target === "pc" ? "pc" : "sandbox"
     try {
@@ -664,11 +629,8 @@ export function registerSessionAndBridgeRoutes(
 
   app.post("/api/sessions/:id/terminals/:tid/exec", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id, tid } = req.params as { id: string; tid: string }
-    const session = await sessions.getSession(id)
-    if (!session) return reply.code(404).send({ error: { message: "Session not found" } })
-    if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
     const body = (req.body || {}) as { command?: string; waitMs?: number }
     if (!body.command?.trim()) {
       return reply.code(400).send({ error: { message: "command is required" } })
@@ -691,11 +653,8 @@ export function registerSessionAndBridgeRoutes(
 
   app.get("/api/sessions/:id/terminals/:tid/output", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id, tid } = req.params as { id: string; tid: string }
-    const session = await sessions.getSession(id)
-    if (!session) return reply.code(404).send({ error: { message: "Session not found" } })
-    if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
     const q = req.query as {
       fromOffset?: string
       maxLines?: string
@@ -733,11 +692,8 @@ export function registerSessionAndBridgeRoutes(
 
   app.post("/api/sessions/:id/terminals/:tid/write", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id, tid } = req.params as { id: string; tid: string }
-    const session = await sessions.getSession(id)
-    if (!session) return reply.code(404).send({ error: { message: "Session not found" } })
-    if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
     const body = (req.body || {}) as { input?: string; interrupt?: boolean }
     try {
       return await sessions.terminals.writeTerminal({
@@ -755,11 +711,8 @@ export function registerSessionAndBridgeRoutes(
 
   app.delete("/api/sessions/:id/terminals/:tid", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id, tid } = req.params as { id: string; tid: string }
-    const session = await sessions.getSession(id)
-    if (!session) return reply.code(404).send({ error: { message: "Session not found" } })
-    if (session.userId !== req.auth!.userId && req.auth!.role !== "admin") {
-      return reply.code(403).send({ error: { message: "Forbidden" } })
-    }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
     return await sessions.terminals.closeTerminal({
       sessionId: id,
       userId: session.userId,
@@ -809,7 +762,7 @@ export function registerSessionAndBridgeRoutes(
   app.get("/ws/events", { websocket: true }, async (socket, req) => {
     const token = authService.extractToken(req)
     const auth = await authService.authenticateToken(token)
-    if (!auth) {
+    if (!auth || (auth.scopes.includes("gateway_only") && !auth.scopes.includes("*"))) {
       socket.close(4401, "Unauthorized")
       return
     }
@@ -840,10 +793,18 @@ export function registerSessionAndBridgeRoutes(
   app.get("/ws/pc-bridge", { websocket: true }, async (socket, req) => {
     const token = authService.extractToken(req)
     const auth = await authService.authenticateToken(token)
-    if (!auth || !auth.quotas.canUsePcBridge) {
+    if (
+      !auth ||
+      (auth.scopes.includes("gateway_only") && !auth.scopes.includes("*")) ||
+      !auth.quotas.canUsePcBridge
+    ) {
       socket.close(4403, "Unauthorized or PC Bridge not permitted")
       return
     }
-    pcBridge.registerConnection(auth.userId, socket)
+    const rawHost = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim()
+    const rawProto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase()
+    const proto = rawProto === "https" || rawProto === "wss" ? "https" : "http"
+    const engineOrigin = rawHost ? `${proto}://${rawHost}` : null
+    pcBridge.registerConnection(auth.userId, socket, { engineOrigin })
   })
 }

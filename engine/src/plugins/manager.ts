@@ -3,10 +3,20 @@ import type { EventBus } from "../events/bus.js"
 import type { AuthContext } from "../security/auth.js"
 import { generateId } from "../security/crypto.js"
 import {
+  buildGitHubHeaders,
+  buildGitHubRawUrl,
+  fetchGitHubRepoMeta,
+  fetchGitHubRepoTree,
+  isGenericDescription,
+  parseGitHubRepoSpec,
+  resolveRepoIconUrl,
+  searchGitHubRepos,
+  type GitHubSearchSort,
+} from "./github-meta.js"
+import {
   buildDefaultSettingsValues,
   dedupePluginItemsById,
   derivePluginDescription,
-  isGenericPluginDescription,
   normalizePluginImportBundle,
   resolvePluginPlatformMeta,
   sanitizePluginFiles,
@@ -32,6 +42,8 @@ import type {
   PluginUpdateMeta,
 } from "./types.js"
 
+export { parseGitHubRepoSpec } from "./github-meta.js"
+
 function compareLooseVersions(a: string, b: string): number {
   const pa = String(a || "0")
     .trim()
@@ -55,14 +67,6 @@ function compareLooseVersions(a: string, b: string): number {
     }
   }
   return 0
-}
-
-export function parseGitHubRepoSpec(raw: string): { owner: string; repo: string } | null {
-  const m = /(?:github\.com\/)?([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+?)(?:\.git)?(?:\/|$)/i.exec(
-    String(raw || "").trim()
-  )
-  if (!m) return null
-  return { owner: m[1], repo: m[2] }
 }
 
 function matchSimpleGlob(filePath: string, pattern: string): boolean {
@@ -166,65 +170,13 @@ const BUILTIN_STARTER_PLUGINS: Array<PluginImportBundle & { slug: string; source
       },
     ],
   },
-  {
-    slug: "session-memory-notes",
-    name: "Persistent Memory Notes",
-    version: "2.0",
-    description: "Скилл ведения структурированных заметок MEMORY.md в temp/ для экономии входных токенов на длинных сессиях (стиль Claude Code).",
-    author: "Lessgravity",
-    format: "claude-code",
-    source: "builtin",
-    enabled: true,
-    isShared: true,
-    settingsSchema: [
-      {
-        key: "autoSummarizeEveryTurns",
-        label: "Частота обновления MEMORY.md (ходов)",
-        type: "number",
-        default: 5,
-        min: 1,
-        max: 30,
-        description: "Рекомендуемое число шагов между обновлениями файла памяти.",
-        section: "Память",
-      },
-      {
-        key: "noteLanguage",
-        label: "Язык заметок",
-        type: "select",
-        default: "auto",
-        options: [
-          { value: "auto", label: "Как язык пользователя" },
-          { value: "ru", label: "Русский" },
-          { value: "en", label: "English" },
-        ],
-        section: "Память",
-      },
-    ],
-    skills: [
-      {
-        id: "memory-curator",
-        name: "memory-curator",
-        command: "/memory",
-        description: "Систематизировать ключевые факты, пути файлов и решения проекта в temp/MEMORY.md.",
-        content: [
-          "# Memory Curator Skill",
-          "Maintain a crisp `MEMORY.md` inside `session_temp_write` with sections:",
-          "- Architecture & Entrypoints",
-          "- Verified Commands (build, test, lint)",
-          "- Key Decisions & Gotchas",
-          "Keep it under 120 lines so future turns save input tokens.",
-        ].join("\n"),
-        tags: ["memory", "tokens"],
-        enabled: true,
-      },
-    ],
-  },
 ]
 
 export class PluginManager {
   private runtimeHost: PluginRuntimeHost | null = null
   private autoUpdateTimer: ReturnType<typeof setInterval> | null = null
   private autoUpdateInitialTimer: ReturnType<typeof setTimeout> | null = null
+  private autoUpdateBusUnsub: (() => void) | null = null
   private autoUpdateRunning = false
 
   constructor(
@@ -236,11 +188,14 @@ export class PluginManager {
     this.runtimeHost = host
   }
 
-  getRuntimeHost(): PluginRuntimeHost | null {
-    return this.runtimeHost
-  }
-
   async seedBuiltins(): Promise<void> {
+    // Remove legacy untouched Claude-style builtin starter plugin
+    await this.database
+      .execute(
+        "DELETE FROM installed_plugins WHERE slug = 'session-memory-notes' AND source = 'builtin' AND created_at = updated_at"
+      )
+      .catch(() => {})
+
     const existing = await this.database.query<{ slug: string }>(
       "SELECT slug FROM installed_plugins WHERE source = 'builtin'"
     )
@@ -249,21 +204,9 @@ export class PluginManager {
       if (existingSlugs.has(starter.slug)) continue
       await this.installPlugin(starter, { userId: null, isShared: true, source: "builtin" })
     }
-    // Repair legacy GitHub-imported Claude Code plugins mistakenly tagged as "lessgravity"
-    await this.database
-      .execute(
-        `UPDATE installed_plugins
-         SET format = 'claude-code'
-         WHERE source = 'github'
-           AND format = 'lessgravity'
-           AND runtime = 'sandbox'
-           AND manifest_json NOT LIKE '%"engine":%'
-           AND manifest_json NOT LIKE '%"desktop":%'`
-      )
-      .catch(() => {})
 
-    // Replace empty or generic placeholder descriptions ("Claude Code plugin (6 skills)", etc.)
-    // with real descriptions derived from README.md, primary skill, or rules.
+    // Replace empty or generic placeholder descriptions with real descriptions
+    // derived from README.md, primary skill, or rules.
     const allRows = await this.database
       .query<{
         id: string
@@ -276,7 +219,7 @@ export class PluginManager {
       }>("SELECT id, slug, name, description, skills_json, rules_json, files_json FROM installed_plugins")
       .catch(() => [])
     for (const r of allRows) {
-      if (!isGenericPluginDescription(r.description)) continue
+      if (!isGenericDescription(r.description)) continue
       try {
         const skills = JSON.parse(r.skills_json || "[]") as PluginSkill[]
         const rules = JSON.parse(r.rules_json || "[]") as PluginRule[]
@@ -345,6 +288,17 @@ export class PluginManager {
       row.auto_update === null || row.auto_update === undefined ? null : Boolean(row.auto_update)
     const updateMeta = parseJson<PluginUpdateMeta>(row.update_meta_json, {})
 
+    const rawSource = String(row.source || "local")
+    const source: PluginSource =
+      rawSource === "builtin" || rawSource === "github" || rawSource === "custom" ? rawSource : "local"
+    const rawManifestIcon = typeof manifest.icon === "string" ? manifest.icon.trim() : ""
+    const iconUrl =
+      rawManifestIcon &&
+      (/^https:\/\//i.test(rawManifestIcon) ||
+        /^data:image\/(?:png|jpeg|jpg|gif|webp|svg\+xml|x-icon|vnd\.microsoft\.icon)[;,]/i.test(rawManifestIcon))
+        ? rawManifestIcon
+        : null
+
     const mapped: InstalledPlugin = {
       id: String(row.id),
       ownerUserId,
@@ -355,8 +309,9 @@ export class PluginManager {
       version: String(row.version || "1.0"),
       description: String(row.description || ""),
       author: String(row.author || ""),
-      format: (String(row.format || "lessgravity") as PluginFormat),
-      source: (String(row.source || "local") as PluginSource),
+      iconUrl,
+      format: "lessgravity" as PluginFormat,
+      source,
       sourceUrl: String(row.source_url || ""),
       enabled: Boolean(row.enabled),
       autoUpdate,
@@ -474,20 +429,12 @@ export class PluginManager {
   }
 
   async listVisiblePlugins(auth: AuthContext): Promise<InstalledPlugin[]> {
-    const rows =
-      auth.role === "admin"
-        ? await this.database.query<Record<string, unknown>>(
-            `SELECT * FROM installed_plugins
-             WHERE (owner_user_id IS NULL AND is_shared = 1) OR owner_user_id = ?
-             ORDER BY CASE WHEN source = 'builtin' THEN 0 ELSE 1 END, created_at ASC`,
-            [auth.userId]
-          )
-        : await this.database.query<Record<string, unknown>>(
-            `SELECT * FROM installed_plugins
-             WHERE (owner_user_id IS NULL AND is_shared = 1) OR owner_user_id = ?
-             ORDER BY CASE WHEN source = 'builtin' THEN 0 ELSE 1 END, created_at ASC`,
-            [auth.userId]
-          )
+    const rows = await this.database.query<Record<string, unknown>>(
+      `SELECT * FROM installed_plugins
+       WHERE (owner_user_id IS NULL AND is_shared = 1) OR owner_user_id = ?
+       ORDER BY CASE WHEN source = 'builtin' THEN 0 ELSE 1 END, created_at ASC`,
+      [auth.userId]
+    )
 
     const userOverrideRows = await this.database.query<{
       plugin_id: string
@@ -834,11 +781,13 @@ export class PluginManager {
     return ok
   }
 
-  private mergeWithClientPlugins(
-    serverPlugins: InstalledPlugin[],
-    extraLocalPlugins?: InstalledPlugin[]
-  ): InstalledPlugin[] {
-    const activeServer = serverPlugins
+  /**
+   * Returns all currently enabled native Lessgravity plugins visible to the user,
+   * applying per-user opt-out overrides and user-scoped setting values.
+   */
+  async getActivePluginsForUser(auth: AuthContext): Promise<InstalledPlugin[]> {
+    const visible = await this.listVisiblePlugins(auth)
+    return visible
       .filter((p) => p.enabled && p.userEnabledOverride !== false)
       .map((p) => {
         if (p.userSettingsValues && Object.keys(p.userSettingsValues).length > 0) {
@@ -849,35 +798,6 @@ export class PluginManager {
         }
         return p
       })
-    if (!Array.isArray(extraLocalPlugins) || extraLocalPlugins.length === 0) {
-      return activeServer
-    }
-    const bySlug = new Map<string, InstalledPlugin>()
-    for (const p of activeServer) bySlug.set(p.slug, p)
-    for (const lp of extraLocalPlugins) {
-      if (!lp || !lp.enabled || !lp.slug) continue
-      bySlug.set(lp.slug, {
-        ...lp,
-        skills: Array.isArray(lp.skills) ? lp.skills : [],
-        rules: Array.isArray(lp.rules) ? lp.rules : [],
-        agents: Array.isArray(lp.agents) ? lp.agents : [],
-        mcpServers: Array.isArray(lp.mcpServers) ? lp.mcpServers : [],
-        hooks: Array.isArray(lp.hooks) ? lp.hooks : [],
-        settingsSchema: Array.isArray(lp.settingsSchema) ? lp.settingsSchema : [],
-        settingsValues: lp.settingsValues && typeof lp.settingsValues === "object" ? lp.settingsValues : {},
-      })
-    }
-    return Array.from(bySlug.values())
-  }
-
-  /**
-   * Returns all currently enabled plugins (server-visible + ephemeral client-local PC plugins).
-   */
-  async getActivePluginsForUser(
-    auth: AuthContext,
-    extraLocalPlugins?: InstalledPlugin[]
-  ): Promise<InstalledPlugin[]> {
-    return this.mergeWithClientPlugins(await this.listVisiblePlugins(auth), extraLocalPlugins)
   }
 
   /**
@@ -930,14 +850,11 @@ export class PluginManager {
    * Builds a compact prompt section describing active plugin rules, non-secret plugin settings,
    * available skills (loaded lazily via `skill_load`), and specialized plugin subagents (`agent_delegate`).
    */
-  async buildPromptContextForUser(
-    auth: AuthContext,
-    extraLocalPlugins?: InstalledPlugin[]
-  ): Promise<{
+  async buildPromptContextForUser(auth: AuthContext): Promise<{
     promptSection: string
     skillCount: number
   }> {
-    const activePlugins = await this.getActivePluginsForUser(auth, extraLocalPlugins)
+    const activePlugins = await this.getActivePluginsForUser(auth)
     if (activePlugins.length === 0) return { promptSection: "", skillCount: 0 }
 
     const ruleLines: string[] = []
@@ -1006,13 +923,12 @@ export class PluginManager {
 
   async loadSkillContent(
     auth: AuthContext,
-    skillQuery: string,
-    extraLocalPlugins?: InstalledPlugin[]
+    skillQuery: string
   ): Promise<{ ok: boolean; plugin?: string; skill?: PluginSkill; settings?: Record<string, unknown>; error?: string }> {
     const q = String(skillQuery || "").trim().toLowerCase()
     if (!q) return { ok: false, error: "skill identifier is required" }
 
-    const active = this.mergeWithClientPlugins(await this.listVisiblePlugins(auth), extraLocalPlugins)
+    const active = await this.getActivePluginsForUser(auth)
     for (const p of active) {
       for (const s of p.skills) {
         if (!s.enabled) continue
@@ -1033,87 +949,74 @@ export class PluginManager {
   }
 
   /**
-   * Imports a Lessgravity or Claude Code plugin directly from a GitHub repository URL
+   * Imports a native Lessgravity plugin directly from a GitHub repository URL
    * (e.g. `https://github.com/owner/repo` or `owner/repo`).
+   * Auto-fetches repo metadata, README summary, and display icon URL.
    */
   async importFromGitHub(
     repoInput: string,
     opts: { userId: string | null; isShared: boolean; ref?: string }
   ): Promise<InstalledPlugin> {
-    const m = /(?:github\.com\/)?([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+?)(?:\.git)?(?:\/|$)/i.exec(repoInput.trim())
-    if (!m) {
+    const spec = parseGitHubRepoSpec(repoInput)
+    if (!spec) {
       throw new Error("Укажите корректный GitHub URL или формат owner/repo")
     }
-    const owner = m[1]
-    const repo = m[2]
-    const ref = (opts.ref || "").trim() || "HEAD"
+    const { owner, repo } = spec
+    const requestedRef = (opts.ref || "").trim() || spec.ref || ""
 
-    const ghToken = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || ""
-    const ghHeaders: Record<string, string> = {
-      Accept: "application/vnd.github+json",
-      "User-Agent": "Lessgravity-Engine/2.5",
-    }
-    if (ghToken) ghHeaders.Authorization = `Bearer ${ghToken}`
-
-    const treeUrl = `https://api.github.com/repos/${owner}/${repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`
-    const repoMetaUrl = `https://api.github.com/repos/${owner}/${repo}`
-    const [treeRes, repoMeta] = await Promise.all([
-      fetch(treeUrl, {
-        headers: ghHeaders,
-        signal: AbortSignal.timeout(15_000),
-      }),
-      fetch(repoMetaUrl, {
-        headers: ghHeaders,
-        signal: AbortSignal.timeout(8_000),
-      })
-        .then((r) => (r.ok ? (r.json() as Promise<{ description?: string | null; owner?: { login?: string } }>) : null))
-        .catch(() => null),
+    const [repoMeta, tree] = await Promise.all([
+      fetchGitHubRepoMeta(owner, repo),
+      fetchGitHubRepoTree(owner, repo, requestedRef || "HEAD"),
     ])
-    if (!treeRes.ok) {
-      throw new Error(`Не удалось загрузить репозиторий ${owner}/${repo} с GitHub (HTTP ${treeRes.status})`)
+    if (tree.status !== 200) {
+      throw new Error(`Не удалось загрузить репозиторий ${owner}/${repo} с GitHub (HTTP ${tree.status})`)
     }
-    const treeJson = (await treeRes.json()) as {
-      sha?: string
-      tree?: Array<{ path: string; type: string; size?: number }>
-    }
-    const entries = (treeJson.tree || []).filter((e) => e.type === "blob" && (e.size || 0) <= 256 * 1024)
-    const wantedPaths = entries
-      .map((e) => e.path)
-      .filter(
-        (p) =>
+
+    const subPrefix = spec.subPath ? `${spec.subPath.replace(/^\/+|\/+$/g, "")}/` : ""
+    const blobEntries = tree.entries.filter((e) => e.type === "blob")
+    const wantedEntries = blobEntries
+      .filter((e) => (e.size || 0) <= 256 * 1024)
+      .map((e) => {
+        const repoPath = e.path.replace(/\\/g, "/").replace(/^\/+/, "")
+        if (subPrefix && !repoPath.startsWith(subPrefix)) return null
+        const relPath = subPrefix ? repoPath.slice(subPrefix.length) : repoPath
+        if (!relPath) return null
+        return { repoPath, relPath }
+      })
+      .filter((item): item is { repoPath: string; relPath: string } => {
+        if (!item) return false
+        const p = item.relPath
+        return (
           p === "lessgravity-plugin.json" ||
-          p === ".claude-plugin/plugin.json" ||
           p === "plugin.json" ||
           p === "package.json" ||
           p === ".mcp.json" ||
+          p === "mcp.json" ||
           p === "hooks/hooks.json" ||
-          p === "CLAUDE.md" ||
-          p === "AGENTS.md" ||
           /^readme\.md$/i.test(p) ||
           /(^|\/)SKILL\.md$/i.test(p) ||
-          /^commands\/[^/]+\.md$/i.test(p) ||
           /^agents\/[^/]+\.md$/i.test(p) ||
           /^rules\/[^/]+\.md$/i.test(p) ||
           /^(?:server|desktop|scripts|src|lib)\/(?:[^/]+\/){0,3}[^/]+\.(?:mjs|cjs|js|json|sh)$/i.test(p)
-      )
+        )
+      })
       .slice(0, 80)
 
-    if (wantedPaths.length === 0) {
+    if (wantedEntries.length === 0) {
       throw new Error(
-        `В репозитории ${owner}/${repo} не найдено манифестов Lessgravity (lessgravity-plugin.json) или Claude Code (.claude-plugin/plugin.json, SKILL.md)`
+        `В репозитории ${owner}/${repo} не найдено манифеста Lessgravity (lessgravity-plugin.json) или файлов нативного плагина`
       )
     }
 
-    const branch = ref === "HEAD" ? treeJson.sha || "main" : ref
+    const downloadBranch = requestedRef || tree.sha || repoMeta?.defaultBranch || "main"
+    const iconBranch = requestedRef || repoMeta?.defaultBranch || "main"
     const files: Record<string, string> = {}
+    const rawHeaders = buildGitHubHeaders("*/*")
     await Promise.all(
-      wantedPaths.map(async (relPath) => {
-        const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${encodeURIComponent(branch)}/${relPath}`
+      wantedEntries.map(async ({ repoPath, relPath }) => {
+        const rawUrl = buildGitHubRawUrl(owner, repo, downloadBranch, repoPath)
         const r = await fetch(rawUrl, {
-          headers: {
-            "User-Agent": "Lessgravity-Engine/2.5",
-            ...(ghToken ? { Authorization: `Bearer ${ghToken}` } : {}),
-          },
+          headers: rawHeaders,
           signal: AbortSignal.timeout(12_000),
         })
         if (r.ok) {
@@ -1122,19 +1025,63 @@ export class PluginManager {
       })
     )
 
+    let manifestIcon: string | null = null
+    for (const candidate of ["lessgravity-plugin.json", "plugin.json"]) {
+      const raw = files[candidate]
+      if (!raw) continue
+      try {
+        const parsed = JSON.parse(raw) as Record<string, unknown>
+        const iconCandidate =
+          typeof parsed.icon === "string"
+            ? parsed.icon.trim()
+            : typeof parsed.iconUrl === "string"
+              ? parsed.iconUrl.trim()
+              : typeof parsed.logo === "string"
+                ? parsed.logo.trim()
+                : ""
+        if (iconCandidate) {
+          manifestIcon =
+            subPrefix && !/^(?:https?:|data:)/i.test(iconCandidate)
+              ? `${subPrefix}${iconCandidate.replace(/^(?:\.\/|\/)+/, "")}`
+              : iconCandidate
+          break
+        }
+      } catch {
+        // ignore malformed manifest
+      }
+    }
+
+    const resolvedOwner = repoMeta?.owner || owner
+    const resolvedRepo = repoMeta?.repo || repo
+    const iconUrl = resolveRepoIconUrl({
+      owner: resolvedOwner,
+      repo: resolvedRepo,
+      branch: iconBranch,
+      manifestIcon,
+      treePaths: blobEntries.map((e) => e.path),
+      ownerAvatarUrl: repoMeta?.avatarUrl || null,
+    })
+
     const nowIso = new Date().toISOString()
+    const slugBase = spec.subPath ? `${owner}-${repo}-${spec.subPath}` : `${owner}-${repo}`
+    const fallbackName = spec.subPath ? spec.subPath.split("/").filter(Boolean).pop() || repo : repo
+    const sourceUrl = spec.subPath
+      ? `https://github.com/${resolvedOwner}/${resolvedRepo}/tree/${iconBranch}/${spec.subPath}`
+      : repoMeta?.htmlUrl || `https://github.com/${resolvedOwner}/${resolvedRepo}`
+
     return await this.installPlugin(
       {
         files,
-        slug: slugifyPluginName(`${owner}-${repo}`),
-        name: repo,
+        slug: slugifyPluginName(slugBase),
+        name: fallbackName,
         description: repoMeta?.description?.trim() || undefined,
-        author: repoMeta?.owner?.login || owner,
+        author: resolvedOwner,
+        iconUrl,
         source: "github",
-        sourceUrl: `https://github.com/${owner}/${repo}`,
+        sourceUrl,
         updateMeta: {
-          installedCommitSha: treeJson.sha || null,
-          latestCommitSha: treeJson.sha || null,
+          installedCommitSha: tree.sha || null,
+          latestCommitSha: tree.sha || null,
           updateAvailable: false,
           lastCheckedAt: nowIso,
           lastUpdatedAt: nowIso,
@@ -1145,7 +1092,7 @@ export class PluginManager {
         userId: opts.userId,
         isShared: opts.isShared,
         source: "github",
-        sourceUrl: `https://github.com/${owner}/${repo}`,
+        sourceUrl,
       }
     )
   }
@@ -1208,21 +1155,18 @@ export class PluginManager {
       }
     }
 
-    const ghToken = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || ""
-    const ghHeaders: Record<string, string> = {
-      Accept: "application/vnd.github+json",
-      "User-Agent": "Lessgravity-Engine/2.18",
-    }
-    if (ghToken) ghHeaders.Authorization = `Bearer ${ghToken}`
+    const ghHeaders = buildGitHubHeaders()
+    const rawHeaders = buildGitHubHeaders("*/*")
+    const subPrefix = spec.subPath ? `${spec.subPath.replace(/^\/+|\/+$/g, "")}/` : ""
 
     const nowIso = new Date().toISOString()
     try {
       const [repoRes, relRes] = await Promise.all([
-        fetch(`https://api.github.com/repos/${spec.owner}/${spec.repo}`, {
+        fetch(`https://api.github.com/repos/${encodeURIComponent(spec.owner)}/${encodeURIComponent(spec.repo)}`, {
           headers: ghHeaders,
           signal: AbortSignal.timeout(10_000),
         }),
-        fetch(`https://api.github.com/repos/${spec.owner}/${spec.repo}/releases/latest`, {
+        fetch(`https://api.github.com/repos/${encodeURIComponent(spec.owner)}/${encodeURIComponent(spec.repo)}/releases/latest`, {
           headers: ghHeaders,
           signal: AbortSignal.timeout(8_000),
         }).catch(() => null),
@@ -1232,7 +1176,7 @@ export class PluginManager {
         throw new Error(`GitHub API HTTP ${repoRes.status}`)
       }
       const repoJson = (await repoRes.json()) as { default_branch?: string }
-      const defaultBranch = repoJson.default_branch || "main"
+      const defaultBranch = spec.ref || repoJson.default_branch || "main"
 
       let releaseVersion: string | null = null
       let releaseNotes: string | null = null
@@ -1254,7 +1198,7 @@ export class PluginManager {
 
       // Inspect latest commit / tree SHA and manifest version on default branch
       const treeRes = await fetch(
-        `https://api.github.com/repos/${spec.owner}/${spec.repo}/git/trees/${encodeURIComponent(defaultBranch)}`,
+        `https://api.github.com/repos/${encodeURIComponent(spec.owner)}/${encodeURIComponent(spec.repo)}/git/trees/${encodeURIComponent(defaultBranch)}`,
         { headers: ghHeaders, signal: AbortSignal.timeout(10_000) }
       ).catch(() => null)
       let latestSha: string | null = null
@@ -1264,14 +1208,11 @@ export class PluginManager {
       }
 
       let manifestVersion: string | null = null
-      for (const candidate of ["lessgravity-plugin.json", ".claude-plugin/plugin.json", "plugin.json", "package.json"]) {
+      for (const candidate of ["lessgravity-plugin.json", "plugin.json", "package.json"]) {
         const rawRes = await fetch(
-          `https://raw.githubusercontent.com/${spec.owner}/${spec.repo}/${encodeURIComponent(defaultBranch)}/${candidate}`,
+          buildGitHubRawUrl(spec.owner, spec.repo, defaultBranch, `${subPrefix}${candidate}`),
           {
-            headers: {
-              "User-Agent": "Lessgravity-Engine/2.18",
-              ...(ghToken ? { Authorization: `Bearer ${ghToken}` } : {}),
-            },
+            headers: rawHeaders,
             signal: AbortSignal.timeout(7_000),
           }
         ).catch(() => null)
@@ -1376,7 +1317,8 @@ export class PluginManager {
       throw new Error(`Плагин «${existing.name}» не привязан к GitHub-репозиторию и не может быть обновлён удалённо`)
     }
     const previousVersion = existing.version
-    const refreshed = await this.importFromGitHub(`${spec.owner}/${spec.repo}`, {
+    const repoRef = spec.subPath ? existing.sourceUrl : `${spec.owner}/${spec.repo}`
+    const refreshed = await this.importFromGitHub(repoRef, {
       userId: existing.ownerUserId,
       isShared: existing.isShared,
     })
@@ -1582,9 +1524,20 @@ export class PluginManager {
       this.runAutoUpdatePass().catch(() => {})
     }, getIntervalMs())
     this.autoUpdateTimer.unref?.()
+
+    // Live restart when admin updates pluginUpdateCheckIntervalMin / serverPluginAutoUpdate
+    this.autoUpdateBusUnsub = this.bus.subscribe((event) => {
+      if (event.type === "plugins.updated" && event.payload?.action === "settings_changed") {
+        this.restartAutoUpdateLoop()
+      }
+    })
   }
 
   stopAutoUpdateLoop(): void {
+    if (this.autoUpdateBusUnsub) {
+      this.autoUpdateBusUnsub()
+      this.autoUpdateBusUnsub = null
+    }
     if (this.autoUpdateInitialTimer) {
       clearTimeout(this.autoUpdateInitialTimer)
       this.autoUpdateInitialTimer = null
@@ -1595,150 +1548,14 @@ export class PluginManager {
     }
   }
 
-  private readonly ghSearchCache = new Map<
-    string,
-    {
-      at: number
-      result: {
-        results: Array<{
-          fullName: string
-          name: string
-          description: string
-          stars: number
-          forks: number
-          url: string
-          topics: string[]
-          updatedAt: string
-          author: string
-        }>
-        page: number
-        hasMore: boolean
-        totalCount: number
-        sort: "stars" | "updated" | "forks" | "relevance"
-      }
-    }
-  >()
-
-  private async runGitHubSearch(
-    searchQuery: string,
-    opts?: {
-      perPage?: number
-      page?: number
-      sort?: "stars" | "updated" | "forks" | "relevance"
-    }
-  ): Promise<{
-    items: Array<{
-      fullName: string
-      name: string
-      description: string
-      stars: number
-      forks: number
-      url: string
-      topics: string[]
-      updatedAt: string
-      author: string
-    }>
-    totalCount: number
-    rawCount: number
-  }> {
-    const perPage = Math.max(5, Math.min(30, Math.round(opts?.perPage ?? 15)))
-    const page = Math.max(1, Math.min(15, Math.round(opts?.page ?? 1)))
-    const sort = opts?.sort || "stars"
-    const sortParams = sort === "relevance" ? "" : `&sort=${encodeURIComponent(sort)}&order=desc`
-    const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(searchQuery)}${sortParams}&per_page=${perPage}&page=${page}`
-    const ghToken = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || ""
-    const headers: Record<string, string> = {
-      Accept: "application/vnd.github+json",
-      "User-Agent": "Lessgravity-Engine/2.4",
-    }
-    if (ghToken) headers.Authorization = `Bearer ${ghToken}`
-
-    const res = await fetch(url, {
-      headers,
-      signal: AbortSignal.timeout(10_000),
-    })
-    if (!res.ok) return { items: [], totalCount: 0, rawCount: 0 }
-    const json = (await res.json()) as {
-      total_count?: number
-      items?: Array<{
-        full_name: string
-        name: string
-        description: string | null
-        stargazers_count: number
-        forks_count?: number
-        html_url: string
-        topics?: string[]
-        updated_at: string
-        owner?: { login?: string }
-      }>
-    }
-    const rawItems = json.items || []
-    return {
-      totalCount: Number(json.total_count || 0),
-      rawCount: rawItems.length,
-      items: rawItems.map((item) => ({
-        fullName: item.full_name,
-        name: item.name,
-        description: item.description || "",
-        stars: item.stargazers_count || 0,
-        forks: item.forks_count || 0,
-        url: item.html_url,
-        topics: item.topics || [],
-        updatedAt: item.updated_at,
-        author: item.owner?.login || "",
-      })),
-    }
-  }
-
-  private mergeAndRankGitHubHits<
-    T extends { fullName: string; stars: number; forks: number; updatedAt: string; topics: string[] },
-  >(
-    batches: T[][],
-    opts: { sort: "stars" | "updated" | "forks" | "relevance"; page: number; limit?: number }
-  ): T[] {
-    const seen = new Map<string, T>()
-    if (opts.sort === "relevance") {
-      // Interleave batches so each query contributes top-relevant hits cleanly
-      const maxLen = batches.reduce((m, b) => Math.max(m, b.length), 0)
-      for (let i = 0; i < maxLen; i++) {
-        for (const list of batches) {
-          const hit = list[i]
-          if (!hit) continue
-          const key = hit.fullName.toLowerCase()
-          if (!seen.has(key)) seen.set(key, hit)
-        }
-      }
-      return Array.from(seen.values()).slice(0, opts.limit ?? 30)
-    }
-
-    for (const list of batches) {
-      for (const hit of list) {
-        const key = hit.fullName.toLowerCase()
-        if (!seen.has(key)) seen.set(key, hit)
-      }
-    }
-    const hasLgTopic = (h: T) => h.topics.some((t) => t.toLowerCase() === "lessgravity-plugin")
-    return Array.from(seen.values())
-      .sort((a, b) => {
-        if (opts.sort === "stars" && opts.page === 1) {
-          const aLg = hasLgTopic(a) ? 1 : 0
-          const bLg = hasLgTopic(b) ? 1 : 0
-          if (aLg !== bLg) return bLg - aLg
-        }
-        if (opts.sort === "updated") {
-          return (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0)
-        }
-        if (opts.sort === "forks") {
-          return (b.forks || 0) - (a.forks || 0) || b.stars - a.stars
-        }
-        return b.stars - a.stars
-      })
-      .slice(0, opts.limit ?? 30)
+  restartAutoUpdateLoop(): void {
+    this.stopAutoUpdateLoop()
+    this.startAutoUpdateLoop()
   }
 
   /**
-   * GitHub marketplace discovery with sorting (`stars` | `updated` | `forks` | `relevance`)
-   * and pagination (`page`, `hasMore`) without parenthesized OR syntax.
+   * GitHub discovery strictly for native Lessgravity plugins (`lessgravity-plugin.json`),
+   * returning `iconUrl` on every result via shared `github-meta.ts` search utilities.
    */
   async searchGitHubPlugins(
     query: string,
@@ -1752,6 +1569,7 @@ export class PluginManager {
       fullName: string
       name: string
       description: string
+      iconUrl: string | null
       stars: number
       forks: number
       url: string
@@ -1763,6 +1581,7 @@ export class PluginManager {
     hasMore: boolean
     totalCount: number
     sort: "stars" | "updated" | "forks" | "relevance"
+    rateLimited?: boolean
   }> {
     const q = String(query || "").trim()
     const rawSort = String(opts?.sort || "stars").toLowerCase()
@@ -1771,79 +1590,79 @@ export class PluginManager {
     const page = Math.max(1, Math.min(15, Math.round(Number(opts?.page || 1) || 1)))
     const perPage = Math.max(8, Math.min(25, Math.round(Number(opts?.perPage || 15) || 15)))
 
-    const cacheKey = `${q.toLowerCase()}|${sort}|${page}|${perPage}`
-    const cached = this.ghSearchCache.get(cacheKey)
-    if (cached && Date.now() - cached.at < 90_000) {
-      return cached.result
-    }
+    const metaSort: GitHubSearchSort =
+      sort === "updated" ? "updated" : sort === "relevance" ? "best-match" : "stars"
 
-    const executeQueries = async (queries: string[], batchPerPage = perPage) => {
-      const settled = await Promise.all(
-        queries.map((subQ) => this.runGitHubSearch(subQ, { perPage: batchPerPage, page, sort }))
-      )
-      const items = this.mergeAndRankGitHubHits(
-        settled.map((s) => s.items),
-        { sort, page, limit: Math.max(24, batchPerPage * queries.length) }
-      )
-      const hasMore =
-        page < 15 &&
-        settled.some((s) => s.rawCount >= batchPerPage && page * batchPerPage < Math.min(s.totalCount, 1000))
-      const totalCount = settled.reduce((sum, s) => sum + Math.min(s.totalCount, 1000), 0)
-      return { items, hasMore, totalCount }
-    }
-
-    let outcome: {
-      items: Array<{
-        fullName: string
-        name: string
-        description: string
-        stars: number
-        forks: number
-        url: string
-        topics: string[]
-        updatedAt: string
-        author: string
-      }>
-      hasMore: boolean
-      totalCount: number
-    }
-
+    const directSpec = q ? parseGitHubRepoSpec(q) : null
+    let queries: string[]
     if (!q) {
-      outcome = await executeQueries(
-        ["topic:lessgravity-plugin", "topic:claude-code-plugin", "topic:claude-skills", "topic:agent-skills"],
-        12
-      )
-    } else if (/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(q)) {
-      outcome = await executeQueries(
+      queries = [
+        "topic:lessgravity-plugin",
+        '"lessgravity-plugin.json"',
+        "lessgravity plugin in:name,description,topics",
+      ]
+    } else if (directSpec) {
+      const fullSlug = `${directSpec.owner}/${directSpec.repo}`
+      queries =
         page === 1
-          ? [`repo:${q}`, `${q.replace("/", " ")} claude in:name,description`]
-          : [`${q.replace("/", " ")} claude in:name,description`],
-        12
-      )
+          ? [`repo:${fullSlug}`, `${directSpec.owner} ${directSpec.repo} lessgravity in:name,description`]
+          : [`${directSpec.owner} ${directSpec.repo} lessgravity in:name,description`]
     } else {
-      outcome = await executeQueries(
-        [`${q} claude skill in:name,description`, `${q} claude plugin in:name,description`],
-        perPage
-      )
-      if (outcome.items.length === 0 && page === 1) {
-        outcome = await executeQueries(
-          [`${q} agent skill in:name,description`, `${q} mcp in:name,description`],
-          perPage
-        )
-      }
-      if (outcome.items.length === 0 && page === 1) {
-        outcome = await executeQueries([`${q} lessgravity in:name,description,readme`], perPage)
-      }
+      queries = [
+        `${q} topic:lessgravity-plugin`,
+        `${q} lessgravity plugin in:name,description,readme`,
+        `${q} "lessgravity-plugin.json"`,
+      ]
     }
 
-    const result = {
-      results: outcome.items,
+    let searchRes = await searchGitHubRepos({
+      queries,
       page,
-      hasMore: outcome.hasMore,
-      totalCount: outcome.totalCount,
-      sort,
+      perPage,
+      sort: metaSort,
+    })
+
+    if (q && !directSpec && searchRes.items.length === 0 && page === 1 && !searchRes.rateLimited) {
+      searchRes = await searchGitHubRepos({
+        queries: [`${q} lessgravity in:name,description,readme`],
+        page,
+        perPage,
+        sort: metaSort,
+      })
     }
-    this.ghSearchCache.set(cacheKey, { at: Date.now(), result })
-    return result
+
+    const items = [...searchRes.items]
+    if (sort === "forks") {
+      items.sort((a, b) => b.forks - a.forks || b.stars - a.stars)
+    } else if (sort === "stars" && page === 1) {
+      const hasLgTopic = (topics: string[]) =>
+        topics.some((t) => t.toLowerCase() === "lessgravity-plugin")
+      items.sort((a, b) => {
+        const aLg = hasLgTopic(a.topics) ? 1 : 0
+        const bLg = hasLgTopic(b.topics) ? 1 : 0
+        if (aLg !== bLg) return bLg - aLg
+        return b.stars - a.stars
+      })
+    }
+
+    return {
+      results: items.map((item) => ({
+        fullName: item.fullName,
+        name: item.name,
+        description: item.description,
+        iconUrl: item.iconUrl,
+        stars: item.stars,
+        forks: item.forks,
+        url: item.url,
+        topics: item.topics,
+        updatedAt: item.updatedAt,
+        author: item.author,
+      })),
+      page,
+      hasMore: searchRes.hasMore,
+      totalCount: items.length,
+      sort,
+      ...(searchRes.rateLimited ? { rateLimited: true } : {}),
+    }
   }
 }

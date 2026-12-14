@@ -16,6 +16,7 @@ import type {
   CanonicalChatResponse,
   CanonicalMessage,
   CanonicalStreamChunk,
+  CanonicalThinkingBlock,
   CanonicalToolCall,
   CanonicalUsage,
 } from "./types.js"
@@ -754,8 +755,22 @@ export function buildOpenAIBody(
     return { reasoning_content: m.thinking || "" }
   }
 
+  const hasExplicitSystem = req.messages.some(
+    (m) => m.role === "system" || (m.role as string) === "developer"
+  )
+  if (!hasExplicitSystem && req.systemBlocks && req.systemBlocks.length > 0) {
+    const sysText = req.systemBlocks
+      .map((b) => b.text)
+      .filter((t) => typeof t === "string" && t.length > 0)
+      .join("\n\n")
+    if (sysText) {
+      messages.push({ role: "system", content: sysText })
+    }
+  }
+
   for (const m of req.messages) {
-    if (m.role === "tool") {
+    const normalizedRole = (m.role as string) === "developer" ? "system" : m.role
+    if (normalizedRole === "tool") {
       const callId = normId(m.toolCallId, "call")
       // Skip orphan tool messages that have no matching preceding assistant tool_call
       if (knownCallIds.size > 0 && !knownCallIds.has(callId)) continue
@@ -766,7 +781,7 @@ export function buildOpenAIBody(
       })
       continue
     }
-    if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
+    if (normalizedRole === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
       const mappedCalls = m.toolCalls.map((tc) => {
         const id = normId(tc.id, "call")
         knownCallIds.add(id)
@@ -805,14 +820,14 @@ export function buildOpenAIBody(
         }
       }
       messages.push({
-        role: m.role,
+        role: normalizedRole,
         content: mappedParts.length > 0 ? mappedParts : "",
         ...deepSeekReasoningFields(m),
       })
       continue
     }
     const entry: Record<string, unknown> = {
-      role: m.role,
+      role: normalizedRole,
       content: m.content,
       ...deepSeekReasoningFields(m),
     }
@@ -883,31 +898,102 @@ export function buildAnthropicBody(req: CanonicalChatRequest, upstreamModel: str
     }
   }
 
+  const mapContentPartToAnthropicBlock = (
+    p: Exclude<CanonicalMessage["content"], string>[number]
+  ): Record<string, unknown> | null => {
+    if (p.type === "text") {
+      return p.text ? { type: "text", text: p.text } : null
+    }
+    const parsed = parseDataUrl(p.url)
+    if (parsed) {
+      if (parsed.mimeType === "application/pdf") {
+        return {
+          type: "document",
+          source: { type: "base64", media_type: "application/pdf", data: parsed.data },
+        }
+      }
+      if (parsed.mimeType.startsWith("image/")) {
+        return {
+          type: "image",
+          source: { type: "base64", media_type: parsed.mimeType, data: parsed.data },
+        }
+      }
+      return {
+        type: "text",
+        text: `[Прикреплённый файл: ${p.name || "file"} (${parsed.mimeType})]`,
+      }
+    }
+    if (p.mimeType === "application/pdf") {
+      return { type: "document", source: { type: "url", url: p.url } }
+    }
+    return { type: "image", source: { type: "url", url: p.url } }
+  }
+
   for (const m of req.messages) {
-    if (m.role === "system") {
+    const normalizedRole = (m.role as string) === "developer" ? "system" : m.role
+    if (normalizedRole === "system") {
       const s = messageText(m.content).trim()
       if (s) systemParts.push(s)
       continue
     }
-    if (m.role === "tool") {
+    if (normalizedRole === "tool") {
+      let toolContent: string | Array<Record<string, unknown>>
+      if (Array.isArray(m.content)) {
+        const blocks: Array<Record<string, unknown>> = []
+        for (const p of m.content) {
+          const blk = mapContentPartToAnthropicBlock(p)
+          if (blk) blocks.push(blk)
+        }
+        toolContent = blocks.length > 0 ? blocks : ""
+      } else {
+        toolContent = m.content
+      }
       pushMerged("user", [
         {
           type: "tool_result",
           tool_use_id: normId(m.toolCallId, "toolu"),
-          content: messageText(m.content),
+          content: toolContent,
+          ...(m.toolError ? { is_error: true } : {}),
         },
       ])
       continue
     }
-    if (m.role === "assistant") {
+    if (normalizedRole === "assistant") {
       const blocks: Array<Record<string, unknown>> = []
-      if (m.thinking && m.thinkingSignature) {
-        blocks.push({
-          type: "thinking",
-          thinking: m.thinking,
-          signature: m.thinkingSignature,
-        })
-      } else if (m.toolCalls && m.toolCalls.length > 0) {
+      let hasValidThinkingBlock = false
+      if (m.thinkingBlocks && m.thinkingBlocks.length > 0) {
+        for (const tb of m.thinkingBlocks) {
+          if (tb.type === "redacted_thinking" && tb.data) {
+            blocks.push({ type: "redacted_thinking", data: tb.data })
+            hasValidThinkingBlock = true
+          } else if (tb.type === "thinking" && tb.signature) {
+            blocks.push({
+              type: "thinking",
+              thinking: tb.thinking,
+              signature: tb.signature,
+            })
+            hasValidThinkingBlock = true
+          }
+        }
+      } else {
+        if (m.thinking && m.thinkingSignature) {
+          blocks.push({
+            type: "thinking",
+            thinking: m.thinking,
+            signature: m.thinkingSignature,
+          })
+          hasValidThinkingBlock = true
+        }
+        if (m.redactedThinking && m.redactedThinking.length > 0) {
+          for (const data of m.redactedThinking) {
+            if (data) {
+              blocks.push({ type: "redacted_thinking", data })
+              hasValidThinkingBlock = true
+            }
+          }
+        }
+      }
+      if (!hasValidThinkingBlock && m.toolCalls && m.toolCalls.length > 0) {
         hasUnsignedAssistantToolTurn = true
       }
       const txt = messageText(m.content)
@@ -937,49 +1023,12 @@ export function buildAnthropicBody(req: CanonicalChatRequest, upstreamModel: str
     if (Array.isArray(m.content)) {
       const blocks: Array<Record<string, unknown>> = []
       for (const p of m.content) {
-        if (p.type === "text") {
-          if (p.text) blocks.push({ type: "text", text: p.text })
-        } else {
-          const parsed = parseDataUrl(p.url)
-          if (parsed) {
-            if (parsed.mimeType === "application/pdf") {
-              blocks.push({
-                type: "document",
-                source: { type: "base64", media_type: "application/pdf", data: parsed.data },
-              })
-            } else if (parsed.mimeType.startsWith("image/")) {
-              blocks.push({
-                type: "image",
-                source: { type: "base64", media_type: parsed.mimeType, data: parsed.data },
-              })
-            } else {
-              blocks.push({
-                type: "text",
-                text: `[Прикреплённый файл: ${p.name || "file"} (${parsed.mimeType})]`,
-              })
-            }
-          } else {
-            blocks.push({ type: "image", source: { type: "url", url: p.url } })
-          }
-        }
+        const blk = mapContentPartToAnthropicBlock(p)
+        if (blk) blocks.push(blk)
       }
       pushMerged("user", blocks)
     } else if (m.content) {
       pushMerged("user", [{ type: "text", text: m.content }])
-    }
-  }
-
-  // Anthropic Prompt Caching (up to 4 ephemeral breakpoints):
-  // 1) Last user/tool turn before the latest message (or latest user message on multi-turn loops)
-  if (messages.length >= 2) {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === "user" && messages[i].content.length > 0) {
-        const lastBlock = messages[i].content[messages[i].content.length - 1]
-        if (lastBlock && (lastBlock.type === "text" || lastBlock.type === "tool_result")) {
-          lastBlock.cache_control = { type: "ephemeral" }
-        }
-        break
-      }
     }
   }
 
@@ -989,8 +1038,29 @@ export function buildAnthropicBody(req: CanonicalChatRequest, upstreamModel: str
     messages,
     stream,
   }
-  // 2) System prompt block with ephemeral cache_control breakpoint
-  if (systemParts.length > 0) {
+
+  // Track Anthropic's strict 4-breakpoint limit across system + tools + messages
+  let cacheBreakpoints = 0
+
+  // 1) System prompt: preserve structured systemBlocks with caller cache_control when provided
+  if (req.systemBlocks && req.systemBlocks.length > 0) {
+    const mappedSystemBlocks: Array<Record<string, unknown>> = []
+    for (const blk of req.systemBlocks) {
+      if (typeof blk.text !== "string" || !blk.text) continue
+      const out: Record<string, unknown> = { type: "text", text: blk.text }
+      if (blk.cacheControl) {
+        out.cache_control = {
+          type: blk.cacheControl.type,
+          ...(blk.cacheControl.ttl ? { ttl: blk.cacheControl.ttl } : {}),
+        }
+        cacheBreakpoints++
+      }
+      mappedSystemBlocks.push(out)
+    }
+    if (mappedSystemBlocks.length > 0) {
+      body.system = mappedSystemBlocks
+    }
+  } else if (systemParts.length > 0) {
     body.system = [
       {
         type: "text",
@@ -998,32 +1068,56 @@ export function buildAnthropicBody(req: CanonicalChatRequest, upstreamModel: str
         cache_control: { type: "ephemeral" },
       },
     ]
+    cacheBreakpoints++
   }
+
   if (req.stop && req.stop.length > 0) body.stop_sequences = req.stop
 
-  // Only enable Anthropic extended thinking when history doesn't contain unsigned cross-model tool turns
+  const forcesToolUse =
+    req.toolChoice === "required" ||
+    (typeof req.toolChoice === "object" && req.toolChoice !== null && Boolean(req.toolChoice.name))
+
+  // Only enable Anthropic extended/adaptive thinking when allowed and history has no unsigned cross-model tool turns
   let thinkingEnabled = false
-  if (!hasUnsignedAssistantToolTurn) {
-    let budget = 0
-    if (req.thinkingBudget && req.thinkingBudget > 0) {
-      budget = Math.max(1024, req.thinkingBudget)
-    } else if (req.reasoningEffort) {
-      const budgetByEffort: Record<string, number> = {
-        minimal: 1024,
-        low: 4096,
-        medium: 10000,
-        high: 20000,
-        xhigh: 28000,
-        max: 32000,
-      }
-      budget = budgetByEffort[req.reasoningEffort] || 10000
-    }
-    if (budget > 0) {
-      body.thinking = { type: "enabled", budget_tokens: budget }
-      if ((body.max_tokens as number) <= budget) {
-        body.max_tokens = budget + 4096
-      }
+  if (req.thinkingMode !== "disabled" && !hasUnsignedAssistantToolTurn && !forcesToolUse) {
+    if (req.thinkingMode === "adaptive") {
+      body.thinking = { type: "adaptive" }
       thinkingEnabled = true
+      if (req.reasoningEffort) {
+        const adaptiveEffortMap: Record<string, string> = {
+          minimal: "low",
+          low: "low",
+          medium: "medium",
+          high: "high",
+          xhigh: "max",
+          max: "max",
+        }
+        body.output_config = {
+          effort: adaptiveEffortMap[req.reasoningEffort] || req.reasoningEffort,
+        }
+      }
+    } else {
+      let budget = 0
+      if (req.thinkingBudget && req.thinkingBudget > 0) {
+        budget = Math.max(1024, req.thinkingBudget)
+      } else if (req.reasoningEffort) {
+        const budgetByEffort: Record<string, number> = {
+          minimal: 1024,
+          low: 4096,
+          medium: 10000,
+          high: 20000,
+          xhigh: 28000,
+          max: 32000,
+        }
+        budget = budgetByEffort[req.reasoningEffort] || 10000
+      }
+      if (budget > 0) {
+        body.thinking = { type: "enabled", budget_tokens: budget }
+        if ((body.max_tokens as number) <= budget) {
+          body.max_tokens = budget + 4096
+        }
+        thinkingEnabled = true
+      }
     }
   }
 
@@ -1033,15 +1127,44 @@ export function buildAnthropicBody(req: CanonicalChatRequest, upstreamModel: str
     if (req.topP !== undefined) body.top_p = req.topP
   }
 
-  // 3) Tools definitions with ephemeral cache_control breakpoint on the last tool
+  // 2) Tools definitions (with ephemeral cache_control on last tool if within 4-breakpoint budget)
   if (req.tools && req.tools.length > 0) {
+    const canCacheTools = cacheBreakpoints < 4
+    if (canCacheTools) cacheBreakpoints++
     body.tools = req.tools.map((t, idx) => ({
       name: t.name,
       description: t.description || "",
       input_schema: t.parameters,
-      ...(idx === req.tools!.length - 1 ? { cache_control: { type: "ephemeral" } } : {}),
+      ...(canCacheTools && idx === req.tools!.length - 1 ? { cache_control: { type: "ephemeral" } } : {}),
     }))
+
+    if (req.toolChoice) {
+      if (req.toolChoice === "auto") {
+        body.tool_choice = { type: "auto" }
+      } else if (req.toolChoice === "none") {
+        body.tool_choice = { type: "none" }
+      } else if (req.toolChoice === "required") {
+        body.tool_choice = { type: "any" }
+      } else if (typeof req.toolChoice === "object" && req.toolChoice.name) {
+        body.tool_choice = { type: "tool", name: req.toolChoice.name }
+      }
+    }
   }
+
+  // 3) Last user/tool turn cache breakpoint if within Anthropic's 4-breakpoint budget
+  if (messages.length >= 2 && cacheBreakpoints < 4) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === "user" && messages[i].content.length > 0) {
+        const lastBlock = messages[i].content[messages[i].content.length - 1]
+        if (lastBlock && !lastBlock.cache_control && (lastBlock.type === "text" || lastBlock.type === "tool_result")) {
+          lastBlock.cache_control = { type: "ephemeral" }
+          cacheBreakpoints++
+        }
+        break
+      }
+    }
+  }
+
   return body
 }
 
@@ -1072,12 +1195,13 @@ function buildGeminiBody(
   }
 
   for (const m of req.messages) {
-    if (m.role === "system") {
+    const normalizedRole = (m.role as string) === "developer" ? "system" : m.role
+    if (normalizedRole === "system") {
       const s = messageText(m.content).trim()
       if (s) systemTexts.push(s)
       continue
     }
-    if (m.role === "tool") {
+    if (normalizedRole === "tool") {
       let parsedResp: Record<string, unknown> = { result: messageText(m.content) }
       try {
         const j = JSON.parse(messageText(m.content))
@@ -1099,7 +1223,7 @@ function buildGeminiBody(
       pushMerged("user", [{ functionResponse: fnRespObj }])
       continue
     }
-    if (m.role === "assistant") {
+    if (normalizedRole === "assistant") {
       const parts: Array<Record<string, unknown>> = []
       // Replay signed thinking block on Claude via Antigravity when available
       if (isClaudeModel && m.thinking && m.thinkingSignature) {
@@ -1169,6 +1293,14 @@ function buildGeminiBody(
     }
   }
 
+  if (systemTexts.length === 0 && req.systemBlocks && req.systemBlocks.length > 0) {
+    for (const blk of req.systemBlocks) {
+      if (typeof blk.text === "string" && blk.text.trim()) {
+        systemTexts.push(blk.text.trim())
+      }
+    }
+  }
+
   const body: Record<string, unknown> = {
     contents,
     generationConfig: {
@@ -1191,6 +1323,19 @@ function buildGeminiBody(
         })),
       },
     ]
+    if (req.toolChoice) {
+      if (req.toolChoice === "auto") {
+        body.toolConfig = { functionCallingConfig: { mode: "AUTO" } }
+      } else if (req.toolChoice === "none") {
+        body.toolConfig = { functionCallingConfig: { mode: "NONE" } }
+      } else if (req.toolChoice === "required") {
+        body.toolConfig = { functionCallingConfig: { mode: "ANY" } }
+      } else if (typeof req.toolChoice === "object" && req.toolChoice.name) {
+        body.toolConfig = {
+          functionCallingConfig: { mode: "ANY", allowedFunctionNames: [req.toolChoice.name] },
+        }
+      }
+    }
   }
   return body
 }
@@ -1230,6 +1375,17 @@ function buildUpstreamRequest(
 
   if (family === "anthropic") {
     headers["anthropic-version"] = "2023-06-01"
+    const betaTokens = new Set<string>()
+    const addBeta = (raw?: string) => {
+      if (!raw) return
+      for (const part of raw.split(",")) {
+        const trimmed = part.trim()
+        if (trimmed) betaTokens.add(trimmed)
+      }
+    }
+    addBeta(headers["anthropic-beta"] || headers["Anthropic-Beta"])
+
+    const isPlainApiKey = account.provider !== "zcode" && Boolean(account.credentials.apiKey)
     if (account.provider === "zcode") {
       const zToken = account.credentials.accessToken || account.credentials.apiKey || ""
       if (zToken) {
@@ -1240,8 +1396,23 @@ function buildUpstreamRequest(
       headers["x-api-key"] = account.credentials.apiKey
     } else if (account.credentials.accessToken) {
       headers.Authorization = `Bearer ${account.credentials.accessToken}`
-      headers["anthropic-beta"] = "oauth-2025-04-20,interleaved-thinking-2025-05-14"
+      addBeta("oauth-2025-04-20,interleaved-thinking-2025-05-14")
     }
+
+    if (req.anthropicBeta) {
+      for (const part of req.anthropicBeta.split(",")) {
+        const trimmed = part.trim()
+        if (!trimmed) continue
+        // Never send oauth-* beta header when authenticating via plain API key
+        if (isPlainApiKey && /^oauth-/i.test(trimmed)) continue
+        betaTokens.add(trimmed)
+      }
+    }
+    if (betaTokens.size > 0) {
+      delete headers["Anthropic-Beta"]
+      headers["anthropic-beta"] = Array.from(betaTokens).join(",")
+    }
+
     const anthUrl = baseUrl.endsWith("/v1/messages")
       ? baseUrl
       : baseUrl.endsWith("/v1")
@@ -1265,7 +1436,10 @@ function buildUpstreamRequest(
       /thinking|gemini-4|gemini-3|gemini-2\.5-(pro|flash(?!-lite))|claude-(opus|sonnet)/i.test(upstreamModel)
     const genCfg = (geminiPayload.generationConfig as Record<string, unknown>) || {}
 
-    if (hasEffortSuffix && !/gpt-oss/i.test(upstreamModel)) {
+    if (req.thinkingMode === "disabled") {
+      delete genCfg.thinkingConfig
+      geminiPayload.generationConfig = genCfg
+    } else if (hasEffortSuffix && !/gpt-oss/i.test(upstreamModel)) {
       if (isClaudeOnVertex) {
         const effMatch = /-(minimal|extra-low|low|medium|high|xhigh|max)$/i.exec(upstreamModel)?.[1]?.toLowerCase()
         const claudeBudget: Record<string, number> = {
@@ -1290,6 +1464,20 @@ function buildUpstreamRequest(
         }
       } else {
         genCfg.thinkingConfig = { includeThoughts: true }
+      }
+      geminiPayload.generationConfig = genCfg
+    } else if (!hasEffortSuffix && req.thinkingBudget && req.thinkingBudget > 0 && isThinkingCapable) {
+      const budget = Math.max(1024, req.thinkingBudget)
+      genCfg.thinkingConfig = {
+        includeThoughts: true,
+        thinkingBudget: budget,
+      }
+      if (isClaudeOnVertex) {
+        delete genCfg.temperature
+        delete genCfg.topP
+        if (typeof genCfg.maxOutputTokens === "number" && genCfg.maxOutputTokens <= budget) {
+          genCfg.maxOutputTokens = budget + 4096
+        }
       }
       geminiPayload.generationConfig = genCfg
     } else if (!hasEffortSuffix && req.reasoningEffort && isThinkingCapable) {
@@ -1390,6 +1578,16 @@ function isLoopbackHttpUrl(rawUrl: string): boolean {
   return isLocalOrLanUrl(rawUrl)
 }
 
+function resolveEffectiveSignal(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined {
+  if (a && b && a !== b) {
+    if (typeof AbortSignal.any === "function") {
+      return AbortSignal.any([a, b])
+    }
+    return a
+  }
+  return a ?? b
+}
+
 export async function invokeUpstreamChat(params: {
   account: AccountRecord
   request: CanonicalChatRequest
@@ -1413,6 +1611,7 @@ export async function invokeUpstreamChat(params: {
   rateLimit?: AccountRateLimitSnapshot
 }> {
   const started = Date.now()
+  const effectiveSignal = resolveEffectiveSignal(params.signal, params.request.signal)
   let built = buildUpstreamRequest(params.account, params.request, params.resolvedModel, false)
   if (params.transformBuiltRequest) {
     built = { ...built, ...(await params.transformBuiltRequest(built)) }
@@ -1436,7 +1635,7 @@ export async function invokeUpstreamChat(params: {
       headers: built.headers,
       body: built.body,
       timeoutMs: 120_000,
-      signal: params.signal,
+      signal: effectiveSignal,
       preferredProxyMode: directLoopback ? "direct" : params.account.proxyMode,
       preferredProxyId: directLoopback ? null : params.account.proxyId,
       stickyProxyId: directLoopback ? null : params.account.quota.stickyProxyId,
@@ -1456,14 +1655,14 @@ export async function invokeUpstreamChat(params: {
       msgLower.includes("all proxy") ||
       msgLower.includes("failover budget") ||
       /уникальным выходным ip|уникальным ip|1 ip не может обслуживать|1 ip может обслуживать/i.test(msgLower)
-    if (!altUrl || params.signal?.aborted || isProxyPoolExhausted) throw err
+    if (!altUrl || effectiveSignal?.aborted || isProxyPoolExhausted) throw err
     fetchRes = await params.proxies.routedFetch(altUrl, {
       method: "POST",
       headers: built.headers,
       body: built.body,
       timeoutMs: 120_000,
       failoverBudgetMs: 10_000,
-      signal: params.signal,
+      signal: effectiveSignal,
       preferredProxyMode: params.account.proxyMode,
       preferredProxyId: params.account.proxyId,
       stickyProxyId: params.account.quota.stickyProxyId,
@@ -1495,6 +1694,8 @@ export async function invokeUpstreamChat(params: {
   let content = ""
   let thinking = ""
   let thinkingSignature = ""
+  const redactedThinking: string[] = []
+  const thinkingBlocks: CanonicalThinkingBlock[] = []
   const toolCalls: CanonicalToolCall[] = []
   let finishReason: CanonicalChatResponse["finishReason"] = "stop"
   const usage: CanonicalUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 }
@@ -1539,8 +1740,14 @@ export async function invokeUpstreamChat(params: {
     const blocks = (json.content as Array<Record<string, unknown>>) || []
     for (const b of blocks) {
       if (b.type === "thinking") {
-        if (typeof b.thinking === "string") thinking += b.thinking
-        if (typeof b.signature === "string" && b.signature) thinkingSignature = b.signature
+        const tText = typeof b.thinking === "string" ? b.thinking : ""
+        const sig = typeof b.signature === "string" && b.signature ? b.signature : undefined
+        if (tText) thinking += tText
+        if (sig) thinkingSignature = sig
+        thinkingBlocks.push({ type: "thinking", thinking: tText, ...(sig ? { signature: sig } : {}) })
+      } else if (b.type === "redacted_thinking" && typeof b.data === "string" && b.data) {
+        redactedThinking.push(b.data)
+        thinkingBlocks.push({ type: "redacted_thinking", data: b.data })
       }
       if (b.type === "text" && typeof b.text === "string") content += b.text
       if (b.type === "tool_use") {
@@ -1590,7 +1797,9 @@ export async function invokeUpstreamChat(params: {
         })
       }
     }
-    finishReason = toolCalls.length > 0 ? "tool_calls" : "stop"
+    const gemFinish = String(cand?.finishReason || "")
+    finishReason =
+      toolCalls.length > 0 ? "tool_calls" : gemFinish === "MAX_TOKENS" ? "length" : "stop"
     const u = (inner.usageMetadata as Record<string, unknown>) || {}
     usage.inputTokens = Number(u.promptTokenCount || 0)
     usage.outputTokens = Number(u.candidatesTokenCount || 0) + Number(u.thoughtsTokenCount || 0)
@@ -1612,6 +1821,8 @@ export async function invokeUpstreamChat(params: {
       content,
       thinking: thinking || undefined,
       thinkingSignature: thinkingSignature || undefined,
+      redactedThinking: redactedThinking.length > 0 ? redactedThinking : undefined,
+      thinkingBlocks: thinkingBlocks.length > 0 ? thinkingBlocks : undefined,
       toolCalls,
       finishReason,
       usage,
@@ -1643,6 +1854,7 @@ export async function* streamUpstreamChat(params: {
   { usage: CanonicalUsage; route: ResolvedRoute; rateLimit?: AccountRateLimitSnapshot },
   void
 > {
+  const effectiveSignal = resolveEffectiveSignal(params.signal, params.request.signal)
   let built = buildUpstreamRequest(params.account, params.request, params.resolvedModel, true)
   if (params.transformBuiltRequest) {
     built = { ...built, ...(await params.transformBuiltRequest(built)) }
@@ -1666,7 +1878,7 @@ export async function* streamUpstreamChat(params: {
       headers: built.headers,
       body: built.body,
       timeoutMs: 180_000,
-      signal: params.signal,
+      signal: effectiveSignal,
       preferredProxyMode: directLoopback ? "direct" : params.account.proxyMode,
       preferredProxyId: directLoopback ? null : params.account.proxyId,
       stickyProxyId: directLoopback ? null : params.account.quota.stickyProxyId,
@@ -1686,14 +1898,14 @@ export async function* streamUpstreamChat(params: {
       msgLower.includes("all proxy") ||
       msgLower.includes("failover budget") ||
       /уникальным выходным ip|уникальным ip|1 ip не может обслуживать|1 ip может обслуживать/i.test(msgLower)
-    if (!altUrl || params.signal?.aborted || isProxyPoolExhausted) throw err
+    if (!altUrl || effectiveSignal?.aborted || isProxyPoolExhausted) throw err
     fetchRes = await params.proxies.routedFetch(altUrl, {
       method: "POST",
       headers: built.headers,
       body: built.body,
       timeoutMs: 180_000,
       failoverBudgetMs: 10_000,
-      signal: params.signal,
+      signal: effectiveSignal,
       preferredProxyMode: params.account.proxyMode,
       preferredProxyId: params.account.proxyId,
       stickyProxyId: params.account.quota.stickyProxyId,
@@ -1745,6 +1957,7 @@ export async function* streamUpstreamChat(params: {
   const decoder = new TextDecoder()
   let buffer = ""
   let toolIndexCounter = 0
+  const anthropicBlockToToolIdx = new Map<number, number>()
   let lastThoughtSignature: string | undefined
 
   while (true) {
@@ -1813,28 +2026,49 @@ export async function* streamUpstreamChat(params: {
         const evType = String(parsed.type || "")
         if (evType === "content_block_start") {
           const cb = (parsed.content_block as Record<string, unknown>) || {}
+          const blockIdx = typeof parsed.index === "number" ? parsed.index : Number(parsed.index ?? 0)
           if (cb.type === "tool_use") {
             finishReason = "tool_calls"
+            const mappedToolIdx = toolIndexCounter++
+            anthropicBlockToToolIdx.set(blockIdx, mappedToolIdx)
             yield {
               type: "tool_call_delta",
-              index: Number(parsed.index ?? toolIndexCounter++),
+              index: mappedToolIdx,
               id: String(cb.id || generateId("toolu")),
               name: String(cb.name || ""),
               argumentsDelta: "",
             }
+          } else if (cb.type === "redacted_thinking" && typeof cb.data === "string" && cb.data) {
+            yield {
+              type: "thinking",
+              delta: "",
+              thinkingIndex: blockIdx,
+              redactedThinkingData: cb.data,
+            }
           }
         } else if (evType === "content_block_delta") {
           const delta = (parsed.delta as Record<string, unknown>) || {}
+          const blockIdx = typeof parsed.index === "number" ? parsed.index : Number(parsed.index ?? 0)
           if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
-            yield { type: "thinking", delta: delta.thinking }
+            yield { type: "thinking", delta: delta.thinking, thinkingIndex: blockIdx }
           } else if (delta.type === "signature_delta" && typeof delta.signature === "string") {
-            yield { type: "thinking_signature", signature: delta.signature, isDelta: true }
+            yield {
+              type: "thinking_signature",
+              signature: delta.signature,
+              isDelta: true,
+              thinkingIndex: blockIdx,
+            }
           } else if (delta.type === "text_delta" && typeof delta.text === "string") {
             yield { type: "text", delta: delta.text }
           } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
+            let mappedToolIdx = anthropicBlockToToolIdx.get(blockIdx)
+            if (mappedToolIdx === undefined) {
+              mappedToolIdx = toolIndexCounter++
+              anthropicBlockToToolIdx.set(blockIdx, mappedToolIdx)
+            }
             yield {
               type: "tool_call_delta",
-              index: Number(parsed.index ?? 0),
+              index: mappedToolIdx,
               argumentsDelta: delta.partial_json,
             }
           }
@@ -1843,11 +2077,27 @@ export async function* streamUpstreamChat(params: {
           const u = (m.usage as Record<string, unknown>) || {}
           const cacheRead = Number(u.cache_read_input_tokens || 0)
           const cacheCreate = Number(u.cache_creation_input_tokens || 0)
-          usage.inputTokens = Number(u.input_tokens || 0) + cacheRead + cacheCreate || usage.inputTokens
+          const totalIn = Number(u.input_tokens || 0) + cacheRead + cacheCreate
+          if (totalIn > 0) usage.inputTokens = totalIn
           if (cacheRead > 0) usage.cachedTokens = cacheRead
           if (cacheCreate > 0) usage.cacheWriteTokens = cacheCreate
+          const initialOut = Number(u.output_tokens || 0)
+          if (initialOut > 0) usage.outputTokens = initialOut
+          if (totalIn > 0 || cacheRead > 0 || cacheCreate > 0) {
+            yield { type: "usage", usage: { ...usage } }
+          }
         } else if (evType === "message_delta") {
           const u = (parsed.usage as Record<string, unknown>) || {}
+          const deltaCacheRead = Number(u.cache_read_input_tokens || 0)
+          const deltaCacheCreate = Number(u.cache_creation_input_tokens || 0)
+          if (deltaCacheRead > 0) usage.cachedTokens = deltaCacheRead
+          if (deltaCacheCreate > 0) usage.cacheWriteTokens = deltaCacheCreate
+          const deltaRawIn = Number(u.input_tokens || 0)
+          if (deltaRawIn > 0 || deltaCacheRead > 0 || deltaCacheCreate > 0) {
+            const totalIn =
+              deltaRawIn + (usage.cachedTokens || 0) + (usage.cacheWriteTokens || 0)
+            if (totalIn > usage.inputTokens) usage.inputTokens = totalIn
+          }
           usage.outputTokens = Number(u.output_tokens || usage.outputTokens)
           const delta = (parsed.delta as Record<string, unknown>) || {}
           if (delta.stop_reason === "tool_use") finishReason = "tool_calls"
@@ -1857,6 +2107,9 @@ export async function* streamUpstreamChat(params: {
       } else {
         const inner = (parsed.response as Record<string, unknown>) || parsed
         const cand = (inner.candidates as Array<Record<string, unknown>> | undefined)?.[0]
+        if (cand?.finishReason === "MAX_TOKENS" && finishReason !== "tool_calls") {
+          finishReason = "length"
+        }
         const parts = ((cand?.content as Record<string, unknown> | undefined)?.parts as Array<Record<string, unknown>>) || []
         for (const p of parts) {
           const partSig =

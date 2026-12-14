@@ -535,32 +535,29 @@ export default {
     }
   })
 
-  it("5. Correctly classifies Claude Code repos with root plugin.json + SKILL.md (never mislabels as Lessgravity)", () => {
-    const claudeRepo = parsePluginFiles({
-      "plugin.json": JSON.stringify({ name: "ponytail", version: "1.0.0" }),
+  it("5. Parses native Lessgravity plugins cleanly (ignoring legacy Claude-only files, using README & package.json fallbacks)", () => {
+    const repoWithSkills = parsePluginFiles({
+      "lessgravity-plugin.json": JSON.stringify({ name: "ponytail", version: "1.0.0" }),
       "skills/ponytail/SKILL.md": "---\nname: ponytail\ndescription: Lazy senior dev mode\n---\n# Body",
       "skills/ponytail-review/SKILL.md": "---\nname: ponytail-review\ndescription: Diff review\n---\n# Review",
-      "CLAUDE.md": "# Always keep diffs small",
+      "rules/style.md": "# Always keep diffs small",
+      "CLAUDE.md": "# Legacy Claude file ignored in native Lessgravity core",
     })
-    assert.equal(claudeRepo.format, "claude-code")
-    assert.equal(claudeRepo.skills.length, 2)
-    assert.equal(claudeRepo.rules.length, 1)
-    assert.equal(claudeRepo.description, "Lazy senior dev mode")
-    assert.ok(!/(?:Lessgravity|Claude Code) plugin/i.test(claudeRepo.description))
+    assert.equal(repoWithSkills.format, "lessgravity")
+    assert.equal(repoWithSkills.skills.length, 2)
+    assert.equal(repoWithSkills.rules.length, 1)
+    assert.equal(repoWithSkills.description, "Lazy senior dev mode")
+    assert.ok(!/(?:Lessgravity|Claude Code) plugin/i.test(repoWithSkills.description))
 
-    const claudeWithReadme = parsePluginFiles({
-      "plugin.json": JSON.stringify({ name: "ponytail", version: "1.0.0" }),
+    const withReadmeAndPkg = parsePluginFiles({
+      "plugin.json": JSON.stringify({ name: "ponytail" }),
+      "package.json": JSON.stringify({ name: "ponytail", version: "2.3.0" }),
       "README.md": "# Ponytail\n\n[![CI](https://example.com/ci.svg)](https://example.com)\n\nSmart developer workflow toolkit for concise code reviews.\n",
       "skills/one/SKILL.md": "---\nname: one\ndescription: First skill\n---\n# One",
-      "skills/two/SKILL.md": "---\nname: two\ndescription: Second skill\n---\n# Two",
     })
-    assert.equal(claudeWithReadme.description, "Smart developer workflow toolkit for concise code reviews.")
-
-    const claudePluginDir = parsePluginFiles({
-      ".claude-plugin/plugin.json": JSON.stringify({ name: "team-skills", version: "2.0" }),
-      "skills/audit/SKILL.md": "---\nname: audit\ndescription: Repo audit\n---\n# Audit",
-    })
-    assert.equal(claudePluginDir.format, "claude-code")
+    assert.equal(withReadmeAndPkg.format, "lessgravity")
+    assert.equal(withReadmeAndPkg.version, "2.3.0")
+    assert.equal(withReadmeAndPkg.description, "Smart developer workflow toolkit for concise code reviews.")
 
     const nativeLessgravity = parsePluginFiles({
       "lessgravity-plugin.json": JSON.stringify({

@@ -532,6 +532,41 @@ export class EngineDatabase {
         updated_at TEXT NOT NULL,
         PRIMARY KEY (plugin_id, scope_user_id, key)
       );
+
+      CREATE TABLE IF NOT EXISTS installed_harnesses (
+        id TEXT PRIMARY KEY,
+        install_status TEXT NOT NULL DEFAULT 'not_installed',
+        install_error TEXT DEFAULT '',
+        installed_version TEXT DEFAULT '',
+        latest_version TEXT DEFAULT '',
+        update_available INTEGER NOT NULL DEFAULT 0,
+        binary_path TEXT DEFAULT '',
+        install_progress INTEGER,
+        installed_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS harness_plugins (
+        id TEXT PRIMARY KEY,
+        harness_id TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        name TEXT NOT NULL,
+        version TEXT NOT NULL DEFAULT '1.0',
+        description TEXT NOT NULL DEFAULT '',
+        author TEXT NOT NULL DEFAULT '',
+        icon_url TEXT DEFAULT '',
+        source_url TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        install_path TEXT NOT NULL DEFAULT '',
+        installed_commit_sha TEXT DEFAULT '',
+        latest_version TEXT DEFAULT '',
+        update_available INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (harness_id, slug)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_harness_plugins_harness ON harness_plugins(harness_id, enabled);
     `)
 
     // Idempotent forward migrations for existing PostgreSQL deployments
@@ -712,7 +747,8 @@ export class EngineDatabase {
       })
     }
 
-    // Backfill historical request_logs rows that had estimated_cost_usd = 0 despite real token usage
+    // Backfill historical PAYG request_logs rows that had estimated_cost_usd = 0 despite real token usage.
+    // Excludes subscription/local providers and bounds batch size so boot never scans millions of $0 rows.
     const zeroCostRows = await this.query<{
       id: string
       resolved_model: string
@@ -723,7 +759,11 @@ export class EngineDatabase {
     }>(
       `SELECT id, resolved_model, provider, input_tokens, output_tokens, cached_tokens
        FROM request_logs
-       WHERE estimated_cost_usd = 0 AND (input_tokens > 0 OR output_tokens > 0)`
+       WHERE estimated_cost_usd = 0
+         AND cost_source != 'subscription'
+         AND provider NOT IN ('antigravity', 'claude', 'codex', 'copilot', 'gemini', 'zcode', 'custom_openai')
+         AND (input_tokens > 0 OR output_tokens > 0)
+       LIMIT 500`
     )
     for (const r of zeroCostRows) {
       const cost = isSubscriptionBilling(r.provider as ProviderId)

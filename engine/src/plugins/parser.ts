@@ -1,3 +1,4 @@
+import { extractReadmeSummary, isGenericDescription } from "./github-meta.js"
 import type {
   PluginAgentDef,
   PluginCapability,
@@ -20,6 +21,9 @@ import type {
   PluginUiConfig,
 } from "./types.js"
 
+export { extractReadmeSummary, isGenericDescription }
+export const isGenericPluginDescription = isGenericDescription
+
 const VALID_RUNTIMES = new Set<PluginRuntimeTarget>(["sandbox", "server", "desktop", "cross-platform"])
 const VALID_SCOPES = new Set<PluginInstallScope>(["user", "global"])
 const VALID_CAPABILITIES = new Set<PluginCapability>([
@@ -36,16 +40,97 @@ const VALID_PERMISSIONS = new Set<PluginPermission>([
   "sessions:write",
   "messages:send",
   "models:read",
-  "accounts:read",
   "providers:intercept",
   "events:subscribe",
   "network:outbound",
   "storage:kv",
   "routes:register",
   "desktop:assets",
-  "desktop:sidecar",
-  "sandbox:exec",
 ])
+
+const LOCAL_ICON_CANDIDATES = [
+  "icon.svg",
+  "icon.png",
+  "logo.svg",
+  "logo.png",
+  "assets/icon.svg",
+  "assets/icon.png",
+  "assets/logo.svg",
+  "assets/logo.png",
+] as const
+
+const SAFE_DATA_IMAGE_RE =
+  /^data:image\/(?:png|jpeg|jpg|gif|webp|svg\+xml|x-icon|vnd\.microsoft\.icon)[;,]/i
+const MAX_LOCAL_ICON_BYTES = 64 * 1024
+
+function isSafeExternalIconUrl(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > MAX_LOCAL_ICON_BYTES * 2) return false
+  if (SAFE_DATA_IMAGE_RE.test(trimmed)) return true
+  if (/^https:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed)
+      return parsed.protocol === "https:"
+    } catch {
+      return false
+    }
+  }
+  return false
+}
+
+function localFileToIconDataUrl(relPath: string, content: string): string | null {
+  if (!content || Buffer.byteLength(content, "utf8") > MAX_LOCAL_ICON_BYTES) return null
+  const trimmed = content.trim()
+  if (!trimmed) return null
+  if (SAFE_DATA_IMAGE_RE.test(trimmed)) return trimmed
+
+  const lower = relPath.toLowerCase()
+  if (lower.endsWith(".svg")) {
+    if (!/<svg[\s>]/i.test(trimmed)) return null
+    if (/<script\b|javascript:/i.test(trimmed)) return null
+    return `data:image/svg+xml;base64,${Buffer.from(trimmed, "utf8").toString("base64")}`
+  }
+  if (lower.endsWith(".png")) {
+    const compact = trimmed.replace(/\s+/g, "")
+    if (/^iVBORw0KGgo[A-Za-z0-9+/=]+$/.test(compact)) {
+      return `data:image/png;base64,${compact}`
+    }
+    if (content.startsWith("\x89PNG\r\n\x1a\n")) {
+      return `data:image/png;base64,${Buffer.from(content, "latin1").toString("base64")}`
+    }
+    return null
+  }
+  return null
+}
+
+function resolveLocalIconFromFiles(normFiles: Map<string, string>, manifestIconRaw?: string): string | null {
+  const rawIcon = typeof manifestIconRaw === "string" ? manifestIconRaw.trim() : ""
+  if (rawIcon && isSafeExternalIconUrl(rawIcon)) {
+    return rawIcon
+  }
+
+  const lowerMap = new Map<string, { path: string; content: string }>()
+  for (const [p, c] of normFiles.entries()) {
+    lowerMap.set(p.toLowerCase(), { path: p, content: c })
+  }
+
+  if (rawIcon && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawIcon) && !rawIcon.includes("\0")) {
+    const cleaned = rawIcon.replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "").toLowerCase()
+    const hit = lowerMap.get(cleaned)
+    if (hit) {
+      const dataUrl = localFileToIconDataUrl(hit.path, hit.content)
+      if (dataUrl) return dataUrl
+    }
+  }
+
+  for (const candidate of LOCAL_ICON_CANDIDATES) {
+    const hit = lowerMap.get(candidate)
+    if (!hit) continue
+    const dataUrl = localFileToIconDataUrl(hit.path, hit.content)
+    if (dataUrl) return dataUrl
+  }
+  return null
+}
 
 /**
  * Sanitizes relative bundle file paths and enforces safe per-file & total bundle size bounds.
@@ -293,8 +378,8 @@ export function resolvePluginPlatformMeta(input: {
 }
 
 /**
- * Lightweight, zero-dependency YAML frontmatter parser for Claude Code `SKILL.md`,
- * `commands/*.md`, and `agents/*.md` files.
+ * Lightweight, zero-dependency YAML frontmatter parser for native plugin `SKILL.md`,
+ * `rules/*.md`, and `agents/*.md` files.
  */
 export function parseMarkdownFrontmatter(raw: string): {
   frontmatter: Record<string, unknown>
@@ -479,55 +564,6 @@ export function dedupePluginItemsById<T extends { id: string; content?: string }
   return Array.from(byId.values())
 }
 
-const GENERIC_PLUGIN_DESC_RE =
-  /^(?:(?:claude\s*code|lessgravity)\s+plugin|плагин\s+(?:claude\s*code|lessgravity))\s*\(/i
-
-export function isGenericPluginDescription(desc: string | null | undefined): boolean {
-  const s = String(desc || "").trim()
-  if (!s) return true
-  return GENERIC_PLUGIN_DESC_RE.test(s)
-}
-
-export function extractReadmeSummary(markdown: string | null | undefined): string {
-  if (!markdown) return ""
-  const lines = markdown.replace(/\r\n/g, "\n").split("\n")
-  let inCodeBlock = false
-  const paragraphLines: string[] = []
-  for (const raw of lines) {
-    const trimmed = raw.trim()
-    if (trimmed.startsWith("```")) {
-      inCodeBlock = !inCodeBlock
-      continue
-    }
-    if (inCodeBlock) continue
-    if (!trimmed) {
-      if (paragraphLines.length > 0) break
-      continue
-    }
-    if (
-      trimmed.startsWith("#") ||
-      trimmed.startsWith("![") ||
-      trimmed.startsWith("[![") ||
-      trimmed.startsWith("<") ||
-      /^[-*_]{3,}$/.test(trimmed) ||
-      trimmed.startsWith(">")
-    ) {
-      if (paragraphLines.length > 0) break
-      continue
-    }
-    paragraphLines.push(
-      trimmed
-        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-        .replace(/[`*_~]+/g, "")
-        .trim()
-    )
-    if (paragraphLines.join(" ").length >= 220) break
-  }
-  const summary = paragraphLines.join(" ").replace(/\s+/g, " ").trim()
-  if (!summary) return ""
-  return summary.length > 260 ? `${summary.slice(0, 257).trimEnd()}...` : summary
-}
-
 export function derivePluginDescription(params: {
   manifestDescription?: string | null
   name?: string
@@ -537,12 +573,12 @@ export function derivePluginDescription(params: {
   rules?: Array<{ title?: string; content?: string }>
 }): string {
   const direct = String(params.manifestDescription || "").trim()
-  if (direct && !isGenericPluginDescription(direct)) {
+  if (direct && !isGenericDescription(direct)) {
     return direct
   }
 
-  const fromReadme = extractReadmeSummary(params.readmeContent)
-  if (fromReadme && !isGenericPluginDescription(fromReadme)) {
+  const fromReadme = extractReadmeSummary(params.readmeContent || "")
+  if (fromReadme && !isGenericDescription(fromReadme)) {
     return fromReadme
   }
 
@@ -563,7 +599,7 @@ export function derivePluginDescription(params: {
 
   const rules = params.rules || []
   for (const r of rules) {
-    const fromRule = extractReadmeSummary(r.content)
+    const fromRule = extractReadmeSummary(r.content || "")
     if (fromRule) return fromRule
     if (r.title?.trim()) return r.title.trim()
   }
@@ -595,10 +631,10 @@ export function buildDefaultSettingsValues(
 }
 
 /**
- * Parses a directory/file map from EITHER:
- *  - Claude Code plugin layout (`.claude-plugin/plugin.json`, `skills/<name>/SKILL.md`, `commands/*.md`, `agents/*.md`, `.mcp.json`, `hooks/hooks.json`, `CLAUDE.md`)
- *  - Lessgravity native plugin layout (`lessgravity-plugin.json`, `skills/*`, `rules/*`)
- *  - A single standalone `SKILL.md` file
+ * Parses a native Lessgravity plugin directory/file map:
+ *  - `lessgravity-plugin.json` (or fallback `plugin.json` / `package.json`)
+ *  - Native Vanilla components: `skills/<name>/SKILL.md`, `rules/*.md`, `agents/*.md`,
+ *    `.mcp.json` / `mcp.json`, `hooks/hooks.json`, `engine`, `desktop`, `ui`, `settingsSchema`
  */
 export function parsePluginFiles(
   files: Record<string, string>,
@@ -609,6 +645,12 @@ export function parsePluginFiles(
   version: string
   description: string
   author: string
+  iconUrl: string | null
+  manifestHasExplicitName: boolean
+  manifestHasExplicitVersion: boolean
+  manifestDescription: string
+  manifestAuthor: string
+  readmeSummary: string
   format: PluginFormat
   runtime: PluginRuntimeTarget
   allowedScopes: PluginInstallScope[]
@@ -627,60 +669,45 @@ export function parsePluginFiles(
   const cleanFiles = sanitizePluginFiles(files)
   const normFiles = new Map<string, string>(Object.entries(cleanFiles))
 
-  let format: PluginFormat = "claude-code"
+  const format: PluginFormat = "lessgravity"
   let rawManifest: Record<string, unknown> = {}
+  let pkgManifest: Record<string, unknown> = {}
 
   const explicitLgManifestRaw = normFiles.get("lessgravity-plugin.json")
   const genericPluginManifestRaw = normFiles.get("plugin.json")
-  const claudeManifestRaw = normFiles.get(".claude-plugin/plugin.json")
+  const packageJsonRaw = normFiles.get("package.json")
 
-  const hasLessgravityManifestKeys = (m: Record<string, unknown>): boolean =>
-    Boolean(
-      m &&
-        (m.runtime !== undefined ||
-          m.engine !== undefined ||
-          m.desktop !== undefined ||
-          m.allowedScopes !== undefined ||
-          m.settingsSchema !== undefined ||
-          m.minEngineVersion !== undefined ||
-          m.minClientVersion !== undefined)
-    )
-
-  const hasClaudeLayoutFiles = Array.from(normFiles.keys()).some(
-    (key) =>
-      /(^|\/)SKILL\.md$/i.test(key) ||
-      key.startsWith("commands/") ||
-      key.startsWith("agents/") ||
-      key === ".mcp.json" ||
-      key === "hooks/hooks.json" ||
-      key === "CLAUDE.md" ||
-      key === "AGENTS.md" ||
-      key === ".claude-plugin/plugin.json"
-  )
+  if (packageJsonRaw) {
+    try {
+      const parsedPkg = JSON.parse(packageJsonRaw)
+      if (parsedPkg && typeof parsedPkg === "object" && !Array.isArray(parsedPkg)) {
+        pkgManifest = parsedPkg as Record<string, unknown>
+      }
+    } catch {
+      pkgManifest = {}
+    }
+  }
 
   if (explicitLgManifestRaw) {
-    format = "lessgravity"
     try {
-      rawManifest = JSON.parse(explicitLgManifestRaw) as Record<string, unknown>
-    } catch {
-      rawManifest = {}
-    }
-  } else if (claudeManifestRaw) {
-    format = "claude-code"
-    try {
-      rawManifest = JSON.parse(claudeManifestRaw) as Record<string, unknown>
+      const parsed = JSON.parse(explicitLgManifestRaw)
+      rawManifest = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {}
     } catch {
       rawManifest = {}
     }
   } else if (genericPluginManifestRaw) {
     try {
-      rawManifest = JSON.parse(genericPluginManifestRaw) as Record<string, unknown>
+      const parsed = JSON.parse(genericPluginManifestRaw)
+      rawManifest = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {}
     } catch {
       rawManifest = {}
     }
-    format = hasLessgravityManifestKeys(rawManifest) && !hasClaudeLayoutFiles ? "lessgravity" : "claude-code"
-  } else {
-    format = hasClaudeLayoutFiles ? "claude-code" : "lessgravity"
+  } else if (packageJsonRaw) {
+    rawManifest = pkgManifest
   }
 
   const skills: PluginSkill[] = []
@@ -689,7 +716,7 @@ export function parsePluginFiles(
   const mcpServers: PluginMcpServer[] = []
   const hooks: PluginHookDef[] = []
 
-  // 1. Parse skills/*/SKILL.md (and root SKILL.md) + Claude Code commands/*.md
+  // 1. Parse native Vanilla skills/*/SKILL.md (and root SKILL.md), agents/*.md, rules/*.md
   for (const [path, content] of normFiles.entries()) {
     if (/(^|\/)SKILL\.md$/i.test(path)) {
       const { frontmatter, body } = parseMarkdownFrontmatter(content)
@@ -718,19 +745,6 @@ export function parsePluginFiles(
         sourcePath: path,
         enabled: true,
       })
-    } else if (/^commands\/[^/]+\.md$/i.test(path)) {
-      const { frontmatter, body } = parseMarkdownFrontmatter(content)
-      const baseName = path.replace(/^commands\//i, "").replace(/\.md$/i, "")
-      const name = String(frontmatter.name || baseName).trim()
-      skills.push({
-        id: slugifyPluginName(`cmd-${name}`),
-        name,
-        description: String(frontmatter.description || `Claude command /${baseName}`).trim(),
-        content: body || content,
-        command: `/${baseName}`,
-        sourcePath: path,
-        enabled: true,
-      })
     } else if (/^agents\/[^/]+\.md$/i.test(path)) {
       const { frontmatter, body } = parseMarkdownFrontmatter(content)
       const baseName = path.replace(/^agents\//i, "").replace(/\.md$/i, "")
@@ -743,7 +757,7 @@ export function parsePluginFiles(
         model: typeof frontmatter.model === "string" ? frontmatter.model : undefined,
         tools: Array.isArray(frontmatter.tools) ? (frontmatter.tools as string[]) : undefined,
       })
-    } else if (/^rules\/[^/]+\.md$/i.test(path) || path === "CLAUDE.md" || path === "AGENTS.md") {
+    } else if (/^rules\/[^/]+\.md$/i.test(path)) {
       const { frontmatter, body } = parseMarkdownFrontmatter(content)
       const title = String(frontmatter.title || path.replace(/^rules\//i, "").replace(/\.md$/i, "")).trim()
       rules.push({
@@ -756,7 +770,7 @@ export function parsePluginFiles(
     }
   }
 
-  // 2. Parse .mcp.json (Claude Code & standard MCP config)
+  // 2. Parse .mcp.json / mcp.json (if declared in native plugin)
   const mcpRaw = normFiles.get(".mcp.json") || normFiles.get("mcp.json")
   if (mcpRaw) {
     try {
@@ -781,7 +795,7 @@ export function parsePluginFiles(
     }
   }
 
-  // 3. Parse hooks/hooks.json (Claude Code hooks format)
+  // 3. Parse hooks/hooks.json (if declared in native plugin)
   const hooksRaw = normFiles.get("hooks/hooks.json")
   if (hooksRaw) {
     try {
@@ -845,14 +859,23 @@ export function parsePluginFiles(
   const uniqueRules = dedupePluginItemsById(rules)
   const uniqueAgents = dedupePluginItemsById(agents)
 
+  const manifestName = String(rawManifest.name || "").trim()
+  const manifestHasExplicitName = Boolean(manifestName)
   const name =
-    String(rawManifest.name || "").trim() ||
+    manifestName ||
     (uniqueSkills.length === 1 ? uniqueSkills[0].name : "") ||
     fallbackName ||
     "Untitled Plugin"
-  const version = String(rawManifest.version || "1.0").trim()
-  const author = normalizeAuthor(rawManifest.author)
+
+  const manifestVersion = String(rawManifest.version ?? "").trim()
+  const pkgVersion = String(pkgManifest.version ?? "").trim()
+  const manifestHasExplicitVersion = Boolean(manifestVersion || pkgVersion)
+  const version = manifestVersion || pkgVersion || "1.0"
+
+  const manifestAuthor = normalizeAuthor(rawManifest.author)
+  const author = manifestAuthor || normalizeAuthor(pkgManifest.author)
   const slug = slugifyPluginName(String(rawManifest.id || rawManifest.slug || name))
+
   let readmeContent: string | null = null
   for (const [relPath, content] of normFiles.entries()) {
     if (/^readme\.md$/i.test(relPath)) {
@@ -860,14 +883,24 @@ export function parsePluginFiles(
       break
     }
   }
+  const manifestDescription = String(rawManifest.description || "").trim()
+  const readmeSummary = extractReadmeSummary(readmeContent || "")
   const description = derivePluginDescription({
-    manifestDescription: String(rawManifest.description || ""),
+    manifestDescription,
     name,
     slug,
     readmeContent,
     skills: uniqueSkills,
     rules: uniqueRules,
   })
+
+  const rawManifestIcon =
+    typeof rawManifest.icon === "string"
+      ? rawManifest.icon.trim()
+      : typeof rawManifest.iconUrl === "string"
+        ? rawManifest.iconUrl.trim()
+        : undefined
+  const iconUrl = resolveLocalIconFromFiles(normFiles, rawManifestIcon)
 
   const engineCfg = normalizeEngineConfig(rawManifest.engine)
   const desktopCfg = normalizeDesktopConfig(rawManifest.desktop)
@@ -899,7 +932,7 @@ export function parsePluginFiles(
     repository: typeof rawManifest.repository === "string" ? rawManifest.repository : undefined,
     license: typeof rawManifest.license === "string" ? rawManifest.license : undefined,
     keywords: Array.isArray(rawManifest.keywords) ? rawManifest.keywords.map(String) : undefined,
-    icon: typeof rawManifest.icon === "string" ? rawManifest.icon : undefined,
+    icon: iconUrl || undefined,
     runtime: platformMeta.runtime,
     allowedScopes: platformMeta.allowedScopes,
     capabilities: platformMeta.capabilities,
@@ -910,7 +943,6 @@ export function parsePluginFiles(
     minEngineVersion: typeof rawManifest.minEngineVersion === "string" ? rawManifest.minEngineVersion : undefined,
     minClientVersion: typeof rawManifest.minClientVersion === "string" ? rawManifest.minClientVersion : undefined,
     settingsSchema,
-    ...(format === "claude-code" ? { claudeMetadata: rawManifest } : {}),
   }
 
   return {
@@ -919,6 +951,12 @@ export function parsePluginFiles(
     version,
     description,
     author,
+    iconUrl,
+    manifestHasExplicitName,
+    manifestHasExplicitVersion,
+    manifestDescription,
+    manifestAuthor,
+    readmeSummary,
     format,
     runtime: platformMeta.runtime,
     allowedScopes: platformMeta.allowedScopes,
@@ -959,21 +997,55 @@ export function normalizePluginImportBundle(bundle: PluginImportBundle) {
       ui: uiCfg,
       hasAgentComponents,
     })
+
+    // Precedence: explicit manifest fields win over raw repo/folder fallback values
+    const resolvedName = parsed.manifestHasExplicitName
+      ? parsed.name
+      : bundle.name?.trim() || parsed.name
+    const resolvedVersion = parsed.manifestHasExplicitVersion
+      ? parsed.version
+      : bundle.version?.trim() || parsed.version
+    const resolvedDescription =
+      (parsed.manifestDescription && !isGenericDescription(parsed.manifestDescription)
+        ? parsed.manifestDescription
+        : "") ||
+      (bundle.description?.trim() && !isGenericDescription(bundle.description)
+        ? bundle.description.trim()
+        : "") ||
+      (parsed.readmeSummary && !isGenericDescription(parsed.readmeSummary)
+        ? parsed.readmeSummary
+        : "") ||
+      parsed.description
+    const resolvedAuthor = parsed.manifestAuthor || bundle.author?.trim() || parsed.author
+    const resolvedIconUrl =
+      (typeof bundle.iconUrl === "string" && isSafeExternalIconUrl(bundle.iconUrl)
+        ? bundle.iconUrl.trim()
+        : null) ||
+      parsed.iconUrl ||
+      (typeof mergedManifest.icon === "string" && isSafeExternalIconUrl(mergedManifest.icon)
+        ? mergedManifest.icon.trim()
+        : null) ||
+      null
+
     return {
       slug: slugifyPluginName(bundle.slug || parsed.slug),
-      name: bundle.name?.trim() || parsed.name,
-      version: bundle.version?.trim() || parsed.version,
-      description:
-        (bundle.description?.trim() && !isGenericPluginDescription(bundle.description) ? bundle.description.trim() : "") ||
-        parsed.description,
-      author: bundle.author?.trim() || parsed.author,
-      format: bundle.format || parsed.format,
+      name: resolvedName,
+      version: resolvedVersion,
+      description: resolvedDescription,
+      author: resolvedAuthor,
+      iconUrl: resolvedIconUrl,
+      format: "lessgravity" as PluginFormat,
       runtime: platformMeta.runtime,
       allowedScopes: platformMeta.allowedScopes,
       capabilities: platformMeta.capabilities,
       permissions: platformMeta.permissions,
       manifest: {
         ...mergedManifest,
+        name: resolvedName,
+        version: resolvedVersion,
+        description: resolvedDescription,
+        author: resolvedAuthor,
+        icon: resolvedIconUrl || undefined,
         runtime: platformMeta.runtime,
         allowedScopes: platformMeta.allowedScopes,
         capabilities: platformMeta.capabilities,
@@ -1053,6 +1125,14 @@ export function normalizePluginImportBundle(bundle: PluginImportBundle) {
     skills: dedupedSkills,
     rules: dedupedRules,
   })
+  const resolvedIconUrl =
+    (typeof bundle.iconUrl === "string" && isSafeExternalIconUrl(bundle.iconUrl)
+      ? bundle.iconUrl.trim()
+      : null) ||
+    (typeof bundle.manifest?.icon === "string" && isSafeExternalIconUrl(bundle.manifest.icon)
+      ? bundle.manifest.icon.trim()
+      : null) ||
+    null
 
   const manifest: PluginManifest = {
     id: slug,
@@ -1063,7 +1143,7 @@ export function normalizePluginImportBundle(bundle: PluginImportBundle) {
     homepage: bundle.manifest?.homepage,
     repository: bundle.manifest?.repository,
     keywords: bundle.manifest?.keywords,
-    icon: bundle.manifest?.icon,
+    icon: resolvedIconUrl || undefined,
     runtime: platformMeta.runtime,
     allowedScopes: platformMeta.allowedScopes,
     capabilities: platformMeta.capabilities,
@@ -1082,7 +1162,8 @@ export function normalizePluginImportBundle(bundle: PluginImportBundle) {
     version: manifest.version,
     description: manifest.description,
     author: typeof manifest.author === "string" ? manifest.author : normalizeAuthor(manifest.author),
-    format: bundle.format || "lessgravity",
+    iconUrl: resolvedIconUrl,
+    format: "lessgravity" as PluginFormat,
     runtime: platformMeta.runtime,
     allowedScopes: platformMeta.allowedScopes,
     capabilities: platformMeta.capabilities,

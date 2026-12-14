@@ -1,7 +1,33 @@
+import { randomBytes } from "node:crypto"
 import type { FastifyReply, FastifyRequest } from "fastify"
 import type { EngineEnv } from "../config/env.js"
 import { DEFAULT_USER_QUOTAS, type EngineDatabase, type UserQuotas } from "../db/database.js"
 import { constantTimeEquals, sha256Hex } from "./crypto.js"
+
+const DEFAULT_EPHEMERAL_GATEWAY_TTL_MS = 30 * 60 * 1000
+
+export interface MintEphemeralGatewayTokenParams {
+  userId: string
+  sessionId: string
+  harnessId: string
+  ttlMs?: number
+  allowedModels?: string[]
+}
+
+export interface MintedEphemeralGatewayToken {
+  token: string
+  expiresAt: number
+  revoke: () => void
+}
+
+interface EphemeralGatewayTokenEntry {
+  token: string
+  userId: string
+  sessionId: string
+  harnessId: string
+  expiresAt: number
+  allowedModels?: string[]
+}
 
 export interface AuthContext {
   userId: string
@@ -12,6 +38,52 @@ export interface AuthContext {
   apiKeyId: string | null
   scopes: string[]
   quotas: UserQuotas
+  ephemeralSessionId?: string
+}
+
+function modelMatchesPattern(pattern: string, candidate: string): boolean {
+  if (pattern === "*") return true
+  if (pattern === candidate) return true
+  if (pattern.endsWith("*")) return candidate.startsWith(pattern.slice(0, -1))
+  return false
+}
+
+function intersectAllowedModels(userAllowed: string[], tokenAllowed?: string[]): string[] {
+  if (!tokenAllowed || tokenAllowed.length === 0 || tokenAllowed.includes("*")) {
+    return userAllowed
+  }
+  if (!userAllowed || userAllowed.length === 0 || userAllowed.includes("*")) {
+    return [...tokenAllowed]
+  }
+  const intersected: string[] = []
+  for (const tPat of tokenAllowed) {
+    if (userAllowed.some((uPat) => modelMatchesPattern(uPat, tPat))) {
+      intersected.push(tPat)
+    }
+  }
+  for (const uPat of userAllowed) {
+    if (!intersected.includes(uPat) && tokenAllowed.some((tPat) => modelMatchesPattern(tPat, uPat))) {
+      intersected.push(uPat)
+    }
+  }
+  return intersected.length > 0 ? intersected : ["__none__"]
+}
+
+function isGatewayEndpointUrl(rawUrl: string | undefined): boolean {
+  const pathOnly = (rawUrl || "").split("?")[0]
+  if (!pathOnly.startsWith("/v1/") && !pathOnly.startsWith("/v1beta/")) {
+    return false
+  }
+  let decoded = pathOnly
+  try {
+    decoded = decodeURIComponent(pathOnly)
+  } catch {
+    return false
+  }
+  if (pathOnly.includes("..") || decoded.includes("..") || decoded.includes("\\")) {
+    return false
+  }
+  return decoded.startsWith("/v1/") || decoded.startsWith("/v1beta/")
 }
 
 declare module "fastify" {
@@ -22,11 +94,51 @@ declare module "fastify" {
 
 export class AuthService {
   private readonly rpmBuckets = new Map<string, { windowStart: number; count: number }>()
+  private readonly ephemeralTokens = new Map<string, EphemeralGatewayTokenEntry>()
 
   constructor(
     private readonly env: EngineEnv,
     private readonly database: EngineDatabase
   ) {}
+
+  private pruneExpiredEphemeralTokens(now = Date.now()): void {
+    for (const [tok, entry] of this.ephemeralTokens) {
+      if (entry.expiresAt <= now) {
+        this.ephemeralTokens.delete(tok)
+      }
+    }
+  }
+
+  mintEphemeralGatewayToken(params: MintEphemeralGatewayTokenParams): MintedEphemeralGatewayToken {
+    const now = Date.now()
+    this.pruneExpiredEphemeralTokens(now)
+
+    const ttlMs =
+      typeof params.ttlMs === "number" && Number.isFinite(params.ttlMs) && params.ttlMs > 0
+        ? params.ttlMs
+        : DEFAULT_EPHEMERAL_GATEWAY_TTL_MS
+    const token = `lg_gw_${randomBytes(16).toString("hex")}`
+    const expiresAt = now + ttlMs
+
+    this.ephemeralTokens.set(token, {
+      token,
+      userId: params.userId,
+      sessionId: params.sessionId,
+      harnessId: params.harnessId,
+      expiresAt,
+      allowedModels: params.allowedModels ? [...params.allowedModels] : undefined,
+    })
+
+    return {
+      token,
+      expiresAt,
+      revoke: () => this.revokeEphemeralToken(token),
+    }
+  }
+
+  revokeEphemeralToken(token: string): void {
+    this.ephemeralTokens.delete(token)
+  }
 
   extractToken(req: FastifyRequest): string | null {
     const authHeader = req.headers.authorization
@@ -51,6 +163,58 @@ export class AuthService {
 
   async authenticateToken(token: string | null): Promise<AuthContext | null> {
     if (!token) return null
+
+    // 0. Ephemeral in-memory gateway-only session tokens (`lg_gw_<32 hex>`)
+    if (token.startsWith("lg_gw_")) {
+      const now = Date.now()
+      this.pruneExpiredEphemeralTokens(now)
+      const entry = this.ephemeralTokens.get(token)
+      if (!entry || entry.expiresAt <= now) {
+        if (entry) this.ephemeralTokens.delete(token)
+        return null
+      }
+
+      const userRow = await this.database.queryOne<{
+        id: string
+        username: string
+        display_name: string
+        enabled: number
+        quotas_json: string
+      }>(
+        "SELECT id, username, display_name, enabled, quotas_json FROM users WHERE id = ?",
+        [entry.userId]
+      )
+      if (userRow && !userRow.enabled) {
+        return null
+      }
+
+      let quotas: UserQuotas = { ...DEFAULT_USER_QUOTAS }
+      if (userRow?.quotas_json) {
+        try {
+          quotas = { ...DEFAULT_USER_QUOTAS, ...JSON.parse(userRow.quotas_json) }
+        } catch {
+          // fallback to safe defaults
+        }
+      }
+      if (entry.allowedModels && entry.allowedModels.length > 0) {
+        quotas = {
+          ...quotas,
+          allowedModels: intersectAllowedModels(quotas.allowedModels, entry.allowedModels),
+        }
+      }
+
+      return {
+        userId: userRow?.id || entry.userId,
+        username: userRow?.username || entry.userId,
+        displayName: userRow?.display_name || `Harness (${entry.harnessId})`,
+        role: "user",
+        isMasterAdmin: false,
+        apiKeyId: `ephemeral:${entry.harnessId}:${entry.sessionId}`,
+        scopes: ["gateway_only"],
+        quotas,
+        ephemeralSessionId: entry.sessionId,
+      }
+    }
 
     // 1. .env Master Admin Key (allows everything by default, ONLY obtainable from server .env)
     if (constantTimeEquals(token, this.env.adminApiKey)) {
@@ -158,13 +322,27 @@ export class AuthService {
       })
       return
     }
+    if (auth.scopes.includes("gateway_only") && !auth.scopes.includes("*")) {
+      if (!isGatewayEndpointUrl(req.url)) {
+        reply.code(403).send({
+          error: {
+            message: "Scoped gateway token cannot access management APIs",
+            type: "forbidden",
+          },
+        })
+        return
+      }
+    }
     req.auth = auth
   }
 
   requireAdmin = async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
     await this.requireAuth(req, reply)
     if (reply.sent) return
-    if (req.auth?.role !== "admin") {
+    if (
+      req.auth?.scopes.includes("gateway_only") ||
+      (!req.auth?.isMasterAdmin && req.auth?.role !== "admin")
+    ) {
       reply.code(403).send({
         error: {
           message: "Forbidden: administrator privileges required",

@@ -8,6 +8,10 @@ import {
   findLatestCommonRelease,
   parseTwoDigitVersion,
 } from "../config/version.js"
+import type { EngineDatabase } from "../db/database.js"
+import type { EventBus } from "../events/bus.js"
+import type { AuthService } from "../security/auth.js"
+import { ServerSelfUpdater } from "../updater/self-updater.js"
 
 export interface ReleaseDescriptor {
   tag: string
@@ -19,10 +23,6 @@ export interface ReleaseDescriptor {
   notes?: string
   assets?: Array<{ name: string; downloadUrl: string; size: number }>
 }
-import type { EngineDatabase } from "../db/database.js"
-import type { EventBus } from "../events/bus.js"
-import type { AuthService } from "../security/auth.js"
-import { ServerSelfUpdater } from "../updater/self-updater.js"
 
 const DESKTOP_REPO = "lesgravity/Lessgravity"
 const ENGINE_REPO = "lesgravity/lessgravity-engine"

@@ -10,6 +10,7 @@ import { SandboxManager } from "./agent/sandbox.js"
 import { getSandboxIsolationDiagnostics, hardenServerSandboxHost } from "./agent/sandbox-jail.js"
 import { TerminalManager } from "./agent/terminal-manager.js"
 import { registerAdminAndManagementRoutes } from "./api/admin-routes.js"
+import { registerHarnessRoutes } from "./api/harness-routes.js"
 import { registerPluginRoutes } from "./api/plugin-routes.js"
 import { registerSessionAndBridgeRoutes } from "./api/session-routes.js"
 import { registerUpdateRoutes } from "./api/update-routes.js"
@@ -18,6 +19,7 @@ import { ENGINE_VERSION } from "./config/version.js"
 import { EngineDatabase } from "./db/database.js"
 import { EventBus } from "./events/bus.js"
 import { registerGatewayRoutes } from "./gateway/routes.js"
+import { HarnessManager } from "./harnesses/manager.js"
 import { ProxyManager } from "./network/proxy-manager.js"
 import { PluginManager } from "./plugins/manager.js"
 import { PluginRuntimeHost } from "./plugins/runtime-host.js"
@@ -39,6 +41,7 @@ export interface EngineServerBundle {
   terminals: TerminalManager
   plugins: PluginManager
   pluginRuntime: PluginRuntimeHost
+  harnesses: HarnessManager
   sessions: AgentSessionRunner
   close: () => Promise<void>
 }
@@ -76,7 +79,15 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
   const terminals = new TerminalManager(database, pcBridge, bus)
   const plugins = new PluginManager(database, bus)
   await plugins.seedBuiltins()
+  const harnesses = new HarnessManager(database, bus, env)
+  await harnesses.initialize()
   const sessions = new AgentSessionRunner(database, router, sandbox, pcBridge, bus, terminals, plugins)
+  sessions.setHarnessDeps({
+    harnesses,
+    authService,
+    enginePort: env.port,
+    dataDir: env.dataDir,
+  })
   const pluginRuntime = new PluginRuntimeHost({
     env,
     database,
@@ -214,6 +225,12 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     pluginRuntime,
     database,
   })
+  registerHarnessRoutes(app, {
+    harnesses,
+    authService,
+    database,
+    pcBridge,
+  })
   const updateRoutes = registerUpdateRoutes(app, {
     env,
     database,
@@ -248,6 +265,7 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     terminals,
     plugins,
     pluginRuntime,
+    harnesses,
     sessions,
     close: async () => {
       updateRoutes.stopAutoUpdateLoop()

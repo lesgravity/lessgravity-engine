@@ -1,6 +1,8 @@
 import type { WebSocket } from "ws"
 import type { EngineDatabase } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
+import type { PcHarnessExecSpec } from "../harnesses/adapter.js"
+import type { PcHarnessAvailability } from "../harnesses/types.js"
 import { generateId } from "../security/crypto.js"
 
 export interface ConnectedPcClient {
@@ -12,6 +14,7 @@ export interface ConnectedPcClient {
   homeDir: string
   appDataDir: string
   capabilities: string[]
+  engineOrigin?: string | null
   connectedAt: string
   lastHeartbeatAt: string
   socket: WebSocket
@@ -120,6 +123,16 @@ interface PendingRpcWaiter {
   socket?: WebSocket
 }
 
+interface PendingHarnessStream {
+  runId: string
+  socket: WebSocket
+  onStdoutLine: (line: string) => void
+  onStderrLine: (line: string) => void
+  resolve: (res: { exitCode: number; stderr: string }) => void
+  reject: (err: Error) => void
+  stderrBuf: string
+}
+
 /**
  * Local PC Bridge Hub with Mandatory Per-Call Manual Approval Gate.
  * Tracks which users currently have an ONLINE PC connected via reverse WebSocket,
@@ -130,13 +143,14 @@ export class PcBridgeHub {
   private readonly clients = new Map<string, ConnectedPcClient>() // key = clientId
   private readonly decisionWaiters = new Map<string, PendingDecisionWaiter>() // key = approvalId
   private readonly rpcWaiters = new Map<string, PendingRpcWaiter>() // key = requestId
+  private readonly harnessStreams = new Map<string, PendingHarnessStream>() // key = runId
 
   constructor(
     private readonly database: EngineDatabase,
     private readonly bus: EventBus
   ) {}
 
-  registerConnection(userId: string, socket: WebSocket): void {
+  registerConnection(userId: string, socket: WebSocket, meta?: { engineOrigin?: string | null }): void {
     let registeredClientId: string | null = null
 
     socket.on("message", (raw) => {
@@ -155,6 +169,7 @@ export class PcBridgeHub {
             homeDir: String(msg.homeDir || ""),
             appDataDir: String(msg.appDataDir || ""),
             capabilities: Array.isArray(msg.capabilities) ? msg.capabilities.map(String) : [],
+            engineOrigin: meta?.engineOrigin || null,
             connectedAt: now,
             lastHeartbeatAt: now,
             socket,
@@ -171,6 +186,36 @@ export class PcBridgeHub {
         if (msg.type === "heartbeat" && registeredClientId) {
           const c = this.clients.get(registeredClientId)
           if (c) c.lastHeartbeatAt = new Date().toISOString()
+          return
+        }
+
+        if (msg.type === "harness_stream" && msg.runId) {
+          const stream = this.harnessStreams.get(String(msg.runId))
+          if (stream && stream.socket === socket) {
+            const line = typeof msg.line === "string" ? msg.line : ""
+            if (msg.stream === "stderr") {
+              if (stream.stderrBuf.length < 32_000) {
+                stream.stderrBuf += (stream.stderrBuf ? "\n" : "") + line
+              }
+              stream.onStderrLine(line)
+            } else {
+              stream.onStdoutLine(line)
+            }
+          }
+          return
+        }
+
+        if (msg.type === "harness_done" && msg.runId) {
+          const runId = String(msg.runId)
+          const stream = this.harnessStreams.get(runId)
+          if (stream && stream.socket === socket) {
+            this.harnessStreams.delete(runId)
+            const exitCode = typeof msg.exitCode === "number" ? msg.exitCode : msg.error ? 1 : 0
+            if (msg.error && !stream.stderrBuf) {
+              stream.stderrBuf = String(msg.error)
+            }
+            stream.resolve({ exitCode, stderr: stream.stderrBuf })
+          }
           return
         }
 
@@ -204,6 +249,15 @@ export class PcBridgeHub {
             data: null,
             error: "PC Bridge disconnected while tool was executing.",
           })
+        } catch {
+          // already settled
+        }
+      }
+      for (const [runId, stream] of Array.from(this.harnessStreams.entries())) {
+        if (stream.socket !== socket) continue
+        this.harnessStreams.delete(runId)
+        try {
+          stream.reject(new Error("PC Bridge disconnected while harness was running."))
         } catch {
           // already settled
         }
@@ -266,6 +320,141 @@ export class PcBridgeHub {
       }
     }
     return null
+  }
+
+  getEngineOriginForUser(userId: string): string | null {
+    const client = this.getActiveClientForUser(userId)
+    return client?.engineOrigin || null
+  }
+
+  private getHarnessClientForUser(userId: string): ConnectedPcClient | null {
+    for (const c of this.clients.values()) {
+      if (c.userId === userId && c.socket.readyState === 1 && c.capabilities.includes("harness_exec")) {
+        return c
+      }
+    }
+    if (userId === "admin") {
+      for (const c of this.clients.values()) {
+        if (c.socket.readyState === 1 && c.capabilities.includes("harness_exec")) {
+          return c
+        }
+      }
+    }
+    return null
+  }
+
+  async checkPcHarnesses(userId: string): Promise<Record<string, PcHarnessAvailability>> {
+    const targetClient = this.getHarnessClientForUser(userId)
+    if (!targetClient) return {}
+
+    const reqId = generateId("pcharness")
+    const rpcResult = await new Promise<{ ok: boolean; data: unknown; error?: string }>((resolveRpc) => {
+      let settled = false
+      const settle = (res: { ok: boolean; data: unknown; error?: string }) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        this.rpcWaiters.delete(reqId)
+        resolveRpc(res)
+      }
+      const timer = setTimeout(() => {
+        settle({ ok: false, data: null, error: "PC Bridge harness_check timed out (4s)" })
+      }, 4000)
+
+      this.rpcWaiters.set(reqId, {
+        resolve: settle,
+        timer,
+        sessionId: "",
+        socket: targetClient.socket,
+      })
+
+      try {
+        targetClient.socket.send(
+          JSON.stringify({
+            type: "harness_check",
+            requestId: reqId,
+            reqId,
+          })
+        )
+      } catch (err) {
+        settle({ ok: false, data: null, error: err instanceof Error ? err.message : String(err) })
+      }
+    })
+
+    if (!rpcResult.ok || !rpcResult.data || typeof rpcResult.data !== "object") return {}
+    const payload = rpcResult.data as { harnesses?: Record<string, PcHarnessAvailability> }
+    return payload.harnesses && typeof payload.harnesses === "object" ? payload.harnesses : {}
+  }
+
+  async runHarnessOnPc(
+    userId: string,
+    runId: string,
+    spec: PcHarnessExecSpec,
+    signal?: AbortSignal
+  ): Promise<{ exitCode: number; stderr: string }> {
+    const targetClient = this.getHarnessClientForUser(userId)
+    if (!targetClient) {
+      throw new Error("PC Bridge не подключён или не поддерживает запуск харнессов (обновите Lessgravity Desktop).")
+    }
+
+    const reqId = generateId("pcharnessrun")
+    return new Promise<{ exitCode: number; stderr: string }>((resolveRun, rejectRun) => {
+      let settled = false
+      const finish = (fn: () => void) => {
+        if (settled) return
+        settled = true
+        this.harnessStreams.delete(runId)
+        signal?.removeEventListener("abort", onAbort)
+        fn()
+      }
+      const onAbort = () => {
+        this.cancelHarnessOnPc(userId, runId)
+        finish(() => resolveRun({ exitCode: 130, stderr: "Aborted" }))
+      }
+      if (signal?.aborted) {
+        onAbort()
+        return
+      }
+      signal?.addEventListener("abort", onAbort, { once: true })
+
+      this.harnessStreams.set(runId, {
+        runId,
+        socket: targetClient.socket,
+        onStdoutLine: spec.onStdoutLine,
+        onStderrLine: spec.onStderrLine,
+        resolve: (res) => finish(() => resolveRun(res)),
+        reject: (err) => finish(() => rejectRun(err)),
+        stderrBuf: "",
+      })
+
+      try {
+        targetClient.socket.send(
+          JSON.stringify({
+            type: "harness_run",
+            requestId: reqId,
+            reqId,
+            runId,
+            harnessId: spec.harnessId,
+            command: spec.command,
+            args: spec.args,
+            env: spec.env,
+            cwd: spec.cwd,
+          })
+        )
+      } catch (err) {
+        finish(() => rejectRun(err instanceof Error ? err : new Error(String(err))))
+      }
+    })
+  }
+
+  cancelHarnessOnPc(userId: string, runId: string): void {
+    const targetClient = this.getHarnessClientForUser(userId)
+    if (!targetClient || targetClient.socket.readyState !== 1) return
+    try {
+      targetClient.socket.send(JSON.stringify({ type: "harness_cancel", runId }))
+    } catch {
+      // ignore send errors on closing socket
+    }
   }
 
   /**

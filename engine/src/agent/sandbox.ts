@@ -36,12 +36,15 @@ import {
 } from "./sandbox-jail.js"
 
 const PROJECT_SCOPE_PREFIX = "proj_"
-const CHECKPOINT_SKIP_DIRS = new Set([
+const SKIP_SCAN_DIRS = new Set([
   ".git",
   "node_modules",
   ".lessgravity-checkpoints",
   ".lg_sandbox_marker",
   ".lg_tmp",
+])
+const CHECKPOINT_SKIP_DIRS = new Set([
+  ...SKIP_SCAN_DIRS,
   "dist",
   "build",
   "release",
@@ -94,29 +97,7 @@ export function buildCompactUnifiedDiff(
 }
 
 /**
- * Finds line numbers (1-based) where `needle` starts inside `text`.
- */
-function findOccurrenceLines(text: string, needle: string): number[] {
-  const lines: number[] = []
-  let idx = 0
-  while (idx <= text.length) {
-    const pos = text.indexOf(needle, idx)
-    if (pos < 0) break
-    let lineNo = 1
-    for (let i = 0; i < pos; i++) {
-      if (text.charCodeAt(i) === 10) lineNo++
-    }
-    lines.push(lineNo)
-    idx = pos + Math.max(1, needle.length)
-  }
-  return lines
-}
-
-/**
- * Applies a single surgical replacement to `source` with strict safety:
- * - Rejects empty `oldText` (prevents `split("")` file corruption).
- * - Requires unique match unless `replaceAll` is true (lists line numbers on ambiguity).
- * - Falls back to CRLF-normalized exact match or unique line-trimmed match when raw exact fails.
+ * Applies a single surgical replacement to `source` via `applyFlexibleTextEdit`.
  */
 export function applySingleTextEdit(
   source: string,
@@ -125,73 +106,8 @@ export function applySingleTextEdit(
   relPath: string,
   opts?: { replaceAll?: boolean }
 ): { updated: string; replaced: number } {
-  if (!oldText) {
-    throw new Error(
-      `old_text must be non-empty for ${relPath}. Use write_file to create or fully overwrite a file.`
-    )
-  }
-
-  // 1. Exact match
-  if (source.includes(oldText)) {
-    const lineNos = findOccurrenceLines(source, oldText)
-    if (lineNos.length > 1 && !opts?.replaceAll) {
-      throw new Error(
-        `Ambiguous edit in ${relPath}: found ${lineNos.length} occurrences of old_text (lines ${lineNos.slice(0, 8).join(", ")}${lineNos.length > 8 ? ", ..." : ""}). Include more surrounding lines or pass replace_all: true.`
-      )
-    }
-    const updated = opts?.replaceAll ? source.split(oldText).join(newText) : source.replace(oldText, () => newText)
-    return { updated, replaced: opts?.replaceAll ? lineNos.length : 1 }
-  }
-
-  // 2. CRLF/LF normalized match
-  const hasCrlf = source.includes("\r\n")
-  const normSource = source.replace(/\r\n/g, "\n")
-  const normOld = oldText.replace(/\r\n/g, "\n")
-  const normNew = newText.replace(/\r\n/g, "\n")
-  if (normSource.includes(normOld)) {
-    const lineNos = findOccurrenceLines(normSource, normOld)
-    if (lineNos.length > 1 && !opts?.replaceAll) {
-      throw new Error(
-        `Ambiguous edit in ${relPath}: found ${lineNos.length} occurrences of old_text (lines ${lineNos.slice(0, 8).join(", ")}). Include more surrounding lines or pass replace_all: true.`
-      )
-    }
-    const replacedNorm = opts?.replaceAll
-      ? normSource.split(normOld).join(normNew)
-      : normSource.replace(normOld, () => normNew)
-    const restored = hasCrlf ? replacedNorm.replace(/\n/g, "\r\n") : replacedNorm
-    return { updated: restored, replaced: opts?.replaceAll ? lineNos.length : 1 }
-  }
-
-  // 3. Unique line-trimmed fallback (handles minor indentation/trailing-space drift on multi-line blocks)
-  const srcLines = normSource.split("\n")
-  const oldLines = normOld.split("\n")
-  if (oldLines.length >= 2) {
-    const trimmedOld = oldLines.map((l) => l.trim())
-    const matches: number[] = []
-    for (let i = 0; i <= srcLines.length - oldLines.length; i++) {
-      let ok = true
-      for (let j = 0; j < oldLines.length; j++) {
-        if (srcLines[i + j].trim() !== trimmedOld[j]) {
-          ok = false
-          break
-        }
-      }
-      if (ok) matches.push(i)
-    }
-    if (matches.length === 1) {
-      const startIdx = matches[0]
-      const nextLines = [...srcLines.slice(0, startIdx), ...normNew.split("\n"), ...srcLines.slice(startIdx + oldLines.length)]
-      const joined = nextLines.join(hasCrlf ? "\r\n" : "\n")
-      return { updated: joined, replaced: 1 }
-    }
-    if (matches.length > 1 && !opts?.replaceAll) {
-      throw new Error(
-        `Ambiguous edit in ${relPath}: found ${matches.length} whitespace-trimmed matches at lines ${matches.map((m) => m + 1).join(", ")}. Provide exact indentation or more surrounding context.`
-      )
-    }
-  }
-
-  throw new Error(`Target snippet not found in ${relPath}. Re-read the relevant line range first to verify exact text.`)
+  const res = applyFlexibleTextEdit(source, relPath, { oldText, newText, replaceAll: opts?.replaceAll })
+  return { updated: res.updated, replaced: res.replaced }
 }
 
 function globPatternToRegex(pattern: string): RegExp {
@@ -721,13 +637,7 @@ export class SandboxManager {
         return
       }
       for (const item of items) {
-        if (
-          item.name === ".git" ||
-          item.name === "node_modules" ||
-          item.name === ".lessgravity-checkpoints" ||
-          item.name === ".lg_sandbox_marker" ||
-          item.name === ".lg_tmp"
-        ) {
+        if (SKIP_SCAN_DIRS.has(item.name)) {
           continue
         }
         const full = resolve(current, item.name)
@@ -914,17 +824,7 @@ export class SandboxManager {
     const full = this.resolveSafePath(root, relPath)
     const rel = relative(root, full).replace(/\\/g, "/")
     const original = readFileSync(full, "utf8")
-    const hasFlexibleOpts =
-      opts !== undefined &&
-      (opts.startLine !== undefined ||
-        opts.endLine !== undefined ||
-        opts.insertAtLine !== undefined ||
-        Boolean(opts.insertAfter) ||
-        Boolean(opts.insertBefore) ||
-        Boolean(opts.regex))
-    const { updated, replaced } = hasFlexibleOpts
-      ? applyFlexibleTextEdit(original, rel, { ...opts, oldText, newText })
-      : applySingleTextEdit(original, oldText, newText, rel, { replaceAll: opts?.replaceAll })
+    const { updated, replaced } = applyFlexibleTextEdit(original, rel, { ...opts, oldText, newText })
     writeFileSync(full, updated, "utf8")
     syncWorkspacePathOwnership(root, full)
     const stats = computeLineDiffStats(original, updated)
@@ -1148,13 +1048,7 @@ export class SandboxManager {
       }
       for (const item of items) {
         if (visited >= MAX_VISIT) break
-        if (
-          item.name === ".git" ||
-          item.name === "node_modules" ||
-          item.name === ".lessgravity-checkpoints" ||
-          item.name === ".lg_sandbox_marker" ||
-          item.name === ".lg_tmp"
-        ) {
+        if (SKIP_SCAN_DIRS.has(item.name)) {
           continue
         }
         const full = resolve(dir, item.name)
@@ -1327,13 +1221,7 @@ export class SandboxManager {
           return
         }
         for (const item of items) {
-          if (
-            item.name === ".git" ||
-            item.name === "node_modules" ||
-            item.name === ".lessgravity-checkpoints" ||
-            item.name === ".lg_sandbox_marker" ||
-            item.name === ".lg_tmp"
-          ) {
+          if (SKIP_SCAN_DIRS.has(item.name)) {
             continue
           }
           const full = resolve(dir, item.name)

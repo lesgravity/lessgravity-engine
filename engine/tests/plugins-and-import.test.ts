@@ -42,12 +42,12 @@ describe("Claude-Compatible Plugins & Skills, PC AI App Session Import & Update 
     rmSync(tmpDir, { recursive: true, force: true })
   })
 
-  it("parses Claude Code plugin bundles (.claude-plugin, SKILL.md, commands, agents, .mcp.json, hooks, settingsSchema)", () => {
+  it("parses native Lessgravity plugin bundles (lessgravity-plugin.json, SKILL.md, rules, agents, .mcp.json, hooks, settingsSchema)", () => {
     const parsed = parsePluginFiles({
-      ".claude-plugin/plugin.json": JSON.stringify({
-        name: "claude-super-kit",
+      "lessgravity-plugin.json": JSON.stringify({
+        name: "lg-super-kit",
         version: "1.4",
-        description: "Claude Code compatible skill pack",
+        description: "Native Lessgravity Vanilla skill pack",
         author: { name: "Community" },
         settingsSchema: [
           { key: "strictMode", label: "Strict Mode", type: "boolean", default: true },
@@ -62,12 +62,6 @@ describe("Claude-Compatible Plugins & Skills, PC AI App Session Import & Update 
         "---",
         "Always run typecheck before and after refactoring.",
       ].join("\n"),
-      "commands/review.md": [
-        "---",
-        "description: Run thorough security & quality review",
-        "---",
-        "Inspect diffs line by line for security flaws.",
-      ].join("\n"),
       "agents/reviewer.md": [
         "---",
         "description: Dedicated code reviewer subagent",
@@ -75,7 +69,7 @@ describe("Claude-Compatible Plugins & Skills, PC AI App Session Import & Update 
         "---",
         "Focus on correctness and test coverage.",
       ].join("\n"),
-      "CLAUDE.md": "Prefer pure functions and explicit types.",
+      "rules/pure-ts.md": "Prefer pure functions and explicit types.",
       ".mcp.json": JSON.stringify({
         mcpServers: {
           docs: { command: "npx", args: ["-y", "docs-mcp"] },
@@ -88,11 +82,10 @@ describe("Claude-Compatible Plugins & Skills, PC AI App Session Import & Update 
       }),
     })
 
-    assert.equal(parsed.format, "claude-code")
-    assert.equal(parsed.slug, "claude-super-kit")
-    assert.equal(parsed.skills.length, 2) // 1 SKILL.md + 1 commands/review.md
+    assert.equal(parsed.format, "lessgravity")
+    assert.equal(parsed.slug, "lg-super-kit")
+    assert.equal(parsed.skills.length, 1)
     assert.ok(parsed.skills.some((s) => s.name === "safe-refactor"))
-    assert.ok(parsed.skills.some((s) => s.command === "/review"))
     assert.equal(parsed.agents.length, 1)
     assert.equal(parsed.rules.length, 1)
     assert.equal(parsed.mcpServers.length, 1)
@@ -114,10 +107,10 @@ describe("Claude-Compatible Plugins & Skills, PC AI App Session Import & Update 
       plugins: Array<{ slug: string; settingsSchema: unknown[] }>
       activeSkills: unknown[]
     }
-    assert.ok(beforeBody.plugins.length >= 2)
+    assert.ok(beforeBody.plugins.length >= 1)
     assert.ok(beforeBody.plugins.some((p) => p.settingsSchema.length > 0))
 
-    // Install custom Claude-compatible plugin with settingsSchema
+    // Install custom native Lessgravity plugin with settingsSchema
     const installRes = await bundle.app.inject({
       method: "POST",
       url: "/api/plugins",
@@ -125,7 +118,7 @@ describe("Claude-Compatible Plugins & Skills, PC AI App Session Import & Update 
       payload: {
         name: "Custom Lint Helper",
         files: {
-          ".claude-plugin/plugin.json": JSON.stringify({
+          "lessgravity-plugin.json": JSON.stringify({
             name: "custom-lint-helper",
             version: "2.0",
             description: "Lint & style conventions",
@@ -167,7 +160,7 @@ describe("Claude-Compatible Plugins & Skills, PC AI App Session Import & Update 
     assert.equal(patched.settingsValues.maxLineLength, 120)
     assert.equal(patched.settingsValues.enforceStrict, false)
 
-    // Verify plugin skill appears in activeSkills
+    // Verify plugin skill appears in activeSkills and on-demand skill loading works cleanly
     const listAfter = await bundle.app.inject({
       method: "GET",
       url: "/api/plugins",
@@ -176,20 +169,13 @@ describe("Claude-Compatible Plugins & Skills, PC AI App Session Import & Update 
     const afterBody = listAfter.json() as { activeSkills: Array<{ name: string; pluginSlug: string }> }
     assert.ok(afterBody.activeSkills.some((s) => s.name === "lint-check" && s.pluginSlug === "custom-lint-helper"))
 
-    // Delete plugin cleanly
-    const delRes = await bundle.app.inject({
-      method: "DELETE",
-      url: `/api/plugins/${installed.id}`,
-      headers: { authorization: `Bearer ${adminKey}` },
-    })
-    assert.equal(delRes.statusCode, 200)
-
-    // Ephemeral client-side PC-local plugin merges into prompt & skill_load without persisting on server
     const fakeAuth = {
       userId: "user_regular_1",
       username: "alice",
+      displayName: "Alice",
       role: "user" as const,
       isMasterAdmin: false,
+      apiKeyId: null,
       scopes: ["*"],
       quotas: {
         maxRequestsPerMinute: 60,
@@ -205,49 +191,21 @@ describe("Claude-Compatible Plugins & Skills, PC AI App Session Import & Update 
         maxConcurrentSessions: 5,
       },
     }
-    const now = new Date().toISOString()
-    const pcOnlyPlugin = {
-      id: "local_pc-only-helper",
-      ownerUserId: null,
-      isShared: false,
-      slug: "pc-only-helper",
-      name: "PC Only Helper",
-      version: "1.0",
-      description: "Runs only on user PC",
-      author: "alice",
-      format: "claude-code" as const,
-      source: "local" as const,
-      sourceUrl: "",
-      enabled: true,
-      manifest: { name: "PC Only Helper", version: "1.0", description: "Runs only on user PC" },
-      skills: [
-        {
-          id: "local-audit",
-          name: "local-audit",
-          command: "/local-audit",
-          description: "Run local-only audit",
-          content: "Inspect only local project conventions.",
-          enabled: true,
-        },
-      ],
-      rules: [{ id: "pc-rule", title: "PC Rule", content: "Always check local lint.", alwaysApply: true }],
-      agents: [],
-      mcpServers: [],
-      hooks: [],
-      settingsSchema: [],
-      settingsValues: {},
-      createdAt: now,
-      updatedAt: now,
-    }
-    const ctxWithLocal = await bundle.plugins.buildPromptContextForUser(fakeAuth, [pcOnlyPlugin])
-    assert.ok(ctxWithLocal.promptSection.includes("pc-only-helper:local-audit"))
-    assert.ok(ctxWithLocal.promptSection.includes("Always check local lint."))
-    const loadedLocal = await bundle.plugins.loadSkillContent(fakeAuth, "/local-audit", [pcOnlyPlugin])
-    assert.equal(loadedLocal.ok, true)
-    assert.equal(loadedLocal.skill?.content, "Inspect only local project conventions.")
-    // Confirm the PC-only plugin was NOT persisted to the server database
-    const serverCheck = await bundle.plugins.listVisiblePlugins(fakeAuth)
-    assert.equal(serverCheck.some((p) => p.slug === "pc-only-helper"), false)
+    const ctxServer = await bundle.plugins.buildPromptContextForUser(fakeAuth)
+    assert.ok(ctxServer.promptSection.includes("custom-lint-helper:lint-check"))
+    const loadedServer = await bundle.plugins.loadSkillContent(fakeAuth, "lint-check")
+    assert.equal(loadedServer.ok, true)
+    assert.ok(loadedServer.skill?.content.includes("Run linter"))
+
+    // Delete plugin cleanly and verify it is no longer exposed
+    const delRes = await bundle.app.inject({
+      method: "DELETE",
+      url: `/api/plugins/${installed.id}`,
+      headers: { authorization: `Bearer ${adminKey}` },
+    })
+    assert.equal(delRes.statusCode, 200)
+    const afterDelCtx = await bundle.plugins.buildPromptContextForUser(fakeAuth)
+    assert.equal(afterDelCtx.promptSection.includes("custom-lint-helper:lint-check"), false)
   })
 
   it("imports external PC AI app sessions, auto-creates projects by rootPath, and deduplicates re-imports", async () => {

@@ -2,6 +2,14 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { EngineDatabase } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
+import { executeHarnessTurn } from "../harnesses/adapter.js"
+import type { HarnessManager } from "../harnesses/manager.js"
+import {
+  normalizeHarnessId,
+  type ExternalHarnessId,
+  type HarnessExecutionTarget,
+  type HarnessId,
+} from "../harnesses/types.js"
 import { executePluginHooks } from "../plugins/hooks-runner.js"
 import type { PluginManager } from "../plugins/manager.js"
 import { PluginMcpRuntime } from "../plugins/mcp-client.js"
@@ -28,7 +36,7 @@ import type {
   SessionPlanStepStatus,
   SubagentToolPreset,
 } from "../providers/types.js"
-import type { AuthContext } from "../security/auth.js"
+import type { AuthContext, AuthService } from "../security/auth.js"
 import { generateId } from "../security/crypto.js"
 import {
   buildSummarizerMessages,
@@ -68,7 +76,7 @@ import {
   IgnoregMatcher,
 } from "./ignoreg.js"
 import type { PcBridgeHub, PcPermissionMode } from "./pc-bridge.js"
-import { getVisibleSandboxWorkspace } from "./sandbox-jail.js"
+import { getVisibleSandboxWorkspace, runJailedHarnessProcess } from "./sandbox-jail.js"
 import type { SandboxFileEntry, SandboxManager } from "./sandbox.js"
 import type { TerminalManager } from "./terminal-manager.js"
 import {
@@ -85,6 +93,15 @@ import {
 } from "./tools.js"
 import { SubagentCollaborationHub } from "./subagent-hub.js"
 import { webFetchUrl, webSearchQuery } from "./web-tools.js"
+
+function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== "string" || !raw.trim()) return fallback
+  try {
+    return JSON.parse(raw) as T
+  } catch {
+    return fallback
+  }
+}
 
 export interface ProjectRecord {
   id: string
@@ -105,7 +122,7 @@ export interface SessionRecord {
   projectId: string | null
   title: string
   model: string
-  runtime: "native"
+  runtime: HarnessId
   systemPrompt: string
   sandboxPath: string
   gitRepoUrl: string
@@ -174,10 +191,16 @@ export class AgentSessionRunner {
       resolve: (answer: AgentQuestionAnswer) => void
     }
   >()
-  /** Ephemeral per-session local PC plugins supplied by the user's client (never persisted globally on server). */
-  private readonly sessionClientPlugins = new Map<string, InstalledPlugin[]>()
   /** Runtime MCP client manager for `.mcp.json` plugin servers (Streamable HTTP & Stdio JSON-RPC 2.0). */
   private readonly mcpRuntime = new PluginMcpRuntime()
+  /** Optional external harness dependencies wired at server boot (keeps Vanilla tests zero-config). */
+  private harnessDeps: {
+    harnesses: HarnessManager
+    authService: AuthService
+    enginePort: number
+    dataDir: string
+  } | null = null
+
   constructor(
     private readonly database: EngineDatabase,
     private readonly router: GatewayRouter,
@@ -199,6 +222,15 @@ export class AgentSessionRunner {
       this.reapOrphanedRuns().catch(() => {})
     }, 60_000)
     if (typeof reaper.unref === "function") reaper.unref()
+  }
+
+  setHarnessDeps(deps: {
+    harnesses: HarnessManager
+    authService: AuthService
+    enginePort: number
+    dataDir: string
+  }): void {
+    this.harnessDeps = deps
   }
 
   private mapProjectRow(row: Record<string, unknown>): ProjectRecord {
@@ -502,27 +534,25 @@ export class AgentSessionRunner {
       projectId: row.project_id ? String(row.project_id) : null,
       title: String(row.title),
       model: String(row.model || "auto"),
-      runtime: "native",
+      runtime: normalizeHarnessId(row.runtime ? String(row.runtime) : "vanilla"),
       systemPrompt: String(row.system_prompt || ""),
       sandboxPath: String(row.sandbox_path),
       gitRepoUrl: String(row.git_repo_url || ""),
       gitBranch: String(row.git_branch || ""),
       status: String(row.status || "idle") as SessionRecord["status"],
       activeRunId: row.active_run_id ? String(row.active_run_id) : null,
-      metadata: JSON.parse(String(row.metadata_json || "{}")),
+      metadata: safeJsonParse<Record<string, unknown>>(row.metadata_json, {}),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     }
   }
 
   private mapMessageRow(row: Record<string, unknown>): SessionMessageRecord {
-    let attachments: ChatAttachment[] = []
-    try {
-      const parsed = JSON.parse(String(row.attachments_json || "[]"))
-      if (Array.isArray(parsed)) attachments = parsed as ChatAttachment[]
-    } catch {
-      attachments = []
-    }
+    const parsedAttachments = safeJsonParse<unknown>(row.attachments_json, [])
+    const attachments: ChatAttachment[] = Array.isArray(parsedAttachments)
+      ? (parsedAttachments as ChatAttachment[])
+      : []
+    const parsedTools = row.tool_calls_json ? safeJsonParse<CanonicalToolCall[] | null>(row.tool_calls_json, null) : null
     return {
       id: String(row.id),
       sessionId: String(row.session_id),
@@ -530,12 +560,12 @@ export class AgentSessionRunner {
       role: String(row.role) as SessionMessageRecord["role"],
       content: String(row.content || ""),
       thinking: String(row.thinking || ""),
-      toolCalls: row.tool_calls_json ? JSON.parse(String(row.tool_calls_json)) : null,
+      toolCalls: Array.isArray(parsedTools) ? parsedTools : null,
       toolCallId: row.tool_call_id ? String(row.tool_call_id) : null,
       toolName: row.tool_name ? String(row.tool_name) : null,
       model: String(row.model || ""),
       accountId: String(row.account_id || ""),
-      usage: JSON.parse(String(row.usage_json || "{}")),
+      usage: safeJsonParse<Record<string, unknown>>(row.usage_json, {}),
       attachments,
       createdAt: String(row.created_at),
     }
@@ -566,6 +596,8 @@ export class AgentSessionRunner {
       title?: string
       projectId?: string | null
       model?: string
+      runtime?: HarnessId | "native"
+      harnessTarget?: HarnessExecutionTarget
       systemPrompt?: string
       permissionMode?: PcPermissionMode
       reasoningEffort?: EffortLevel
@@ -585,6 +617,7 @@ export class AgentSessionRunner {
       ? this.sandbox.ensureProjectWorkspace(project.id)
       : this.sandbox.ensureSessionWorkspace(id)
     const resolvedModel = params.model || project?.defaultModel || "auto"
+    const resolvedRuntime: HarnessId = normalizeHarnessId(params.runtime)
     const resolvedSystemPrompt =
       params.systemPrompt !== undefined ? params.systemPrompt : project?.defaultSystemPrompt || ""
     const initialMeta: Record<string, unknown> = {}
@@ -593,6 +626,9 @@ export class AgentSessionRunner {
     }
     if (params.reasoningEffort) {
       initialMeta.reasoningEffort = params.reasoningEffort
+    }
+    if (params.harnessTarget === "pc" || params.harnessTarget === "sandbox") {
+      initialMeta.harnessTarget = params.harnessTarget
     }
     const sandboxInstanceId = generateId("sbx")
     try {
@@ -618,13 +654,14 @@ export class AgentSessionRunner {
       `INSERT INTO sessions (
         id, user_id, project_id, title, model, runtime, system_prompt, sandbox_path,
         git_repo_url, git_branch, status, metadata_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 'native', ?, ?, ?, ?, 'idle', ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?)`,
       [
         id,
         auth.userId,
         resolvedProjectId,
         resolvedTitle,
         resolvedModel,
+        resolvedRuntime,
         resolvedSystemPrompt,
         sandboxPath,
         params.gitRepoUrl || "",
@@ -669,6 +706,8 @@ export class AgentSessionRunner {
       title: string
       projectId: string | null
       model: string
+      runtime: HarnessId | "native"
+      harnessTarget: HarnessExecutionTarget
       systemPrompt: string
       status: SessionRecord["status"]
       permissionMode: PcPermissionMode
@@ -680,6 +719,18 @@ export class AgentSessionRunner {
     if (!existing) return null
     const now = new Date().toISOString()
     const nextMeta: Record<string, unknown> = { ...existing.metadata }
+    const nextRuntime: HarnessId =
+      patch.runtime !== undefined ? normalizeHarnessId(patch.runtime) : existing.runtime
+    if (nextRuntime !== existing.runtime) {
+      // Switching harness starts a fresh native harness session thread cleanly.
+      delete nextMeta.harnessSessionId
+    }
+    if (patch.harnessTarget === "pc" || patch.harnessTarget === "sandbox") {
+      if (nextMeta.harnessTarget !== patch.harnessTarget) {
+        delete nextMeta.harnessSessionId
+      }
+      nextMeta.harnessTarget = patch.harnessTarget
+    }
     if (patch.permissionMode) nextMeta.permissionMode = patch.permissionMode
     if (patch.reasoningEffort !== undefined) {
       if (patch.reasoningEffort) nextMeta.reasoningEffort = patch.reasoningEffort
@@ -704,11 +755,12 @@ export class AgentSessionRunner {
       }
     }
     await this.database.execute(
-      `UPDATE sessions SET project_id = ?, title = ?, model = ?, runtime = 'native', system_prompt = ?, status = ?, metadata_json = ?, updated_at = ? WHERE id = ?`,
+      `UPDATE sessions SET project_id = ?, title = ?, model = ?, runtime = ?, system_prompt = ?, status = ?, metadata_json = ?, updated_at = ? WHERE id = ?`,
       [
         nextProjectId,
         patch.title !== undefined ? patch.title.trim() || existing.title : existing.title,
         patch.model ?? existing.model,
+        nextRuntime,
         patch.systemPrompt ?? existing.systemPrompt,
         patch.status ?? existing.status,
         JSON.stringify(nextMeta),
@@ -737,7 +789,6 @@ export class AgentSessionRunner {
   async deleteSession(id: string): Promise<boolean> {
     await this.stopRun(id)
     await this.terminals.closeAllForSession(id)
-    this.sessionClientPlugins.delete(id)
     this.sandbox.cleanupSessionTemp(id)
     this.sandbox.forgetScopeCache(id)
     const res = await this.database.execute("DELETE FROM sessions WHERE id = ?", [id])
@@ -839,18 +890,6 @@ export class AgentSessionRunner {
       permissionMode: effectiveMode,
       signal: opts?.signal,
     })
-  }
-
-  private async saveFollowgState(sessionId: string, state: Record<string, FollowgTrackState>): Promise<void> {
-    const sess = await this.getSession(sessionId)
-    if (!sess) return
-    const nextMeta = { ...sess.metadata, followgState: state }
-    const now = new Date().toISOString()
-    await this.database.execute("UPDATE sessions SET metadata_json = ?, updated_at = ? WHERE id = ?", [
-      JSON.stringify(nextMeta),
-      now,
-      sessionId,
-    ])
   }
 
   private getFollowgState(session: SessionRecord): Record<string, FollowgTrackState> {
@@ -1931,7 +1970,7 @@ export class AgentSessionRunner {
       if (followgDirty) {
         await this.writeTempFileMirrored(session, FOLLOWG_FILENAME, rawFollowg, { skipAutoSync: true })
       }
-      await this.saveFollowgState(session.id, state)
+      await this.patchSessionMetadata(session.id, { followgState: state })
 
       if (syncedToPc.length > 0 || syncedToSandbox.length > 0 || deletedEverywhere.length > 0) {
         this.bus.publish({
@@ -2054,7 +2093,7 @@ export class AgentSessionRunner {
         if (rem.removed) raw = rem.content
       }
       if (children.length > 0) {
-        await this.saveFollowgState(session.id, state)
+        await this.patchSessionMetadata(session.id, { followgState: state })
         if (raw !== rawFollowg) {
           await this.writeTempFileMirrored(session, FOLLOWG_FILENAME, raw, { skipAutoSync: true })
         }
@@ -2104,7 +2143,7 @@ export class AgentSessionRunner {
         }
         pendingPcDelete = true
       }
-      await this.saveFollowgState(session.id, state)
+      await this.patchSessionMetadata(session.id, { followgState: state })
     }
 
     if (rawFollowg) {
@@ -2626,6 +2665,9 @@ export class AgentSessionRunner {
 
     const session = await this.getSession(sessionId)
     if (!session) return wasRunning
+    if (stoppedRunId) {
+      this.pcBridge.cancelHarnessOnPc(session.userId, stoppedRunId)
+    }
 
     const statusWasActive =
       session.status === "running" ||
@@ -2952,7 +2994,6 @@ export class AgentSessionRunner {
       permissionMode?: PcPermissionMode
       reasoningEffort?: EffortLevel
       queue?: boolean
-      clientPlugins?: InstalledPlugin[]
     }
   ): Promise<{
     queued: boolean
@@ -2965,10 +3006,6 @@ export class AgentSessionRunner {
     if (!session) throw new Error("Session not found")
     if (session.userId !== auth.userId && auth.role !== "admin") {
       throw new Error("Forbidden: session belongs to another user")
-    }
-    if (Array.isArray(params.clientPlugins)) {
-      if (params.clientPlugins.length > 0) this.sessionClientPlugins.set(sessionId, params.clientPlugins)
-      else this.sessionClientPlugins.delete(sessionId)
     }
 
     const storedAttachments = this.persistUploadedAttachments(sessionId, params.attachments)
@@ -3135,17 +3172,12 @@ export class AgentSessionRunner {
       model?: string
       permissionMode?: PcPermissionMode
       reasoningEffort?: EffortLevel
-      clientPlugins?: InstalledPlugin[]
     }
   ): Promise<{ runId: string; removedErrorMessages: number }> {
     const session = await this.getSession(sessionId)
     if (!session) throw new Error("Session not found")
     if (session.userId !== auth.userId && auth.role !== "admin") {
       throw new Error("Forbidden: session belongs to another user")
-    }
-    if (Array.isArray(params?.clientPlugins)) {
-      if (params.clientPlugins.length > 0) this.sessionClientPlugins.set(sessionId, params.clientPlugins)
-      else this.sessionClientPlugins.delete(sessionId)
     }
 
     if (params?.model && params.model !== session.model) {
@@ -3622,11 +3654,8 @@ export class AgentSessionRunner {
     const subagentCatalog = await this.getCompactAvailableModelsForSubagents(auth).catch(() => [])
     const recentSubagentRuns = this.subagentHub.listRuns(session.id, tempInfo.path).slice(0, 8)
 
-    const localClientPlugins = this.sessionClientPlugins.get(session.id)
     const pluginCtx = this.plugins
-      ? await this.plugins
-          .buildPromptContextForUser(auth, localClientPlugins)
-          .catch(() => ({ promptSection: "", skillCount: 0 }))
+      ? await this.plugins.buildPromptContextForUser(auth).catch(() => ({ promptSection: "", skillCount: 0 }))
       : { promptSection: "", skillCount: 0 }
 
     // Dynamic tail blocks placed AFTER the static prefix so KV prompt caches (Anthropic/DeepSeek/OpenAI)
@@ -3838,7 +3867,6 @@ export class AgentSessionRunner {
     session: SessionRecord,
     preloaded?: SessionMessageRecord[]
   ): Promise<SessionContextStatus> {
-    const settings = this.database.getSettings()
     const messages = preloaded || (await this.listMessages(session.id))
     const compaction = this.readCompaction(session)
     const view = this.buildContextView(session, messages)
@@ -4116,6 +4144,247 @@ export class AgentSessionRunner {
     return { ok: true, status, compaction: record }
   }
 
+  /**
+   * Slim execution wrapper for non-Vanilla external harnesses (Claude Code, Codex CLI, OpenCode, Gemini CLI).
+   * Delegates tools, context, skills, hooks, and plugins natively to the selected harness while reusing
+   * Lessgravity's session persistence, live WebSocket UI bridge, scoped gateway auth, sandbox/PC target,
+   * cancellation, and pull-message queue.
+   */
+  private async executeExternalHarnessRun(
+    auth: AuthContext,
+    session: SessionRecord,
+    harnessId: ExternalHarnessId,
+    runId: string,
+    signal: AbortSignal
+  ): Promise<void> {
+    const sessionId = session.id
+    const runStartedAt = Date.now()
+    await this.setSessionStatus(sessionId, session.userId, "running", runId)
+    this.publishStage(session.userId, sessionId, runId, "preparing", `Запуск оболочки ${harnessId}...`)
+
+    if (!this.harnessDeps) {
+      throw new Error("Подсистема харнессов не инициализирована на сервере Engine.")
+    }
+    const { harnesses, authService, enginePort, dataDir } = this.harnessDeps
+    const target: HarnessExecutionTarget =
+      session.metadata?.harnessTarget === "pc" ? "pc" : "sandbox"
+
+    if (target === "sandbox") {
+      const installed = await harnesses.isHarnessInstalled(harnessId)
+      if (!installed) {
+        throw new Error(
+          `Харнесс «${harnessId}» не установлен на сервере Engine. Установите его в разделе «Плагины и Харнессы» или переключитесь на Vanilla.`
+        )
+      }
+    } else if (!this.pcBridge.isPcOnlineForUser(session.userId)) {
+      throw new Error(
+        `Для запуска «${harnessId}» на ПК требуется активное подключение PC Bridge (Lessgravity Desktop).`
+      )
+    }
+
+    const msgs = await this.listMessages(sessionId)
+    const latestUserMsg = [...msgs].reverse().find((m) => m.role === "user")
+    const promptText = latestUserMsg?.content?.trim() || "Продолжай выполнение текущей задачи."
+    const { rootPath: pcRootPath } = await this.getResolvedProjectRoot(session)
+    const permMode = (session.metadata?.permissionMode as PcPermissionMode | undefined) || "ask_smart"
+    const previousHarnessSessionId =
+      typeof session.metadata?.harnessSessionId === "string" && session.metadata.harnessSessionId.trim()
+        ? session.metadata.harnessSessionId.trim()
+        : null
+
+    // Mint a strictly gateway-only ephemeral session token (cannot call /api/* admin or session endpoints!)
+    const minted = authService.mintEphemeralGatewayToken({
+      userId: session.userId,
+      sessionId,
+      harnessId,
+      ttlMs: 30 * 60 * 1000,
+    })
+    const localGateway = `http://127.0.0.1:${enginePort || 8787}`
+    const gatewayBaseUrl =
+      target === "pc"
+        ? this.pcBridge.getEngineOriginForUser(session.userId) || localGateway
+        : localGateway
+
+    let finishedNaturally = false
+    try {
+      const result = await executeHarnessTurn({
+        harnessId,
+        target,
+        sessionId,
+        runId,
+        userId: session.userId,
+        model: session.model || "auto",
+        reasoningEffort:
+          typeof session.metadata?.reasoningEffort === "string" ? session.metadata.reasoningEffort : null,
+        prompt: promptText,
+        systemPrompt: session.systemPrompt || undefined,
+        sandboxPath: session.sandboxPath,
+        pcWorkingDir: pcRootPath || (typeof session.metadata?.workingDir === "string" ? session.metadata.workingDir : null),
+        permissionMode: permMode,
+        harnessSessionId: previousHarnessSessionId,
+        gatewayBaseUrl,
+        gatewayToken: minted.token,
+        signal,
+        harnesses,
+        spawnSandbox: (spec) => runJailedHarnessProcess(spec, { dataDir }),
+        runOnPc: (spec) => this.pcBridge.runHarnessOnPc(session.userId, runId, spec, signal),
+        onStage: (phase, label, detail) => {
+          this.publishStage(session.userId, sessionId, runId, phase, label, detail)
+        },
+        onThinkingDelta: (delta) => {
+          this.bus.publish({
+            type: "session.thinking",
+            userId: session.userId,
+            sessionId,
+            payload: { runId, delta },
+          })
+        },
+        onTextDelta: (delta) => {
+          this.bus.publish({
+            type: "session.delta",
+            userId: session.userId,
+            sessionId,
+            payload: { runId, delta },
+          })
+        },
+        onToolCall: (call) => {
+          this.bus.publish({
+            type: "session.tool_call",
+            userId: session.userId,
+            sessionId,
+            payload: { runId, toolCallId: call.id, name: call.name, args: call.args },
+          })
+        },
+        onToolResult: (res) => {
+          this.bus.publish({
+            type: "session.tool_result",
+            userId: session.userId,
+            sessionId,
+            payload: { runId, toolCallId: res.id, name: res.name, result: res.result },
+          })
+        },
+        onHarnessSessionId: (nativeId) => {
+          if (nativeId && nativeId !== previousHarnessSessionId) {
+            this.patchSessionMetadata(sessionId, { harnessSessionId: nativeId }).catch(() => {})
+          }
+        },
+      })
+
+      if (result.harnessSessionId && result.harnessSessionId !== previousHarnessSessionId) {
+        await this.patchSessionMetadata(sessionId, { harnessSessionId: result.harnessSessionId })
+      }
+
+      if (!signal.aborted) {
+        const mappedToolCalls: CanonicalToolCall[] = result.toolCalls.map((tc) => ({
+          id: tc.id,
+          name: tc.name,
+          arguments: JSON.stringify(tc.args || {}),
+        }))
+
+        if (mappedToolCalls.length > 0) {
+          await this.appendMessage({
+            sessionId,
+            userId: session.userId,
+            role: "assistant",
+            content: "",
+            thinking: result.thinking || "",
+            toolCalls: mappedToolCalls,
+            model: session.model,
+            usage: {
+              ...result.usage,
+              durationMs: Date.now() - runStartedAt,
+              harnessId,
+              harnessTarget: target,
+            },
+          })
+          for (const tc of result.toolCalls) {
+            await this.appendMessage({
+              sessionId,
+              userId: session.userId,
+              role: "tool",
+              content:
+                typeof tc.result === "string"
+                  ? tc.result
+                  : JSON.stringify(tc.result ?? { ok: true }),
+              toolCallId: tc.id,
+              toolName: tc.name,
+            })
+          }
+        }
+
+        const finalText =
+          result.text.trim() ||
+          (result.error ? `Error during agent execution: ${result.error}` : "")
+        if (finalText || mappedToolCalls.length === 0) {
+          await this.appendMessage({
+            sessionId,
+            userId: session.userId,
+            role: "assistant",
+            content: finalText || "(Оболочка завершила выполнение без текстового ответа)",
+            thinking: mappedToolCalls.length === 0 ? result.thinking || "" : "",
+            model: session.model,
+            usage: {
+              ...result.usage,
+              durationMs: Date.now() - runStartedAt,
+              harnessId,
+              harnessTarget: target,
+            },
+          })
+        }
+
+        if (result.error && result.exitCode !== 0 && !result.text.trim()) {
+          throw new Error(result.error)
+        }
+        finishedNaturally = true
+      }
+    } finally {
+      minted.revoke()
+    }
+
+    const stillActiveOwner = this.isRunActive(sessionId, runId)
+    let nextQueuedItem: QueuedSessionMessage | null = null
+    if (stillActiveOwner) {
+      if (signal.aborted) {
+        await this.patchSessionMetadata(sessionId, {
+          interrupted: { reason: "stopped", at: new Date().toISOString() },
+        })
+      } else if (finishedNaturally) {
+        await this.patchSessionMetadata(sessionId, { interrupted: null })
+        const pendingQueue = await this.getQueuedMessages(sessionId)
+        if (pendingQueue.length > 0) {
+          nextQueuedItem = pendingQueue[0]
+          await this.saveQueuedMessages(sessionId, pendingQueue.slice(1))
+        }
+      }
+      if (!nextQueuedItem) {
+        const latestSess = (await this.getSession(sessionId)) || session
+        await this.setSessionStatus(sessionId, session.userId, "idle", null, {
+          reason: signal.aborted ? "stopped" : "completed",
+          sessionTitle: latestSess.title,
+          durationMs: Date.now() - runStartedAt,
+        })
+      }
+    }
+    this.releaseRun(sessionId, runId)
+
+    if (nextQueuedItem) {
+      try {
+        const latest = (await this.getSession(sessionId)) || session
+        await this.dispatchPromptImmediately(auth, latest, {
+          content: nextQueuedItem.content,
+          storedAttachments: nextQueuedItem.attachments,
+          model: nextQueuedItem.model,
+          permissionMode: nextQueuedItem.permissionMode,
+          reasoningEffort: nextQueuedItem.reasoningEffort,
+        })
+      } catch {
+        const currentQueue = await this.getQueuedMessages(sessionId).catch(() => [])
+        await this.saveQueuedMessages(sessionId, [nextQueuedItem, ...currentQueue]).catch(() => {})
+        await this.setSessionStatus(sessionId, session.userId, "idle", null).catch(() => {})
+      }
+    }
+  }
+
   private async executeRun(
     auth: AuthContext,
     sessionId: string,
@@ -4124,6 +4393,12 @@ export class AgentSessionRunner {
   ): Promise<void> {
     const session = await this.getSession(sessionId)
     if (!session) return
+
+    const activeRuntime = normalizeHarnessId(session.runtime)
+    if (activeRuntime !== "vanilla") {
+      await this.executeExternalHarnessRun(auth, session, activeRuntime, runId, signal)
+      return
+    }
 
     await this.setSessionStatus(sessionId, session.userId, "running", runId)
     this.publishStage(session.userId, sessionId, runId, "preparing", "Подготовка контекста...")
@@ -4145,10 +4420,9 @@ export class AgentSessionRunner {
 
     const settings = this.database.getSettings()
 
-    // Active plugins + MCP tool discovery for this run (cached 60s inside mcpRuntime)
-    const localClientPlugins = this.sessionClientPlugins.get(sessionId)
+    // Active native Lessgravity plugins + MCP tool discovery for this run (cached 60s inside mcpRuntime)
     const activePlugins = this.plugins
-      ? await this.plugins.getActivePluginsForUser(auth, localClientPlugins).catch(() => [])
+      ? await this.plugins.getActivePluginsForUser(auth).catch(() => [])
       : []
     const mcpDiscovered =
       activePlugins.some((p) => p.mcpServers && p.mcpServers.length > 0)
@@ -4792,6 +5066,8 @@ export class AgentSessionRunner {
       const isParallelSafeTool = (toolName: string): boolean => {
         if (
           toolName === "sandbox_read_file" ||
+          toolName === "sandbox_read_files" ||
+          toolName === "sandbox_file_outline" ||
           toolName === "sandbox_list_files" ||
           toolName === "sandbox_search_files" ||
           toolName === "sandbox_grep" ||
@@ -4804,6 +5080,9 @@ export class AgentSessionRunner {
           toolName === "skill_load" ||
           toolName === "terminal_list" ||
           toolName === "terminal_read" ||
+          toolName === "subagent_list" ||
+          toolName === "subagent_read_chat" ||
+          toolName === "subagent_read_messages" ||
           toolName === "web_search" ||
           toolName === "web_fetch"
         ) {
@@ -4811,7 +5090,12 @@ export class AgentSessionRunner {
         }
         if (
           permMode !== "ask_always" &&
-          (toolName === "pc_read_file" || toolName === "pc_list_dir" || toolName === "pc_grep" || toolName === "pc_glob")
+          (toolName === "pc_read_file" ||
+            toolName === "pc_read_files" ||
+            toolName === "pc_file_outline" ||
+            toolName === "pc_list_dir" ||
+            toolName === "pc_grep" ||
+            toolName === "pc_glob")
         ) {
           return true
         }
@@ -5338,11 +5622,11 @@ export class AgentSessionRunner {
       return await this.addIgnorePatterns(session, patterns, prune)
     }
 
-    // 0b2. Plugin Skill On-Demand Loader (Claude Code / Lessgravity skills)
+    // 0b2. Plugin Skill On-Demand Loader (Vanilla native Lessgravity skills)
     if (name === "skill_load") {
       if (!this.plugins) return { ok: false, error: "Plugin manager not initialized" }
       const skillName = String(args.skill || "").trim()
-      return await this.plugins.loadSkillContent(auth, skillName, this.sessionClientPlugins.get(session.id))
+      return await this.plugins.loadSkillContent(auth, skillName)
     }
 
     // 0b3. Public Web Research Tools (SSRF-protected)
@@ -7050,7 +7334,7 @@ export class AgentSessionRunner {
         `INSERT INTO sessions (
           id, user_id, project_id, title, model, runtime, system_prompt, sandbox_path,
           git_repo_url, git_branch, status, metadata_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'native', '', ?, '', '', 'idle', ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, 'vanilla', '', ?, '', '', 'idle', ?, ?, ?)`,
         [
           id,
           auth.userId,

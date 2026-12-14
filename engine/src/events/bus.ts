@@ -27,6 +27,7 @@ export interface EngineEvent {
     | "routes.updated"
     | "proxy.updated"
     | "plugins.updated"
+    | "harnesses.updated"
     | "request.logged"
     | "settings.updated"
   userId?: string | null
