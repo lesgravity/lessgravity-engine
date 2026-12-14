@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Сообщить об уязвимости безопасности (Private Advisory)
+    url: https://github.com/lesgravity/lessgravity-engine/security/advisories/new
+    about: Проблемы изоляции песочницы, утечки токенов или уязвимости шлюза отправляйте строго приватно.
+  - name: Клиент Lessgravity (Desktop & Web UI)
+    url: https://github.com/lesgravity/Lessgravity/issues
+    about: Проблемы интерфейса Electron / React, PC Bridge или установщиков Desktop.

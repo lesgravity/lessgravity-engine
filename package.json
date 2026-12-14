@@ -1,10 +1,10 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "lessgravity-engine",
-  "version": "2.30.0",
+  "version": "2.31.0",
   "private": true,
   "type": "module",
-  "description": "Lessgravity Engine — self-hosted PostgreSQL AI gateway, anti-block router, Claude-compatible plugins and isolated agent sandbox in Docker",
+  "description": "Lessgravity Engine — self-hosted PostgreSQL AI gateway, Vanilla + external CLI harnesses (Claude Code, Codex, OpenCode, Gemini CLI), bwrap sandbox, 1-IP proxy router & native plugins",
   "license": "MIT",
   "engines": {
     "node": ">=22.13.0"

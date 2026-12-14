@@ -920,7 +920,16 @@ export class AgentSessionRunner {
     filename: string,
     content: string,
     opts?: { skipAutoSync?: boolean; initiatedBy?: "user" | "agent"; signal?: AbortSignal }
-  ): Promise<{ ok: true; path: string; location: "pc_appdata" | "server_appdata"; bytes: number; sync?: FollowgSyncSummary }> {
+  ): Promise<{
+    ok: true
+    path: string
+    location: "pc_appdata" | "server_appdata"
+    bytes: number
+    created: boolean
+    addedLines: number
+    removedLines: number
+    sync?: FollowgSyncSummary
+  }> {
     const cleanName = filename.replace(/^[/\\]+/, "").replace(/\\/g, "/")
     // Always persist to server session-temp so .followg & scratch files stay available even when PC is offline
     const serverRes = this.sandbox.writeSessionTempFile(session.id, cleanName, content)
@@ -956,7 +965,16 @@ export class AgentSessionRunner {
         ? `${personalPrefix}${serverRes.path}`
         : serverRes.path
 
-    return { ok: true, path: shownPath, location, bytes: serverRes.bytes, ...(sync ? { sync } : {}) }
+    return {
+      ok: true,
+      path: shownPath,
+      location,
+      bytes: serverRes.bytes,
+      created: serverRes.created,
+      addedLines: serverRes.addedLines,
+      removedLines: serverRes.removedLines,
+      ...(sync ? { sync } : {}),
+    }
   }
 
   async readTempFileUnified(

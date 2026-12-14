@@ -561,7 +561,11 @@ export class SandboxManager {
     return { migrated: true, sandboxPath: desired, filesCopied }
   }
 
-  writeSessionTempFile(sessionId: string, filename: string, content: string): { path: string; fullPath: string; bytes: number } {
+  writeSessionTempFile(
+    sessionId: string,
+    filename: string,
+    content: string
+  ): { path: string; fullPath: string; bytes: number; created: boolean; addedLines: number; removedLines: number } {
     const { dir, rel } = this.tempDirForPath(sessionId, filename)
     mkdirSync(dir, { recursive: true })
     const res = this.writeFile(dir, rel, content)

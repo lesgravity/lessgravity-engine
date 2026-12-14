@@ -4,6 +4,14 @@
 *.sh text eol=lf
 Dockerfile text eol=lf
 
+# Exclude lockfiles, build outputs, and static visual assets from language statistics & noisy diffs
+package-lock.json linguist-generated=true
+**/package-lock.json linguist-generated=true
+*.lock linguist-generated=true
+**/dist/** linguist-generated=true
+**/web-dist/** linguist-generated=true
+assets/** linguist-generated=true
+
 # Binary assets
 *.png binary
 *.jpg binary

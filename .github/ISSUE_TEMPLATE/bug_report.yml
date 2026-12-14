@@ -1,0 +1,48 @@
+name: Сообщить об ошибке
+description: Нашли баг в Lessgravity Engine (API-шлюз, агент, харнессы, песочница, прокси, Docker)?
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо за отчёт! Перед отправкой убедитесь, что из логов удалены `LESSGRAVITY_ADMIN_KEY`, `DATABASE_URL`, OAuth-токены и учётные данные прокси.
+
+  - type: input
+    id: engine_version
+    attributes:
+      label: Версия Lessgravity Engine
+      placeholder: например, v2.30 (ghcr.io/lesgravity/lessgravity-engine:2.30)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Подсистема
+      options:
+        - AI-шлюз (/v1/messages, /v1/responses, /v1/chat/completions, /v1beta)
+        - Нативный агент Vanilla / инструменты / субагенты
+        - Харнессы (Claude Code / Codex / OpenCode / Gemini CLI)
+        - Песочница / терминалы / изоляция bwrap
+        - Провайдеры / OAuth / квоты / локальные API
+        - Прокси / Xray / sing-box / 1-IP изоляция
+        - Плагины / автообновление / Docker
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Описание проблемы и шаги воспроизведения
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Логи контейнера (`docker logs lessgravity-engine-local`)
+      description: Приложите фрагмент логов и результат `GET /health` (без секретов).
+      render: shell
+    validations:
+      required: false

@@ -1,0 +1,19 @@
+name: Предложить идею / улучшение
+description: Предложите нового провайдера, харнесс, инструмент агента или улучшение шлюза.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую задачу это решает?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Предлагаемое решение / API
+      description: Опишите ожидаемое поведение, эндпоинты, формат настроек или совместимость.
+    validations:
+      required: true
