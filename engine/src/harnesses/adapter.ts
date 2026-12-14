@@ -85,6 +85,7 @@ export interface BuildHarnessCommandSpecInput {
   pkgDir?: string
   homeDir?: string
   opencodePlugins?: string[]
+  claudePluginDirs?: string[]
 }
 
 export interface HarnessCommandSpec {
@@ -107,6 +108,30 @@ export type HarnessParsedEvent =
   | { type: "usage"; inputTokens: number; outputTokens: number; cachedTokens?: number }
   | { type: "error"; message: string }
 
+function isLoopbackGatewayUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl)
+    const host = u.hostname.toLowerCase()
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]"
+  } catch {
+    return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(rawUrl)
+  }
+}
+
+function buildLoopbackProxyBypassEnv(gatewayBaseUrl: string): Record<string, string> {
+  if (!isLoopbackGatewayUrl(gatewayBaseUrl)) return {}
+  return {
+    NO_PROXY: "127.0.0.1,localhost,::1",
+    no_proxy: "127.0.0.1,localhost,::1",
+    HTTP_PROXY: "",
+    HTTPS_PROXY: "",
+    http_proxy: "",
+    https_proxy: "",
+    ALL_PROXY: "",
+    all_proxy: "",
+  }
+}
+
 /**
  * Pure, unit-testable builder that maps a Lessgravity run request into the exact
  * CLI invocation (binary, flags, and Lessgravity-gateway environment variables)
@@ -116,6 +141,7 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
   const entry = getHarnessCatalogEntry(params.harnessId)
   const target: HarnessExecutionTarget = params.target || "sandbox"
   const cleanGatewayUrl = String(params.gatewayBaseUrl || "http://127.0.0.1:8787").replace(/\/+$/, "")
+  const loopbackBypassEnv = buildLoopbackProxyBypassEnv(cleanGatewayUrl)
   const pkgDir = params.pkgDir || ""
   const homeDir = params.homeDir || ""
   const cwd = target === "pc" ? params.pcWorkingDir || "." : params.sandboxPath || "."
@@ -128,14 +154,40 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
 
   switch (params.harnessId) {
     case "claude-code": {
+      const claudeGatewayEnv: Record<string, string> = {
+        ...loopbackBypassEnv,
+        ANTHROPIC_BASE_URL: cleanGatewayUrl,
+        ANTHROPIC_API_KEY: params.gatewayToken,
+        ANTHROPIC_AUTH_TOKEN: params.gatewayToken,
+        ANTHROPIC_MODEL: params.model,
+        ANTHROPIC_SMALL_FAST_MODEL: params.model,
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: params.model,
+        ANTHROPIC_DEFAULT_SONNET_MODEL: params.model,
+        ANTHROPIC_DEFAULT_OPUS_MODEL: params.model,
+        CLAUDE_CODE_SUBAGENT_MODEL: params.model,
+        DISABLE_AUTOUPDATER: "1",
+        DISABLE_TELEMETRY: "1",
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      }
+
+      // Pass explicit `--settings` JSON so stale user `~/.claude/settings.json` `env` blocks
+      // (e.g. old proxy ANTHROPIC_BASE_URL / API keys / hardcoded models) NEVER hijack Lessgravity Gateway!
+      const settingsOverride = JSON.stringify({
+        model: params.model,
+        env: claudeGatewayEnv,
+      })
+
       const args: string[] = [
         "-p",
         params.prompt,
         "--output-format",
         "stream-json",
+        "--include-partial-messages",
         "--verbose",
         "--model",
         params.model,
+        "--settings",
+        settingsOverride,
       ]
       if (params.harnessSessionId) {
         args.push("--resume", params.harnessSessionId)
@@ -148,15 +200,17 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
       if (params.systemPrompt && params.systemPrompt.trim()) {
         args.push("--append-system-prompt", params.systemPrompt.trim())
       }
+      if (includeHomeDir && Array.isArray(params.claudePluginDirs)) {
+        for (const dir of params.claudePluginDirs) {
+          if (dir && dir.trim()) {
+            args.push("--plugin-dir", dir.trim())
+          }
+        }
+      }
 
       const env: Record<string, string> = {
-        ANTHROPIC_BASE_URL: cleanGatewayUrl,
-        ANTHROPIC_API_KEY: params.gatewayToken,
-        ANTHROPIC_AUTH_TOKEN: params.gatewayToken,
-        ...(includeHomeDir ? { CLAUDE_CONFIG_DIR: homeDir } : {}),
-        DISABLE_AUTOUPDATER: "1",
-        DISABLE_TELEMETRY: "1",
-        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+        ...claudeGatewayEnv,
+        ...(includeHomeDir ? { CLAUDE_CONFIG_DIR: resolve(homeDir, ".claude") } : {}),
       }
       return { harnessId: params.harnessId, command, args, env, cwd, pkgDir, homeDir }
     }
@@ -166,6 +220,20 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
         ? ["exec", "resume", params.harnessSessionId, params.prompt, "--json", "--model", params.model]
         : ["exec", params.prompt, "--json", "--model", params.model]
 
+      // Force Codex CLI to route exclusively through Lessgravity Gateway regardless of user ~/.codex/config.toml
+      args.push(
+        "-c",
+        `model_provider="lessgravity"`,
+        "-c",
+        `model_providers.lessgravity.name="Lessgravity"`,
+        "-c",
+        `model_providers.lessgravity.base_url="${cleanGatewayUrl}/v1"`,
+        "-c",
+        `model_providers.lessgravity.env_key="OPENAI_API_KEY"`,
+        "-c",
+        `model_providers.lessgravity.wire_api="responses"`
+      )
+
       if (params.permissionMode === "full_access") {
         args.push("--dangerously-bypass-approvals-and-sandbox")
       } else {
@@ -174,6 +242,7 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
       args.push("--skip-git-repo-check")
 
       const env: Record<string, string> = {
+        ...loopbackBypassEnv,
         OPENAI_BASE_URL: `${cleanGatewayUrl}/v1`,
         OPENAI_API_KEY: params.gatewayToken,
         ...(includeHomeDir ? { CODEX_HOME: homeDir } : {}),
@@ -214,6 +283,7 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
       }
 
       const env: Record<string, string> = {
+        ...loopbackBypassEnv,
         OPENAI_BASE_URL: `${cleanGatewayUrl}/v1`,
         OPENAI_API_KEY: params.gatewayToken,
         ...(includeHomeDir ? { XDG_CONFIG_HOME: homeDir } : {}),
@@ -239,8 +309,12 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
       }
 
       const env: Record<string, string> = {
+        ...loopbackBypassEnv,
         GEMINI_API_KEY: params.gatewayToken,
         GOOGLE_GEMINI_BASE_URL: cleanGatewayUrl,
+        GEMINI_MODEL: params.model,
+        GOOGLE_GENAI_USE_VERTEXAI: "false",
+        GOOGLE_GENAI_USE_GCA: "false",
         ...(includeHomeDir ? { GEMINI_CLI_HOME: homeDir } : {}),
       }
       return { harnessId: params.harnessId, command, args, env, cwd, pkgDir, homeDir }
@@ -283,10 +357,29 @@ function parseClaudeCodeLine(obj: Record<string, unknown>): HarnessParsedEvent[]
 
   if (type === "system") {
     const subtype = asNonEmptyString(obj.subtype)
+    if (subtype === "api_retry") {
+      const attempt = typeof obj.attempt === "number" ? obj.attempt : 0
+      const maxRetries = typeof obj.max_retries === "number" ? obj.max_retries : 0
+      const status = typeof obj.error_status === "number" ? `HTTP ${obj.error_status}` : ""
+      const errRec = asRecord(obj.error)
+      const errText = asNonEmptyString(errRec.message || obj.error || obj.message)
+      const detailParts = [
+        attempt > 0 ? `попытка ${attempt}${maxRetries > 0 ? `/${maxRetries}` : ""}` : "",
+        status,
+        errText ? errText.slice(0, 120) : "",
+      ].filter(Boolean)
+      events.push({
+        type: "stage",
+        phase: "retrying",
+        label: "Claude Code: повтор запроса к API",
+        ...(detailParts.length > 0 ? { detail: detailParts.join(" · ") } : {}),
+      })
+      return events
+    }
     events.push({
       type: "stage",
-      phase: subtype || "init",
-      label: subtype === "init" ? "Claude Code инициализирован" : `Claude Code: ${subtype || "system"}`,
+      phase: subtype === "init" ? "waiting_api" : subtype || "init",
+      label: subtype === "init" ? "Claude Code запущен" : `Claude Code: ${subtype || "system"}`,
     })
     return events
   }
@@ -970,6 +1063,19 @@ export async function executeHarnessTurn(params: HarnessRunParams): Promise<Harn
       ? readOpenCodeNativePlugins(runtimePaths.homeDir)
       : undefined
 
+  let claudePluginDirs: string[] | undefined
+  if (params.target === "sandbox" && params.harnessId === "claude-code") {
+    try {
+      const installedPlugins = await params.harnesses.listHarnessPlugins("claude-code")
+      const dirs = installedPlugins
+        .filter((p) => p.enabled && p.installPath && existsSync(p.installPath))
+        .map((p) => p.installPath)
+      if (dirs.length > 0) claudePluginDirs = dirs
+    } catch {
+      // non-fatal
+    }
+  }
+
   const cmdSpec = buildHarnessCommandSpec({
     harnessId: params.harnessId,
     target: params.target,
@@ -986,6 +1092,7 @@ export async function executeHarnessTurn(params: HarnessRunParams): Promise<Harn
     pkgDir: runtimePaths.pkgDir,
     homeDir: runtimePaths.homeDir,
     opencodePlugins,
+    claudePluginDirs,
   })
 
   params.onStage(

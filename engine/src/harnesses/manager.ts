@@ -3,6 +3,7 @@ import {
   cpSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -33,6 +34,7 @@ import {
   type HarnessId,
   type HarnessInstallStatus,
   type HarnessNativePlugin,
+  type HarnessPluginDetails,
   type HarnessRecord,
   type HarnessRuntimePaths,
   type PcHarnessAvailability,
@@ -343,7 +345,187 @@ export class HarnessManager {
     }
   }
 
+  private inspectInstalledPluginDir(installPath: string): {
+    tags: string[]
+    components: {
+      skills: string[]
+      commands: string[]
+      hooks: string[]
+      mcpServers: string[]
+      agents: string[]
+    }
+    files: string[]
+    configFilePath: string | null
+    configContent: string | null
+    readmeExcerpt: string
+  } {
+    const empty = {
+      tags: [] as string[],
+      components: {
+        skills: [] as string[],
+        commands: [] as string[],
+        hooks: [] as string[],
+        mcpServers: [] as string[],
+        agents: [] as string[],
+      },
+      files: [] as string[],
+      configFilePath: null as string | null,
+      configContent: null as string | null,
+      readmeExcerpt: "",
+    }
+    if (!installPath || !existsSync(installPath)) return empty
+
+    const files: string[] = []
+    const walk = (dir: string, depth: number) => {
+      if (depth > 5 || files.length >= 160) return
+      let entries
+      try {
+        entries = readdirSync(dir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const e of entries) {
+        if (files.length >= 160) break
+        if (e.name === ".git" || e.name === "node_modules") continue
+        const full = resolve(dir, e.name)
+        if (e.isDirectory()) {
+          walk(full, depth + 1)
+        } else if (e.isFile()) {
+          const rel = relative(installPath, full).replace(/\\/g, "/")
+          if (rel && !rel.startsWith("..")) files.push(rel)
+        }
+      }
+    }
+    walk(installPath, 0)
+    files.sort()
+
+    const skills: string[] = []
+    const commands: string[] = []
+    const hooks: string[] = []
+    const mcpServers: string[] = []
+    const agents: string[] = []
+    const tagSet = new Set<string>()
+
+    const lowerMap = new Map<string, string>()
+    for (const f of files) {
+      lowerMap.set(f.toLowerCase(), f)
+      const lower = f.toLowerCase()
+      if (/(^|\/)skill\.md$/i.test(lower)) {
+        const segs = f.split("/")
+        skills.push(segs.length >= 2 ? segs[segs.length - 2] : "skill")
+      } else if (/^skills\/[^/]+\.md$/i.test(lower)) {
+        skills.push(f.replace(/^skills\//i, "").replace(/\.md$/i, ""))
+      } else if (/^commands\/.+\.md$/i.test(lower)) {
+        commands.push(f.replace(/^commands\//i, "").replace(/\.md$/i, ""))
+      } else if (/^agents\/.+\.md$/i.test(lower)) {
+        agents.push(f.replace(/^agents\//i, "").replace(/\.md$/i, ""))
+      } else if (/(^|\/)hooks\.json$/i.test(lower) || /^hooks\//i.test(lower)) {
+        hooks.push(f)
+      }
+    }
+
+    const configCandidates = [
+      ".claude-plugin/plugin.json",
+      "gemini-extension.json",
+      "opencode.json",
+      "plugin.json",
+      ".mcp.json",
+      "hooks/hooks.json",
+      "package.json",
+    ]
+    let configFilePath: string | null = null
+    let configContent: string | null = null
+    for (const cand of configCandidates) {
+      const actual = lowerMap.get(cand.toLowerCase())
+      if (!actual) continue
+      const abs = resolve(installPath, actual)
+      try {
+        const txt = readFileSync(abs, "utf8")
+        if (!configFilePath) {
+          configFilePath = actual
+          configContent = txt
+        }
+        const parsed = JSON.parse(txt) as Record<string, unknown>
+        if (Array.isArray(parsed.keywords)) {
+          for (const kw of parsed.keywords) {
+            if (typeof kw === "string" && kw.trim()) tagSet.add(kw.trim().toLowerCase())
+          }
+        }
+        if (Array.isArray(parsed.tags)) {
+          for (const t of parsed.tags) {
+            if (typeof t === "string" && t.trim()) tagSet.add(t.trim().toLowerCase())
+          }
+        }
+        if (typeof parsed.category === "string" && parsed.category.trim()) {
+          tagSet.add(parsed.category.trim().toLowerCase())
+        }
+        const mcpObj = parsed.mcpServers
+        if (mcpObj && typeof mcpObj === "object" && !Array.isArray(mcpObj)) {
+          for (const k of Object.keys(mcpObj as Record<string, unknown>)) {
+            if (k && !mcpServers.includes(k)) mcpServers.push(k)
+          }
+        }
+        if (parsed.hooks && typeof parsed.hooks === "object") {
+          for (const k of Object.keys(parsed.hooks as Record<string, unknown>)) {
+            if (k && !hooks.includes(k)) hooks.push(k)
+          }
+        }
+      } catch {
+        // non-JSON or unreadable
+      }
+    }
+
+    // Also inspect `.mcp.json` separately if another manifest won `configFilePath`
+    const mcpRel = lowerMap.get(".mcp.json")
+    if (mcpRel) {
+      try {
+        const parsed = JSON.parse(readFileSync(resolve(installPath, mcpRel), "utf8")) as Record<string, unknown>
+        const servers = (parsed.mcpServers && typeof parsed.mcpServers === "object"
+          ? parsed.mcpServers
+          : parsed) as Record<string, unknown>
+        for (const k of Object.keys(servers)) {
+          if (k && k !== "mcpServers" && !mcpServers.includes(k)) mcpServers.push(k)
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    let readmeExcerpt = ""
+    const readmeRel = lowerMap.get("readme.md")
+    if (readmeRel) {
+      try {
+        readmeExcerpt = readFileSync(resolve(installPath, readmeRel), "utf8").slice(0, 2400)
+      } catch {
+        // ignore
+      }
+    }
+
+    if (skills.length > 0) tagSet.add("skills")
+    if (commands.length > 0) tagSet.add("commands")
+    if (hooks.length > 0) tagSet.add("hooks")
+    if (mcpServers.length > 0) tagSet.add("mcp")
+    if (agents.length > 0) tagSet.add("agents")
+
+    return {
+      tags: Array.from(tagSet).slice(0, 10),
+      components: {
+        skills: Array.from(new Set(skills)),
+        commands: Array.from(new Set(commands)),
+        hooks: Array.from(new Set(hooks)),
+        mcpServers: Array.from(new Set(mcpServers)),
+        agents: Array.from(new Set(agents)),
+      },
+      files,
+      configFilePath,
+      configContent,
+      readmeExcerpt,
+    }
+  }
+
   private mapPluginRow(row: HarnessPluginRow): HarnessNativePlugin {
+    const installPath = String(row.install_path || "")
+    const inspected = this.inspectInstalledPluginDir(installPath)
     return {
       id: String(row.id),
       harnessId: String(row.harness_id) as HarnessId,
@@ -355,13 +537,114 @@ export class HarnessManager {
       iconUrl: row.icon_url ? String(row.icon_url) : null,
       sourceUrl: String(row.source_url || ""),
       enabled: Boolean(row.enabled),
-      installPath: String(row.install_path || ""),
+      installPath,
       installedCommitSha: row.installed_commit_sha ? String(row.installed_commit_sha) : null,
       latestVersion: row.latest_version ? String(row.latest_version) : null,
       updateAvailable: Boolean(row.update_available),
+      tags: inspected.tags,
+      components: {
+        skills: inspected.components.skills.length,
+        commands: inspected.components.commands.length,
+        hooks: inspected.components.hooks.length,
+        mcpServers: inspected.components.mcpServers.length,
+        agents: inspected.components.agents.length,
+      },
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     }
+  }
+
+  async listHarnessPlugins(harnessId: HarnessId): Promise<HarnessNativePlugin[]> {
+    const rows = await this.database.query<HarnessPluginRow>(
+      "SELECT * FROM harness_plugins WHERE harness_id = ? ORDER BY created_at ASC",
+      [harnessId]
+    )
+    return rows.map((r) => this.mapPluginRow(r))
+  }
+
+  async getHarnessPluginDetails(harnessId: HarnessId, pluginId: string): Promise<HarnessPluginDetails> {
+    if (!isExternalHarnessId(harnessId)) {
+      throw new Error(`Неподдерживаемая оболочка: ${harnessId}`)
+    }
+    const row = await this.database.queryOne<HarnessPluginRow>(
+      "SELECT * FROM harness_plugins WHERE id = ? AND harness_id = ?",
+      [pluginId, harnessId]
+    )
+    if (!row) {
+      throw new Error("Плагин оболочки не найден")
+    }
+    const plugin = this.mapPluginRow(row)
+    const inspected = this.inspectInstalledPluginDir(plugin.installPath)
+    return {
+      plugin,
+      tags: inspected.tags,
+      components: inspected.components,
+      files: inspected.files,
+      configFilePath: inspected.configFilePath,
+      configContent: inspected.configContent,
+      readmeExcerpt: inspected.readmeExcerpt,
+    }
+  }
+
+  async updateHarnessPluginConfig(
+    harnessId: HarnessId,
+    pluginId: string,
+    configContent: string,
+    targetRelPath?: string
+  ): Promise<HarnessPluginDetails> {
+    if (!isExternalHarnessId(harnessId)) {
+      throw new Error(`Неподдерживаемая оболочка: ${harnessId}`)
+    }
+    const row = await this.database.queryOne<HarnessPluginRow>(
+      "SELECT * FROM harness_plugins WHERE id = ? AND harness_id = ?",
+      [pluginId, harnessId]
+    )
+    if (!row) {
+      throw new Error("Плагин оболочки не найден")
+    }
+    const installPath = String(row.install_path || "")
+    if (!installPath || !existsSync(installPath)) {
+      throw new Error("Директория плагина не найдена на диске")
+    }
+
+    // Validate JSON syntax before writing
+    let prettyJson: string
+    try {
+      const parsed = JSON.parse(configContent)
+      prettyJson = JSON.stringify(parsed, null, 2) + "\n"
+    } catch (err) {
+      throw new Error(`Некорректный JSON конфигурации: ${err instanceof Error ? err.message : String(err)}`)
+    }
+
+    const inspected = this.inspectInstalledPluginDir(installPath)
+    const relPath =
+      (targetRelPath && targetRelPath.trim()) ||
+      inspected.configFilePath ||
+      (harnessId === "claude-code"
+        ? ".claude-plugin/plugin.json"
+        : harnessId === "gemini-cli"
+          ? "gemini-extension.json"
+          : harnessId === "opencode"
+            ? "opencode.json"
+            : "plugin.json")
+
+    if (!relPath.toLowerCase().endsWith(".json")) {
+      throw new Error("Можно редактировать только JSON-файлы конфигурации плагина")
+    }
+    const absTarget = resolve(installPath, relPath)
+    if (!isPathInsideDir(installPath, absTarget)) {
+      throw new Error("Недопустимый путь файла конфигурации")
+    }
+    mkdirSync(dirname(absTarget), { recursive: true })
+    writeFileSync(absTarget, prettyJson, "utf8")
+
+    await this.database.execute("UPDATE harness_plugins SET updated_at = ? WHERE id = ?", [
+      new Date().toISOString(),
+      pluginId,
+    ])
+    await this.syncHarnessNativeConfig(harnessId)
+    this.emitUpdated({ action: "plugin_config_updated", harnessId, pluginId })
+    return this.getHarnessPluginDetails(harnessId, pluginId)
   }
 
   private buildHarnessRecord(

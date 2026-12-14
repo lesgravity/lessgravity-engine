@@ -49,7 +49,7 @@ export interface GitHubSearchRepoItem {
   defaultBranch: string
 }
 
-export type GitHubSearchSort = "stars" | "updated" | "best-match"
+export type GitHubSearchSort = "stars" | "updated" | "forks" | "best-match"
 
 const VALID_GH_SEGMENT_RE = /^[a-zA-Z0-9_.-]+$/
 
@@ -512,7 +512,9 @@ export async function searchGitHubRepos(params: {
   const page = Math.max(1, Math.min(15, Math.round(Number(params.page || 1) || 1)))
   const perPage = Math.max(5, Math.min(30, Math.round(Number(params.perPage || 15) || 15)))
   const sort: GitHubSearchSort =
-    params.sort === "updated" || params.sort === "best-match" ? params.sort : "stars"
+    params.sort === "updated" || params.sort === "forks" || params.sort === "best-match"
+      ? params.sort
+      : "stars"
 
   const cacheKey = `${queries.join("||").toLowerCase()}|${sort}|${page}|${perPage}`
   const cached = searchCache.get(cacheKey)
@@ -622,6 +624,8 @@ export async function searchGitHubRepos(params: {
   let items = Array.from(seen.values())
   if (sort === "stars") {
     items.sort((a, b) => b.stars - a.stars)
+  } else if (sort === "forks") {
+    items.sort((a, b) => b.forks - a.forks || b.stars - a.stars)
   } else if (sort === "updated") {
     items.sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
   }

@@ -55,6 +55,14 @@ export interface HarnessCatalogEntry {
   supportsSandbox: boolean
 }
 
+export interface HarnessNativePluginComponentsCount {
+  skills: number
+  commands: number
+  hooks: number
+  mcpServers: number
+  agents: number
+}
+
 export interface HarnessNativePlugin {
   id: string
   harnessId: HarnessId
@@ -70,8 +78,26 @@ export interface HarnessNativePlugin {
   installedCommitSha: string | null
   latestVersion: string | null
   updateAvailable: boolean
+  tags?: string[]
+  components?: HarnessNativePluginComponentsCount
   createdAt: string
   updatedAt: string
+}
+
+export interface HarnessPluginDetails {
+  plugin: HarnessNativePlugin
+  tags: string[]
+  components: {
+    skills: string[]
+    commands: string[]
+    hooks: string[]
+    mcpServers: string[]
+    agents: string[]
+  }
+  files: string[]
+  configFilePath: string | null
+  configContent: string | null
+  readmeExcerpt: string
 }
 
 export interface PcHarnessAvailability {

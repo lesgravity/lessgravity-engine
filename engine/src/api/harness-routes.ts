@@ -167,7 +167,7 @@ export function registerHarnessRoutes(app: FastifyInstance, deps: HarnessRoutesD
     const page = Math.max(1, Number(queryObj.page || 1) || 1)
     const rawSort = String(queryObj.sort || "stars").toLowerCase()
     const sort: GitHubSearchSort =
-      rawSort === "updated" || rawSort === "best-match"
+      rawSort === "updated" || rawSort === "forks" || rawSort === "best-match"
         ? rawSort
         : rawSort === "relevance"
           ? "best-match"
@@ -241,6 +241,50 @@ export function registerHarnessRoutes(app: FastifyInstance, deps: HarnessRoutesD
         return reply.code(400).send({
           error: { message: err instanceof Error ? err.message : String(err) },
         })
+      }
+    }
+  )
+
+  app.get(
+    "/api/harnesses/:id/plugins/:pluginId/details",
+    { preHandler: authService.requireAuth },
+    async (req, reply) => {
+      const { id, pluginId } = req.params as { id: string; pluginId: string }
+      if (!isExternalHarnessId(id)) {
+        return reply.code(400).send({ error: { message: `Неизвестная оболочка: ${id}` } })
+      }
+      try {
+        return await harnesses.getHarnessPluginDetails(id, pluginId)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        const status = /не найден/i.test(msg) ? 404 : 400
+        return reply.code(status).send({ error: { message: msg } })
+      }
+    }
+  )
+
+  app.patch(
+    "/api/harnesses/:id/plugins/:pluginId/config",
+    { preHandler: authService.requireAuth },
+    async (req, reply) => {
+      const auth = req.auth!
+      if (!canManageHarnesses(auth)) {
+        return reply.code(403).send({ error: { message: "Forbidden" } })
+      }
+      const { id, pluginId } = req.params as { id: string; pluginId: string }
+      if (!isExternalHarnessId(id)) {
+        return reply.code(400).send({ error: { message: `Неизвестная оболочка: ${id}` } })
+      }
+      const body = (req.body || {}) as { configContent?: string; configFilePath?: string }
+      if (typeof body.configContent !== "string") {
+        return reply.code(400).send({ error: { message: "configContent (string) is required" } })
+      }
+      try {
+        return await harnesses.updateHarnessPluginConfig(id, pluginId, body.configContent, body.configFilePath)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        const status = /не найден/i.test(msg) ? 404 : 400
+        return reply.code(status).send({ error: { message: msg } })
       }
     }
   )

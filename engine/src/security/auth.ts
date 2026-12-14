@@ -12,6 +12,12 @@ export interface MintEphemeralGatewayTokenParams {
   harnessId: string
   ttlMs?: number
   allowedModels?: string[]
+  /** Session-selected model enforced by Engine's unified gateway router so harnesses cannot override/invent models. */
+  sessionModel?: string
+  /** Session-selected reasoning effort applied uniformly by Engine gateway. */
+  sessionReasoningEffort?: string
+  /** When true (default for managed harness sessions), Engine ALWAYS routes requests to `sessionModel`. */
+  enforceSessionModel?: boolean
 }
 
 export interface MintedEphemeralGatewayToken {
@@ -27,6 +33,9 @@ interface EphemeralGatewayTokenEntry {
   harnessId: string
   expiresAt: number
   allowedModels?: string[]
+  sessionModel?: string
+  sessionReasoningEffort?: string
+  enforceSessionModel?: boolean
 }
 
 export interface AuthContext {
@@ -39,6 +48,9 @@ export interface AuthContext {
   scopes: string[]
   quotas: UserQuotas
   ephemeralSessionId?: string
+  ephemeralModel?: string
+  ephemeralReasoningEffort?: string
+  ephemeralEnforceModel?: boolean
 }
 
 function modelMatchesPattern(pattern: string, candidate: string): boolean {
@@ -127,6 +139,9 @@ export class AuthService {
       harnessId: params.harnessId,
       expiresAt,
       allowedModels: params.allowedModels ? [...params.allowedModels] : undefined,
+      sessionModel: params.sessionModel?.trim() || undefined,
+      sessionReasoningEffort: params.sessionReasoningEffort?.trim() || undefined,
+      enforceSessionModel: Boolean(params.enforceSessionModel),
     })
 
     return {
@@ -213,6 +228,9 @@ export class AuthService {
         scopes: ["gateway_only"],
         quotas,
         ephemeralSessionId: entry.sessionId,
+        ...(entry.sessionModel ? { ephemeralModel: entry.sessionModel } : {}),
+        ...(entry.sessionReasoningEffort ? { ephemeralReasoningEffort: entry.sessionReasoningEffort } : {}),
+        ...(entry.enforceSessionModel ? { ephemeralEnforceModel: true } : {}),
       }
     }
 

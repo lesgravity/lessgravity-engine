@@ -1569,9 +1569,25 @@ export class PluginManager {
       fullName: string
       name: string
       description: string
+      owner: string
       iconUrl: string | null
       stars: number
       forks: number
+      htmlUrl: string
+      url: string
+      topics: string[]
+      updatedAt: string
+      author: string
+    }>
+    items: Array<{
+      fullName: string
+      name: string
+      description: string
+      owner: string
+      iconUrl: string | null
+      stars: number
+      forks: number
+      htmlUrl: string
       url: string
       topics: string[]
       updatedAt: string
@@ -1591,7 +1607,13 @@ export class PluginManager {
     const perPage = Math.max(8, Math.min(25, Math.round(Number(opts?.perPage || 15) || 15)))
 
     const metaSort: GitHubSearchSort =
-      sort === "updated" ? "updated" : sort === "relevance" ? "best-match" : "stars"
+      sort === "updated"
+        ? "updated"
+        : sort === "forks"
+          ? "forks"
+          : sort === "relevance"
+            ? "best-match"
+            : "stars"
 
     const directSpec = q ? parseGitHubRepoSpec(q) : null
     let queries: string[]
@@ -1645,19 +1667,24 @@ export class PluginManager {
       })
     }
 
+    const mapped = items.map((item) => ({
+      fullName: item.fullName,
+      name: item.name,
+      description: item.description,
+      owner: item.owner,
+      iconUrl: item.iconUrl,
+      stars: item.stars,
+      forks: item.forks,
+      htmlUrl: item.htmlUrl,
+      url: item.url,
+      topics: item.topics,
+      updatedAt: item.updatedAt,
+      author: item.author,
+    }))
+
     return {
-      results: items.map((item) => ({
-        fullName: item.fullName,
-        name: item.name,
-        description: item.description,
-        iconUrl: item.iconUrl,
-        stars: item.stars,
-        forks: item.forks,
-        url: item.url,
-        topics: item.topics,
-        updatedAt: item.updatedAt,
-        author: item.author,
-      })),
+      results: mapped,
+      items: mapped,
       page,
       hasMore: searchRes.hasMore,
       totalCount: items.length,

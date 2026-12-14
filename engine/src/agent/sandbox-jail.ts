@@ -1241,14 +1241,26 @@ export async function runJailedHarnessProcess(
   let spawnGid: number | undefined
 
   if (process.platform === "linux") {
-    // Ensure unprivileged workspace UID can traverse `/data/harnesses/<id>/pkg` and read/write `home`.
+    // Ensure unprivileged workspace UID can traverse `/data/harnesses/<id>/pkg` and read/write `home` & its config dirs.
     if (isLinuxRoot()) {
       try {
         if (existsSync(harnessesBase)) chmodSync(harnessesBase, 0o711)
         const harnessParent = pkgReal ? dirname(pkgReal) : homeReal ? dirname(homeReal) : ""
         if (harnessParent && isUnderHarnessesRoot(harnessParent)) chmodSync(harnessParent, 0o755)
         if (pkgReal && isUnderHarnessesRoot(pkgReal)) chmodSync(pkgReal, 0o755)
-        if (homeReal && isUnderHarnessesRoot(homeReal)) chmodSync(homeReal, 0o777)
+        if (homeReal && isUnderHarnessesRoot(homeReal)) {
+          chmodSync(homeReal, 0o777)
+          for (const sub of [".claude", ".gemini", "opencode", "skills"]) {
+            const subPath = join(homeReal, sub)
+            if (existsSync(subPath)) {
+              try {
+                chmodSync(subPath, 0o777)
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
       } catch {
         // non-fatal best effort
       }
@@ -1264,11 +1276,18 @@ export async function runJailedHarnessProcess(
       if (homeReal && isUnderHarnessesRoot(homeReal)) {
         bwrapArgs.push("--bind", homeReal, homeReal)
       }
-      // Inject ONLY the explicitly prepared harness env vars (never host secrets!)
+      // Inject ONLY the explicitly prepared harness env vars (never host secrets!),
+      // while preserving virtual bwrap paths (`/workspace`, `/tmp`) for HOME/PWD/TMPDIR.
       for (const [key, val] of Object.entries(spec.env)) {
         if (typeof val !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue
+        if (key === "HOME" || key === "PWD" || key === "TMPDIR") continue
+        if (val === "" && /^(?:HTTP|HTTPS|ALL)_PROXY$/i.test(key)) {
+          bwrapArgs.push("--unsetenv", key)
+          continue
+        }
         bwrapArgs.push("--setenv", key, val)
       }
+      bwrapArgs.push("--setenv", "HOME", "/workspace", "--setenv", "PWD", "/workspace", "--setenv", "TMPDIR", "/tmp")
       bwrapArgs.push("--", spec.command, ...spec.args)
       spawnCommand = "bwrap"
       spawnArgs = bwrapArgs
@@ -1281,6 +1300,11 @@ export async function runJailedHarnessProcess(
     } else if (uidGid) {
       spawnUid = uidGid.uid
       spawnGid = uidGid.gid
+      for (const key of Object.keys(spawnEnv)) {
+        if (spawnEnv[key] === "" && /^(?:HTTP|HTTPS|ALL)_PROXY$/i.test(key)) {
+          delete spawnEnv[key]
+        }
+      }
     }
   }
 

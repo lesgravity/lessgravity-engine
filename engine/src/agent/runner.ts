@@ -4192,12 +4192,20 @@ export class AgentSessionRunner {
         ? session.metadata.harnessSessionId.trim()
         : null
 
-    // Mint a strictly gateway-only ephemeral session token (cannot call /api/* admin or session endpoints!)
+    // Mint a strictly gateway-only ephemeral session token pinned to this session's model & effort
+    // so Engine's unified Gateway Router authoritatively controls model/account/proxy routing!
+    const sessionEffort =
+      typeof session.metadata?.reasoningEffort === "string" && session.metadata.reasoningEffort.trim()
+        ? session.metadata.reasoningEffort.trim()
+        : undefined
     const minted = authService.mintEphemeralGatewayToken({
       userId: session.userId,
       sessionId,
       harnessId,
       ttlMs: 30 * 60 * 1000,
+      sessionModel: session.model || "auto",
+      sessionReasoningEffort: sessionEffort,
+      enforceSessionModel: true,
     })
     const localGateway = `http://127.0.0.1:${enginePort || 8787}`
     const gatewayBaseUrl =

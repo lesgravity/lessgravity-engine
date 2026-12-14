@@ -11,7 +11,7 @@ import type {
   CanonicalUsage,
   EffortLevel,
 } from "../providers/types.js"
-import type { AuthService } from "../security/auth.js"
+import type { AuthContext, AuthService } from "../security/auth.js"
 import { generateId } from "../security/crypto.js"
 
 type CanonicalContentPart =
@@ -24,6 +24,38 @@ function normalizeEffortLevel(raw: unknown): EffortLevel | undefined {
   if (typeof raw !== "string") return undefined
   const lower = raw.trim().toLowerCase() as EffortLevel
   return VALID_EFFORTS.has(lower) ? lower : undefined
+}
+
+/**
+ * Authoritative Engine model resolution for the unified Gateway API:
+ * When an external harness runs inside a Lessgravity session (`ephemeralEnforceModel`),
+ * Engine ALWAYS controls model routing (using the session's selected model / orchestrator / auto-pool),
+ * preventing harnesses from hijacking routing with internal Haiku/Sonnet/mini sub-models or stale configs.
+ */
+function resolveGatewayEffectiveModel(auth: AuthContext, requestedModel: string): string {
+  if (auth.ephemeralEnforceModel && auth.ephemeralModel) {
+    return auth.ephemeralModel
+  }
+  const trimmed = String(requestedModel || "").trim()
+  if (trimmed) return trimmed
+  if (auth.ephemeralModel) return auth.ephemeralModel
+  return "auto"
+}
+
+function resolveGatewayEffectiveEffort(
+  auth: AuthContext,
+  requestedEffort?: EffortLevel
+): EffortLevel | undefined {
+  const sessionEffort = normalizeEffortLevel(auth.ephemeralReasoningEffort)
+  if (auth.ephemeralEnforceModel && sessionEffort) {
+    return sessionEffort
+  }
+  return requestedEffort ?? sessionEffort
+}
+
+function sanitizeAnthropicToolId(raw: string | undefined): string {
+  const cleaned = String(raw || "").replace(/[^a-zA-Z0-9_-]/g, "_")
+  return cleaned || generateId("toolu")
 }
 
 /**
@@ -1006,7 +1038,7 @@ export function registerGatewayRoutes(
   // 2. OpenAI Chat Completions (/v1/chat/completions) — OpenCode & OpenAI-compatible clients
   app.post("/v1/chat/completions", { preHandler: authService.requireAuth }, async (req, reply) => {
     const body = (req.body || {}) as Record<string, unknown>
-    const model = String(body.model || "auto")
+    const model = resolveGatewayEffectiveModel(req.auth!, String(body.model || "auto"))
     const quotaCheck = await authService.checkRateAndQuota(req.auth!, model)
     if (!quotaCheck.allowed) {
       return reply.code(quotaCheck.statusCode || 429).send({
@@ -1035,7 +1067,7 @@ export function registerGatewayRoutes(
             ? body.stop.map(String)
             : undefined,
       stream: Boolean(body.stream),
-      reasoningEffort: normalizeEffortLevel(body.reasoning_effort),
+      reasoningEffort: resolveGatewayEffectiveEffort(req.auth!, normalizeEffortLevel(body.reasoning_effort)),
       signal: ac.signal,
     }
 
@@ -1247,7 +1279,7 @@ export function registerGatewayRoutes(
   // 3. OpenAI Responses API (/v1/responses) — full OpenAI Codex CLI compatibility!
   app.post("/v1/responses", { preHandler: authService.requireAuth }, async (req, reply) => {
     const body = (req.body || {}) as Record<string, unknown>
-    const model = String(body.model || "auto")
+    const model = resolveGatewayEffectiveModel(req.auth!, String(body.model || "auto"))
     const quotaCheck = await authService.checkRateAndQuota(req.auth!, model)
     if (!quotaCheck.allowed) {
       return reply.code(quotaCheck.statusCode || 429).send({
@@ -1271,7 +1303,7 @@ export function registerGatewayRoutes(
       temperature: typeof body.temperature === "number" ? body.temperature : undefined,
       topP: typeof body.top_p === "number" ? body.top_p : undefined,
       maxTokens: typeof body.max_output_tokens === "number" ? body.max_output_tokens : undefined,
-      reasoningEffort: normalizeEffortLevel(reasoningObj?.effort),
+      reasoningEffort: resolveGatewayEffectiveEffort(req.auth!, normalizeEffortLevel(reasoningObj?.effort)),
       stream: Boolean(body.stream),
       signal: ac.signal,
     }
@@ -1642,7 +1674,7 @@ export function registerGatewayRoutes(
   // 4b. Native Anthropic Messages API (/v1/messages) — full Claude Code CLI compatibility!
   app.post("/v1/messages", { preHandler: authService.requireAuth }, async (req, reply) => {
     const body = (req.body || {}) as Record<string, unknown>
-    const model = String(body.model || "auto")
+    const model = resolveGatewayEffectiveModel(req.auth!, String(body.model || "auto"))
     const quotaCheck = await authService.checkRateAndQuota(req.auth!, model)
     if (!quotaCheck.allowed) {
       return reply.code(quotaCheck.statusCode || 429).send({
@@ -1701,7 +1733,7 @@ export function registerGatewayRoutes(
           ? thinking.budget_tokens
           : undefined,
       thinkingMode,
-      reasoningEffort: normalizeEffortLevel(outputConfig?.effort),
+      reasoningEffort: resolveGatewayEffectiveEffort(req.auth!, normalizeEffortLevel(outputConfig?.effort)),
       anthropicBeta,
       signal: ac.signal,
     }
@@ -1889,7 +1921,7 @@ export function registerGatewayRoutes(
                   index: idx,
                   content_block: {
                     type: "tool_use",
-                    id: chunk.id || generateId("toolu"),
+                    id: sanitizeAnthropicToolId(chunk.id),
                     name: chunk.name || "tool",
                     input: {},
                   },
@@ -1994,7 +2026,7 @@ export function registerGatewayRoutes(
       for (const tc of result.toolCalls) {
         content.push({
           type: "tool_use",
-          id: tc.id,
+          id: sanitizeAnthropicToolId(tc.id),
           name: tc.name,
           input: safeParseJsonObject(tc.arguments),
         })
@@ -2034,7 +2066,8 @@ export function registerGatewayRoutes(
   app.post("/v1beta/models/:modelAction", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { modelAction } = req.params as { modelAction: string }
     const lastColonIdx = modelAction.lastIndexOf(":")
-    const model = lastColonIdx > 0 ? modelAction.slice(0, lastColonIdx) : modelAction
+    const requestedModel = lastColonIdx > 0 ? modelAction.slice(0, lastColonIdx) : modelAction
+    const model = resolveGatewayEffectiveModel(req.auth!, requestedModel)
     const action = lastColonIdx > 0 ? modelAction.slice(lastColonIdx + 1) : "generateContent"
     const isStreamAction = action === "streamGenerateContent"
     const query = (req.query || {}) as Record<string, unknown>
@@ -2054,8 +2087,10 @@ export function registerGatewayRoutes(
 
     const body = (req.body || {}) as Record<string, unknown>
     const { controller: ac, cleanup: cleanupAbort } = createRequestAbortController(req, reply)
+    const parsedGemini = parseGeminiRequest(model, body)
     const canonical: CanonicalChatRequest = {
-      ...parseGeminiRequest(model, body),
+      ...parsedGemini,
+      reasoningEffort: resolveGatewayEffectiveEffort(req.auth!, parsedGemini.reasoningEffort),
       stream: isStreamAction,
       signal: ac.signal,
     }

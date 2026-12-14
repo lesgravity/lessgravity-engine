@@ -101,8 +101,43 @@ describe("Harness Platform, Gateway Protocols, Scoped Auth & Auto-Fetched Repo I
     })
     assert.equal(claudeSpec.env.ANTHROPIC_BASE_URL, "http://127.0.0.1:8787")
     assert.equal(claudeSpec.env.ANTHROPIC_API_KEY, "lg_gw_test123")
+    assert.equal(claudeSpec.env.ANTHROPIC_MODEL, "claude-sonnet-5")
+    assert.equal(claudeSpec.env.ANTHROPIC_DEFAULT_HAIKU_MODEL, "claude-sonnet-5")
+    assert.equal(claudeSpec.env.NO_PROXY, "127.0.0.1,localhost,::1")
+    assert.ok(claudeSpec.env.CLAUDE_CONFIG_DIR?.endsWith(".claude"))
     assert.ok(claudeSpec.args.includes("--resume"))
     assert.ok(claudeSpec.args.includes("sess_prev_1"))
+    assert.ok(claudeSpec.args.includes("--include-partial-messages"))
+    const settingsIdx = claudeSpec.args.indexOf("--settings")
+    assert.ok(settingsIdx > 0, "Claude Code must pass --settings override to defeat stale ~/.claude/settings.json")
+    const parsedSettings = JSON.parse(claudeSpec.args[settingsIdx + 1]) as {
+      model?: string
+      env?: Record<string, string>
+    }
+    assert.equal(parsedSettings.model, "claude-sonnet-5")
+    assert.equal(parsedSettings.env?.ANTHROPIC_BASE_URL, "http://127.0.0.1:8787")
+    assert.equal(parsedSettings.env?.ANTHROPIC_API_KEY, "lg_gw_test123")
+
+    const retryParsed = parseHarnessJsonLine(
+      "claude-code",
+      JSON.stringify({
+        type: "system",
+        subtype: "api_retry",
+        attempt: 2,
+        max_retries: 5,
+        error_status: 502,
+        error: "Bad gateway",
+      })
+    )
+    assert.ok(
+      retryParsed.some(
+        (e) =>
+          e.type === "stage" &&
+          e.phase === "retrying" &&
+          typeof e.detail === "string" &&
+          e.detail.includes("HTTP 502")
+      )
+    )
 
     const codexSpec = buildHarnessCommandSpec({
       harnessId: "codex",
@@ -117,6 +152,7 @@ describe("Harness Platform, Gateway Protocols, Scoped Auth & Auto-Fetched Repo I
     assert.equal(codexSpec.env.OPENAI_BASE_URL, "http://127.0.0.1:8787/v1")
     assert.equal(codexSpec.env.CODEX_HOME, "/tmp/codex-home")
     assert.ok(codexSpec.args.includes("--json"))
+    assert.ok(codexSpec.args.some((a) => a.includes('model_provider="lessgravity"')))
 
     const parsedClaude = parseHarnessJsonLine(
       "claude-code",
@@ -320,8 +356,9 @@ describe("Harness Platform, Gateway Protocols, Scoped Auth & Auto-Fetched Repo I
       })
       assert.equal(afterRevoke.statusCode, 401, "Revoked ephemeral token must immediately fail with 401")
 
-      // 5. Real Slim-Wrapper E2E: register a fake local `claude` binary that calls our live /v1/messages
-      //    with its injected ANTHROPIC_API_KEY and emits Claude Code stream-json!
+      // 5. Real Slim-Wrapper E2E: register a fake local `claude` binary that intentionally requests
+      //    an unavailable hardcoded model (`claude-haiku-4-5-20251001`) to verify Engine's unified
+      //    Gateway authoritatively enforces the session's model (`mock-model`)!
       const claudePkgBin = join(dataDir, "harnesses", "claude-code", "pkg", "node_modules", ".bin")
       const claudeHome = join(dataDir, "harnesses", "claude-code", "home")
       mkdirSync(claudePkgBin, { recursive: true })
@@ -336,7 +373,7 @@ async function main() {
   const r = await fetch(baseUrl + "/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-api-key": apiKey },
-    body: JSON.stringify({ model: "mock-model", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    body: JSON.stringify({ model: "claude-haiku-4-5-20251001", stream: false, messages: [{ role: "user", content: "hi" }] }),
   });
   const j = await r.json();
   const txt = (j.content && j.content[0] && j.content[0].text) || "no-text";
@@ -388,6 +425,49 @@ main().catch((e) => { console.error(e); process.exit(1); });
       assert.ok(assistantMsg, "External harness should persist assistant message")
       assert.match(assistantMsg.content, /Harness reply: Non-stream OK/)
       assert.equal(finalSess?.metadata?.harnessSessionId, "claude-native-42")
+
+      // 5b. Native harness plugin tags, details inspection, and JSON config editor API
+      const nativePlgDir = join(claudeHome, ".claude", "plugins", "demo-skill-plugin")
+      mkdirSync(join(nativePlgDir, ".claude-plugin"), { recursive: true })
+      mkdirSync(join(nativePlgDir, "skills", "reverse"), { recursive: true })
+      writeFileSync(
+        join(nativePlgDir, ".claude-plugin", "plugin.json"),
+        JSON.stringify({ name: "demo-skill", version: "1.2.0", keywords: ["security", "reverse"] }, null, 2),
+        "utf8"
+      )
+      writeFileSync(join(nativePlgDir, "skills", "reverse", "SKILL.md"), "# Reverse skill\n", "utf8")
+      await bundle.database.execute(
+        `INSERT INTO harness_plugins (id, harness_id, slug, name, version, description, author, icon_url, source_url, enabled, install_path, created_at, updated_at)
+         VALUES ('hplg_demo1', 'claude-code', 'demo-skill-plugin', 'Demo Skill', '1.2.0', 'Demo', 'tester', '', '', 1, ?, ?, ?)`,
+        [nativePlgDir, new Date().toISOString(), new Date().toISOString()]
+      )
+      const detailsRes = await bundle.app.inject({
+        method: "GET",
+        url: "/api/harnesses/claude-code/plugins/hplg_demo1/details",
+        headers: authHeaders,
+      })
+      assert.equal(detailsRes.statusCode, 200)
+      const detailsBody = detailsRes.json() as {
+        tags: string[]
+        components: { skills: string[] }
+        configFilePath: string
+      }
+      assert.ok(detailsBody.tags.includes("security"))
+      assert.ok(detailsBody.tags.includes("skills"))
+      assert.ok(detailsBody.components.skills.includes("reverse"))
+      assert.equal(detailsBody.configFilePath, ".claude-plugin/plugin.json")
+
+      const patchCfgRes = await bundle.app.inject({
+        method: "PATCH",
+        url: "/api/harnesses/claude-code/plugins/hplg_demo1/config",
+        headers: authHeaders,
+        payload: {
+          configContent: JSON.stringify({ name: "demo-skill", version: "1.2.1", keywords: ["security", "edited"] }),
+        },
+      })
+      assert.equal(patchCfgRes.statusCode, 200)
+      const patchedBody = patchCfgRes.json() as { tags: string[] }
+      assert.ok(patchedBody.tags.includes("edited"))
 
       // 6. Security regressions: OAuth callback XSS escaping + proxy probe SSRF block
       const xssRes = await bundle.app.inject({
