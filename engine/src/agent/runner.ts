@@ -3691,11 +3691,15 @@ export class AgentSessionRunner {
         ]
           .filter(Boolean)
           .join("\n")
-      : ""
+      : [
+          "PRIMARY_WORKSPACE: Session Sandbox (`/workspace`, automatically accessible/mirrored in the user's appdata).",
+          "This session is NOT bound to a local PC project folder — ALWAYS create, edit, and run new scripts/code/files inside the SANDBOX using `sandbox_*` tools and `terminal_open(target='sandbox')` (default). NEVER scatter new project files into `~` on the user's PC.",
+          "Use `pc_*` or `terminal_open(target='pc')` ONLY when inspecting or modifying specific host paths explicitly requested by the user (e.g. `/Applications/...`), and NEVER pass `/workspace` as a PC path (`target='pc'`).",
+        ].join("\n")
 
     const staticWorkflowRules = opts?.isLocalModel
       ? [
-          "WORKFLOW: Use `terminal_open` + `terminal_exec` for shell commands (returns output immediately). Server sandbox access is restricted strictly to your session workspace.",
+          "WORKFLOW: Prefer `sandbox_*` + `terminal_open(target='sandbox')` for creating/running code in `/workspace` (sandbox commands run inside `/workspace` and return output immediately). Only use `pc_*` / `terminal_open(target='pc')` for real user-PC paths (never pass `/workspace` to `target='pc'`).",
           `SESSION_TEMP_DIR: ${tempInfo.path} (personal memory notes in temp/).`,
         ].join("\n")
       : [
@@ -4609,6 +4613,11 @@ export class AgentSessionRunner {
   ): Promise<void> {
     const session = await this.getSession(sessionId)
     if (!session) return
+
+    // Always clear any prior interrupted banner as soon as a fresh run owns the session
+    if (session.metadata?.interrupted) {
+      await this.patchSessionMetadata(sessionId, { interrupted: null }).catch(() => {})
+    }
 
     const activeRuntime = normalizeHarnessId(session.runtime)
     if (activeRuntime !== "vanilla") {
@@ -6206,6 +6215,13 @@ export class AgentSessionRunner {
           }
           let resolvedCwd = typeof args.cwd === "string" ? args.cwd.trim() : ""
           if (target === "pc") {
+            if (resolvedCwd === "/workspace" || resolvedCwd.startsWith("/workspace/")) {
+              return {
+                ok: false,
+                error:
+                  "'/workspace' is the session sandbox directory, not a path on the user's PC. Call `terminal_open` with `target: \"sandbox\"` (the default) to work inside the session sandbox, or pass a real local host path for `target: \"pc\"`.",
+              }
+            }
             const { rootPath } = await this.getResolvedProjectRoot(session)
             if (!resolvedCwd || resolvedCwd === ".") resolvedCwd = rootPath
             else if (rootPath && !resolvedCwd.startsWith("/") && !/^[a-zA-Z]:[\\/]/.test(resolvedCwd) && !resolvedCwd.startsWith("~")) {

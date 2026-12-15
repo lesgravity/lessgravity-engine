@@ -205,7 +205,22 @@ export function registerSessionAndBridgeRoutes(
     const existing = await requireOwnedSession(req, reply, id)
     if (!existing) return
     const updated = await sessions.updateSession(id, (req.body || {}) as never)
-    return { session: updated }
+    if (!updated) return { session: updated }
+    let context: Awaited<ReturnType<typeof sessions.getContextStatus>> | undefined
+    try {
+      context = await sessions.getContextStatus(req.auth!, updated)
+      if (updated.model !== existing.model || updated.projectId !== existing.projectId) {
+        bus.publish({
+          type: "session.context",
+          userId: updated.userId,
+          sessionId: updated.id,
+          payload: { context },
+        })
+      }
+    } catch {
+      // non-fatal
+    }
+    return { session: updated, ...(context ? { context } : {}) }
   })
 
   app.delete("/api/sessions/:id", { preHandler: authService.requireAuth }, async (req, reply) => {

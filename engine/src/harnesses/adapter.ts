@@ -509,26 +509,102 @@ function parseClaudeCodeLine(obj: Record<string, unknown>): HarnessParsedEvent[]
     if (subtype === "api_retry") {
       const attempt = typeof obj.attempt === "number" ? obj.attempt : 0
       const maxRetries = typeof obj.max_retries === "number" ? obj.max_retries : 0
-      const status = typeof obj.error_status === "number" ? `HTTP ${obj.error_status}` : ""
+      const statusCode = typeof obj.error_status === "number" ? obj.error_status : 0
       const errRec = asRecord(obj.error)
       const errText = asNonEmptyString(errRec.message || obj.error || obj.message)
+      const friendlyErr =
+        statusCode === 429 || /rate_limit|overloaded|capacity/i.test(errText)
+          ? `модель перегружена · HTTP ${statusCode || 429}`
+          : statusCode === 502 || statusCode === 503 || statusCode === 529
+            ? `сервер временно занят · HTTP ${statusCode}`
+            : statusCode > 0
+              ? `HTTP ${statusCode}`
+              : errText
+                ? errText.slice(0, 80)
+                : ""
       const detailParts = [
         attempt > 0 ? `попытка ${attempt}${maxRetries > 0 ? `/${maxRetries}` : ""}` : "",
-        status,
-        errText ? errText.slice(0, 120) : "",
+        friendlyErr,
       ].filter(Boolean)
       events.push({
         type: "stage",
         phase: "retrying",
-        label: "Claude Code: повтор запроса к API",
+        label: "Повтор запроса к API...",
         ...(detailParts.length > 0 ? { detail: detailParts.join(" · ") } : {}),
       })
       return events
     }
+    if (subtype === "init") {
+      events.push({
+        type: "stage",
+        phase: "waiting_api",
+        label: "Claude Code подключён — ожидание ответа...",
+      })
+      return events
+    }
+    if (subtype === "status") {
+      const statusVal = asNonEmptyString(obj.status).toLowerCase()
+      // Claude Code emits `{"type":"system","subtype":"status","status":null}` as a clear/idle pulse —
+      // ignore empty status updates so they never overwrite active progress with "Claude Code: status".
+      if (!statusVal) return events
+      if (statusVal.includes("compact")) {
+        events.push({
+          type: "stage",
+          phase: "compacting",
+          label: "Сжатие контекста Claude Code...",
+        })
+      } else {
+        events.push({
+          type: "stage",
+          phase: "thinking",
+          label: "Claude Code обрабатывает запрос...",
+          detail: statusVal.slice(0, 80),
+        })
+      }
+      return events
+    }
+    if (subtype === "compact_boundary") {
+      events.push({
+        type: "stage",
+        phase: "compacting",
+        label: "Контекст сжат — продолжение работы...",
+      })
+      return events
+    }
+    if (subtype === "hook_started") {
+      const hookName = asNonEmptyString(obj.hook_name || obj.name)
+      events.push({
+        type: "stage",
+        phase: "tool",
+        label: "Выполнение хука Claude Code...",
+        ...(hookName ? { detail: hookName } : {}),
+      })
+      return events
+    }
+    if (subtype === "task_started" || subtype === "task_progress") {
+      const desc = asNonEmptyString(obj.description || obj.summary)
+      events.push({
+        type: "stage",
+        phase: "thinking",
+        label: "Claude Code выполняет подзадачу...",
+        ...(desc ? { detail: desc.slice(0, 90) } : {}),
+      })
+      return events
+    }
+    // Suppress noisy internal bookkeeping events (hook_response, hook_progress, files_persisted, etc.)
+    if (
+      subtype === "hook_response" ||
+      subtype === "hook_progress" ||
+      subtype === "files_persisted" ||
+      subtype === "task_notification" ||
+      !subtype
+    ) {
+      return events
+    }
     events.push({
       type: "stage",
-      phase: subtype === "init" ? "waiting_api" : subtype || "init",
-      label: subtype === "init" ? "Claude Code запущен" : `Claude Code: ${subtype || "system"}`,
+      phase: "thinking",
+      label: "Claude Code работает...",
     })
     return events
   }

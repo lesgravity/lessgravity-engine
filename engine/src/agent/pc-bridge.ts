@@ -165,6 +165,11 @@ export class PcBridgeHub {
   private readonly decisionWaiters = new Map<string, PendingDecisionWaiter>() // key = approvalId
   private readonly rpcWaiters = new Map<string, PendingRpcWaiter>() // key = requestId
   private readonly harnessStreams = new Map<string, PendingHarnessStream>() // key = runId
+  private readonly harnessCheckCache = new Map<
+    string,
+    { harnesses: Record<string, PcHarnessAvailability>; expiresAt: number }
+  >()
+  private readonly harnessCheckInflight = new Map<string, Promise<Record<string, PcHarnessAvailability>>>()
 
   constructor(
     private readonly database: EngineDatabase,
@@ -203,6 +208,7 @@ export class PcBridgeHub {
             socket,
           }
           this.clients.set(clientId, client)
+          this.invalidateHarnessCache(userId)
           this.bus.publish({
             type: "pc_bridge.status",
             userId,
@@ -292,6 +298,7 @@ export class PcBridgeHub {
       }
       if (registeredClientId) {
         this.clients.delete(registeredClientId)
+        this.invalidateHarnessCache(userId)
         this.bus.publish({
           type: "pc_bridge.status",
           userId,
@@ -373,47 +380,87 @@ export class PcBridgeHub {
     return null
   }
 
-  async checkPcHarnesses(userId: string): Promise<Record<string, PcHarnessAvailability>> {
+  invalidateHarnessCache(userId?: string): void {
+    if (!userId) {
+      this.harnessCheckCache.clear()
+      return
+    }
+    for (const key of Array.from(this.harnessCheckCache.keys())) {
+      if (key.startsWith(`${userId}::`)) {
+        this.harnessCheckCache.delete(key)
+      }
+    }
+  }
+
+  async checkPcHarnesses(
+    userId: string,
+    opts?: { force?: boolean }
+  ): Promise<Record<string, PcHarnessAvailability>> {
     const targetClient = this.getHarnessClientForUser(userId)
     if (!targetClient) return {}
 
-    const reqId = generateId("pcharness")
-    const rpcResult = await new Promise<{ ok: boolean; data: unknown; error?: string }>((resolveRpc) => {
-      let settled = false
-      const settle = (res: { ok: boolean; data: unknown; error?: string }) => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        this.rpcWaiters.delete(reqId)
-        resolveRpc(res)
+    const cacheKey = `${userId}::${targetClient.clientId}`
+    if (!opts?.force) {
+      const cached = this.harnessCheckCache.get(cacheKey)
+      if (cached && cached.expiresAt > Date.now()) {
+        return cached.harnesses
       }
-      const timer = setTimeout(() => {
-        settle({ ok: false, data: null, error: "PC Bridge harness_check timed out (4s)" })
-      }, 4000)
+      const inflight = this.harnessCheckInflight.get(cacheKey)
+      if (inflight) return inflight
+    }
 
-      this.rpcWaiters.set(reqId, {
-        resolve: settle,
-        timer,
-        sessionId: "",
-        socket: targetClient.socket,
+    const reqId = generateId("pcharness")
+    const runCheck = (async (): Promise<Record<string, PcHarnessAvailability>> => {
+      const rpcResult = await new Promise<{ ok: boolean; data: unknown; error?: string }>((resolveRpc) => {
+        let settled = false
+        const settle = (res: { ok: boolean; data: unknown; error?: string }) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          this.rpcWaiters.delete(reqId)
+          resolveRpc(res)
+        }
+        const timer = setTimeout(() => {
+          settle({ ok: false, data: null, error: "PC Bridge harness_check timed out (4s)" })
+        }, 4000)
+
+        this.rpcWaiters.set(reqId, {
+          resolve: settle,
+          timer,
+          sessionId: "",
+          socket: targetClient.socket,
+        })
+
+        try {
+          targetClient.socket.send(
+            JSON.stringify({
+              type: "harness_check",
+              requestId: reqId,
+              reqId,
+            })
+          )
+        } catch (err) {
+          settle({ ok: false, data: null, error: err instanceof Error ? err.message : String(err) })
+        }
       })
 
-      try {
-        targetClient.socket.send(
-          JSON.stringify({
-            type: "harness_check",
-            requestId: reqId,
-            reqId,
-          })
-        )
-      } catch (err) {
-        settle({ ok: false, data: null, error: err instanceof Error ? err.message : String(err) })
-      }
-    })
+      if (!rpcResult.ok || !rpcResult.data || typeof rpcResult.data !== "object") return {}
+      const payload = rpcResult.data as { harnesses?: Record<string, PcHarnessAvailability> }
+      const harnesses =
+        payload.harnesses && typeof payload.harnesses === "object" ? payload.harnesses : {}
+      this.harnessCheckCache.set(cacheKey, {
+        harnesses,
+        expiresAt: Date.now() + 30_000,
+      })
+      return harnesses
+    })()
 
-    if (!rpcResult.ok || !rpcResult.data || typeof rpcResult.data !== "object") return {}
-    const payload = rpcResult.data as { harnesses?: Record<string, PcHarnessAvailability> }
-    return payload.harnesses && typeof payload.harnesses === "object" ? payload.harnesses : {}
+    this.harnessCheckInflight.set(cacheKey, runCheck)
+    try {
+      return await runCheck
+    } finally {
+      this.harnessCheckInflight.delete(cacheKey)
+    }
   }
 
   async runHarnessOnPc(

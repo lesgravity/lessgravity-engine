@@ -286,6 +286,7 @@ export interface AccountQuotaState {
   /** Per-model billing metadata discovered from the provider (Copilot: premium models cost credits). */
   modelBilling?: Record<string, { premium: boolean; multiplier: number }>
   modelDisplayNames?: Record<string, string>
+  modelContextWindows?: Record<string, number>
   modelEffortGroups?: Record<string, Record<string, string>>
   lastCheckedAt?: string | null
   source?: "live_api" | "estimated" | "manual"

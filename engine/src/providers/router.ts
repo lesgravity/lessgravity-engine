@@ -24,7 +24,7 @@ import {
 } from "./antigravity-client.js"
 import { findModelDef, parseProviderModelRef, TIER_RANK } from "./catalog.js"
 import type { OAuthManager } from "./oauth.js"
-import { pricingRegistry } from "./pricing.js"
+import { pricingRegistry, resolveEffectiveContextWindow } from "./pricing.js"
 import {
   activeRoles,
   collectOrchestratorModels,
@@ -573,8 +573,16 @@ export class GatewayRouter {
           availableEfforts = ["low", "medium", "high"]
         }
         const defaultEffort = pickDefaultEffort(availableEfforts)
+        const primaryProfileModel =
+          rt.orchestrator.roles.worker?.model ||
+          profileModels[0] ||
+          rt.targetModel
+        const profileContextWindow = primaryProfileModel
+          ? resolveEffectiveContextWindow(primaryProfileModel)
+          : 200_000
         return {
           profileModels,
+          contextWindow: profileContextWindow,
           orchestratorMode: rt.orchestrator.mode,
           orchestratorRoles,
           providers:
@@ -622,7 +630,7 @@ export class GatewayRouter {
                 Math.max(1, visibleAccounts.length)
             ),
           bestTier: "ultra",
-          contextWindow: 200_000,
+          contextWindow: autoMetrics?.contextWindow || 200_000,
           maxOutputTokens: 32_768,
           supportsTools: true,
           supportsVision: autoMetrics ? autoMetrics.supportsVision : true,
@@ -665,7 +673,7 @@ export class GatewayRouter {
           accountsTotal: metrics.accountsTotal,
           avgQuotaPct: metrics.avgQuotaPct,
           bestTier: "ultra",
-          contextWindow: 200_000,
+          contextWindow: metrics.contextWindow || 200_000,
           maxOutputTokens: 32_768,
           supportsTools: true,
           supportsVision: metrics.supportsVision,
@@ -722,7 +730,10 @@ export class GatewayRouter {
         accountsTotal: agg.totalAccounts.size,
         avgQuotaPct: Math.round(agg.quotaSum / Math.max(1, agg.quotaSamples)),
         bestTier: agg.bestTier,
-        contextWindow: def?.contextWindow || 200_000,
+        contextWindow: resolveEffectiveContextWindow(
+          catalogId,
+          providers.length === 1 ? providers[0] : undefined
+        ),
         maxOutputTokens: def?.maxOutputTokens || 32_768,
         supportsTools: def?.supportsTools ?? true,
         supportsVision: def?.supportsVision ?? /gemini|claude|gpt/i.test(baseId),
@@ -1210,7 +1221,12 @@ export class GatewayRouter {
     err: unknown,
     excludeProxyIds: string[],
     userId?: string,
-    opts?: { capacityRetryCount?: number; geoPatchRetried?: boolean }
+    opts?: {
+      capacityRetryCount?: number
+      geoPatchRetried?: boolean
+      hasMoreCandidates?: boolean
+      hasDifferentModelRemaining?: boolean
+    }
   ): Promise<{
     retrySameAccount: boolean
     retryDelayMs?: number
@@ -1289,16 +1305,19 @@ export class GatewayRouter {
       // 2. Rate limit (429) or quota exhausted
       if (parsed.kind === "rate_limit_429" || parsed.kind === "quota_exhausted") {
         // 2a. Transient upstream capacity spike (e.g. Google Antigravity MODEL_CAPACITY_EXHAUSTED):
-        // retry the SAME account up to 3x with jittered backoff WITHOUT wiping quota to 0%!
+        // When other healthy accounts are available, do at most 1 fast retry (~1s) before immediately
+        // failing over so requests don't stall 10+ seconds on a single congested account. When this is
+        // the last remaining account, allow up to 3 jittered retries WITHOUT wiping quota to 0%!
         if (parsed.kind === "rate_limit_429" && parsed.isTransientCapacity) {
           const capacityRetryCount = opts?.capacityRetryCount ?? 0
-          if (capacityRetryCount < 3) {
-            const backoffSchedule = [1500, 3200, 5500]
+          const maxCapRetries = opts?.hasMoreCandidates ? 1 : 3
+          if (capacityRetryCount < maxCapRetries) {
+            const backoffSchedule = opts?.hasMoreCandidates ? [900] : [1400, 2800, 4800]
             const baseMs =
               typeof parsed.retryAfterSec === "number" && parsed.retryAfterSec > 0
-                ? Math.min(10, Math.max(1, parsed.retryAfterSec)) * 1000
-                : backoffSchedule[capacityRetryCount] || 4000
-            const jitterMs = Math.floor(Math.random() * 450)
+                ? Math.min(opts?.hasMoreCandidates ? 3 : 10, Math.max(1, parsed.retryAfterSec)) * 1000
+                : backoffSchedule[capacityRetryCount] || 3000
+            const jitterMs = Math.floor(Math.random() * 350)
             return {
               retrySameAccount: true,
               retryDelayMs: baseMs + jitterMs,
@@ -1306,7 +1325,7 @@ export class GatewayRouter {
               parsed,
             }
           }
-          // All 3 transient capacity retries still hit overload -> brief soft cooldown ONLY (preserve quota!)
+          // Transient capacity retries still hit overload -> brief soft cooldown ONLY (preserve quota!)
           await this.accounts.markModelRateLimited(account.id, resolvedModel, {
             errorMessage: parsed.shortReason,
             cooldownSec: 12,
@@ -1379,19 +1398,23 @@ export class GatewayRouter {
         return { retrySameAccount: false, parsed }
       }
 
-      // 5. Context too long -> retrying another account with the same prompt won't help unless another model has bigger context
+      // 5. Context too long -> stop only when no remaining candidate targets a different model
       if (parsed.kind === "context_length") {
-        return { retrySameAccount: false, stopRotating: true, parsed }
+        return {
+          retrySameAccount: false,
+          stopRotating: !opts?.hasDifferentModelRemaining,
+          parsed,
+        }
       }
 
-      // 5b. Account-level ToS ban (Google "TOS_VIOLATION") -> hard 24h lock, NO proxy rotation,
-      // NO retries on this account: neither another proxy nor a new token can lift it.
+      // 5b. Account-level ToS ban (Google "TOS_VIOLATION") -> hard 24h lock on THIS account (NO proxy rotation,
+      // NO retries on this account), then CONTINUE fallback across all remaining healthy accounts!
       if (parsed.kind === "tos_banned") {
         const reason = parsed.appealUrl
           ? `${parsed.shortReason} | Апелляция: ${parsed.appealUrl}`
           : parsed.shortReason
         await this.accounts.markAccountIssue(account.id, "forbidden_403", reason, 24 * 60 * 60)
-        return { retrySameAccount: false, stopRotating: true, parsed }
+        return { retrySameAccount: false, stopRotating: false, parsed }
       }
 
       // 6. Non-geo 403 Forbidden -> mark account issue and rotate to next account
@@ -1582,16 +1605,23 @@ export class GatewayRouter {
           lastError = err instanceof Error ? err : new Error(String(err))
           if (signal?.aborted) throw lastError
           retries++
+          const hasMoreCandidates = i < candidates.length - 1
+          const hasDifferentModelRemaining = candidates
+            .slice(i + 1)
+            .some((c) => c.resolvedModel !== resolvedModel)
           const recovery = await this.handleAccountError(account, resolvedModel, err, excludeProxyIds, auth.userId, {
             capacityRetryCount: capacityRetries,
             geoPatchRetried,
+            hasMoreCandidates,
+            hasDifferentModelRemaining,
           })
           if (recovery.retrySameAccount) {
             if (recovery.isGeoPatchRetry) {
               geoPatchRetried = true
               continue
             }
-            if (recovery.isCapacityRetry && capacityRetries < 3) {
+            const maxCapRetries = hasMoreCandidates ? 1 : 3
+            if (recovery.isCapacityRetry && capacityRetries < maxCapRetries) {
               capacityRetries++
               await this.sleepAbortable(recovery.retryDelayMs || 1500, signal)
               continue
@@ -1700,7 +1730,10 @@ export class GatewayRouter {
       let capacityRetries = 0
       let nonCapacityRetries = 0
       let geoPatchRetried = false
+      const hasMoreCandidates = i < candidates.length - 1
+      const maxCapRetries = hasMoreCandidates ? 1 : 3
       for (let attempt = 0; attempt < 6; attempt++) {
+        const attemptStarted = Date.now()
         try {
           const prevFail = failedAttempts[failedAttempts.length - 1]
           onStage?.({
@@ -1709,7 +1742,7 @@ export class GatewayRouter {
               i === 0 && attempt === 0
                 ? "Ожидание ответа от API..."
                 : capacityRetries > 0
-                  ? `Повтор запроса после перегрузки серверов модели (${capacityRetries}/3)...`
+                  ? `Повтор запроса после перегрузки серверов модели (${capacityRetries}/${maxCapRetries})...`
                   : prevFail
                     ? `${prevFail.parsed.shortReason} — переключение на ${account.label}...`
                     : "Переключение маршрута и повторный запрос к API...",
@@ -1799,6 +1832,7 @@ export class GatewayRouter {
           let proxyId: string | null = null
           let proxyName = "direct"
           let rateLimit: import("./types.js").AccountRateLimitSnapshot | undefined
+          let firstTokenLatencyMs: number | null = null
 
           while (true) {
             const next = await gen.next()
@@ -1821,7 +1855,10 @@ export class GatewayRouter {
               next.value.type === "tool_call_delta"
             ) {
               // Only mark emittedAny once REAL model output arrived (NOT on synthetic meta!)
-              emittedAny = true
+              if (!emittedAny) {
+                emittedAny = true
+                firstTokenLatencyMs = Date.now() - attemptStarted
+              }
             }
             yield next.value
           }
@@ -1843,6 +1880,8 @@ export class GatewayRouter {
             streamCost.costNative,
             streamCost.costCurrency
           )
+          // Record TTFT (time-to-first-token) for streaming requests instead of total stream duration
+          // so latency/ping metrics measure actual API response time rather than 20-60s generation length.
           await this.logRequest({
             userId: auth.userId,
             apiKeyId: auth.apiKeyId,
@@ -1855,7 +1894,7 @@ export class GatewayRouter {
             proxyId,
             proxyName,
             statusCode: 200,
-            latencyMs: Date.now() - started,
+            latencyMs: firstTokenLatencyMs ?? (Date.now() - attemptStarted),
             usage,
             retries,
           })
@@ -1879,9 +1918,14 @@ export class GatewayRouter {
             await this.sleepAbortable(700, signal)
             continue
           }
+          const hasDifferentModelRemaining = candidates
+            .slice(i + 1)
+            .some((c) => c.resolvedModel !== resolvedModel)
           const recovery = await this.handleAccountError(account, resolvedModel, err, excludeProxyIds, auth.userId, {
             capacityRetryCount: capacityRetries,
             geoPatchRetried,
+            hasMoreCandidates,
+            hasDifferentModelRemaining,
           })
           if (recovery.retrySameAccount) {
             if (recovery.isGeoPatchRetry) {
@@ -1893,12 +1937,12 @@ export class GatewayRouter {
               })
               continue
             }
-            if (recovery.isCapacityRetry && capacityRetries < 3) {
+            if (recovery.isCapacityRetry && capacityRetries < maxCapRetries) {
               capacityRetries++
               const waitSec = Math.max(1, Math.round((recovery.retryDelayMs || 1500) / 1000))
               onStage?.({
                 phase: "retrying",
-                label: `Серверы модели перегружены (capacity 429) — повтор ${capacityRetries}/3 через ~${waitSec}с...`,
+                label: `Серверы модели перегружены (capacity 429) — повтор ${capacityRetries}/${maxCapRetries} через ~${waitSec}с...`,
                 detail: `${resolvedModel} · ${account.label}`,
               })
               await this.sleepAbortable(recovery.retryDelayMs || 1500, signal)

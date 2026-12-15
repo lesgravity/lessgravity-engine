@@ -491,11 +491,19 @@ export class AccountManager {
     )
     const quota = JSON.parse(String(row.quota_json || "{}")) as Partial<AccountQuotaState>
     const models = JSON.parse(String(row.models_json || "[]")) as string[]
+    const provider = String(row.provider) as ProviderId
+    if (quota.modelContextWindows && typeof quota.modelContextWindows === "object") {
+      for (const [mId, ctx] of Object.entries(quota.modelContextWindows)) {
+        if (typeof ctx === "number" && Number.isFinite(ctx) && ctx >= 1_024) {
+          pricingRegistry.registerAccountModelContextWindow(provider, mId, ctx)
+        }
+      }
+    }
     return {
       id: String(row.id),
       ownerUserId: row.owner_user_id ? String(row.owner_user_id) : null,
       isShared: Boolean(row.is_shared),
-      provider: String(row.provider) as ProviderId,
+      provider,
       authType: String(row.auth_type) as AuthType,
       label: String(row.label),
       email: String(row.email || ""),
@@ -519,6 +527,7 @@ export class AccountManager {
         billing: quota.billing,
         perModel: quota.perModel ?? {},
         modelDisplayNames: quota.modelDisplayNames,
+        modelContextWindows: quota.modelContextWindows,
         modelEffortGroups: quota.modelEffortGroups,
         lastCheckedAt: quota.lastCheckedAt ?? null,
         source: quota.source ?? "estimated",
@@ -733,6 +742,7 @@ export class AccountManager {
         groups: params.quota?.groups,
         perModel: params.quota?.perModel ?? {},
         modelDisplayNames: params.quota?.modelDisplayNames,
+        modelContextWindows: params.quota?.modelContextWindows,
         modelEffortGroups: params.quota?.modelEffortGroups,
         lastCheckedAt: now,
         source: params.quota?.source ?? "estimated",
@@ -2652,6 +2662,7 @@ export class AccountManager {
 
       let discovered: string[] = [...acc.models]
       const discoveredDisplayNames: Record<string, string> = {}
+      const discoveredContextWindows: Record<string, number> = {}
       const discoveredBilling: Record<string, { premium: boolean; multiplier: number }> = {}
       const NON_CHAT_GENERIC_RE =
         /(?:^|\/|-|_)(?:text-embedding|embedding|embed|whisper|tts|dall-e|gpt-image|imagen|sora|veo|omni-moderation|moderation|realtime|transcribe|audio-preview|babbage|davinci)(?:$|[-_0-9])/i
@@ -2671,6 +2682,11 @@ export class AccountManager {
           supportedGenerationMethods?: string[]
           billing?: { is_premium?: boolean; multiplier?: number; restricted_to?: string[] }
           context_length?: number
+          max_model_len?: number
+          max_context_length?: number
+          n_ctx?: number
+          inputTokenLimit?: number
+          meta?: { n_ctx?: number; n_ctx_train?: number }
           pricing?: {
             prompt?: string | number
             completion?: string | number
@@ -2760,6 +2776,21 @@ export class AccountManager {
                 multiplier: typeof m.billing?.multiplier === "number" ? m.billing.multiplier : 1,
               }
             }
+            // Capture real runtime context window from /v1/models (llama.cpp meta.n_ctx, vLLM max_model_len,
+            // LM Studio / OpenRouter context_length, Gemini inputTokenLimit) even when pricing is absent!
+            const rawCtx = Number(
+              m.meta?.n_ctx ??
+                m.n_ctx ??
+                m.context_length ??
+                m.max_model_len ??
+                m.max_context_length ??
+                m.inputTokenLimit
+            )
+            if (Number.isFinite(rawCtx) && rawCtx >= 1_024) {
+              const roundedCtx = Math.round(rawCtx)
+              discoveredContextWindows[id] = roundedCtx
+              pricingRegistry.registerAccountModelContextWindow(providerId, id, roundedCtx)
+            }
             // Register live per-model API pricing & context window whenever the provider's /models returns it (e.g. OpenRouter)
             if (m.pricing && typeof m.pricing === "object") {
               const pIn = Number(m.pricing.prompt)
@@ -2767,7 +2798,7 @@ export class AccountManager {
               if (Number.isFinite(pIn) && Number.isFinite(pOut) && pIn >= 0 && pOut >= 0) {
                 const pCacheRead = Number(m.pricing.input_cache_read)
                 const pCacheWrite = Number(m.pricing.input_cache_write)
-                const ctxLen = Number(m.context_length)
+                const ctxLen = Number.isFinite(rawCtx) && rawCtx >= 4_096 ? rawCtx : Number(m.context_length)
                 pricingRegistry.registerAccountModelPrice(providerId, id, {
                   inputPer1M: Number((pIn * 1_000_000).toFixed(6)),
                   outputPer1M: Number((pOut * 1_000_000).toFixed(6)),
@@ -2802,6 +2833,9 @@ export class AccountManager {
         lastCheckedAt: new Date().toISOString(),
         ...(Object.keys(discoveredDisplayNames).length > 0
           ? { modelDisplayNames: { ...(acc.quota.modelDisplayNames || {}), ...discoveredDisplayNames } }
+          : {}),
+        ...(Object.keys(discoveredContextWindows).length > 0
+          ? { modelContextWindows: { ...(acc.quota.modelContextWindows || {}), ...discoveredContextWindows } }
           : {}),
         ...(Object.keys(discoveredBilling).length > 0
           ? { modelBilling: { ...(acc.quota.modelBilling || {}), ...discoveredBilling } }

@@ -83,6 +83,7 @@ function normalizeDotHyphen(id: string): string {
 
 class PricingRegistry {
   private readonly accountRates = new Map<string, LiveModelPriceEntry>()
+  private readonly accountContextWindows = new Map<string, number>()
   private readonly catalogRates = new Map<string, LiveModelPriceEntry>()
   private fx: FxRatesSnapshot = {
     base: "USD",
@@ -203,6 +204,37 @@ class PricingRegistry {
     const stripped = stripVendorPrefix(norm)
     if (stripped !== norm) {
       this.accountRates.set(`${provider}::${stripped}`, record)
+    }
+    if (entry.contextWindow && entry.contextWindow >= 4_096) {
+      this.registerAccountModelContextWindow(provider, modelId, entry.contextWindow)
+    }
+  }
+
+  /**
+   * Register a live model context window discovered directly from `/v1/models` (e.g. llama.cpp
+   * `meta.n_ctx`, vLLM `max_model_len`, LM Studio / OpenRouter `context_length`) even when the
+   * server does not publish pricing metadata.
+   */
+  registerAccountModelContextWindow(
+    provider: ProviderId,
+    modelId: string,
+    contextWindow: number
+  ): void {
+    const ctx = Math.round(Number(contextWindow))
+    if (!Number.isFinite(ctx) || ctx < 1_024) return
+    const norm = normalizePricingKey(modelId)
+    if (!norm) return
+    const stripped = stripVendorPrefix(norm)
+    const dashed = normalizeDotHyphen(stripped)
+    this.accountContextWindows.set(`${provider}::${norm}`, ctx)
+    this.accountContextWindows.set(`*::${norm}`, ctx)
+    if (stripped !== norm) {
+      this.accountContextWindows.set(`${provider}::${stripped}`, ctx)
+      this.accountContextWindows.set(`*::${stripped}`, ctx)
+    }
+    if (dashed !== stripped) {
+      this.accountContextWindows.set(`${provider}::${dashed}`, ctx)
+      this.accountContextWindows.set(`*::${dashed}`, ctx)
     }
   }
 
@@ -393,6 +425,23 @@ class PricingRegistry {
 
   /** Live API-discovered context window if available (falls back cleanly to catalog heuristic). */
   lookupLiveContextWindow(modelId: string, provider?: ProviderId): number | null {
+    const norm = normalizePricingKey(modelId)
+    if (norm) {
+      const stripped = stripVendorPrefix(norm)
+      const dashed = normalizeDotHyphen(stripped)
+      if (provider) {
+        const provHit =
+          this.accountContextWindows.get(`${provider}::${norm}`) ??
+          this.accountContextWindows.get(`${provider}::${stripped}`) ??
+          this.accountContextWindows.get(`${provider}::${dashed}`)
+        if (provHit && provHit >= 1_024) return provHit
+      }
+      const anyHit =
+        this.accountContextWindows.get(`*::${norm}`) ??
+        this.accountContextWindows.get(`*::${stripped}`) ??
+        this.accountContextWindows.get(`*::${dashed}`)
+      if (anyHit && anyHit >= 1_024) return anyHit
+    }
     const found = this.lookupLiveModelPrice(modelId, provider)
     return found?.contextWindow && found.contextWindow >= 4_096 ? found.contextWindow : null
   }

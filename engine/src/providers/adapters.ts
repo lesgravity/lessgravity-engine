@@ -562,26 +562,38 @@ export function formatFriendlyFailureMessage(
   )
   const allModelUnavailable = attempts.every((a) => a.parsed.kind === "model_unavailable")
   const allAuthFailed = attempts.every((a) => a.parsed.kind === "auth_401" || a.parsed.kind === "forbidden_403")
-  const anyContextTooLong = attempts.find((a) => a.parsed.kind === "context_length")
-
-  if (anyContextTooLong) {
-    return `Контекст диалога слишком большой для модели «${requestedModel}». Выполните команду /compact или начните новую сессию.`
-  }
-
-  const bannedAttempt = attempts.find((a) => a.parsed.kind === "tos_banned")
-  if (bannedAttempt) {
-    const appeal = bannedAttempt.parsed.appealUrl
-    return [
-      `Аккаунт «${bannedAttempt.accountLabel}» (${bannedAttempt.provider}) заблокирован Google за нарушение условий использования (TOS_VIOLATION).`,
-      `Смена прокси, переподключение аккаунта и новый токен не помогут — блокировка на уровне самого аккаунта Google.`,
-      appeal ? `Подать апелляцию: ${appeal}` : `Нужно подать апелляцию в поддержку Google.`,
-      `Пока блокировка активна — подключите другой аккаунт или выберите другую модель/провайдера.`,
-    ].join("\n")
-  }
+  const allContextTooLong = attempts.every((a) => a.parsed.kind === "context_length")
+  const allTosBanned = attempts.every((a) => a.parsed.kind === "tos_banned")
 
   const summaryLines = attempts.map(
     (a) => `• ${a.accountLabel} (${a.provider}, ${a.resolvedModel}): ${a.parsed.shortReason}`
   )
+
+  if (allContextTooLong) {
+    return [
+      `Контекст диалога слишком большой для модели «${requestedModel}». Выполните команду /compact или начните новую сессию.`,
+      ...summaryLines,
+    ].join("\n")
+  }
+
+  if (allTosBanned) {
+    const firstBanned = attempts[0]
+    const appeal = attempts.find((a) => a.parsed.appealUrl)?.parsed.appealUrl
+    if (attempts.length === 1) {
+      return [
+        `Аккаунт «${firstBanned.accountLabel}» (${firstBanned.provider}) заблокирован Google за нарушение условий использования (TOS_VIOLATION).`,
+        `Смена прокси, переподключение аккаунта и новый токен не помогут — блокировка на уровне самого аккаунта Google.`,
+        appeal ? `Подать апелляцию: ${appeal}` : `Нужно подать апелляцию в поддержку Google.`,
+        `Пока блокировка активна — подключите другой аккаунт или выберите другую модель/провайдера.`,
+        ...summaryLines,
+      ].join("\n")
+    }
+    return [
+      `Все проверенные аккаунты для модели «${requestedModel}» (${attempts.length}) заблокированы за нарушение условий использования (TOS_VIOLATION):`,
+      ...summaryLines,
+      appeal ? `Подать апелляцию: ${appeal}` : `Подключите другой аккаунт или выберите другую модель/провайдера.`,
+    ].join("\n")
+  }
 
   if (allRateLimited) {
     const allTransientCapacity = attempts.every((a) => Boolean(a.parsed.isTransientCapacity))
@@ -618,6 +630,13 @@ export function formatFriendlyFailureMessage(
       looksLocalEligibility
         ? `Если используется плагин lessgravity-antigravity-fix — нажмите «Проверить и применить гео-патч agy» в разделе «Плагины» (или обновите плагин до v1.3+).`
         : `Проверьте активный гео-патч плагина Antigravity или маршрут выхода для cloudcode-pa.googleapis.com.`,
+      ...summaryLines,
+    ].join("\n")
+  }
+
+  if (attempts.length > 1) {
+    return [
+      `Не удалось получить ответ от модели «${requestedModel}» ни на одном из доступных аккаунтов (проверено ${attempts.length}):`,
       ...summaryLines,
     ].join("\n")
   }
@@ -786,7 +805,17 @@ export function buildOpenAIBody(
         const id = normId(tc.id, "call")
         knownCallIds.add(id)
         let argsStr = (tc.arguments || "").trim()
-        if (!argsStr) argsStr = "{}"
+        if (!argsStr) {
+          argsStr = "{}"
+        } else {
+          // Strict OpenAI-compatible servers (e.g. llama.cpp) crash with HTTP 500 if any historical
+          // assistant tool_call contains truncated/malformed JSON arguments — always wrap safely!
+          try {
+            JSON.parse(argsStr)
+          } catch {
+            argsStr = JSON.stringify({ _invalid_json_arguments: argsStr.slice(0, 600) })
+          }
+        }
         return {
           id,
           type: "function",
@@ -1419,7 +1448,7 @@ function getProtocolFamily(provider: AccountRecord["provider"]): "openai" | "ant
   return "openai"
 }
 
-function buildUpstreamRequest(
+export function buildUpstreamRequest(
   account: AccountRecord,
   req: CanonicalChatRequest,
   resolvedModel: string,
