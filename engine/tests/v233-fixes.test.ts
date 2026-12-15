@@ -287,6 +287,17 @@ describe("v2.33 reliability, fallback, context-window, and harness status fixes"
       assert.match(retry[0].detail || "", /перегружена/i)
       assert.match(retry[0].detail || "", /HTTP 429/i)
     }
+
+    const codexReconnect = parseHarnessJsonLine(
+      "codex",
+      JSON.stringify({ type: "error", message: "Reconnecting... 1/5 (HTTP 429)" })
+    )
+    assert.equal(codexReconnect.length, 1)
+    assert.equal(codexReconnect[0].type, "stage")
+    if (codexReconnect[0].type === "stage") {
+      assert.equal(codexReconnect[0].phase, "retrying")
+      assert.match(codexReconnect[0].detail || "", /Reconnecting/i)
+    }
   })
 
   it("6. PcBridgeHub.checkPcHarnesses caches results for 30s and clears on invalidateHarnessCache", async () => {

@@ -910,6 +910,17 @@ function parseCodexLine(obj: Record<string, unknown>): HarnessParsedEvent[] {
   if (type === "turn.failed" || type === "error") {
     const errRec = asRecord(obj.error)
     const msg = asNonEmptyString(errRec.message || obj.message) || "Ошибка OpenAI Codex"
+    // Codex CLI emits `{"type":"error","message":"Reconnecting... 1/5 (...)"}` during transient
+    // API retries — surface it as a retrying stage instead of poisoning the turn with a fatal error!
+    if (type === "error" && /^reconnecting\b/i.test(msg)) {
+      events.push({
+        type: "stage",
+        phase: "retrying",
+        label: "Повтор запроса к API...",
+        detail: msg.slice(0, 110),
+      })
+      return events
+    }
     events.push({ type: "error", message: msg })
   }
 
@@ -1015,7 +1026,11 @@ function parseGeminiCliLine(obj: Record<string, unknown>): HarnessParsedEvent[] 
   }
 
   if (type === "init") {
-    events.push({ type: "stage", phase: "init", label: "Gemini CLI подключён" })
+    events.push({
+      type: "stage",
+      phase: "waiting_api",
+      label: "Gemini CLI подключён — ожидание ответа...",
+    })
     return events
   }
 

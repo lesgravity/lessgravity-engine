@@ -4538,22 +4538,26 @@ export class AgentSessionRunner {
         const finalText =
           result.text.trim() ||
           (result.error ? `Error during agent execution: ${result.error}` : "")
-        if (finalText || mappedToolCalls.length === 0) {
-          await this.appendMessage({
-            sessionId,
-            userId: session.userId,
-            role: "assistant",
-            content: finalText || "(Оболочка завершила выполнение без текстового ответа)",
-            thinking: mappedToolCalls.length === 0 ? result.thinking || "" : "",
-            model: session.model,
-            usage: {
-              ...result.usage,
-              durationMs: Date.now() - runStartedAt,
-              harnessId,
-              harnessTarget: target,
-            },
-          })
-        }
+        // Always append a final assistant message (even after tool-only runs) so the session
+        // never ends on a trailing `tool` role that falsely triggers "Задача не была завершена".
+        await this.appendMessage({
+          sessionId,
+          userId: session.userId,
+          role: "assistant",
+          content:
+            finalText ||
+            (mappedToolCalls.length > 0
+              ? "(Выполнение завершено)"
+              : "(Оболочка завершила выполнение без текстового ответа)"),
+          thinking: mappedToolCalls.length === 0 ? result.thinking || "" : "",
+          model: session.model,
+          usage: {
+            ...result.usage,
+            durationMs: Date.now() - runStartedAt,
+            harnessId,
+            harnessTarget: target,
+          },
+        })
 
         finishedNaturally = true
       }
@@ -4584,6 +4588,12 @@ export class AgentSessionRunner {
           durationMs: Date.now() - runStartedAt,
         })
       }
+    }
+    try {
+      const latest = (await this.getSession(sessionId)) || session
+      this.publishContextStatus(session.userId, sessionId, await this.getContextStatus(auth, latest))
+    } catch {
+      // non-fatal
     }
     this.releaseRun(sessionId, runId)
 
