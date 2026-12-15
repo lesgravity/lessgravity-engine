@@ -80,10 +80,12 @@ import { getVisibleSandboxWorkspace, runJailedHarnessProcess } from "./sandbox-j
 import type { SandboxFileEntry, SandboxManager } from "./sandbox.js"
 import type { TerminalManager } from "./terminal-manager.js"
 import {
+  compactToolDefinitionsForLocalModel,
   DELEGATION_TOOLS,
   describeToolStage,
   FOLLOWG_SYNC_TOOLS,
   LIGHT_CHAT_TOOLS,
+  parseToolArgumentsSafely,
   PC_BRIDGE_TOOLS,
   SANDBOX_TOOLS,
   SESSION_TEMP_TOOLS,
@@ -101,6 +103,51 @@ function safeJsonParse<T>(raw: unknown, fallback: T): T {
   } catch {
     return fallback
   }
+}
+
+const PC_INTENT_RE =
+  /(?:^|[\s"'`(])(?:\/Applications\/|\/Users\/|\/Library\/|\/Volumes\/|\/tmp\/|~\/|[a-zA-Z]:\\)|(?:\.app\b|\.asar\b|\.exe\b|\.dmg\b|\bпк\b|компьютер|локальн|диск|папк|finder|explorer|macos|mac\s+os|windows|desktop|приложени[еяюй])/i
+
+const SANDBOX_HOST_CWD_RE =
+  /^\/(?:Applications|Users|Library|System|tmp|var|etc|home|Volumes|private|root|opt|data|app)(?:\/|$)/i
+
+/**
+ * Decides whether `pc_*` tools should be attached to a session step.
+ * Sticky across the entire session history for local models so KV prompt caches (llama.cpp/Ollama)
+ * never get invalidated mid-session when a follow-up prompt omits explicit host-path keywords!
+ */
+export function shouldAttachPcToolsForSession(params: {
+  pcOnline: boolean
+  isLocalModel: boolean
+  hasProjectOrWorkingDir: boolean
+  messages: Array<{
+    role: string
+    content?: string | null
+    toolName?: string | null
+    toolCalls?: CanonicalToolCall[] | null
+  }>
+}): boolean {
+  if (!params.pcOnline) return false
+  if (!params.isLocalModel) return true
+  if (params.hasProjectOrWorkingDir) return true
+
+  for (const m of params.messages) {
+    if (m.role === "user" && typeof m.content === "string" && PC_INTENT_RE.test(m.content)) {
+      return true
+    }
+    if (m.toolName && m.toolName.startsWith("pc_")) {
+      return true
+    }
+    if (Array.isArray(m.toolCalls)) {
+      for (const tc of m.toolCalls) {
+        if (tc.name.startsWith("pc_")) return true
+        if (tc.name === "terminal_open" && /"target"\s*:\s*"pc"/i.test(tc.arguments || "")) {
+          return true
+        }
+      }
+    }
+  }
+  return false
 }
 
 export interface ProjectRecord {
@@ -3597,19 +3644,64 @@ export class AgentSessionRunner {
 
   private async isLocalOnlyModel(auth: AuthContext, modelRef: string): Promise<boolean> {
     try {
+      const raw = String(modelRef || "").trim()
+      if (!raw || raw === "auto") return false
+      const parsed = parseProviderModelRef(raw)
+      if (parsed.provider === "custom_openai") return true
       const catalog = await this.router.getUnifiedModelCatalog(auth)
-      const norm = String(modelRef || "").trim().toLowerCase()
-      if (!norm || norm === "auto") return false
+      const normRaw = raw.toLowerCase()
+      const normModel = parsed.model.toLowerCase()
       const hit = catalog.find(
         (m) =>
-          m.id.toLowerCase() === norm ||
-          (m.displayName || "").toLowerCase() === norm
+          m.id.toLowerCase() === normRaw ||
+          m.id.toLowerCase() === normModel ||
+          (m.displayName || "").toLowerCase() === normRaw ||
+          (m.displayName || "").toLowerCase() === normModel ||
+          (Array.isArray(m.rawModelIds) &&
+            m.rawModelIds.some((rid) => rid.toLowerCase() === normRaw || rid.toLowerCase() === normModel))
       )
       if (!hit) return false
       return hit.providers.length === 1 && hit.providers[0] === "custom_openai"
     } catch {
       return false
     }
+  }
+
+  private buildActiveToolsForStep(params: {
+    auth: AuthContext
+    session: SessionRecord
+    pcOnline: boolean
+    isTrivialDirectChat: boolean
+    isFastChatTurn: boolean
+    isLocalModel: boolean
+    wantsPcTools: boolean
+    mcpDefinitions?: CanonicalToolDefinition[]
+    hasPluginSkills?: boolean
+  }): CanonicalToolDefinition[] {
+    if (params.isTrivialDirectChat) return []
+    if (params.isFastChatTurn) return [...LIGHT_CHAT_TOOLS]
+
+    const tools: CanonicalToolDefinition[] = [
+      ...SESSION_TEMP_TOOLS,
+      ...WEB_TOOLS,
+      ...(params.isLocalModel ? [] : DELEGATION_TOOLS),
+    ]
+    if (params.auth.quotas.canUseSandbox) tools.push(...SANDBOX_TOOLS, ...TERMINAL_TOOLS)
+    else if (params.pcOnline) tools.push(...TERMINAL_TOOLS)
+    if (params.wantsPcTools) {
+      if (params.session.projectId) tools.push(...FOLLOWG_SYNC_TOOLS)
+      tools.push(...PC_BRIDGE_TOOLS)
+    }
+    if (params.mcpDefinitions && params.mcpDefinitions.length > 0) {
+      tools.push(...params.mcpDefinitions)
+    }
+
+    if (params.isLocalModel) {
+      return compactToolDefinitionsForLocalModel(tools, {
+        hasPluginSkills: params.hasPluginSkills,
+      })
+    }
+    return tools
   }
 
   private async buildEnvironmentSystemPrompt(
@@ -3668,9 +3760,10 @@ export class AgentSessionRunner {
     const engineeringDiscipline = opts?.isLocalModel
       ? [
           "ENGINEERING_DISCIPLINE:",
-          "1. Read minimally (use outlines/grep/line ranges before full reads) and make surgical minimal edits (`edit_file`/`apply_patch`).",
-          "2. Run commands in persistent terminals (`terminal_open` + `terminal_exec`) and report real observed outputs.",
-          "3. Match the user's language and avoid destructive commands without explicit confirmation.",
+          "1. Read minimally (`file_outline`/`grep`/line ranges) and edit surgically (`edit_file`). For large new files, write a clean core (<150 lines) first and extend with `edit_file` so JSON arguments stay valid.",
+          "2. Run commands via persistent terminals (`terminal_open` + `terminal_exec`). `terminal_exec` returns output and `exitCode` immediately — do NOT call `terminal_read` right after unless a background command is still running.",
+          "3. Anti-thrashing: NEVER repeat a failed path or dead `terminal_id`. Read the error message and switch environment (`sandbox` vs `pc`) or open a fresh terminal.",
+          "4. Verify code actually executes cleanly, report real observed output, and match the user's language.",
         ].join("\n")
       : [
           "ENGINEERING_DISCIPLINE (TOKEN-EFFICIENT):",
@@ -3685,22 +3778,28 @@ export class AgentSessionRunner {
     const projectSection = rootPath
       ? [
           project ? `ACTIVE_PROJECT: ${project.name}${project.description ? ` — ${project.description}` : ""}` : "",
-          `PROJECT_ROOT_PATH: ${rootPath}`,
-          "When working on this project via PC tools or followg sync tools, treat PROJECT_ROOT_PATH as the default project folder.",
+          `PROJECT_ROOT_PATH (on USER PC): ${rootPath}`,
+          "TWO SEPARATE FILESYSTEMS: `sandbox_*` and `terminal_open(target='sandbox')` operate inside the isolated Linux container at `/workspace`; `pc_*` and `terminal_open(target='pc')` operate on the user's actual computer (`PROJECT_ROOT_PATH`). Never mix `/workspace` into `pc_*` or host paths into `sandbox_*`.",
           projectTreeSummary ? `PROJECT_TREE_OVERVIEW:\n${projectTreeSummary}` : "",
         ]
           .filter(Boolean)
           .join("\n")
       : [
-          "PRIMARY_WORKSPACE: Session Sandbox (`/workspace`, automatically accessible/mirrored in the user's appdata).",
-          "This session is NOT bound to a local PC project folder — ALWAYS create, edit, and run new scripts/code/files inside the SANDBOX using `sandbox_*` tools and `terminal_open(target='sandbox')` (default). NEVER scatter new project files into `~` on the user's PC.",
-          "Use `pc_*` or `terminal_open(target='pc')` ONLY when inspecting or modifying specific host paths explicitly requested by the user (e.g. `/Applications/...`), and NEVER pass `/workspace` as a PC path (`target='pc'`).",
+          "ENVIRONMENTS (TWO SEPARATE MACHINES — NEVER MIX THEIR PATHS):",
+          "1. SANDBOX (default, isolated Linux container, root `/workspace`):",
+          "   - Tools: `sandbox_*` and `terminal_open(target='sandbox')`.",
+          "   - Files created by `sandbox_write_file` exist ONLY inside `/workspace` on the Linux server — they are NOT on the user's PC filesystem, so NEVER search for them in `/Users`, `~`, or `/tmp` on PC.",
+          "   - The sandbox CANNOT access `/Applications`, `/Users`, `/Library`, or host `/tmp` (for scratch files inside sandbox, use `./tmp`).",
+          "   - Because this session has NO bound PC project, ALWAYS create, edit, and run new standalone code/scripts inside SANDBOX (`/workspace`).",
+          "2. USER PC (user's actual macOS/Windows computer):",
+          "   - Tools: `pc_*` and `terminal_open(target='pc')`.",
+          "   - Has `/Applications`, `/Users`, `~`, host `/tmp`, and local apps. Does NOT have `/workspace`!",
+          "   - Use ONLY when inspecting/modifying host paths explicitly requested by the user. To copy a file from PC into `/workspace`, use `pc_copy_to_sandbox`.",
         ].join("\n")
 
     const staticWorkflowRules = opts?.isLocalModel
       ? [
-          "WORKFLOW: Prefer `sandbox_*` + `terminal_open(target='sandbox')` for creating/running code in `/workspace` (sandbox commands run inside `/workspace` and return output immediately). Only use `pc_*` / `terminal_open(target='pc')` for real user-PC paths (never pass `/workspace` to `target='pc'`).",
-          `SESSION_TEMP_DIR: ${tempInfo.path} (personal memory notes in temp/).`,
+          `SESSION_TEMP_DIR: ${tempInfo.path} (personal notes in temp/).`,
         ].join("\n")
       : [
           "PLAN & QUESTIONS: For multi-step engineering tasks, call `session_update_plan` FIRST (3–8 steps, mark step 1 `in_progress`, keep statuses current, mark all done before final reply). Use `session_ask_user` sparingly when genuine ambiguity exists.",
@@ -3736,9 +3835,12 @@ export class AgentSessionRunner {
 
     // Dynamic tail blocks placed AFTER the static prefix so KV prompt caches (llama.cpp/Anthropic/DeepSeek/OpenAI)
     // keep high prefix hit rates! Never embed volatile live `quota=XX%` numbers here (they churn KV cache every turn).
+    // For local models (llama.cpp/Ollama), also omit mutable per-turn snapshots (`ACTIVE_SESSION_TERMINALS`,
+    // `CURRENT_EXECUTION_PLAN`) from `messages[0]` so KV cache stays ~99% hot across multi-turn chats —
+    // terminals & plans are already in the conversation history and error hints return `activeTerminals` on demand!
     const dynamicTail = [
       memoryContext,
-      activePlan ? `CURRENT_EXECUTION_PLAN:\n${this.formatPlanMarkdown(activePlan).trim()}` : "",
+      !opts?.isLocalModel && activePlan ? `CURRENT_EXECUTION_PLAN:\n${this.formatPlanMarkdown(activePlan).trim()}` : "",
       subagentCatalog.length > 0
         ? `AVAILABLE_MODELS_FOR_SUBAGENTS (omit \`model\` in agent_delegate/agent_delegate_parallel to inherit your own current model, or choose any ID below):\n${subagentCatalog
             .map(
@@ -3763,7 +3865,7 @@ export class AgentSessionRunner {
             )
             .join("\n")}`
         : "",
-      activeTerminals.length > 0
+      !opts?.isLocalModel && activeTerminals.length > 0
         ? `ACTIVE_SESSION_TERMINALS:\n${activeTerminals
             .map((t) => `  - ${t.id} ("${t.name}", target=${t.target}, status=${t.status}, cwd=${t.cwd})`)
             .join("\n")}`
@@ -3887,14 +3989,14 @@ export class AgentSessionRunner {
   private trimCanonicalContent(
     role: SessionMessageRecord["role"],
     content: CanonicalMessage["content"],
-    opts?: { cacheStable?: boolean; toolRecencyIndex?: number }
+    opts?: { cacheStable?: boolean; toolRecencyIndex?: number; cacheStableToolResultChars?: number }
   ): CanonicalMessage["content"] {
     if (typeof content !== "string") return content
     if (role === "tool") {
       if (opts?.cacheStable !== false) {
         return trimToolResultCacheStable(
           content,
-          CONTEXT_COMPACT_DEFAULTS.cacheStableToolResultChars,
+          opts?.cacheStableToolResultChars || CONTEXT_COMPACT_DEFAULTS.cacheStableToolResultChars,
           "результат инструмента сокращён"
         )
       }
@@ -3903,14 +4005,20 @@ export class AgentSessionRunner {
     return trimForPrompt(content, CONTEXT_COMPACT_DEFAULTS.maxMessageChars, "сообщение сокращено")
   }
 
-  private toCanonicalHistory(messages: SessionMessageRecord[]): CanonicalMessage[] {
+  private toCanonicalHistory(
+    messages: SessionMessageRecord[],
+    opts?: { cacheStableToolResultChars?: number }
+  ): CanonicalMessage[] {
     const sanitized = sanitizeKeptMessages(messages)
-    // Cache-stable serialization: every tool message gets a FIXED deterministic cap (16KB) that
-    // NEVER mutates as newer steps append, preserving 85-95% KV prefix cache hits across multi-step runs!
+    // Cache-stable serialization: every tool message gets a FIXED deterministic cap (16KB cloud / 8KB local)
+    // that NEVER mutates as newer steps append, preserving 85-95% KV prefix cache hits across multi-step runs!
     // Rolling auto-compaction cleanly summarizes older history once the window threshold is approached.
     const mapped: CanonicalMessage[] = sanitized.map((m) => ({
       role: m.role,
-      content: this.trimCanonicalContent(m.role, this.buildCanonicalMessageContent(m), { cacheStable: true }),
+      content: this.trimCanonicalContent(m.role, this.buildCanonicalMessageContent(m), {
+        cacheStable: true,
+        cacheStableToolResultChars: opts?.cacheStableToolResultChars,
+      }),
       thinking: m.thinking || undefined,
       thinkingSignature:
         typeof m.usage?.thinkingSignature === "string" && m.usage.thinkingSignature
@@ -3940,9 +4048,35 @@ export class AgentSessionRunner {
     const messages = preloaded || (await this.listMessages(session.id))
     const compaction = this.readCompaction(session)
     const view = this.buildContextView(session, messages)
+    const isLocalModel = await this.isLocalOnlyModel(auth, session.model)
+    const settings = this.database.getSettings()
+    const pcOnline =
+      this.pcBridge.isPcOnlineForUser(session.userId) &&
+      settings.allowPcBridge &&
+      auth.quotas.canUsePcBridge
+    const wantsPcTools = shouldAttachPcToolsForSession({
+      pcOnline,
+      isLocalModel,
+      hasProjectOrWorkingDir: Boolean(session.projectId || session.metadata?.workingDir),
+      messages,
+    })
+    const activeTools = this.buildActiveToolsForStep({
+      auth,
+      session,
+      pcOnline,
+      isTrivialDirectChat: false,
+      isFastChatTurn: false,
+      isLocalModel,
+      wantsPcTools,
+      hasPluginSkills: false,
+    })
+    const toolSchemaTokens =
+      activeTools.length > 0
+        ? Math.round(estimateTokens(JSON.stringify(activeTools)) * 1.25) + 250
+        : CONTEXT_COMPACT_DEFAULTS.toolSchemaOverheadTokens
     const systemTokens =
-      estimateTokens(await this.buildEnvironmentSystemPrompt(auth, session)) +
-      CONTEXT_COMPACT_DEFAULTS.toolSchemaOverheadTokens
+      estimateTokens(await this.buildEnvironmentSystemPrompt(auth, session, null, { isLocalModel })) +
+      toolSchemaTokens
     const historyTokens = estimateMessagesTokens(view.messages, { applyPromptCaps: true })
     const summaryTokens = view.summaryText ? estimateTokens(view.summaryText) : 0
     const limitTokens = await this.resolveSessionContextWindow(auth, session, messages)
@@ -4863,27 +4997,29 @@ export class AgentSessionRunner {
       const isFastChatTurn = activeStage?.role === "fast" || isTrivialDirectChat
       const targetModelForStep = orchResolved ? orchResolved.stage.model : currentSession.model
       const isLocalModel = await this.isLocalOnlyModel(auth, targetModelForStep)
-      const wantsPcTools =
-        pcOnline &&
-        (!isLocalModel ||
-          Boolean(currentSession.projectId || currentSession.metadata?.workingDir) ||
-          /(?:пк|компьютер|локальн|диск|папк|finder|mac|windows|desktop|\/users\/|c:\\)/i.test(
-            latestUserMsg?.content || ""
-          ))
-
-      const tools: CanonicalToolDefinition[] = isTrivialDirectChat
-        ? []
-        : isFastChatTurn
-          ? [...LIGHT_CHAT_TOOLS]
-          : [...SESSION_TEMP_TOOLS, ...WEB_TOOLS, ...(isLocalModel ? [] : DELEGATION_TOOLS)]
-      if (!isFastChatTurn) {
-        if (auth.quotas.canUseSandbox) tools.push(...SANDBOX_TOOLS, ...TERMINAL_TOOLS)
-        else if (pcOnline) tools.push(...TERMINAL_TOOLS)
-        if (wantsPcTools) tools.push(...FOLLOWG_SYNC_TOOLS, ...PC_BRIDGE_TOOLS)
-        if (mcpDiscovered.definitions.length > 0) tools.push(...mcpDiscovered.definitions)
-      }
-
       const history = await this.listMessages(sessionId)
+      const wantsPcTools = shouldAttachPcToolsForSession({
+        pcOnline,
+        isLocalModel,
+        hasProjectOrWorkingDir: Boolean(currentSession.projectId || currentSession.metadata?.workingDir),
+        messages: history,
+      })
+      const hasPluginSkills = activePlugins.some((p) => p.skills && p.skills.length > 0)
+      const tools = this.buildActiveToolsForStep({
+        auth,
+        session: currentSession,
+        pcOnline,
+        isTrivialDirectChat,
+        isFastChatTurn,
+        isLocalModel,
+        wantsPcTools,
+        mcpDefinitions: mcpDiscovered.definitions,
+        hasPluginSkills,
+      })
+      const toolResultCharCap = isLocalModel
+        ? 8_000
+        : CONTEXT_COMPACT_DEFAULTS.cacheStableToolResultChars
+
       const contextView = this.buildContextView(currentSession, history)
       const promptCacheKey = `${activeStage?.nodeId || activeStage?.role || "default"}:${pcOnline ? 1 : 0}:${isTrivialDirectChat ? "fast" : isLocalModel ? "local" : "full"}`
       let systemPromptContent = pinnedSystemPrompts.get(promptCacheKey)
@@ -4900,7 +5036,7 @@ export class AgentSessionRunner {
           content: systemPromptContent,
         },
         ...(contextView.summaryText ? [{ role: "system" as const, content: contextView.summaryText }] : []),
-        ...this.toCanonicalHistory(contextView.messages),
+        ...this.toCanonicalHistory(contextView.messages, { cacheStableToolResultChars: toolResultCharCap }),
       ]
       // Always inject internal handoff / recovery / hook nudges as synthetic `role: "user"` messages
       // (NEVER trailing `role: "system"` after `assistant`, which breaks Anthropic thinking & Gemini!).
@@ -5106,7 +5242,9 @@ export class AgentSessionRunner {
               pinnedSystemPrompts.clear()
               const refreshedSess = (await this.getSession(sessionId)) || currentSession
               const refreshedView = this.buildContextView(refreshedSess, await this.listMessages(sessionId))
-              const refreshedSysPrompt = await this.buildEnvironmentSystemPrompt(auth, refreshedSess, activeStage)
+              const refreshedSysPrompt = await this.buildEnvironmentSystemPrompt(auth, refreshedSess, activeStage, {
+                isLocalModel,
+              })
               pinnedSystemPrompts.set(promptCacheKey, refreshedSysPrompt)
               canonicalMessages.splice(
                 0,
@@ -5118,7 +5256,7 @@ export class AgentSessionRunner {
                 ...(refreshedView.summaryText
                   ? [{ role: "system" as const, content: refreshedView.summaryText }]
                   : []),
-                ...this.toCanonicalHistory(refreshedView.messages)
+                ...this.toCanonicalHistory(refreshedView.messages, { cacheStableToolResultChars: toolResultCharCap })
               )
               continue
             }
@@ -5292,27 +5430,14 @@ export class AgentSessionRunner {
 
       toolStepsInRun += toolCalls.length
 
-      // Parse tool arguments strictly — never silently execute with `{}` on malformed JSON!
+      // Parse tool arguments safely with deterministic repairs (fences, double-encoded JSON, raw newlines, trailing commas)
+      // — never silently execute with `{}` on malformed/truncated JSON!
       const parsedCalls = toolCalls.map((tc) => {
-        const raw = (tc.arguments || "").trim()
-        if (!raw) return { tc, args: {} as Record<string, unknown>, parseError: null as string | null }
-        try {
-          const parsed = JSON.parse(raw)
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            return { tc, args: parsed as Record<string, unknown>, parseError: null as string | null }
-          }
-          return {
-            tc,
-            args: {} as Record<string, unknown>,
-            parseError: `Tool '${tc.name}' arguments must be a JSON object, got ${Array.isArray(parsed) ? "array" : typeof parsed}.`,
-          }
-        } catch (err) {
-          return {
-            tc,
-            args: {} as Record<string, unknown>,
-            parseError: `Invalid JSON arguments for tool '${tc.name}': ${err instanceof Error ? err.message : String(err)}. Re-call with valid JSON.`,
-          }
+        const res = parseToolArgumentsSafely(tc.name, tc.arguments)
+        if (res.ok) {
+          return { tc, args: res.args, parseError: null as string | null }
         }
+        return { tc, args: {} as Record<string, unknown>, parseError: res.error }
       })
 
       // Segmented parallel execution: consecutive read-only calls run in parallel via Promise.all,
@@ -5424,7 +5549,8 @@ export class AgentSessionRunner {
               if (
                 toolResult &&
                 typeof toolResult === "object" &&
-                (toolResult as { ok?: boolean }).ok === false
+                ((toolResult as { ok?: boolean }).ok === false ||
+                  (toolResult as { exitCode?: number }).exitCode === 126)
               ) {
                 hadError = true
               }
@@ -5534,7 +5660,7 @@ export class AgentSessionRunner {
       const latestSig = recentCallSignatures[recentCallSignatures.length - 1]
       const repeatCount = latestSig ? recentCallSignatures.filter((s) => s === latestSig).length : 0
 
-      if (repeatCount >= 3 || consecutiveToolErrors >= 4) {
+      if (repeatCount >= 3 || consecutiveToolErrors >= 3) {
         doomLoopNudges++
         if (doomLoopNudges >= 3) {
           const stopNote =
@@ -6212,6 +6338,12 @@ export class AgentSessionRunner {
     // 0c. Persistent Multi-Terminal Tools (jailed server sandbox terminals OR local PC terminals via PC Bridge)
     if (name.startsWith("terminal_")) {
       const permMode = (session.metadata?.permissionMode as PcPermissionMode | undefined) || "ask_always"
+      const listActiveTerminalsSummary = () =>
+        this.terminals
+          .listForSession(session.id)
+          .filter((t) => t.status !== "closed")
+          .map((t) => ({ id: t.id, name: t.name, target: t.target, status: t.status, cwd: t.cwd }))
+
       switch (name) {
         case "terminal_list":
           return { ok: true, terminals: this.terminals.listForSession(session.id) }
@@ -6229,13 +6361,25 @@ export class AgentSessionRunner {
               return {
                 ok: false,
                 error:
-                  "'/workspace' is the session sandbox directory, not a path on the user's PC. Call `terminal_open` with `target: \"sandbox\"` (the default) to work inside the session sandbox, or pass a real local host path for `target: \"pc\"`.",
+                  "'/workspace' is the isolated Linux server sandbox directory, NOT a path on the user's PC. Call `terminal_open` with `target: \"sandbox\"` (the default) to work inside '/workspace', or pass a real host path (e.g. '~', '/Users/...') for `target: \"pc\"`.",
+                activeTerminals: listActiveTerminalsSummary(),
               }
             }
             const { rootPath } = await this.getResolvedProjectRoot(session)
             if (!resolvedCwd || resolvedCwd === ".") resolvedCwd = rootPath
             else if (rootPath && !resolvedCwd.startsWith("/") && !/^[a-zA-Z]:[\\/]/.test(resolvedCwd) && !resolvedCwd.startsWith("~")) {
               resolvedCwd = join(rootPath, resolvedCwd)
+            }
+          } else if (
+            resolvedCwd &&
+            (SANDBOX_HOST_CWD_RE.test(resolvedCwd) ||
+              resolvedCwd.startsWith("~") ||
+              /^[a-zA-Z]:[\\/]/.test(resolvedCwd))
+          ) {
+            return {
+              ok: false,
+              error: `'${resolvedCwd}' is a host/PC path and does not exist inside the isolated Linux sandbox (only '/workspace' and relative subpaths exist in sandbox). Call \`terminal_open\` with \`target: "pc"\` (or reuse an active PC terminal below), or omit \`cwd\` / use '/workspace' for \`target: "sandbox"\`.`,
+              activeTerminals: listActiveTerminalsSummary(),
             }
           }
           if (target === "pc" && permMode !== "full_access") {
@@ -6269,11 +6413,20 @@ export class AgentSessionRunner {
             return { ok: false, error: "terminal_id and command are required" }
           }
           const info = this.terminals.getInfo(session.id, terminalId)
-          if (info?.target === "pc" && permMode !== "full_access") {
+          if (!info || info.status === "closed") {
+            return {
+              ok: false,
+              error: !info
+                ? `Terminal '${terminalId}' is not active (it was closed or the server restarted). Reuse one of 'activeTerminals' below or open a new terminal with 'terminal_open'.`
+                : `Terminal '${terminalId}' is closed. Reuse one of 'activeTerminals' below or open a new terminal with 'terminal_open'.`,
+              activeTerminals: listActiveTerminalsSummary(),
+            }
+          }
+          if (info.target === "pc" && permMode !== "full_access") {
             await this.setSessionStatus(session.id, session.userId, "awaiting_pc_approval", runId)
           }
           try {
-            return await this.terminals.execInTerminal({
+            const execRes = await this.terminals.execInTerminal({
               sessionId: session.id,
               userId: session.userId,
               terminalId,
@@ -6291,8 +6444,30 @@ export class AgentSessionRunner {
               reason: typeof args.reason === "string" ? args.reason : undefined,
               signal,
             })
+            if (
+              execRes.target === "sandbox" &&
+              execRes.ok === false &&
+              execRes.exitCode === 126 &&
+              /host path/i.test(execRes.error || "")
+            ) {
+              const activePcTerminals = listActiveTerminalsSummary().filter((t) => t.target === "pc")
+              if (activePcTerminals.length > 0) {
+                return { ...execRes, activePcTerminals }
+              }
+            } else if (
+              execRes.target === "pc" &&
+              execRes.exitCode !== 0 &&
+              command.includes("/workspace") &&
+              /no such file|read-only|permission denied|cannot create/i.test(execRes.output || "")
+            ) {
+              return {
+                ...execRes,
+                hint: "'/workspace' exists ONLY inside the isolated Linux server sandbox (use sandbox_* tools or terminal_open(target='sandbox')), NOT on the user's PC.",
+              }
+            }
+            return execRes
           } finally {
-            if (info?.target === "pc" && this.isRunActive(session.id, runId) && !signal?.aborted) {
+            if (info.target === "pc" && this.isRunActive(session.id, runId) && !signal?.aborted) {
               await this.setSessionStatus(session.id, session.userId, "running", runId)
             }
           }
@@ -6301,7 +6476,14 @@ export class AgentSessionRunner {
           const terminalId = String(args.terminal_id || "").trim()
           if (!terminalId) return { ok: false, error: "terminal_id is required" }
           const info = this.terminals.getInfo(session.id, terminalId)
-          if (info?.target === "pc" && permMode === "ask_always") {
+          if (!info) {
+            return {
+              ok: false,
+              error: `Terminal '${terminalId}' is not active (it was closed or the server restarted). Reuse one of 'activeTerminals' below or call 'terminal_open'.`,
+              activeTerminals: listActiveTerminalsSummary(),
+            }
+          }
+          if (info.target === "pc" && permMode === "ask_always") {
             await this.setSessionStatus(session.id, session.userId, "awaiting_pc_approval", runId)
           }
           try {
@@ -6325,7 +6507,7 @@ export class AgentSessionRunner {
               signal,
             })
           } finally {
-            if (info?.target === "pc" && permMode === "ask_always" && this.isRunActive(session.id, runId) && !signal?.aborted) {
+            if (info.target === "pc" && permMode === "ask_always" && this.isRunActive(session.id, runId) && !signal?.aborted) {
               await this.setSessionStatus(session.id, session.userId, "running", runId)
             }
           }
@@ -6334,7 +6516,14 @@ export class AgentSessionRunner {
           const terminalId = String(args.terminal_id || "").trim()
           if (!terminalId) return { ok: false, error: "terminal_id is required" }
           const info = this.terminals.getInfo(session.id, terminalId)
-          if (info?.target === "pc" && permMode !== "full_access") {
+          if (!info || info.status === "closed") {
+            return {
+              ok: false,
+              error: `Terminal '${terminalId}' is not active or already closed. Reuse one of 'activeTerminals' below or call 'terminal_open'.`,
+              activeTerminals: listActiveTerminalsSummary(),
+            }
+          }
+          if (info.target === "pc" && permMode !== "full_access") {
             await this.setSessionStatus(session.id, session.userId, "awaiting_pc_approval", runId)
           }
           try {
@@ -6348,7 +6537,7 @@ export class AgentSessionRunner {
               signal,
             })
           } finally {
-            if (info?.target === "pc" && permMode !== "full_access" && this.isRunActive(session.id, runId) && !signal?.aborted) {
+            if (info.target === "pc" && permMode !== "full_access" && this.isRunActive(session.id, runId) && !signal?.aborted) {
               await this.setSessionStatus(session.id, session.userId, "running", runId)
             }
           }
@@ -6585,6 +6774,26 @@ export class AgentSessionRunner {
       // Resolve relative paths / empty cwd cleanly against the session's Project Root folder!
       const { rootPath } = await this.getResolvedProjectRoot(session)
       const effectiveArgs: Record<string, unknown> = { ...args }
+      // Catch accidental `/workspace` sandbox path passed to a PC tool immediately with an actionable redirect!
+      const isSandboxWorkspacePath = (v: unknown): string | null => {
+        if (typeof v !== "string") return null
+        const trimmed = v.trim()
+        return trimmed === "/workspace" || trimmed.startsWith("/workspace/") ? trimmed : null
+      }
+      const badWsPath =
+        isSandboxWorkspacePath(effectiveArgs.path) ||
+        isSandboxWorkspacePath(effectiveArgs.cwd) ||
+        (name === "pc_read_files" && Array.isArray(effectiveArgs.files)
+          ? (effectiveArgs.files as Array<Record<string, unknown>>)
+              .map((f) => isSandboxWorkspacePath(f?.path))
+              .find(Boolean) || null
+          : null)
+      if (badWsPath) {
+        return {
+          ok: false,
+          error: `Path '${badWsPath}' belongs to the isolated Linux server SANDBOX ('/workspace'), NOT the user's PC. Use 'sandbox_*' tools (e.g. sandbox_read_file, sandbox_write_file, sandbox_list_files) or terminal_open(target='sandbox') instead.`,
+        }
+      }
       if (rootPath) {
         if (name === "pc_run_command" && !effectiveArgs.cwd) {
           effectiveArgs.cwd = rootPath
@@ -7213,14 +7422,9 @@ export class AgentSessionRunner {
         }
 
         for (const tc of calls) {
-          let parsedArgs: Record<string, unknown> = {}
-          try {
-            parsedArgs = JSON.parse(tc.arguments || "{}") as Record<string, unknown>
-          } catch (err) {
-            const errStr = JSON.stringify({
-              ok: false,
-              error: `Invalid JSON arguments: ${err instanceof Error ? err.message : String(err)}`,
-            })
+          const parsedRes = parseToolArgumentsSafely(tc.name, tc.arguments)
+          if (!parsedRes.ok) {
+            const errStr = JSON.stringify({ ok: false, error: parsedRes.error })
             messages.push({
               role: "tool",
               toolCallId: tc.id,
@@ -7234,6 +7438,7 @@ export class AgentSessionRunner {
             })
             continue
           }
+          const parsedArgs = parsedRes.args
           const allowed = subTools.some((t) => t.name === tc.name)
           let toolOut: unknown
           if (!allowed) {

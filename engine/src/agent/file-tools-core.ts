@@ -1006,6 +1006,34 @@ export function applyFlexibleTextEdit(
     const anchor = String(isAfter ? opts.insertAfter : opts.insertBefore).replace(/\r\n/g, "\n")
     if (!anchor) throw new Error(`Anchor must be non-empty for ${relPath}`)
     if (!normSource.includes(anchor)) {
+      // Unique line-trimmed fallback for anchor indentation mismatch
+      const srcLines = normSource.split("\n")
+      const anchorLines = anchor.split("\n")
+      const trimmedAnchor = anchorLines.map((l) => l.trim())
+      if (trimmedAnchor.some((l) => l.length > 0)) {
+        const matches: number[] = []
+        for (let i = 0; i <= srcLines.length - anchorLines.length; i++) {
+          let ok = true
+          for (let j = 0; j < anchorLines.length; j++) {
+            if (srcLines[i + j].trim() !== trimmedAnchor[j]) {
+              ok = false
+              break
+            }
+          }
+          if (ok) matches.push(i)
+        }
+        if (matches.length === 1) {
+          const idx = matches[0]
+          const matchedBlock = srcLines.slice(idx, idx + anchorLines.length).join("\n")
+          const inserted = normNew.replace(/^\n/, "")
+          const nextLines = isAfter
+            ? [...srcLines.slice(0, idx + anchorLines.length), ...inserted.split("\n"), ...srcLines.slice(idx + anchorLines.length)]
+            : [...srcLines.slice(0, idx), ...normNew.replace(/\n$/, "").split("\n"), ...srcLines.slice(idx)]
+          if (matchedBlock.length > 0) {
+            return { updated: nextLines.join(eol), replaced: 1 }
+          }
+        }
+      }
       throw new Error(`Anchor snippet not found in ${relPath}. Re-read the target lines first.`)
     }
     const lineNos = findOccurrenceLines(normSource, anchor)

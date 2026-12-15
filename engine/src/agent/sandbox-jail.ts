@@ -638,11 +638,13 @@ export function resolveStrictSandboxPath(
   } else if (cleaned === "/workspace" || cleaned.startsWith("/workspace/")) {
     cleaned = cleaned.slice("/workspace".length).replace(/^[/\\]+/, "")
   } else if (
-    /^\/(etc|proc|sys|dev|var|tmp|root|home|Users|private|data|app|usr|bin|sbin|opt|boot|lib|lib64|mnt|media|run|Volumes)(\/|$)/i.test(
+    /^\/(etc|proc|sys|dev|var|tmp|root|home|Users|Applications|Library|System|private|data|app|usr|bin|sbin|opt|boot|lib|lib64|mnt|media|run|Volumes)(\/|$)/i.test(
       cleaned
     )
   ) {
-    throw new Error(`Access denied: host path blocked outside sandbox (${relPath})`)
+    throw new Error(
+      `Access denied: host path blocked outside sandbox (${relPath}). This is the isolated Linux server sandbox (only '/workspace' and relative paths exist here). To access files on the user's computer, use pc_* tools or terminal_open(target='pc').`
+    )
   } else if (isAbsolute(cleaned) && !cleaned.startsWith("/")) {
     throw new Error(`Absolute path blocked outside sandbox: ${relPath}`)
   } else {
@@ -903,11 +905,11 @@ export function validateSandboxCommand(
     if (SAFE_SYSTEM_PATH_PREFIXES.some((p) => pathToken === p || pathToken.startsWith(p))) {
       continue
     }
-    // Block unknown host filesystem paths such as `/Users/...`, `/home/...`, `/var/...`, `/tmp/host...`, `/etc/...`
-    if (/^\/(?:Users|home|var|etc|tmp|private|Volumes|mnt|srv|proc|sys|boot|root|data|app|opt)(?:\/|$)/i.test(pathToken)) {
+    // Block unknown host filesystem paths such as `/Users/...`, `/Applications/...`, `/home/...`, `/var/...`, `/tmp/host...`, `/etc/...`
+    if (/^\/(?:Users|Applications|Library|System|home|var|etc|tmp|private|Volumes|mnt|srv|proc|sys|boot|root|data|app|opt)(?:\/|$)/i.test(pathToken)) {
       return {
         allowed: false,
-        reason: `Sandbox isolation blocked host path '${pathToken}' outside sandbox workspace`,
+        reason: `Sandbox isolation blocked host path '${pathToken}' outside sandbox workspace. This terminal runs inside the isolated Linux sandbox (only '/workspace' and relative paths exist here). To access files on the user's PC, use pc_* tools or terminal_open(target='pc'); for temporary files inside the sandbox, use './tmp' inside '/workspace'.`,
       }
     }
   }

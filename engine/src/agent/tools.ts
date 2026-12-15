@@ -636,13 +636,20 @@ export const TERMINAL_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "terminal_open",
     description:
-      "PREFERRED way to run shell commands. Opens a persistent interactive terminal (preserves cwd, env, venvs, background servers across calls and shows structured command history in the user's terminal panel). target='sandbox' (jailed server shell) or target='pc' (local PC via PC Bridge).",
+      "PREFERRED way to run shell commands. Opens a persistent interactive terminal (preserves cwd, env, venvs, background servers). target='sandbox' (default) runs in the isolated Linux container at '/workspace'; target='pc' runs on the user's actual computer (for '/Applications', '/Users', '~', local apps).",
     parameters: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Short label (e.g. 'main', 'tests', 'dev-server', 'build')" },
-        target: { type: "string", enum: ["sandbox", "pc"] },
-        cwd: { type: "string", description: "Initial working directory" },
+        name: { type: "string", description: "Short label (e.g. 'main', 'tests', 'dev-server', 'pc-inspect')" },
+        target: {
+          type: "string",
+          enum: ["sandbox", "pc"],
+          description: "'sandbox' = isolated Linux server at /workspace (default); 'pc' = user's actual computer",
+        },
+        cwd: {
+          type: "string",
+          description: "Initial working dir: relative or '/workspace' for target='sandbox'; host path like '~', '/Users/...', '/tmp' for target='pc'",
+        },
         reason: { type: "string", description: "Reason shown to user when target='pc'" },
       },
     },
@@ -1100,5 +1107,365 @@ export function describeToolStage(
   return {
     label: entry.label,
     detail: clean.length <= 64 ? clean : `${clean.slice(0, 63)}…`,
+  }
+}
+
+/**
+ * Compact, high-signal tool profile for local / small-context models (e.g. llama.cpp Qwen4-35B 32K).
+ * - Drops overlapping alias/batch tools (`sandbox_search_files`, `sandbox_read_files`, `sandbox_apply_patch`,
+ *   `sandbox_run_command`, `pc_read_files`, `pc_apply_patch`, `pc_run_command`, `pc_http_probe`,
+ *   `session_temp_list`, `session_temp_delete`) to eliminate tool-selection confusion.
+ * - Explicitly labels `[SANDBOX /workspace]` vs `[USER PC]` in descriptions so local models never mix environments.
+ * - Trims verbose schemas from ~51KB (~12.5K tokens) down to ~8-11KB (~2-3K tokens), preserving full capabilities
+ *   while keeping MCP plugin tools intact.
+ */
+const LOCAL_COMPACT_SPECS: Record<
+  string,
+  { description: string; keepProps?: string[]; optionalRequired?: string[] }
+> = {
+  sandbox_list_files: {
+    description: "[SANDBOX /workspace] List files in session sandbox directory (relative path, default '.').",
+    keepProps: ["path"],
+  },
+  sandbox_read_file: {
+    description:
+      "[SANDBOX /workspace] Read file in sandbox by line range (`start_line`/`end_line`), `head_lines`/`tail_lines`, or in-file `pattern` search.",
+    keepProps: ["path", "start_line", "end_line", "head_lines", "tail_lines", "pattern", "case_insensitive", "fixed_strings", "context_lines"],
+  },
+  sandbox_file_outline: {
+    description: "[SANDBOX /workspace] Compact symbol/heading outline of a sandbox file with line numbers.",
+    keepProps: ["path", "query"],
+  },
+  sandbox_write_file: {
+    description: "[SANDBOX /workspace] Create or overwrite a file inside the isolated Linux sandbox '/workspace' (NOT on user's PC).",
+    keepProps: ["path", "content"],
+  },
+  sandbox_edit_file: {
+    description:
+      "[SANDBOX /workspace] Edit a sandbox file by replacing unique `old_text` with `new_text` (or replacing line range `start_line`..`end_line`).",
+    keepProps: ["path", "old_text", "new_text", "replace_all", "start_line", "end_line"],
+  },
+  sandbox_grep: {
+    description: "[SANDBOX /workspace] Regex or literal text search across sandbox files.",
+    keepProps: ["pattern", "path", "glob", "case_insensitive", "fixed_strings", "output_mode", "max_results"],
+  },
+  sandbox_glob: {
+    description: "[SANDBOX /workspace] Find files matching glob pattern inside sandbox.",
+    keepProps: ["pattern", "path", "max_results"],
+  },
+  sandbox_git_status: {
+    description: "[SANDBOX /workspace] Git branch and working-tree status inside sandbox.",
+    keepProps: [],
+  },
+  sandbox_git_diff: {
+    description: "[SANDBOX /workspace] Git diff inside sandbox.",
+    keepProps: ["path", "staged"],
+  },
+  sandbox_delete_file: {
+    description: "[SANDBOX /workspace] Delete a file or folder inside sandbox.",
+    keepProps: ["path"],
+  },
+  terminal_open: {
+    description:
+      "Open a persistent shell terminal. target='sandbox' (default): isolated Linux container at '/workspace' (for creating/running code). target='pc': user's actual computer (for '/Applications', '/Users', '~', local apps).",
+    keepProps: ["name", "target", "cwd", "reason"],
+  },
+  terminal_exec: {
+    description:
+      "Run a command in an open terminal (`terminal_id` from `terminal_open`). Immediately returns output, `exitCode`, and `cwd`. Do NOT call `terminal_read` after unless background command is still running.",
+    keepProps: ["terminal_id", "command", "wait_ms", "filter_pattern", "tail_lines", "reason"],
+  },
+  terminal_read: {
+    description: "Read past command output by `command_index` (1=first, -1=latest) or `last_commands`, or stream running background output.",
+    keepProps: ["terminal_id", "command_index", "last_commands", "order", "filter_pattern", "tail_lines"],
+  },
+  terminal_write: {
+    description: "Send stdin text or Ctrl+C (`interrupt: true`) to a running terminal.",
+    keepProps: ["terminal_id", "input", "interrupt"],
+  },
+  terminal_list: {
+    description: "List currently active terminals (with their IDs, targets, and cwds).",
+    keepProps: [],
+  },
+  terminal_close: {
+    description: "Close an open terminal.",
+    keepProps: ["terminal_id"],
+  },
+  pc_list_dir: {
+    description: "[USER PC] List files in a directory on the user's computer (e.g. '/Applications', '/Users/...', '~'). Never pass '/workspace'.",
+    keepProps: ["path", "reason"],
+    optionalRequired: ["reason"],
+  },
+  pc_read_file: {
+    description: "[USER PC] Read a file on the user's computer (line window, head/tail, or `pattern` search). Never pass '/workspace'.",
+    keepProps: ["path", "start_line", "end_line", "head_lines", "tail_lines", "pattern", "case_insensitive", "fixed_strings", "reason"],
+    optionalRequired: ["reason"],
+  },
+  pc_file_outline: {
+    description: "[USER PC] Compact symbol/heading outline of a file on the user's computer.",
+    keepProps: ["path", "query", "reason"],
+    optionalRequired: ["reason"],
+  },
+  pc_grep: {
+    description: "[USER PC] Regex/text search in a directory or file on the user's computer.",
+    keepProps: ["pattern", "path", "glob", "case_insensitive", "fixed_strings", "output_mode", "max_results", "reason"],
+    optionalRequired: ["reason"],
+  },
+  pc_glob: {
+    description: "[USER PC] Find files matching a glob pattern on the user's computer.",
+    keepProps: ["pattern", "path", "max_results", "reason"],
+    optionalRequired: ["reason"],
+  },
+  pc_write_file: {
+    description: "[USER PC] Create or overwrite a file on the user's computer (use `sandbox_write_file` for standalone code instead).",
+    keepProps: ["path", "content", "reason"],
+    optionalRequired: ["reason"],
+  },
+  pc_edit_file: {
+    description: "[USER PC] Edit a file on the user's computer by replacing unique `old_text` with `new_text` (or line range `start_line`..`end_line`).",
+    keepProps: ["path", "old_text", "new_text", "replace_all", "start_line", "end_line", "reason"],
+    optionalRequired: ["reason"],
+  },
+  pc_delete_file: {
+    description: "[USER PC] Delete a single file on the user's computer.",
+    keepProps: ["path", "reason"],
+    optionalRequired: ["reason"],
+  },
+  pc_copy_to_sandbox: {
+    description: "[USER PC -> SANDBOX] Copy a file from the user's computer into the Linux sandbox '/workspace'.",
+    keepProps: ["path", "sandbox_dest", "reason"],
+    optionalRequired: ["reason"],
+  },
+  followg_project_inspect: {
+    description: "[PROJECT] Inspect project folder tree on PC respecting .ignoreg.",
+    keepProps: ["path", "max_depth"],
+  },
+  followg_sync_paths: {
+    description: "[PROJECT] Sync specific project files/folders from PC into sandbox '/workspace'.",
+    keepProps: ["paths", "max_files"],
+  },
+  followg_ignore_add: {
+    description: "[PROJECT] Add ignore patterns to temp/.ignoreg.",
+    keepProps: ["patterns", "prune_followg"],
+  },
+  session_temp_write: {
+    description: "Save a short personal note (e.g. MEMORY.md) in this session's temp/ folder.",
+    keepProps: ["filename", "content"],
+  },
+  session_temp_read: {
+    description: "Read a note from this session's temp/ folder.",
+    keepProps: ["filename"],
+  },
+  session_set_title: {
+    description: "Set a short 2–5 word title for this chat session.",
+    keepProps: ["title"],
+  },
+  session_update_plan: {
+    description: "Create/update the live task checklist (3–8 steps).",
+    keepProps: ["title", "steps"],
+  },
+  session_ask_user: {
+    description: "Ask the user 1–4 short multiple-choice clarifying questions when genuinely blocked.",
+    keepProps: ["title", "questions"],
+  },
+  skill_load: {
+    description: "Load instructions of an enabled plugin skill.",
+    keepProps: ["skill"],
+  },
+  web_search: {
+    description: "Search the web for documentation or references.",
+    keepProps: ["query", "max_results"],
+  },
+  web_fetch: {
+    description: "Fetch a public HTTP/HTTPS web page as readable text.",
+    keepProps: ["url", "max_chars"],
+  },
+}
+
+function compactSingleProperty(prop: unknown): Record<string, unknown> {
+  if (!prop || typeof prop !== "object" || Array.isArray(prop)) return {}
+  const src = prop as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  if (src.type !== undefined) out.type = src.type
+  if (src.enum !== undefined) out.enum = src.enum
+  if (src.items !== undefined) out.items = src.items
+  if (typeof src.description === "string" && src.description.trim()) {
+    const clean = src.description.replace(/\s+/g, " ").trim()
+    out.description = clean.length <= 96 ? clean : `${clean.slice(0, 93)}...`
+  }
+  return out
+}
+
+export function compactToolDefinitionsForLocalModel(
+  tools: CanonicalToolDefinition[],
+  opts?: { hasPluginSkills?: boolean }
+): CanonicalToolDefinition[] {
+  const result: CanonicalToolDefinition[] = []
+  for (const tool of tools) {
+    if (tool.name.startsWith("mcp__")) {
+      result.push(tool)
+      continue
+    }
+    if (tool.name === "skill_load" && opts?.hasPluginSkills === false) {
+      continue
+    }
+    const spec = LOCAL_COMPACT_SPECS[tool.name]
+    if (!spec) continue
+
+    const rawParams = (tool.parameters || { type: "object", properties: {} }) as {
+      type?: string
+      properties?: Record<string, unknown>
+      required?: string[]
+    }
+    const srcProps = rawParams.properties || {}
+    const keepSet = spec.keepProps ? new Set(spec.keepProps) : null
+    const compactProps: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(srcProps)) {
+      if (keepSet && !keepSet.has(k)) continue
+      compactProps[k] = compactSingleProperty(v)
+    }
+
+    const optReq = new Set(spec.optionalRequired || [])
+    const compactRequired = Array.isArray(rawParams.required)
+      ? rawParams.required.filter((r) => (!keepSet || keepSet.has(r)) && !optReq.has(r))
+      : undefined
+
+    result.push({
+      name: tool.name,
+      description: spec.description,
+      parameters: {
+        type: "object",
+        properties: compactProps,
+        ...(compactRequired && compactRequired.length > 0 ? { required: compactRequired } : {}),
+      },
+    })
+  }
+  return result
+}
+
+/**
+ * Escapes raw unescaped control chars (`\n`, `\r`, `\t`) inside JSON double-quoted strings
+ * and strips trailing commas before `}` or `]` outside strings.
+ * Strictly deterministic: NEVER guesses or synthesizes missing truncated content.
+ */
+function repairDeterministicJsonSyntax(input: string): string {
+  let out = ""
+  let inString = false
+  let escaped = false
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]
+    if (inString) {
+      if (escaped) {
+        out += ch
+        escaped = false
+      } else if (ch === "\\") {
+        out += ch
+        escaped = true
+      } else if (ch === '"') {
+        out += ch
+        inString = false
+      } else if (ch === "\n") {
+        out += "\\n"
+      } else if (ch === "\r") {
+        out += "\\r"
+      } else if (ch === "\t") {
+        out += "\\t"
+      } else {
+        out += ch
+      }
+    } else {
+      if (ch === '"') {
+        inString = true
+        out += ch
+      } else if (ch === ",") {
+        // Strip trailing commas directly before `}` or `]`
+        let j = i + 1
+        while (j < input.length && /\s/.test(input[j])) j++
+        if (j < input.length && (input[j] === "}" || input[j] === "]")) {
+          continue
+        }
+        out += ch
+      } else {
+        out += ch
+      }
+    }
+  }
+  return out
+}
+
+/**
+ * Parses model-emitted tool call arguments safely with deterministic repairs for common local-LLM quirks
+ * (markdown code fences, double-encoded JSON strings, raw literal newlines/tabs inside strings, trailing commas).
+ * Never invents missing content on truncated JSON — instead returns a clear, actionable recovery error.
+ */
+export function parseToolArgumentsSafely(
+  toolName: string,
+  rawArgs: string | null | undefined
+): { ok: true; args: Record<string, unknown>; repaired?: boolean } | { ok: false; error: string } {
+  const raw = String(rawArgs || "").trim()
+  if (!raw) return { ok: true, args: {} }
+
+  const unwrapIfPlainObject = (val: unknown): Record<string, unknown> | null => {
+    if (val && typeof val === "object" && !Array.isArray(val)) {
+      return val as Record<string, unknown>
+    }
+    if (typeof val === "string") {
+      const inner = val.trim()
+      if (inner.startsWith("{") && inner.endsWith("}")) {
+        try {
+          const parsedInner = JSON.parse(inner)
+          if (parsedInner && typeof parsedInner === "object" && !Array.isArray(parsedInner)) {
+            return parsedInner as Record<string, unknown>
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return null
+  }
+
+  let firstErr: unknown = null
+  try {
+    const parsed = JSON.parse(raw)
+    const obj = unwrapIfPlainObject(parsed)
+    if (obj) {
+      return { ok: true, args: obj, ...(typeof parsed === "string" ? { repaired: true } : {}) }
+    }
+    return {
+      ok: false,
+      error: `Tool '${toolName}' arguments must be a JSON object, got ${Array.isArray(parsed) ? "array" : typeof parsed}.`,
+    }
+  } catch (err) {
+    firstErr = err
+  }
+
+  // Deterministic non-inventive repair pass: strip markdown fences, escape raw newlines/tabs in strings, strip trailing commas
+  let candidate = raw
+  const fenceMatch = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(candidate)
+  if (fenceMatch) candidate = fenceMatch[1].trim()
+  candidate = repairDeterministicJsonSyntax(candidate)
+  try {
+    const parsed = JSON.parse(candidate)
+    const obj = unwrapIfPlainObject(parsed)
+    if (obj) {
+      return { ok: true, args: obj, repaired: true }
+    }
+  } catch {
+    // fall through to actionable error
+  }
+
+  const errMsg = firstErr instanceof Error ? firstErr.message : String(firstErr)
+  const looksTruncated = /unterminated string|unexpected end of json/i.test(errMsg)
+  const isFileWrite = /(?:write_file|edit_file|apply_patch)$/i.test(toolName)
+  if (looksTruncated && isFileWrite) {
+    return {
+      ok: false,
+      error: `Invalid JSON arguments for tool '${toolName}': ${errMsg} (raw length ${raw.length} chars). Your JSON argument was truncated or had unescaped quotes/newlines. Write a shorter file first (under ~150 lines) and add remaining sections with edit_file, making sure quotes and newlines inside JSON strings are properly escaped.`,
+    }
+  }
+  return {
+    ok: false,
+    error: `Invalid JSON arguments for tool '${toolName}': ${errMsg}. Re-call with a valid compact JSON object.`,
   }
 }
