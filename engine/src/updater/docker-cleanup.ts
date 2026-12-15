@@ -4,6 +4,10 @@ import { DEFAULT_DOCKER_SOCKET, dockerSocketJson } from "./docker-socket.js"
 const ENGINE_REPO_SUBSTR = "lesgravity/lessgravity-engine"
 const ENGINE_SOURCE_URL = "https://github.com/lesgravity/lessgravity-engine"
 const STALE_CONTAINER_RE = /^\/?(?:lessgravity-engine(?:-local)?-rollback-\d+|lessgravity-self-updater-\d+)$/i
+const UPDATER_HELPER_RE = /^\/?lessgravity-self-updater-(\d+)$/i
+const CONTAINER_TIMESTAMP_SUFFIX_RE = /-(\d{10,15})$/
+/** Grace period (ms) before any updater/rollback helper container is eligible for cleanup. */
+const HELPER_MIN_AGE_MS = 180_000
 
 export interface DockerContainerSummary {
   Id: string
@@ -12,6 +16,7 @@ export interface DockerContainerSummary {
   ImageID?: string
   State?: string
   Status?: string
+  Created?: number
 }
 
 export interface DockerImageSummary {
@@ -75,41 +80,109 @@ export function isLessgravityEngineImage(img: DockerImageSummary): boolean {
   return false
 }
 
+function extractContainerCreatedMs(c: DockerContainerSummary): number | null {
+  if (typeof c.Created === "number" && Number.isFinite(c.Created) && c.Created > 0) {
+    return c.Created > 1e12 ? c.Created : c.Created * 1000
+  }
+  const names = Array.isArray(c.Names) ? c.Names : []
+  for (const raw of names) {
+    const m = CONTAINER_TIMESTAMP_SUFFIX_RE.exec(String(raw || "").trim())
+    if (m) {
+      const ts = Number(m[1])
+      if (Number.isFinite(ts) && ts > 0) {
+        return ts > 1e12 ? ts : ts * 1000
+      }
+    }
+  }
+  return null
+}
+
 /**
- * Returns true ONLY for non-running rollback/updater helper containers created by Lessgravity self-updates.
- * Running/restarting containers and all user/third-party containers are NEVER matched.
+ * Returns true when an active or very recently created `lessgravity-self-updater-*` helper
+ * container is present on the Docker host — cleanup MUST skip image/helper pruning so it
+ * can NEVER assassinate a live self-update or delete its freshly pulled target image!
  */
-export function isStaleLessgravityUpdaterContainer(c: DockerContainerSummary): boolean {
+export function hasActiveLessgravitySelfUpdater(
+  containers: DockerContainerSummary[],
+  nowMs = Date.now()
+): boolean {
+  for (const c of containers) {
+    const names = Array.isArray(c.Names) ? c.Names : []
+    if (!names.some((n) => UPDATER_HELPER_RE.test(String(n || "").trim()))) continue
+    const state = String(c.State || "").trim().toLowerCase()
+    if (state === "created" || state === "running" || state === "restarting" || state === "paused") {
+      return true
+    }
+    const createdMs = extractContainerCreatedMs(c)
+    if (createdMs !== null && nowMs - createdMs < HELPER_MIN_AGE_MS) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Returns true ONLY for stopped/exited rollback/updater helper containers created by past
+ * Lessgravity self-updates (and older than the safety grace period).
+ * Active (`created`/`running`/`restarting`/`paused`) helpers and all user containers are NEVER matched.
+ */
+export function isStaleLessgravityUpdaterContainer(
+  c: DockerContainerSummary,
+  nowMs = Date.now()
+): boolean {
   const state = String(c.State || "").trim().toLowerCase()
-  if (state === "running" || state === "restarting" || state === "paused") {
+  if (state === "created" || state === "running" || state === "restarting" || state === "paused") {
     return false
   }
   const names = Array.isArray(c.Names) ? c.Names : []
-  return names.some((n) => STALE_CONTAINER_RE.test(String(n || "").trim()))
+  if (!names.some((n) => STALE_CONTAINER_RE.test(String(n || "").trim()))) {
+    return false
+  }
+  const createdMs = extractContainerCreatedMs(c)
+  if (createdMs !== null && nowMs - createdMs < HELPER_MIN_AGE_MS) {
+    return false
+  }
+  return true
 }
 
 export function selectStaleLessgravityContainers(
-  containers: DockerContainerSummary[]
+  containers: DockerContainerSummary[],
+  nowMs = Date.now()
 ): DockerContainerSummary[] {
-  return containers.filter(isStaleLessgravityUpdaterContainer)
+  return containers.filter((c) => isStaleLessgravityUpdaterContainer(c, nowMs))
 }
 
 export function selectStaleLessgravityImages(
   images: DockerImageSummary[],
   containers: DockerContainerSummary[],
-  extraKeepImageIds: Iterable<string> = []
+  extraKeepImageIds: Iterable<string> = [],
+  extraKeepImageTags: Iterable<string> = [],
+  nowMs = Date.now()
 ): DockerImageSummary[] {
+  // Never prune ANY lessgravity-engine image while a self-updater helper is active or just ran!
+  if (hasActiveLessgravitySelfUpdater(containers, nowMs)) {
+    return []
+  }
+
   const keepIds = new Set<string>()
   for (const id of extraKeepImageIds) {
     if (id) keepIds.add(id)
   }
+  const keepTags = new Set<string>()
+  for (const tag of extraKeepImageTags) {
+    const norm = String(tag || "").trim().toLowerCase()
+    if (norm) keepTags.add(norm)
+  }
   for (const c of containers) {
     if (c.ImageID) keepIds.add(c.ImageID)
     if (c.Image && c.Image.startsWith("sha256:")) keepIds.add(c.Image)
+    if (c.Image && !c.Image.startsWith("sha256:")) keepTags.add(c.Image.trim().toLowerCase())
   }
 
   return images.filter((img) => {
     if (!img?.Id || keepIds.has(img.Id)) return false
+    const tags = Array.isArray(img.RepoTags) ? img.RepoTags : []
+    if (tags.some((t) => keepTags.has(String(t || "").trim().toLowerCase()))) return false
     return isLessgravityEngineImage(img)
   })
 }
@@ -126,6 +199,7 @@ export function selectStaleLessgravityImages(
 export async function cleanupOldLessgravityDockerArtifacts(options?: {
   socketPath?: string
   keepImageIds?: string[]
+  keepImageTags?: string[]
 }): Promise<DockerCleanupResult> {
   const socketPath = options?.socketPath || DEFAULT_DOCKER_SOCKET
   if (!existsSync(socketPath)) {
@@ -210,7 +284,8 @@ export async function cleanupOldLessgravityDockerArtifacts(options?: {
   const staleImages = selectStaleLessgravityImages(
     imagesRes.data,
     remainingContainers,
-    options?.keepImageIds || []
+    options?.keepImageIds || [],
+    options?.keepImageTags || []
   )
 
   for (const img of staleImages) {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 import {
+  hasActiveLessgravitySelfUpdater,
   isLessgravityEngineImage,
   isStaleLessgravityUpdaterContainer,
   selectStaleLessgravityContainers,
@@ -115,6 +116,63 @@ describe("Docker cleanup safety filters for lessgravity-engine updates", () => {
     assert.deepEqual(
       stale.map((c) => c.Id),
       ["2", "3"]
+    )
+  })
+
+  it("NEVER kills a newly created self-updater container or deletes the newly pulled target image mid-update", () => {
+    const nowMs = Date.now()
+    const containers: DockerContainerSummary[] = [
+      {
+        Id: "c_engine",
+        Names: ["/lessgravity-engine-local"],
+        Image: "ghcr.io/lesgravity/lessgravity-engine:2.32",
+        ImageID: "sha256:old232",
+        State: "running",
+      },
+      {
+        // Exact race condition: container just created (State: "created", 300ms before /start)
+        Id: "c_updater_creating",
+        Names: [`/lessgravity-self-updater-${nowMs - 300}`],
+        ImageID: "sha256:old232",
+        State: "created",
+        Created: Math.floor((nowMs - 300) / 1000),
+      },
+      {
+        // Even an exited helper younger than 3 minutes must not be touched mid-swap
+        Id: "c_updater_fresh_exited",
+        Names: [`/lessgravity-self-updater-${nowMs - 5_000}`],
+        ImageID: "sha256:old232",
+        State: "exited",
+        Created: Math.floor((nowMs - 5_000) / 1000),
+      },
+    ]
+
+    const images: DockerImageSummary[] = [
+      { Id: "sha256:old232", RepoTags: ["ghcr.io/lesgravity/lessgravity-engine:2.32"] },
+      { Id: "sha256:new235", RepoTags: ["ghcr.io/lesgravity/lessgravity-engine:2.35"] },
+    ]
+
+    assert.equal(hasActiveLessgravitySelfUpdater(containers, nowMs), true)
+    assert.equal(isStaleLessgravityUpdaterContainer(containers[1], nowMs), false)
+    assert.equal(isStaleLessgravityUpdaterContainer(containers[2], nowMs), false)
+    assert.deepEqual(selectStaleLessgravityContainers(containers, nowMs), [])
+    assert.deepEqual(
+      selectStaleLessgravityImages(images, containers, ["sha256:old232"], [], nowMs),
+      [],
+      "Must NOT delete newly pulled 2.35 image while self-updater helper is active"
+    )
+
+    // Also verify keepImageTags protects a target tag even when no helper exists yet (during pull)
+    const noHelperContainers = [containers[0]]
+    assert.deepEqual(
+      selectStaleLessgravityImages(
+        images,
+        noHelperContainers,
+        ["sha256:old232"],
+        ["ghcr.io/lesgravity/lessgravity-engine:2.35"],
+        nowMs
+      ),
+      []
     )
   })
 })

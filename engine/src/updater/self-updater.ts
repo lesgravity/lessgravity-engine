@@ -77,12 +77,36 @@ export class ServerSelfUpdater {
     message: string
     error?: string
   }> | null = null
+  private helperWatchdogTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(private readonly serverPort = 8787, socketPath = DEFAULT_DOCKER_SOCKET) {
     this.socketPath = socketPath
   }
 
+  isUpdateInProgress(): boolean {
+    if (this.activeUpdate) return true
+    if (this.progress.status === "pulling" || this.progress.status === "preparing") return true
+    if (this.progress.status === "restarting") {
+      // If we are still alive >90s after spawning the swap helper, restarting definitely failed
+      const ageMs = Date.now() - Date.parse(this.progress.updatedAt || "")
+      if (!Number.isFinite(ageMs) || ageMs < 90_000) return true
+    }
+    return false
+  }
+
   getProgress(): ServerSelfUpdateProgress {
+    if (this.progress.status === "restarting") {
+      const ageMs = Date.now() - Date.parse(this.progress.updatedAt || "")
+      if (Number.isFinite(ageMs) && ageMs >= 90_000) {
+        this.setProgress({
+          status: "error",
+          phase: "error",
+          percent: 0,
+          message: "Перезапуск сервера не завершился за 90с — попробуйте запустить обновление ещё раз.",
+          error: "Swap helper did not replace the container within 90s",
+        })
+      }
+    }
     return { ...this.progress }
   }
 
@@ -152,12 +176,76 @@ export class ServerSelfUpdater {
    * and all unrelated Docker containers/images untouched.
    */
   async cleanupOldArtifacts(): Promise<DockerCleanupResult> {
+    // CRITICAL: Never prune Docker containers or images while a self-update is pulling,
+    // preparing, or swapping — otherwise cleanup can kill the helper or delete the freshly pulled image!
+    if (this.isUpdateInProgress()) {
+      return {
+        ok: true,
+        supported: true,
+        removedContainers: [],
+        removedImages: [],
+        reclaimedBytes: 0,
+        errors: [],
+      }
+    }
     const self = await this.detectSelfContainer().catch(() => null)
     const keepImageIds = self?.Image ? [self.Image] : []
+    const keepImageTags = [self?.Config?.Image, this.progress.image].filter(
+      (v): v is string => Boolean(v)
+    )
     return await cleanupOldLessgravityDockerArtifacts({
       socketPath: this.socketPath,
       keepImageIds,
+      keepImageTags,
     })
+  }
+
+  private scheduleHelperWatchdog(helperId: string, targetTag: string, targetImage: string): void {
+    if (this.helperWatchdogTimer) {
+      clearTimeout(this.helperWatchdogTimer)
+      this.helperWatchdogTimer = null
+    }
+    // `swap-self.js` stops THIS container ~1.5s after start. If this old container is still alive
+    // 12s later and the helper is already gone or exited, surface a clean error so UI unlocks!
+    const check = async (attempt: number) => {
+      if (this.progress.status !== "restarting" || this.progress.targetTag !== targetTag) return
+      const insp = await dockerSocketJson<{ State?: { Running?: boolean; ExitCode?: number; Error?: string } }>({
+        socketPath: this.socketPath,
+        method: "GET",
+        path: `/containers/${encodeURIComponent(helperId)}/json`,
+        timeoutMs: 4000,
+      }).catch(() => null)
+
+      const goneOrDead =
+        !insp ||
+        insp.statusCode === 404 ||
+        (insp.statusCode === 200 && insp.data?.State && !insp.data.State.Running)
+      if (goneOrDead) {
+        const code = insp?.data?.State?.ExitCode
+        const detail =
+          typeof code === "number" && code !== 0 ? ` (код выхода ${code})` : ""
+        this.setProgress({
+          status: "error",
+          phase: "error",
+          targetTag,
+          image: targetImage,
+          percent: 0,
+          message: `Перезапуск сервера прервался${detail}. Попробуйте запустить обновление ещё раз.`,
+          error: `Self-updater helper exited before replacing container${detail}`,
+        })
+        return
+      }
+      if (attempt < 4) {
+        this.helperWatchdogTimer = setTimeout(() => {
+          void check(attempt + 1)
+        }, 15_000)
+        this.helperWatchdogTimer.unref()
+      }
+    }
+    this.helperWatchdogTimer = setTimeout(() => {
+      void check(1)
+    }, 12_000)
+    this.helperWatchdogTimer.unref()
   }
 
   /**
@@ -373,6 +461,7 @@ export class ServerSelfUpdater {
           percent: 100,
           message: msg,
         })
+        this.scheduleHelperWatchdog(helperCreate.data.Id, cleanTag, targetImage)
         return { ok: true, status: "restarting" as const, image: targetImage, message: msg }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)

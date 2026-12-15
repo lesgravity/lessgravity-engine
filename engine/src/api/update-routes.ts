@@ -365,6 +365,7 @@ export function registerUpdateRoutes(
     // (15s delay lets the detached swap-self --rm helper exit first so the previous image is unreferenced).
     bootCleanupTimer = setTimeout(() => {
       bootCleanupTimer = null
+      if (selfUpdater.isUpdateInProgress()) return
       selfUpdater
         .cleanupOldArtifacts()
         .then((res) => {
@@ -496,7 +497,7 @@ export function registerUpdateRoutes(
     }
 
     const current = selfUpdater.getProgress()
-    if (["pulling", "preparing", "restarting"].includes(current.status)) {
+    if (selfUpdater.isUpdateInProgress()) {
       return { ok: true, alreadyRunning: true, bootId, serverVersion: ENGINE_VERSION, progress: current }
     }
 
