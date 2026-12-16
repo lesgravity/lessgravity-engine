@@ -107,6 +107,16 @@ export interface PcHarnessAvailability {
   binaryPath?: string | null
 }
 
+export interface HarnessUserSettings {
+  defaultTarget?: "auto" | "pc" | "engine"
+  autoAttachDefaultPlugin?: boolean
+  defaultPluginDismissed?: boolean
+  extraArgs?: string[]
+  extraEnv?: Record<string, string>
+  customBinaryPath?: string
+  hiddenOnPc?: boolean
+}
+
 export interface HarnessRecord {
   id: HarnessId
   name: string
@@ -130,6 +140,7 @@ export interface HarnessRecord {
   supportsSandbox: boolean
   pcAvailable?: boolean
   pcVersion?: string | null
+  settings?: HarnessUserSettings
   plugins: HarnessNativePlugin[]
 }
 

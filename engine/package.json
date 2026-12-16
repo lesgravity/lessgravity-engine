@@ -1,6 +1,6 @@
 {
   "name": "lessgravity-engine-core",
-  "version": "2.36.0",
+  "version": "2.37.0",
   "description": "Lessgravity Engine Core — Unified Multi-Protocol AI Gateway, Vanilla & External CLI Harnesses, bwrap Sandbox, 1-IP Proxy/sing-box Router & Local PC Bridge",
   "type": "module",
   "main": "dist/index.js",

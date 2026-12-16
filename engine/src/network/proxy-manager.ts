@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto"
 import dns from "node:dns/promises"
 import http from "node:http"
 import https from "node:https"
@@ -149,6 +150,40 @@ function normalizeSubscriptionNodeKey(name: string): string {
     .toLowerCase()
 }
 
+export function buildSubscriptionRequestHeaders(ua: string, hwid: string): Record<string, string> {
+  return {
+    "User-Agent": ua,
+    "x-hwid": hwid,
+    "x-device-os": "macOS",
+    "x-ver-os": "15.2",
+    "x-device-model": "MacBookPro18,3",
+    Accept: "*/*",
+  }
+}
+
+export function isPlaceholderSubscriptionNode(node: ParsedProxyUri): boolean {
+  const host = String(node.host || "")
+    .trim()
+    .replace(/^\[|\]$/g, "")
+    .toLowerCase()
+  const port = Number(node.port)
+  if (!host || host === "0.0.0.0" || host === "::") {
+    return true
+  }
+  if (!Number.isFinite(port) || port <= 1) {
+    return true
+  }
+  // VPN tunnel protocols (VLESS/VMess/Trojan/Shadowsocks/Hysteria2) pointing to loopback are always
+  // synthetic panel banner/info nodes; local HTTP/SOCKS5 proxies on 127.0.0.1:<port> remain valid.
+  if (
+    isSingboxProtocol(node.protocol) &&
+    (host === "127.0.0.1" || host === "::1" || host === "localhost")
+  ) {
+    return true
+  }
+  return false
+}
+
 function isModelGenerationUrl(rawUrl: string): boolean {
   const lower = rawUrl.toLowerCase()
   return (
@@ -294,6 +329,23 @@ export class ProxyManager {
   private readonly proxyRequiresCarrierSni = new Set<string>()
   private poolWarmInflight: Promise<void> | null = null
   private lastAutoSubRefreshAt = 0
+  private hwidInitInflight: Promise<string> | null = null
+
+  async getOrCreateSubscriptionHwid(): Promise<string> {
+    const existing = String(this.database.getSettings().subscriptionHwid || "").trim()
+    if (existing) return existing
+    if (this.hwidInitInflight) return this.hwidInitInflight
+    this.hwidInitInflight = (async () => {
+      const recheck = String(this.database.getSettings().subscriptionHwid || "").trim()
+      if (recheck) return recheck
+      const subscriptionHwid = randomBytes(16).toString("hex")
+      await this.database.updateSettings({ subscriptionHwid })
+      return subscriptionHwid
+    })().finally(() => {
+      this.hwidInitInflight = null
+    })
+    return this.hwidInitInflight
+  }
 
   /**
    * Immediately closes and evicts pooled keep-alive sockets for a proxy that just returned
@@ -843,17 +895,26 @@ export class ProxyManager {
       }
     }
     try {
-      // Prefer Happ/3.0 UA so modern Xray/Happ subscriptions deliver full multi-outbound configs
-      // (`proxy`, `reserve-1`, `reserve-2`, `fragment20` + `finalmask` + balancers) instead of a single-IP fallback.
-      const subUserAgents = ["Happ/3.0", "Lessgravity-Engine/2.19"]
+      const hwid = await this.getOrCreateSubscriptionHwid()
+      // Try modern Happ/Remnawave/Hiddify UAs with HWID headers so panels return full server configs
+      // instead of HWID-required placeholder banner nodes (e.g. 0.0.0.0:1).
+      const subUserAgents = [
+        "Happ/3.0.0/macOS",
+        "Happ/3.0",
+        "v2raytun/3.0",
+        "HiddifyNext/2.5.7",
+        "v2rayNG/1.9.16",
+        "Lessgravity-Engine/2.37",
+      ]
       const fetchPayloadWithUa = async (ua: string): Promise<string> => {
+        const headers = buildSubscriptionRequestHeaders(ua, hwid)
         let payload = ""
         let directErr: unknown = null
         const controller = new AbortController()
         const timer = setTimeout(() => controller.abort(), 12_000)
         try {
           const res = await fetch(url, {
-            headers: { "User-Agent": ua },
+            headers,
             signal: controller.signal,
           })
           if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -873,7 +934,7 @@ export class ProxyManager {
           if (!anyAlive) throw directErr
           const proxied = await this.routedFetch(url, {
             method: "GET",
-            headers: { "User-Agent": ua },
+            headers,
             preferredProxyMode: "auto",
             timeoutMs: 12_000,
             failoverBudgetMs: 12_000,
@@ -888,20 +949,36 @@ export class ProxyManager {
       }
 
       let nodes: ParsedProxyUri[] = []
+      const bannerNames: string[] = []
       let lastFetchErr: unknown = null
       for (const ua of subUserAgents) {
         try {
           const payload = await fetchPayloadWithUa(ua)
           const parsed = parseSubscriptionPayload(payload)
           if (parsed.length > 0) {
-            nodes = parsed
-            break
+            const realNodes = parsed.filter((n) => !isPlaceholderSubscriptionNode(n))
+            const placeholderNodes = parsed.filter((n) => isPlaceholderSubscriptionNode(n))
+            if (realNodes.length > 0) {
+              nodes = realNodes
+              break
+            }
+            for (const p of placeholderNodes) {
+              const label = String(p.name || "").trim()
+              if (label && !bannerNames.includes(label)) {
+                bannerNames.push(label)
+              }
+            }
           }
         } catch (err) {
           lastFetchErr = err
         }
       }
       if (nodes.length === 0) {
+        if (bannerNames.length > 0) {
+          throw new Error(
+            `Подписка вернула служебное сообщение вместо серверов: "${bannerNames.join("; ")}". Проверьте HWID или статус подписки.`
+          )
+        }
         if (lastFetchErr) throw lastFetchErr
         throw new Error("Подписка вернула пустой список узлов")
       }

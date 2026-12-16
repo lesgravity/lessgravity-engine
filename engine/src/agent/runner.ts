@@ -4486,12 +4486,46 @@ export class AgentSessionRunner {
       throw new Error("Подсистема харнессов не инициализирована на сервере Engine.")
     }
     const { harnesses, authService, enginePort, dataDir } = this.harnessDeps
-    const target: HarnessExecutionTarget =
-      session.metadata?.harnessTarget === "pc" ? "pc" : "sandbox"
+    const harnessSettings = harnesses.getHarnessSettings(harnessId)
+    const explicitSessionTarget: HarnessExecutionTarget | null =
+      session.metadata?.harnessTarget === "pc" || session.metadata?.harnessTarget === "sandbox"
+        ? session.metadata.harnessTarget
+        : null
+    const hasCustomSandboxBin = Boolean(
+      harnessSettings.customBinaryPath && existsSync(harnessSettings.customBinaryPath)
+    )
+    const engineInstalled = (await harnesses.isHarnessInstalled(harnessId)) || hasCustomSandboxBin
+    const pcOnline = this.pcBridge.isPcOnlineForUser(session.userId)
+
+    let target: HarnessExecutionTarget
+    if (explicitSessionTarget) {
+      target = explicitSessionTarget
+    } else if (harnessSettings.defaultTarget === "pc") {
+      target = pcOnline ? "pc" : engineInstalled ? "sandbox" : "pc"
+    } else if (harnessSettings.defaultTarget === "engine") {
+      target = engineInstalled ? "sandbox" : pcOnline ? "pc" : "sandbox"
+    } else {
+      if (engineInstalled) {
+        target = "sandbox"
+      } else if (pcOnline && !harnessSettings.hiddenOnPc) {
+        let pcHasHarness = false
+        try {
+          const pcMap = await Promise.race([
+            this.pcBridge.checkPcHarnesses(session.userId),
+            new Promise<undefined>((res) => setTimeout(() => res(undefined), 3_000)),
+          ])
+          if (pcMap?.[harnessId]?.installed) pcHasHarness = true
+        } catch {
+          // ignore
+        }
+        target = pcHasHarness ? "pc" : "sandbox"
+      } else {
+        target = "sandbox"
+      }
+    }
 
     if (target === "sandbox") {
-      const installed = await harnesses.isHarnessInstalled(harnessId)
-      if (!installed) {
+      if (!engineInstalled) {
         throw new Error(
           `Харнесс «${harnessId}» не установлен на сервере Engine. Установите его в разделе «Плагины и Харнессы» или переключитесь на Vanilla.`
         )
@@ -4500,7 +4534,7 @@ export class AgentSessionRunner {
       if (session.projectId && !session.metadata?.projectAutoSynced) {
         await this.maybeAutoSyncProjectSession(sessionId).catch(() => {})
       }
-    } else if (!this.pcBridge.isPcOnlineForUser(session.userId)) {
+    } else if (!pcOnline) {
       throw new Error(
         `Для запуска «${harnessId}» на ПК требуется активное подключение PC Bridge (Lessgravity Desktop).`
       )

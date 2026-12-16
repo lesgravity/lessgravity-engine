@@ -721,7 +721,7 @@ describe("OAuth auto-refresh lifecycle & proxy failover regression suite", () =>
         autoUpdateMinutes: 30,
       })
       assert.equal(subRes.importedCount, 1)
-      assert.equal(seenUserAgents[0], "Happ/3.0")
+      assert.match(seenUserAgents[0], /^Happ\/3\.0/)
 
       const stored = (await proxies.listProxies()).find((p) => p.name.includes("Польша 2"))!
       const masked = proxies.sanitizeProxy(stored).maskedUri

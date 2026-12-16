@@ -42,6 +42,7 @@ import {
   type HarnessPluginDetails,
   type HarnessRecord,
   type HarnessRuntimePaths,
+  type HarnessUserSettings,
   type PcHarnessAvailability,
 } from "./types.js"
 
@@ -280,6 +281,118 @@ export class HarnessManager {
     }
   }
 
+  getHarnessSettings(id: ExternalHarnessId): HarnessUserSettings {
+    const all = this.database.getSettings().harnessSettings || {}
+    const raw = all[id]
+    if (!raw || typeof raw !== "object") {
+      return {
+        defaultTarget: "auto",
+        autoAttachDefaultPlugin: true,
+        defaultPluginDismissed: false,
+        extraArgs: [],
+        extraEnv: {},
+        customBinaryPath: "",
+        hiddenOnPc: false,
+      }
+    }
+    return {
+      defaultTarget:
+        raw.defaultTarget === "pc" || raw.defaultTarget === "engine" || raw.defaultTarget === "auto"
+          ? raw.defaultTarget
+          : "auto",
+      autoAttachDefaultPlugin: raw.autoAttachDefaultPlugin !== false,
+      defaultPluginDismissed: Boolean(raw.defaultPluginDismissed),
+      extraArgs: Array.isArray(raw.extraArgs)
+        ? raw.extraArgs
+            .map((s) => String(s ?? "").trim())
+            .filter((s) => s.length > 0 && !/[\r\n\0]/.test(s))
+        : [],
+      extraEnv:
+        raw.extraEnv && typeof raw.extraEnv === "object" && !Array.isArray(raw.extraEnv)
+          ? Object.fromEntries(
+              Object.entries(raw.extraEnv)
+                .map(([k, v]) => [String(k || "").trim(), String(v ?? "")])
+                .filter(([k, v]) => k.length > 0 && !/[\r\n\0]/.test(k) && !v.includes("\0"))
+            )
+          : {},
+      customBinaryPath:
+        typeof raw.customBinaryPath === "string" && !raw.customBinaryPath.includes("\0")
+          ? raw.customBinaryPath.trim()
+          : "",
+      hiddenOnPc: Boolean(raw.hiddenOnPc),
+    }
+  }
+
+  async updateHarnessSettings(
+    id: ExternalHarnessId,
+    patch: Partial<HarnessUserSettings>
+  ): Promise<HarnessRecord> {
+    if (!isExternalHarnessId(id)) {
+      throw new Error(`Неподдерживаемая оболочка для настроек: ${id}`)
+    }
+    const prev = this.getHarnessSettings(id)
+    const next: HarnessUserSettings = { ...prev }
+
+    if (patch.defaultTarget !== undefined) {
+      if (
+        patch.defaultTarget === "auto" ||
+        patch.defaultTarget === "pc" ||
+        patch.defaultTarget === "engine"
+      ) {
+        next.defaultTarget = patch.defaultTarget
+      } else {
+        throw new Error(`Недопустимое значение defaultTarget: ${String(patch.defaultTarget)}`)
+      }
+    }
+    if (typeof patch.autoAttachDefaultPlugin === "boolean") {
+      next.autoAttachDefaultPlugin = patch.autoAttachDefaultPlugin
+    }
+    if (typeof patch.defaultPluginDismissed === "boolean") {
+      next.defaultPluginDismissed = patch.defaultPluginDismissed
+    }
+    if (patch.extraArgs !== undefined) {
+      if (!Array.isArray(patch.extraArgs)) {
+        throw new Error("extraArgs должен быть массивом строк")
+      }
+      next.extraArgs = patch.extraArgs
+        .map((s) => String(s ?? "").trim())
+        .filter((s) => s.length > 0 && !/[\r\n\0]/.test(s))
+        .slice(0, 64)
+    }
+    if (patch.extraEnv !== undefined) {
+      if (!patch.extraEnv || typeof patch.extraEnv !== "object" || Array.isArray(patch.extraEnv)) {
+        throw new Error("extraEnv должен быть объектом ключ-значение")
+      }
+      const cleanedEnv: Record<string, string> = {}
+      for (const [rawKey, rawVal] of Object.entries(patch.extraEnv)) {
+        const key = String(rawKey || "").trim()
+        const val = String(rawVal ?? "")
+        if (!key || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || val.includes("\0")) continue
+        cleanedEnv[key] = val
+      }
+      next.extraEnv = cleanedEnv
+    }
+    if (patch.customBinaryPath !== undefined) {
+      if (typeof patch.customBinaryPath !== "string") {
+        throw new Error("customBinaryPath должен быть строкой")
+      }
+      const trimmed = patch.customBinaryPath.trim()
+      if (trimmed.includes("\0") || /[\r\n]/.test(trimmed)) {
+        throw new Error("Недопустимый customBinaryPath")
+      }
+      next.customBinaryPath = trimmed
+    }
+    if (typeof patch.hiddenOnPc === "boolean") {
+      next.hiddenOnPc = patch.hiddenOnPc
+    }
+
+    const currentAll = { ...(this.database.getSettings().harnessSettings || {}) }
+    currentAll[id] = next
+    await this.database.updateSettings({ harnessSettings: currentAll })
+    this.emitUpdated({ action: "settings_updated", harnessId: id, settings: next })
+    return (await this.getHarness(id))!
+  }
+
   /**
    * Returns filesystem paths for a harness under `<dataDir>/harnesses/<id>/`.
    */
@@ -291,6 +404,13 @@ export class HarnessManager {
 
     if (entry.builtin || !entry.binary) {
       return { rootDir, pkgDir, homeDir, binaryPath: null }
+    }
+
+    if (isExternalHarnessId(id)) {
+      const customBin = this.getHarnessSettings(id).customBinaryPath
+      if (customBin && existsSync(customBin)) {
+        return { rootDir, pkgDir, homeDir, binaryPath: customBin }
+      }
     }
 
     const binDir = resolve(pkgDir, "node_modules", ".bin")
@@ -694,6 +814,7 @@ export class HarnessManager {
     }
 
     const runtimePaths = this.getHarnessRuntimePaths(id)
+    const settings = isExternalHarnessId(id) ? this.getHarnessSettings(id) : undefined
     const rawStatus = (row?.install_status || "not_installed") as HarnessInstallStatus
     const validStatus: HarnessInstallStatus =
       rawStatus === "installing" ||
@@ -706,6 +827,13 @@ export class HarnessManager {
     const installed = validStatus === "installed" && Boolean(binaryPath && existsSync(binaryPath))
     const effectiveStatus: HarnessInstallStatus =
       validStatus === "installed" && !installed ? "not_installed" : validStatus
+    const effectivePcAvailable =
+      pcInfo !== undefined
+        ? settings?.hiddenOnPc && !installed
+          ? false
+          : Boolean(pcInfo.installed)
+        : undefined
+    const effectivePcVersion = effectivePcAvailable === false ? null : pcInfo?.version || null
 
     return {
       id: entry.id,
@@ -732,8 +860,9 @@ export class HarnessManager {
       supportsPc: entry.supportsPc,
       supportsSandbox: entry.supportsSandbox,
       ...(pcInfo !== undefined
-        ? { pcAvailable: Boolean(pcInfo.installed), pcVersion: pcInfo.version || null }
+        ? { pcAvailable: effectivePcAvailable, pcVersion: effectivePcVersion }
         : {}),
+      ...(settings ? { settings } : {}),
       plugins,
     }
   }
@@ -1006,6 +1135,9 @@ export class HarnessManager {
         installedAt: now,
       })
 
+      if (this.getHarnessSettings(id).hiddenOnPc) {
+        await this.updateHarnessSettings(id, { hiddenOnPc: false }).catch(() => {})
+      }
       await this.syncHarnessNativeConfig(id).catch(() => {})
       // Auto-install default Lessgravity cross-harness plugin from GitHub (non-fatal if offline)
       await this.ensureDefaultLessgravityPlugin(id).catch(() => {})
@@ -1172,23 +1304,33 @@ export class HarnessManager {
    */
   async ensureDefaultLessgravityPlugin(
     harnessId: ExternalHarnessId,
-    opts?: { allowPcOnly?: boolean }
+    opts?: { allowPcOnly?: boolean; force?: boolean }
   ): Promise<void> {
-    if (process.env.NODE_ENV === "test") return
+    if (process.env.NODE_ENV === "test" && !opts?.force) return
+    const settings = this.getHarnessSettings(harnessId)
+    if (!opts?.force) {
+      if (settings.defaultPluginDismissed === true || settings.autoAttachDefaultPlugin === false) {
+        return
+      }
+    } else if (settings.defaultPluginDismissed) {
+      await this.updateHarnessSettings(harnessId, { defaultPluginDismissed: false })
+    }
     const existing = await this.database.queryOne<HarnessPluginRow>(
       "SELECT * FROM harness_plugins WHERE harness_id = ? AND slug = ?",
       [harnessId, DEFAULT_LESSGRAVITY_HARNESS_PLUGIN_SLUG]
     )
     if (existing) {
-      if (!existing.enabled) return
+      if (!existing.enabled && !opts?.force) return
       if (existing.install_path && existsSync(existing.install_path)) {
         await this.syncHarnessNativeConfig(harnessId).catch(() => {})
         return
       }
     }
 
-    const lastFail = this.defaultPluginFailedAt.get(harnessId) || 0
-    if (Date.now() - lastFail < 5 * 60 * 1000) return
+    if (!opts?.force) {
+      const lastFail = this.defaultPluginFailedAt.get(harnessId) || 0
+      if (Date.now() - lastFail < 5 * 60 * 1000) return
+    }
 
     const inflight = this.defaultPluginOps.get(harnessId)
     if (inflight) return inflight
@@ -1208,6 +1350,25 @@ export class HarnessManager {
     })
     this.defaultPluginOps.set(harnessId, op)
     return op
+  }
+
+  async installDefaultLessgravityPlugin(
+    harnessId: ExternalHarnessId,
+    opts?: { allowPcOnly?: boolean }
+  ): Promise<HarnessNativePlugin> {
+    if (!isExternalHarnessId(harnessId)) {
+      throw new Error(`Неподдерживаемая оболочка: ${harnessId}`)
+    }
+    this.defaultPluginFailedAt.delete(harnessId)
+    const plugin = await this.installHarnessPlugin(harnessId, {
+      repoUrl: DEFAULT_LESSGRAVITY_HARNESS_PLUGIN_REPO,
+      allowPcOnly: opts?.allowPcOnly,
+    })
+    await this.updateHarnessSettings(harnessId, {
+      defaultPluginDismissed: false,
+      autoAttachDefaultPlugin: true,
+    })
+    return plugin
   }
 
   /**
@@ -1759,6 +1920,14 @@ export class HarnessManager {
       )
     }
 
+    if (
+      (slug === DEFAULT_LESSGRAVITY_HARNESS_PLUGIN_SLUG ||
+        /lesgravity\/lessgravity-harness-plugin/i.test(sourceUrl)) &&
+      this.getHarnessSettings(harnessId).defaultPluginDismissed
+    ) {
+      await this.updateHarnessSettings(harnessId, { defaultPluginDismissed: false })
+    }
+
     await this.syncHarnessNativeConfig(harnessId)
     const saved = await this.database.queryOne<HarnessPluginRow>(
       "SELECT * FROM harness_plugins WHERE id = ?",
@@ -1842,7 +2011,10 @@ export class HarnessManager {
     }
 
     const wasEnabled = Boolean(existing.enabled)
-    const refreshed = await this.installHarnessPlugin(harnessId, { repoUrl: existing.source_url })
+    const refreshed = await this.installHarnessPlugin(harnessId, {
+      repoUrl: existing.source_url,
+      allowPcOnly: true,
+    })
     if (!wasEnabled) {
       return this.toggleHarnessPlugin(harnessId, refreshed.id, false)
     }
@@ -1851,6 +2023,8 @@ export class HarnessManager {
 
   /**
    * Deletes a native harness plugin from disk, updates native config, and deletes the DB record.
+   * Allows deleting any plugin including the default Lessgravity plugin; deleting the default
+   * plugin persists `defaultPluginDismissed: true` so it will not silently re-install on refresh.
    */
   async deleteHarnessPlugin(harnessId: HarnessId, pluginId: string): Promise<boolean> {
     if (!isExternalHarnessId(harnessId)) {
@@ -1861,6 +2035,10 @@ export class HarnessManager {
       [pluginId, harnessId]
     )
     if (!existing) return false
+
+    const isDefaultPlugin =
+      String(existing.slug) === DEFAULT_LESSGRAVITY_HARNESS_PLUGIN_SLUG ||
+      /lesgravity\/lessgravity-harness-plugin/i.test(String(existing.source_url || ""))
 
     const { homeDir } = this.getHarnessRuntimePaths(harnessId)
     const activeBaseDir = this.getNativePluginBaseDir(harnessId)
@@ -1882,6 +2060,9 @@ export class HarnessManager {
     )
     await this.syncHarnessNativeConfig(harnessId)
     if (res.changes > 0) {
+      if (isDefaultPlugin) {
+        await this.updateHarnessSettings(harnessId, { defaultPluginDismissed: true })
+      }
       this.emitUpdated({ action: "plugin_deleted", harnessId, pluginId })
     }
     return res.changes > 0

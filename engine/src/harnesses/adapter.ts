@@ -92,6 +92,9 @@ export interface BuildHarnessCommandSpecInput {
   claudePluginDirs?: string[]
   geminiSystemSettingsPath?: string | null
   defaultPluginRepo?: string | null
+  extraArgs?: string[]
+  extraEnv?: Record<string, string>
+  customBinaryPath?: string | null
 }
 
 export interface HarnessCommandSpec {
@@ -140,6 +143,59 @@ function buildLoopbackProxyBypassEnv(gatewayBaseUrl: string): Record<string, str
   }
 }
 
+const BLOCKED_EXTRA_ENV_KEYS = new Set([
+  "PATH",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "LD_AUDIT",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH",
+  "DYLD_FRAMEWORK_PATH",
+  "DYLD_FORCE_FLAT_NAMESPACE",
+  "NODE_OPTIONS",
+  "IFS",
+  "BASH_ENV",
+  "ENV",
+  "SHELLOPTS",
+  "PS4",
+  "LESSGRAVITY_ADMIN_KEY",
+  "DATABASE_URL",
+  "ENCRYPTION_SECRET",
+  "LESSGRAVITY_GATEWAY_URL",
+  "LESSGRAVITY_GATEWAY_TOKEN",
+  "LESSGRAVITY_SESSION_ID",
+])
+
+export function sanitizeHarnessExtraEnv(
+  extraEnv?: Record<string, string> | null
+): Record<string, string> {
+  if (!extraEnv || typeof extraEnv !== "object" || Array.isArray(extraEnv)) return {}
+  const out: Record<string, string> = {}
+  for (const [rawKey, rawVal] of Object.entries(extraEnv)) {
+    const key = String(rawKey || "").trim()
+    if (!key || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue
+    const upper = key.toUpperCase()
+    if (
+      BLOCKED_EXTRA_ENV_KEYS.has(upper) ||
+      upper.startsWith("LD_") ||
+      upper.startsWith("DYLD_")
+    ) {
+      continue
+    }
+    const val = String(rawVal ?? "")
+    if (val.includes("\0")) continue
+    out[key] = val
+  }
+  return out
+}
+
+export function sanitizeHarnessExtraArgs(extraArgs?: string[] | null): string[] {
+  if (!Array.isArray(extraArgs)) return []
+  return extraArgs
+    .map((a) => String(a ?? "").trim())
+    .filter((a) => a.length > 0 && a !== "--" && !/[\r\n\0]/.test(a))
+}
+
 /**
  * Pure, unit-testable builder that maps a Lessgravity run request into the exact
  * CLI invocation (binary, flags, and Lessgravity-gateway environment variables)
@@ -153,16 +209,22 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
   const pkgDir = params.pkgDir || ""
   const homeDir = params.homeDir || ""
   const cwd = target === "pc" ? params.pcWorkingDir || "." : params.sandboxPath || "."
+  const trimmedCustomBin =
+    typeof params.customBinaryPath === "string" ? params.customBinaryPath.trim() : ""
+  const resolvedCustomBin =
+    trimmedCustomBin && (target === "pc" || existsSync(trimmedCustomBin)) ? trimmedCustomBin : null
   const command =
     target === "pc"
-      ? entry.binary || params.harnessId
-      : params.binaryPath || entry.binary || params.harnessId
+      ? resolvedCustomBin || entry.binary || params.harnessId
+      : resolvedCustomBin || params.binaryPath || entry.binary || params.harnessId
 
   const includeHomeDir = Boolean(homeDir) && target !== "pc"
   const defaultPluginRepo =
     params.defaultPluginRepo === null
       ? undefined
       : params.defaultPluginRepo || DEFAULT_LESSGRAVITY_HARNESS_PLUGIN_REPO
+  const safeExtraArgs = sanitizeHarnessExtraArgs(params.extraArgs)
+  const safeExtraEnv = sanitizeHarnessExtraEnv(params.extraEnv)
 
   // Shared platform bridge env vars consumed by `lessgravity-harness-plugin` (stdio MCP bridge & native HTTP MCP)
   const lessgravityPlatformEnv: Record<string, string> = {
@@ -182,6 +244,7 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
       const claudeGatewayEnv: Record<string, string> = {
         ...loopbackBypassEnv,
         ...lessgravityPlatformEnv,
+        ...safeExtraEnv,
         ANTHROPIC_BASE_URL: cleanGatewayUrl,
         ANTHROPIC_AUTH_TOKEN: params.gatewayToken,
         ANTHROPIC_MODEL: cliModel,
@@ -231,6 +294,9 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
             args.push("--plugin-dir", dir.trim())
           }
         }
+      }
+      if (safeExtraArgs.length > 0) {
+        args.push(...safeExtraArgs)
       }
       // Pass prompt after `--` so prompts starting with `-` are never misinterpreted as CLI flags
       args.push("--", params.prompt)
@@ -299,6 +365,9 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
         args.push("-c", `sandbox_mode="workspace-write"`, "-c", `approval_policy="never"`)
       }
       args.push("--skip-git-repo-check")
+      if (safeExtraArgs.length > 0) {
+        args.push(...safeExtraArgs)
+      }
 
       if (params.harnessSessionId) {
         args.push("resume", params.harnessSessionId, "--", params.prompt)
@@ -309,6 +378,7 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
       const env: Record<string, string> = {
         ...loopbackBypassEnv,
         ...lessgravityPlatformEnv,
+        ...safeExtraEnv,
         OPENAI_BASE_URL: `${cleanGatewayUrl}/v1`,
         OPENAI_API_KEY: params.gatewayToken,
         CODEX_API_KEY: params.gatewayToken,
@@ -339,6 +409,9 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
       ]
       if (params.harnessSessionId) {
         args.push("--session", params.harnessSessionId)
+      }
+      if (safeExtraArgs.length > 0) {
+        args.push(...safeExtraArgs)
       }
       args.push("--", params.prompt)
 
@@ -389,6 +462,7 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
       const env: Record<string, string> = {
         ...loopbackBypassEnv,
         ...lessgravityPlatformEnv,
+        ...safeExtraEnv,
         OPENAI_BASE_URL: `${cleanGatewayUrl}/v1`,
         OPENAI_API_KEY: params.gatewayToken,
         OPENCODE_DISABLE_AUTOUPDATE: "1",
@@ -435,11 +509,15 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
       if (params.harnessSessionId) {
         args.push("--resume", params.harnessSessionId)
       }
+      if (safeExtraArgs.length > 0) {
+        args.push(...safeExtraArgs)
+      }
       args.push("-p", params.prompt)
 
       const env: Record<string, string> = {
         ...loopbackBypassEnv,
         ...lessgravityPlatformEnv,
+        ...safeExtraEnv,
         GEMINI_API_KEY: params.gatewayToken,
         GOOGLE_GEMINI_BASE_URL: cleanGatewayUrl,
         GEMINI_MODEL: cliModel,
@@ -1300,9 +1378,16 @@ function spawnDefaultSandboxProcess(spec: SandboxHarnessExecSpec): Promise<{
 export async function executeHarnessTurn(params: HarnessRunParams): Promise<HarnessRunResult> {
   const entry = getHarnessCatalogEntry(params.harnessId)
   const runtimePaths = params.harnesses.getHarnessRuntimePaths(params.harnessId)
+  const harnessSettings = params.harnesses.getHarnessSettings(params.harnessId)
+  const effectiveBinaryPath =
+    harnessSettings.customBinaryPath && existsSync(harnessSettings.customBinaryPath)
+      ? harnessSettings.customBinaryPath
+      : runtimePaths.binaryPath
+  const attachDefaultPlugin =
+    harnessSettings.autoAttachDefaultPlugin !== false && harnessSettings.defaultPluginDismissed !== true
 
   if (params.target === "sandbox") {
-    if (!runtimePaths.binaryPath || !existsSync(runtimePaths.binaryPath)) {
+    if (!effectiveBinaryPath || !existsSync(effectiveBinaryPath)) {
       throw new Error(
         `Оболочка «${entry.name}» не установлена на сервере. Установите её в разделе «Плагины → Оболочки».`
       )
@@ -1346,13 +1431,16 @@ export async function executeHarnessTurn(params: HarnessRunParams): Promise<Harn
     gatewayToken: params.gatewayToken,
     sandboxPath: params.sandboxPath,
     pcWorkingDir: params.pcWorkingDir,
-    binaryPath: runtimePaths.binaryPath,
+    binaryPath: effectiveBinaryPath,
+    customBinaryPath: harnessSettings.customBinaryPath || undefined,
     pkgDir: runtimePaths.pkgDir,
     homeDir: runtimePaths.homeDir,
     opencodePlugins: opencodeNative.plugins.length > 0 ? opencodeNative.plugins : undefined,
     opencodeInstructions: opencodeNative.instructions.length > 0 ? opencodeNative.instructions : undefined,
     claudePluginDirs,
-    defaultPluginRepo: DEFAULT_LESSGRAVITY_HARNESS_PLUGIN_REPO,
+    defaultPluginRepo: attachDefaultPlugin ? DEFAULT_LESSGRAVITY_HARNESS_PLUGIN_REPO : null,
+    extraArgs: harnessSettings.extraArgs,
+    extraEnv: harnessSettings.extraEnv,
   })
 
   params.onStage(

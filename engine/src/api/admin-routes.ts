@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto"
 import { isIP } from "node:net"
 import type { FastifyInstance } from "fastify"
 import type { PcBridgeHub } from "../agent/pc-bridge.js"
@@ -1834,12 +1835,43 @@ export function registerAdminAndManagementRoutes(
             lastError: "",
             nodeCount: s.nodeCount,
           }))
+    const subscriptionHwid = await proxies.getOrCreateSubscriptionHwid()
     return {
       proxies: list.map((p) => proxies.sanitizeProxy(p)),
       subscriptions,
       bypassRules: await proxies.listBypassRules(),
       singbox: proxies.singbox.getStatus(),
+      subscriptionHwid,
     }
+  })
+
+  app.patch("/api/proxies/hwid", { preHandler: authService.requireAdmin }, async (req, reply) => {
+    const body = (req.body || {}) as { hwid?: string; regenerate?: boolean }
+    let nextHwid: string
+    if (body.regenerate === true) {
+      nextHwid = randomBytes(16).toString("hex")
+    } else if (typeof body.hwid === "string") {
+      const trimmed = body.hwid.trim()
+      if (!trimmed || trimmed.length > 128 || /[\r\n\0]/.test(trimmed)) {
+        return reply.code(400).send({
+          error: { message: "Invalid HWID: must be a non-empty string (up to 128 chars) without control characters" },
+        })
+      }
+      nextHwid = trimmed
+    } else {
+      return reply.code(400).send({
+        error: { message: "Provide hwid (string) or regenerate: true" },
+      })
+    }
+    await database.updateSettings({ subscriptionHwid: nextHwid })
+    await database.addAuditLog({
+      actorUserId: req.auth!.userId,
+      action: "proxies.hwid_update",
+      targetType: "server_settings",
+      details: { regenerated: body.regenerate === true },
+      ipAddress: req.ip,
+    })
+    return { subscriptionHwid: nextHwid }
   })
 
   app.post("/api/proxies", { preHandler: authService.requireAuth }, async (req, reply) => {

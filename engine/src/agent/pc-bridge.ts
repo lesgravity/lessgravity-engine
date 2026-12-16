@@ -543,6 +543,82 @@ export class PcBridgeHub {
     }
   }
 
+  async uninstallPcHarness(
+    userId: string,
+    harnessId: string,
+    npmPackage: string
+  ): Promise<{ ok: boolean; output?: string; error?: string }> {
+    const targetClient = this.getHarnessClientForUser(userId)
+    if (!targetClient) {
+      return {
+        ok: false,
+        error: "PC Bridge не подключён или не поддерживает управление оболочками (обновите Lessgravity Desktop).",
+      }
+    }
+
+    const reqId = generateId("pcharnessuninst")
+    const rpcResult = await new Promise<{ ok: boolean; data: unknown; error?: string }>((resolveRpc) => {
+      let settled = false
+      const settle = (res: { ok: boolean; data: unknown; error?: string }) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        this.rpcWaiters.delete(reqId)
+        resolveRpc(res)
+      }
+      const timer = setTimeout(() => {
+        settle({ ok: false, data: null, error: "PC Bridge harness_uninstall timed out (90s)" })
+      }, 90_000)
+
+      this.rpcWaiters.set(reqId, {
+        resolve: settle,
+        timer,
+        sessionId: "",
+        socket: targetClient.socket,
+      })
+
+      try {
+        targetClient.socket.send(
+          JSON.stringify({
+            type: "harness_uninstall",
+            requestId: reqId,
+            reqId,
+            harnessId,
+            npmPackage,
+          })
+        )
+      } catch (err) {
+        settle({ ok: false, data: null, error: err instanceof Error ? err.message : String(err) })
+      }
+    })
+
+    this.invalidateHarnessCache(userId)
+    const dataObj =
+      rpcResult.data && typeof rpcResult.data === "object"
+        ? (rpcResult.data as Record<string, unknown>)
+        : null
+    const output =
+      typeof dataObj?.output === "string"
+        ? dataObj.output
+        : typeof rpcResult.data === "string"
+          ? rpcResult.data
+          : undefined
+
+    if (!rpcResult.ok) {
+      return {
+        ok: false,
+        ...(output ? { output } : {}),
+        error:
+          rpcResult.error ||
+          (typeof dataObj?.error === "string" ? dataObj.error : "Не удалось удалить оболочку на ПК"),
+      }
+    }
+    return {
+      ok: true,
+      ...(output ? { output } : {}),
+    }
+  }
+
   /**
    * Read-only RPC to discover locally running AI API servers and listening ports on the user's connected Desktop PC.
    * Enforces strict `c.userId === userId` ownership and checks the `"scan_local_apis"` capability.

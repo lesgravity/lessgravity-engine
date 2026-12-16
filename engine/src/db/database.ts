@@ -1,6 +1,7 @@
 import { existsSync, renameSync } from "node:fs"
 import { resolve } from "node:path"
 import type { EngineEnv } from "../config/env.js"
+import type { HarnessUserSettings } from "../harnesses/types.js"
 import { estimateCostUsd, isSubscriptionBilling } from "../providers/catalog.js"
 import type { ProviderId } from "../providers/types.js"
 import { generateId } from "../security/crypto.js"
@@ -55,6 +56,10 @@ export interface ServerSettings {
   serverPluginAutoUpdate: boolean
   /** Background plugin update check interval in minutes (15-1440). */
   pluginUpdateCheckIntervalMin: number
+  /** Stable device HWID sent with VPN subscription HTTP requests (`x-hwid`). */
+  subscriptionHwid: string
+  /** Per-harness user configuration overrides (target, default plugin, args, env, binary path, hiddenOnPc). */
+  harnessSettings: Record<string, HarnessUserSettings>
 }
 
 export const DEFAULT_SERVER_SETTINGS: ServerSettings = {
@@ -98,6 +103,8 @@ export const DEFAULT_SERVER_SETTINGS: ServerSettings = {
   allowUserServerPlugins: true,
   serverPluginAutoUpdate: true,
   pluginUpdateCheckIntervalMin: 60,
+  subscriptionHwid: "",
+  harnessSettings: {},
 }
 
 export interface UserAgentPreferences {
@@ -794,14 +801,29 @@ export class EngineDatabase {
       return
     }
     try {
-      this.settingsCache = { ...DEFAULT_SERVER_SETTINGS, ...JSON.parse(row.value_json) }
+      const parsed = JSON.parse(row.value_json) as Partial<ServerSettings>
+      const merged: ServerSettings = {
+        ...DEFAULT_SERVER_SETTINGS,
+        ...parsed,
+        subscriptionHwid: typeof parsed.subscriptionHwid === "string" ? parsed.subscriptionHwid : "",
+        harnessSettings:
+          parsed.harnessSettings &&
+          typeof parsed.harnessSettings === "object" &&
+          !Array.isArray(parsed.harnessSettings)
+            ? parsed.harnessSettings
+            : {},
+      }
+      this.settingsCache = merged
     } catch {
-      this.settingsCache = { ...DEFAULT_SERVER_SETTINGS }
+      this.settingsCache = { ...DEFAULT_SERVER_SETTINGS, harnessSettings: {} }
     }
   }
 
   getSettings(): ServerSettings {
-    return { ...this.settingsCache }
+    return {
+      ...this.settingsCache,
+      harnessSettings: { ...(this.settingsCache.harnessSettings || {}) },
+    }
   }
 
   async getUserPreferences(userId: string): Promise<UserAgentPreferences> {
