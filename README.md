@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://github.com/lesgravity/lessgravity-engine">
-    <img src="assets/logo.svg" alt="Lessgravity Engine" width="112">
+    <img src="assets/icon.png" alt="Lessgravity Engine" width="124">
   </a>
 </p>
 
@@ -12,13 +12,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/lesgravity/lessgravity-engine/actions/workflows/docker-publish.yml"><img alt="Docker build & tests" src="https://img.shields.io/github/actions/workflow/status/lesgravity/lessgravity-engine/docker-publish.yml?style=flat-square&branch=main&label=build%20%26%20tests" /></a>
-  <a href="https://github.com/lesgravity/lessgravity-engine/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/lesgravity/lessgravity-engine?style=flat-square&color=10b981" /></a>
-  <a href="https://github.com/lesgravity/lessgravity-engine/pkgs/container/lessgravity-engine"><img alt="ghcr.io" src="https://img.shields.io/badge/ghcr.io-lesgravity%2Flessgravity--engine-2496ed?style=flat-square&logo=docker&logoColor=white" /></a>
-  <img alt="PostgreSQL" src="https://img.shields.io/badge/postgresql-17-4169e1?style=flat-square&logo=postgresql&logoColor=white" />
-  <img alt="Node" src="https://img.shields.io/badge/node-%E2%89%A522.13-339933?style=flat-square&logo=node.js&logoColor=white" />
-  <img alt="TypeScript" src="https://img.shields.io/badge/typescript-5.8-3178c6?style=flat-square&logo=typescript&logoColor=white" />
-  <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-0b7285?style=flat-square" /></a>
+  <a href="https://github.com/lesgravity/lessgravity-engine/actions/workflows/docker-publish.yml"><img alt="Docker build & tests" src="https://img.shields.io/github/actions/workflow/status/lesgravity/lessgravity-engine/docker-publish.yml?style=flat-square&branch=main&label=build%20%26%20tests&labelColor=0e0e12&color=27272e" /></a>
+  <a href="https://github.com/lesgravity/lessgravity-engine/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/lesgravity/lessgravity-engine?style=flat-square&labelColor=0e0e12&color=27272e" /></a>
+  <a href="https://github.com/lesgravity/lessgravity-engine/pkgs/container/lessgravity-engine"><img alt="ghcr.io" src="https://img.shields.io/badge/ghcr.io-lesgravity%2Flessgravity--engine-27272e?style=flat-square&labelColor=0e0e12&logo=docker&logoColor=white" /></a>
+  <img alt="PostgreSQL" src="https://img.shields.io/badge/postgresql-17-27272e?style=flat-square&labelColor=0e0e12&logo=postgresql&logoColor=white" />
+  <img alt="Node" src="https://img.shields.io/badge/node-%E2%89%A522.13-27272e?style=flat-square&labelColor=0e0e12&logo=node.js&logoColor=white" />
+  <img alt="TypeScript" src="https://img.shields.io/badge/typescript-5.8-27272e?style=flat-square&labelColor=0e0e12&logo=typescript&logoColor=white" />
+  <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-27272e?style=flat-square&labelColor=0e0e12" /></a>
 </p>
 
 <p align="center">
@@ -44,7 +44,7 @@
 - **Мульти-терминалы и токен-эффективные инструменты:** постоянные терминалы на сессию (`sandbox` и `pc`), чтение вывода по индексации команд (прямой и обратный порядок), моментальный возврат ответа, компактное сжатие ANSI/прогресс-баров/длинных строк и гибкие файловые инструменты (`outline`, диапазоны, патч, поиск по шаблону).
 - **Субагенты с совместной работой:** выбор модели для субагентов (или наследование модели родителя), параллельное делегирование, обмен сообщениями и чтение чатов соседних субагентов (`SubagentCollaborationHub`).
 - **Нативные плагины Lessgravity (Platform v2):** формат `lessgravity-plugin.json` с 24/7-сервисами, провайдерными хуками (`provider.beforeRequest`), кастомными HTTP-маршрутами, MCP, правилами, скиллами, `settingsSchema`, автообновлением и автоподгрузкой иконок с GitHub.
-- **Прокси, `sing-box` / `xray` и изоляция «1 IP на провайдера»:** HTTP/SOCKS5, VLESS Reality (`finalmask`), VMess, Shadowsocks, Trojan, Hysteria2, подписки; строгий запрет использовать один выходной IP одновременно для двух аккаунтов одного сервиса (при разрешении разных провайдеров на одном IP), fallback по стране и DoH.
+- **Прокси, `sing-box` / `xray` и изоляция «1 IP на провайдера»:** HTTP/SOCKS5, VLESS Reality (`finalmask`), VMess, Shadowsocks, Trojan, Hysteria2, подписки с поддержкой `x-hwid` и фильтрацией заглушек; строгий запрет использовать один выходной IP одновременно для двух аккаунтов одного сервиса (при разрешении разных провайдеров на одном IP), fallback по стране и DoH.
 - **Локальные LLM и пулы подписок:** автообнаружение локальных API (`Ollama`, `LM Studio`, `vLLM`, `llama.cpp`) на хосте движка и на ПК пользователя, плюс Antigravity, Claude, Codex, GitHub Copilot (точный парсер AI-кредитов), Gemini, GLM, Kimi, ZCode, DeepSeek, OpenRouter, xAI.
 - **Автономное самообновление сервера и автосборка Web UI:** встроенный цикл фонового обновления (при политике `always`) и ручное обновление через Docker Engine API с автоматической очисткой старых контейнеров/образов и откатом при ошибке.
 - **PostgreSQL + безопасность:** AES-256-GCM vault для секретов, мастер-ключ `LESSGRAVITY_ADMIN_KEY` только из `.env`, пользовательские ключи `lg_usr_...` с персональными квотами, аудит-логи и SSRF-защита.
@@ -151,7 +151,7 @@ engine/
 │   │   └── pc-bridge.ts         # Local PC Bridge + запуск харнессов и локального сканера на ПК
 │   ├── api/                     # admin-routes, session-routes, plugin-routes, harness-routes, update-routes
 │   └── events/bus.ts            # pub/sub для WebSocket-событий
-├── tests/                       # 126+ E2E и юнит-тестов (node:test + tsx на PostgreSQL)
+├── tests/                       # 142+ E2E и юнит-тестов (node:test + tsx на PostgreSQL)
 └── web-dist/                    # встроенный Web UI (собирается в Docker из lesgravity/Lessgravity)
 ```
 
@@ -162,7 +162,7 @@ cd engine
 npm ci
 npm run typecheck  # tsc --noEmit
 npm run build      # tsc -> engine/dist
-npm test           # node:test (126+ E2E и юнит-тестов)
+npm test           # node:test (142+ E2E и юнит-тестов)
 ```
 
 Сборка multi-arch образа (`linux/amd64`, `linux/arm64`) выполняется автоматически в `.github/workflows/docker-publish.yml` после прохождения всех Linux-тестов.
@@ -170,6 +170,7 @@ npm test           # node:test (126+ E2E и юнит-тестов)
 ## Ссылки и сообщество
 
 - **Клиент (Desktop & Web):** [lesgravity/Lessgravity](https://github.com/lesgravity/Lessgravity)
+- **Плагин интеграции для харнессов:** [lesgravity/lessgravity-harness-plugin](https://github.com/lesgravity/lessgravity-harness-plugin)
 - **Официальный плагин Antigravity:** [lesgravity/lessgravity-antigravity-fix](https://github.com/lesgravity/lessgravity-antigravity-fix)
 - **Участие и правила:** [CONTRIBUTING.md](./CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) · [Security Policy](https://github.com/lesgravity/.github/blob/main/SECURITY.md)
 

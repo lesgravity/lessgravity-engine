@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { after, describe, it } from "node:test"
 import WebSocket from "ws"
-import { ENGINE_VERSION } from "../src/config/version.js"
+import { compareTwoDigitVersions, ENGINE_VERSION } from "../src/config/version.js"
 import {
   buildHarnessCommandSpec,
   executeHarnessTurn,
@@ -35,8 +35,8 @@ after(() => {
 })
 
 describe("v2.37 VPN Subscription HWID, Placeholder Filtering & Harness Management", () => {
-  it("bumps ENGINE_VERSION to 2.37 and accurately detects placeholder subscription nodes", () => {
-    assert.equal(ENGINE_VERSION, "2.37")
+  it("keeps ENGINE_VERSION >= 2.37 and accurately detects placeholder subscription nodes", () => {
+    assert.ok(compareTwoDigitVersions(ENGINE_VERSION, "2.37") >= 0)
 
     const hwidBanner = parseProxyUri(
       "vless://11111111-1111-1111-1111-111111111111@0.0.0.0:1#Включите отправку HWID в настройках приложения"
