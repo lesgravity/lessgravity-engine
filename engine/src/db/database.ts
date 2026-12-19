@@ -58,6 +58,18 @@ export interface ServerSettings {
   pluginUpdateCheckIntervalMin: number
   /** Stable device HWID sent with VPN subscription HTTP requests (`x-hwid`). */
   subscriptionHwid: string
+  /** Avoid VPN subscription auto-router / balancer / undeclared-country nodes when picking proxies automatically. */
+  avoidAutoRouterProxies: boolean
+  /** Enable automatic in-place Smart-DNS / carrier-SNI regional geo-bypass without rotating user proxies. */
+  smartDnsBypassEnabled: boolean
+  /** Allow agent sessions to spawn isolated subagents (`agent_delegate`, `subagent_create`). */
+  subagentsEnabled: boolean
+  /** Max concurrent subagents per turn (1-5). */
+  maxSubagentsPerTurn: number
+  /** Max tool/LLM steps per delegated subagent (1-25). */
+  maxSubagentSteps: number
+  /** Allow non-admin users to run or manage external CLI harnesses (beyond Vanilla). */
+  allowUserHarnesses: boolean
   /** Per-harness user configuration overrides (target, default plugin, args, env, binary path, hiddenOnPc). */
   harnessSettings: Record<string, HarnessUserSettings>
 }
@@ -100,10 +112,16 @@ export const DEFAULT_SERVER_SETTINGS: ServerSettings = {
   sandboxStrictIsolation: true,
   maxTerminalsPerSession: 6,
   terminalCompactOutput: true,
-  allowUserServerPlugins: true,
+  allowUserServerPlugins: false,
   serverPluginAutoUpdate: true,
   pluginUpdateCheckIntervalMin: 60,
   subscriptionHwid: "",
+  avoidAutoRouterProxies: true,
+  smartDnsBypassEnabled: true,
+  subagentsEnabled: true,
+  maxSubagentsPerTurn: 5,
+  maxSubagentSteps: 15,
+  allowUserHarnesses: false,
   harnessSettings: {},
 }
 
@@ -125,6 +143,19 @@ export interface UserAgentPreferences {
   clientAutoUpdatePolicy?: "always" | "incompatible_only" | "manual"
   compactUi?: boolean
   desktopNotifications?: boolean
+  defaultModel?: string
+  defaultReasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+  defaultPermissionMode?: "ask_always" | "ask_smart" | "full_access"
+  cursorSpotlight?: boolean
+  reduceMotion?: boolean
+  chatWidth?: "narrow" | "normal" | "wide"
+  autoScroll?: boolean
+  autoExpandThinking?: boolean
+  showMessageFooters?: boolean
+  sendOnEnter?: boolean
+  soundEffects?: boolean
+  subagentLiveStream?: boolean
+  displayCurrency?: "USD" | "EUR" | "RUB" | "CNY"
 }
 
 export interface EffectiveAgentSettings {
@@ -142,6 +173,19 @@ export interface EffectiveAgentSettings {
   clientAutoUpdatePolicy: "always" | "incompatible_only" | "manual"
   compactUi: boolean
   desktopNotifications: boolean
+  defaultModel: string
+  defaultReasoningEffort: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | ""
+  defaultPermissionMode: "ask_always" | "ask_smart" | "full_access"
+  cursorSpotlight: boolean
+  reduceMotion: boolean
+  chatWidth: "narrow" | "normal" | "wide"
+  autoScroll: boolean
+  autoExpandThinking: boolean
+  showMessageFooters: boolean
+  sendOnEnter: boolean
+  soundEffects: boolean
+  subagentLiveStream: boolean
+  displayCurrency: "USD" | "EUR" | "RUB" | "CNY"
 }
 
 export interface UserQuotas {
@@ -826,6 +870,25 @@ export class EngineDatabase {
     }
   }
 
+  /**
+   * Returns only the non-sensitive subset of ServerSettings safe for non-admin users.
+   */
+  getPublicSettingsSnapshot(): Record<string, unknown> {
+    const s = this.settingsCache
+    return {
+      serverName: s.serverName,
+      allowPcBridge: s.allowPcBridge,
+      allowUserServerPlugins: s.allowUserServerPlugins,
+      allowUserHarnesses: s.allowUserHarnesses,
+      subagentsEnabled: s.subagentsEnabled,
+      maxSubagentsPerTurn: s.maxSubagentsPerTurn,
+      maxSubagentSteps: s.maxSubagentSteps,
+      autoCompactEnabled: s.autoCompactEnabled,
+      autoCompactAtPct: s.autoCompactAtPct,
+      serverAutoUpdatePolicy: s.serverAutoUpdatePolicy,
+    }
+  }
+
   async getUserPreferences(userId: string): Promise<UserAgentPreferences> {
     if (!userId) return {}
     const cached = this.userPrefsCache.get(userId)
@@ -884,6 +947,33 @@ export class EngineDatabase {
     }
     if (typeof patch.compactUi === "boolean") next.compactUi = patch.compactUi
     if (typeof patch.desktopNotifications === "boolean") next.desktopNotifications = patch.desktopNotifications
+    if (typeof patch.defaultModel === "string") next.defaultModel = patch.defaultModel.trim().slice(0, 160)
+    if (
+      patch.defaultReasoningEffort &&
+      ["minimal", "low", "medium", "high", "xhigh", "max"].includes(patch.defaultReasoningEffort)
+    ) {
+      next.defaultReasoningEffort = patch.defaultReasoningEffort
+    }
+    if (
+      patch.defaultPermissionMode &&
+      ["ask_always", "ask_smart", "full_access"].includes(patch.defaultPermissionMode)
+    ) {
+      next.defaultPermissionMode = patch.defaultPermissionMode
+    }
+    if (typeof patch.cursorSpotlight === "boolean") next.cursorSpotlight = patch.cursorSpotlight
+    if (typeof patch.reduceMotion === "boolean") next.reduceMotion = patch.reduceMotion
+    if (patch.chatWidth && ["narrow", "normal", "wide"].includes(patch.chatWidth)) {
+      next.chatWidth = patch.chatWidth
+    }
+    if (typeof patch.autoScroll === "boolean") next.autoScroll = patch.autoScroll
+    if (typeof patch.autoExpandThinking === "boolean") next.autoExpandThinking = patch.autoExpandThinking
+    if (typeof patch.showMessageFooters === "boolean") next.showMessageFooters = patch.showMessageFooters
+    if (typeof patch.sendOnEnter === "boolean") next.sendOnEnter = patch.sendOnEnter
+    if (typeof patch.soundEffects === "boolean") next.soundEffects = patch.soundEffects
+    if (typeof patch.subagentLiveStream === "boolean") next.subagentLiveStream = patch.subagentLiveStream
+    if (patch.displayCurrency && ["USD", "EUR", "RUB", "CNY"].includes(patch.displayCurrency)) {
+      next.displayCurrency = patch.displayCurrency
+    }
 
     await this.execute("UPDATE users SET preferences_json = ?, updated_at = ? WHERE id = ?", [
       JSON.stringify(next),
@@ -912,6 +1002,19 @@ export class EngineDatabase {
       clientAutoUpdatePolicy: prefs.clientAutoUpdatePolicy || "incompatible_only",
       compactUi: prefs.compactUi ?? false,
       desktopNotifications: prefs.desktopNotifications ?? true,
+      defaultModel: prefs.defaultModel || "",
+      defaultReasoningEffort: prefs.defaultReasoningEffort || "",
+      defaultPermissionMode: prefs.defaultPermissionMode || "ask_smart",
+      cursorSpotlight: prefs.cursorSpotlight ?? true,
+      reduceMotion: prefs.reduceMotion ?? false,
+      chatWidth: prefs.chatWidth || "normal",
+      autoScroll: prefs.autoScroll ?? true,
+      autoExpandThinking: prefs.autoExpandThinking ?? false,
+      showMessageFooters: prefs.showMessageFooters ?? true,
+      sendOnEnter: prefs.sendOnEnter ?? true,
+      soundEffects: prefs.soundEffects ?? false,
+      subagentLiveStream: prefs.subagentLiveStream ?? true,
+      displayCurrency: prefs.displayCurrency || "USD",
     }
   }
 

@@ -32,8 +32,14 @@ export interface HarnessRoutesDeps {
   }
 }
 
-function canManageHarnesses(auth: AuthContext): boolean {
-  return auth.role === "admin" || Boolean(auth.quotas?.canUseSandbox)
+function isAdminAuth(auth: AuthContext): boolean {
+  return auth.role === "admin"
+}
+
+function sanitizeHarnessSettingsForNonAdmin(settings?: HarnessUserSettings): Partial<HarnessUserSettings> | undefined {
+  if (!settings) return undefined
+  const { extraEnv: _env, customBinaryPath: _bin, extraArgs: _args, ...safe } = settings
+  return safe
 }
 
 export function registerHarnessRoutes(app: FastifyInstance, deps: HarnessRoutesDeps): void {
@@ -72,7 +78,7 @@ export function registerHarnessRoutes(app: FastifyInstance, deps: HarnessRoutesD
         toEnsure.push(h.id)
       }
     }
-    if (toEnsure.length > 0) {
+    if (toEnsure.length > 0 && req.auth!.role === "admin") {
       await Promise.race([
         Promise.allSettled(
           toEnsure.map((id) => harnesses.ensureDefaultLessgravityPlugin(id, { allowPcOnly: true }))
@@ -80,6 +86,16 @@ export function registerHarnessRoutes(app: FastifyInstance, deps: HarnessRoutesD
         new Promise<void>((res) => setTimeout(res, 4_000)),
       ])
       list = await harnesses.listHarnesses({ pcHarnesses })
+    }
+    if (req.auth!.role !== "admin") {
+      return {
+        harnesses: list.map((h) => ({
+          ...h,
+          binaryPath: null,
+          settings: sanitizeHarnessSettingsForNonAdmin(h.settings) as HarnessUserSettings | undefined,
+          plugins: h.plugins.map((p) => ({ ...p, installPath: "" })),
+        })),
+      }
     }
     return { harnesses: list }
   })
@@ -96,14 +112,18 @@ export function registerHarnessRoutes(app: FastifyInstance, deps: HarnessRoutesD
         },
       })
     }
-    return { harnessId: id, settings: harnesses.getHarnessSettings(id) }
+    const raw = harnesses.getHarnessSettings(id)
+    return {
+      harnessId: id,
+      settings: req.auth!.role === "admin" ? raw : sanitizeHarnessSettingsForNonAdmin(raw),
+    }
   })
 
   app.patch("/api/harnesses/:id/settings", { preHandler: authService.requireAuth }, async (req, reply) => {
     const auth = req.auth!
-    if (!canManageHarnesses(auth)) {
+    if (!isAdminAuth(auth)) {
       return reply.code(403).send({
-        error: { message: "Недостаточно прав для изменения настроек оболочек" },
+        error: { message: "Изменение серверных настроек оболочек доступно только администратору" },
       })
     }
     const { id } = req.params as { id: string }
@@ -138,16 +158,19 @@ export function registerHarnessRoutes(app: FastifyInstance, deps: HarnessRoutesD
     }
   })
 
-  app.post("/api/harnesses/check-updates", { preHandler: authService.requireAuth }, async () => {
+  app.post("/api/harnesses/check-updates", { preHandler: authService.requireAuth }, async (req, reply) => {
+    if (!isAdminAuth(req.auth!)) {
+      return reply.code(403).send({ error: { message: "Доступно только администратору" } })
+    }
     const list = await harnesses.checkHarnessUpdates()
     return { harnesses: list }
   })
 
   app.post("/api/harnesses/:id/install", { preHandler: authService.requireAuth }, async (req, reply) => {
     const auth = req.auth!
-    if (!canManageHarnesses(auth)) {
+    if (!isAdminAuth(auth)) {
       return reply.code(403).send({
-        error: { message: "Недостаточно прав для установки оболочек на сервере" },
+        error: { message: "Установка оболочек на сервере доступна только администратору" },
       })
     }
     const { id } = req.params as { id: string }
@@ -183,9 +206,9 @@ export function registerHarnessRoutes(app: FastifyInstance, deps: HarnessRoutesD
 
   app.post("/api/harnesses/:id/update", { preHandler: authService.requireAuth }, async (req, reply) => {
     const auth = req.auth!
-    if (!canManageHarnesses(auth)) {
+    if (!isAdminAuth(auth)) {
       return reply.code(403).send({
-        error: { message: "Недостаточно прав для обновления оболочек" },
+        error: { message: "Обновление оболочек доступно только администратору" },
       })
     }
     const { id } = req.params as { id: string }
@@ -216,9 +239,15 @@ export function registerHarnessRoutes(app: FastifyInstance, deps: HarnessRoutesD
 
   app.delete("/api/harnesses/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
     const auth = req.auth!
-    if (!canManageHarnesses(auth)) {
+    const query = (req.query || {}) as { scope?: string }
+    const rawScopeEarly = typeof query.scope === "string" ? query.scope.trim().toLowerCase() : ""
+    const allowUserPcUninstall =
+      rawScopeEarly === "pc" &&
+      Boolean(database?.getSettings().allowUserHarnesses) &&
+      auth.quotas.canUsePcBridge
+    if (!isAdminAuth(auth) && !allowUserPcUninstall) {
       return reply.code(403).send({
-        error: { message: "Недостаточно прав для удаления оболочек" },
+        error: { message: "Управление и удаление оболочек на сервере доступно только администратору" },
       })
     }
     const { id } = req.params as { id: string }
@@ -231,8 +260,7 @@ export function registerHarnessRoutes(app: FastifyInstance, deps: HarnessRoutesD
       })
     }
 
-    const query = (req.query || {}) as { scope?: string }
-    const rawScope = typeof query.scope === "string" ? query.scope.trim().toLowerCase() : ""
+    const rawScope = rawScopeEarly
     if (rawScope && !["engine", "pc", "all", "hide_pc"].includes(rawScope)) {
       return reply.code(400).send({
         error: { message: `Недопустимый параметр scope: ${rawScope}. Допустимо: engine, pc, all, hide_pc` },
@@ -368,9 +396,9 @@ export function registerHarnessRoutes(app: FastifyInstance, deps: HarnessRoutesD
     { preHandler: authService.requireAuth },
     async (req, reply) => {
       const auth = req.auth!
-      if (!canManageHarnesses(auth)) {
+      if (!isAdminAuth(auth)) {
         return reply.code(403).send({
-          error: { message: "Недостаточно прав для установки плагинов оболочек" },
+          error: { message: "Установка плагинов оболочек доступна только администратору" },
         })
       }
       const { id } = req.params as { id: string }
@@ -422,9 +450,9 @@ export function registerHarnessRoutes(app: FastifyInstance, deps: HarnessRoutesD
     { preHandler: authService.requireAuth },
     async (req, reply) => {
       const auth = req.auth!
-      if (!canManageHarnesses(auth)) {
+      if (!isAdminAuth(auth)) {
         return reply.code(403).send({
-          error: { message: "Недостаточно прав для установки плагинов оболочек" },
+          error: { message: "Установка плагинов оболочек доступна только администратору" },
         })
       }
       const { id } = req.params as { id: string }
@@ -489,7 +517,15 @@ export function registerHarnessRoutes(app: FastifyInstance, deps: HarnessRoutesD
         return reply.code(400).send({ error: { message: `Неизвестная оболочка: ${id}` } })
       }
       try {
-        return await harnesses.getHarnessPluginDetails(id, pluginId)
+        const details = await harnesses.getHarnessPluginDetails(id, pluginId)
+        if (req.auth!.role !== "admin") {
+          return {
+            ...details,
+            plugin: { ...details.plugin, installPath: "" },
+            configContent: null,
+          }
+        }
+        return details
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         const status = /не найден/i.test(msg) ? 404 : 400
@@ -503,7 +539,7 @@ export function registerHarnessRoutes(app: FastifyInstance, deps: HarnessRoutesD
     { preHandler: authService.requireAuth },
     async (req, reply) => {
       const auth = req.auth!
-      if (!canManageHarnesses(auth)) {
+      if (!isAdminAuth(auth)) {
         return reply.code(403).send({ error: { message: "Forbidden" } })
       }
       const { id, pluginId } = req.params as { id: string; pluginId: string }
@@ -529,7 +565,7 @@ export function registerHarnessRoutes(app: FastifyInstance, deps: HarnessRoutesD
     { preHandler: authService.requireAuth },
     async (req, reply) => {
       const auth = req.auth!
-      if (!canManageHarnesses(auth)) {
+      if (!isAdminAuth(auth)) {
         return reply.code(403).send({ error: { message: "Forbidden" } })
       }
       const { id, pluginId } = req.params as { id: string; pluginId: string }
@@ -556,7 +592,7 @@ export function registerHarnessRoutes(app: FastifyInstance, deps: HarnessRoutesD
     { preHandler: authService.requireAuth },
     async (req, reply) => {
       const auth = req.auth!
-      if (!canManageHarnesses(auth)) {
+      if (!isAdminAuth(auth)) {
         return reply.code(403).send({ error: { message: "Forbidden" } })
       }
       const { id, pluginId } = req.params as { id: string; pluginId: string }
@@ -589,7 +625,7 @@ export function registerHarnessRoutes(app: FastifyInstance, deps: HarnessRoutesD
     { preHandler: authService.requireAuth },
     async (req, reply) => {
       const auth = req.auth!
-      if (!canManageHarnesses(auth)) {
+      if (!isAdminAuth(auth)) {
         return reply.code(403).send({ error: { message: "Forbidden" } })
       }
       const { id, pluginId } = req.params as { id: string; pluginId: string }

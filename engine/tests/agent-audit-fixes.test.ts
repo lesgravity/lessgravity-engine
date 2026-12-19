@@ -519,8 +519,20 @@ describe("AI Agent Audit Fixes — Security, Tools, Context, Orchestrator, Hooks
           if (m.role === "tool") seenToolMessages.push(String(m.content || ""))
         }
 
-        // Subagent non-streaming call
-        if (!body.stream) {
+        // Subagent call (streaming or non-streaming)
+        if (!body.stream || sysMsg.includes("YOUR_IDENTITY: subagentId=")) {
+          if (body.stream) {
+            res.writeHead(200, { "Content-Type": "text/event-stream" })
+            const chunk = {
+              id: `sub_${llmCalls}`,
+              choices: [{ delta: { content: "Subagent verified alpha.ts successfully." }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 50, completion_tokens: 15 },
+            }
+            res.write(`data: ${JSON.stringify(chunk)}\n\n`)
+            res.write("data: [DONE]\n\n")
+            res.end()
+            return
+          }
           res.writeHead(200, { "Content-Type": "application/json" })
           res.end(
             JSON.stringify({

@@ -220,6 +220,7 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     sandbox,
     pcBridge,
     bus,
+    database,
   })
   registerPluginRoutes(app, {
     authService,

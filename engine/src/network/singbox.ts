@@ -30,35 +30,81 @@ export function isSingboxProtocol(protocol: string): boolean {
 }
 
 const COUNTRY_NAME_PATTERNS: Array<[RegExp, string]> = [
-  [/герман|germany|frankfurt|berlin|\bde\b/i, "DE"],
-  [/нидерланд|голлан|netherlands|amsterdam|\bnl\b/i, "NL"],
-  [/польш|poland|warsaw|\bpl\b/i, "PL"],
-  [/сша|америк|usa|united states|new york|dallas|ashburn|\bus\b/i, "US"],
-  [/швец|sweden|stockholm|\bse\b/i, "SE"],
-  [/франц|france|paris|\bfr\b/i, "FR"],
-  [/румын|romania|bucharest|\bro\b/i, "RO"],
-  [/болгар|bulgaria|sofia|\bbg\b/i, "BG"],
-  [/македон|macedonia|skopje|\bmk\b/i, "MK"],
-  [/росси|russia|moscow|spb|\bru\b/i, "RU"],
-  [/инди|india|mumbai|\bin\b/i, "IN"],
-  [/гонконг|hong\s*kong|\bhk\b/i, "HK"],
-  [/финлянд|finland|helsinki|\bfi\b/i, "FI"],
-  [/великобрит|англия|лондон|united kingdom|london|\buk\b|\bgb\b/i, "GB"],
-  [/сингапур|singapore|\bsg\b/i, "SG"],
-  [/япон|japan|tokyo|\bjp\b/i, "JP"],
-  [/турц|turkey|istanbul|\btr\b/i, "TR"],
-  [/канад|canada|toronto|\bca\b/i, "CA"],
-  [/швейцар|switzerland|zurich|\bch\b/i, "CH"],
-  [/австри|austria|vienna|\bat\b/i, "AT"],
-  [/латви|latvia|riga|\blv\b/i, "LV"],
-  [/литв|lithuania|vilnius|\blt\b/i, "LT"],
-  [/эстон|estonia|tallinn|\bee\b/i, "EE"],
-  [/чехи|czech|prague|\bcz\b/i, "CZ"],
-  [/испан|spain|madrid|\bes\b/i, "ES"],
-  [/итал|italy|milan|\bit\b/i, "IT"],
-  [/казахстан|kazakhstan|\bkz\b/i, "KZ"],
-  [/европ|europe|\beu\b/i, "EU"],
+  [/герман|germany|frankfurt|berlin/i, "DE"],
+  [/(?<![A-Za-z])DE(?![A-Za-z])/, "DE"],
+  [/нидерланд|голлан|netherlands|amsterdam|(?<![A-Za-z])nl(?![A-Za-z])/i, "NL"],
+  [/польш|poland|warsaw|(?<![A-Za-z])pl(?![A-Za-z])/i, "PL"],
+  [/сша|америк|usa|united\s*states|new\s*york|dallas|ashburn/i, "US"],
+  [/(?<![A-Za-z])US(?![A-Za-z])/, "US"],
+  [/швец|sweden|stockholm/i, "SE"],
+  [/(?<![A-Za-z])SE(?![A-Za-z])/, "SE"],
+  [/франц|france|paris|(?<![A-Za-z])fr(?![A-Za-z])/i, "FR"],
+  [/румын|romania|bucharest/i, "RO"],
+  [/(?<![A-Za-z])RO(?![A-Za-z])/, "RO"],
+  [/болгар|bulgaria|sofia|(?<![A-Za-z])bg(?![A-Za-z])/i, "BG"],
+  [/македон|macedonia|skopje|(?<![A-Za-z])mk(?![A-Za-z])/i, "MK"],
+  [/росси|russia|moscow|spb|(?<![A-Za-z])ru(?![A-Za-z])/i, "RU"],
+  [/инди|india|mumbai/i, "IN"],
+  [/(?<![A-Za-z])IN(?![A-Za-z])/, "IN"],
+  [/гонконг|hong\s*kong|(?<![A-Za-z])hk(?![A-Za-z])/i, "HK"],
+  [/финлянд|finland|helsinki|(?<![A-Za-z])fi(?![A-Za-z])/i, "FI"],
+  [/великобрит|англия|лондон|united\s*kingdom|london|(?<![A-Za-z])uk(?![A-Za-z])|(?<![A-Za-z])gb(?![A-Za-z])/i, "GB"],
+  [/сингапур|singapore|(?<![A-Za-z])sg(?![A-Za-z])/i, "SG"],
+  [/япон|japan|tokyo|(?<![A-Za-z])jp(?![A-Za-z])/i, "JP"],
+  [/турц|turkey|istanbul/i, "TR"],
+  [/(?<![A-Za-z])TR(?![A-Za-z])/, "TR"],
+  [/канад|canada|toronto/i, "CA"],
+  [/(?<![A-Za-z])CA(?![A-Za-z])/, "CA"],
+  [/швейцар|switzerland|zurich|(?<![A-Za-z])ch(?![A-Za-z])/i, "CH"],
+  [/австри|austria|vienna/i, "AT"],
+  [/(?<![A-Za-z])AT(?![A-Za-z])/, "AT"],
+  [/латви|latvia|riga|(?<![A-Za-z])lv(?![A-Za-z])/i, "LV"],
+  [/литв|lithuania|vilnius|(?<![A-Za-z])lt(?![A-Za-z])/i, "LT"],
+  [/эстон|estonia|tallinn|(?<![A-Za-z])ee(?![A-Za-z])/i, "EE"],
+  [/чехи|czech|prague|(?<![A-Za-z])cz(?![A-Za-z])/i, "CZ"],
+  [/испан|spain|madrid/i, "ES"],
+  [/(?<![A-Za-z])ES(?![A-Za-z])/, "ES"],
+  [/итал|italy|milan/i, "IT"],
+  [/(?<![A-Za-z])IT(?![A-Za-z])/, "IT"],
+  [/казахстан|kazakhstan|(?<![A-Za-z])kz(?![A-Za-z])/i, "KZ"],
 ]
+
+const HARD_AUTO_ROUTER_NAME_RE =
+  /\b(?:auto(?:[-_\s]?(?:route|router|select|switch|balance|best|smart|fastest|vpn|pick|server|node))?|balanc(?:e|er|ing)|load[-_\s]?balanc\w*|anycast|rotat(?:e|ing|ion)|random|multi[-_\s]?(?:hop|region|country)|all[-_\s]?countries|round[-_\s]?robin|failover|fallback)\b|(?:^|[^а-яёa-z])(?:авто(?:выбор|роутер|роут|маршрут|баланс|подбор|смен|переключ|сервер|узел)?|балансир\w*|случайн\w*|ротац\w*|все\s*стран\w*|микс)(?:$|[^а-яёa-z])/iu
+
+const SOFT_AUTO_ROUTER_NAME_RE =
+  /\b(?:fastest|lowest[-_\s]?ping|optimal|smart|best|global|worldwide|europe|eu)\b|(?:^|[^а-яёa-z])(?:быстр\w*|лучш\w*|оптимальн\w*|умн\w*|глобальн\w*|европ\w*)(?:$|[^а-яёa-z])|[🌐🌍🌎🌏🔀🔄]|🇪🇺/iu
+
+/**
+ * Returns `true` when a node label explicitly describes an auto-router / balancer / multi-region node,
+ * or lacks any pinned country label while using a soft generic name.
+ */
+export function isAutoRouterProxyName(name: string): boolean {
+  const clean = String(name || "").trim()
+  if (!clean) return false
+  if (HARD_AUTO_ROUTER_NAME_RE.test(clean)) return true
+  if (!detectCountryFromName(clean) && SOFT_AUTO_ROUTER_NAME_RE.test(clean)) return true
+  return false
+}
+
+/**
+ * Returns `true` when a proxy node is an auto-router / load balancer or a subscription node whose
+ * declared name has no deterministic single country (which could dynamically hop countries/IPs).
+ */
+export function isAutoRouterProxy(proxy: {
+  name: string
+  country?: string | null
+  tags?: string[]
+  subscriptionId?: string | null
+}): boolean {
+  if (proxy.tags?.includes("auto_router")) return true
+  if (isAutoRouterProxyName(proxy.name)) return true
+  const declared = detectCountryFromName(proxy.name)
+  if (proxy.subscriptionId && (!declared || declared === "EU")) {
+    return true
+  }
+  return false
+}
 
 /**
  * Extracts an ISO-2 country code from regional-indicator flag emojis (e.g. 🇩🇪 -> DE)
@@ -184,6 +230,7 @@ export function parseProxyUri(rawInput: string, fallbackName?: string): ParsedPr
       protocol,
       host: u.hostname,
       port: Number(u.port || (protocol === "https" ? 443 : 80)),
+      country: detectCountryFromName(name),
       rawUri,
     }
   }
@@ -202,6 +249,7 @@ export function parseProxyUri(rawInput: string, fallbackName?: string): ParsedPr
       protocol: "socks5",
       host: u.hostname,
       port: Number(u.port || 1080),
+      country: detectCountryFromName(name),
       rawUri: normalized,
     }
   }
@@ -427,7 +475,7 @@ export function parseProxyUri(rawInput: string, fallbackName?: string): ParsedPr
     } else if (json.net === "grpc") {
       outbound.transport = { type: "grpc", service_name: String(json.path || "") }
     }
-    return { name, protocol: "vmess", host, port, rawUri, singboxOutbound: outbound }
+    return { name, protocol: "vmess", host, port, country: detectCountryFromName(name), rawUri, singboxOutbound: outbound }
   }
 
   if (rawUri.startsWith("ss://")) {
@@ -471,6 +519,7 @@ export function parseProxyUri(rawInput: string, fallbackName?: string): ParsedPr
       protocol: "shadowsocks",
       host,
       port,
+      country: detectCountryFromName(name),
       rawUri,
       singboxOutbound: { type: "shadowsocks", server: host, server_port: port, method, password },
     }
@@ -500,7 +549,7 @@ export function parseProxyUri(rawInput: string, fallbackName?: string): ParsedPr
         headers: params.get("host") ? { Host: params.get("host") } : undefined,
       }
     }
-    return { name, protocol: "trojan", host, port, rawUri, singboxOutbound: outbound }
+    return { name, protocol: "trojan", host, port, country: detectCountryFromName(name), rawUri, singboxOutbound: outbound }
   }
 
   if (rawUri.startsWith("hysteria2://") || rawUri.startsWith("hy2://")) {
@@ -524,7 +573,7 @@ export function parseProxyUri(rawInput: string, fallbackName?: string): ParsedPr
     if (params.get("obfs") === "salamander" && params.get("obfs-password")) {
       outbound.obfs = { type: "salamander", password: params.get("obfs-password") }
     }
-    return { name, protocol: "hysteria2", host, port, rawUri: normalized, singboxOutbound: outbound }
+    return { name, protocol: "hysteria2", host, port, country: detectCountryFromName(name), rawUri: normalized, singboxOutbound: outbound }
   }
 
   throw new Error(`Unsupported proxy URI protocol: ${rawUri.slice(0, 24)}`)

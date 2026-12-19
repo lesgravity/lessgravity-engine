@@ -543,12 +543,17 @@ export class OAuthManager {
   async completeFlow(params: {
     state: string
     code: string
+    actor?: { userId: string; isAdmin: boolean }
   }): Promise<{ account: Awaited<ReturnType<AccountManager["sanitize"]>>; discoveredModels: string[] }> {
+    const actor = params.actor
     const row = await this.database.queryOne<Record<string, unknown>>(
       "SELECT * FROM oauth_states WHERE state = ?",
       [params.state]
     )
     if (!row) throw new Error("OAuth state not found or already used")
+    if (actor && !actor.isAdmin && String(row.user_id) !== actor.userId) {
+      throw new Error("Forbidden: OAuth flow belongs to another user")
+    }
     if (new Date(String(row.expires_at)).getTime() < Date.now()) {
       await this.database.execute("DELETE FROM oauth_states WHERE state = ?", [params.state])
       throw new Error("OAuth state expired; please sign in again")
@@ -627,7 +632,8 @@ export class OAuthManager {
       const st = submitBody.status || {}
       const email = String(st.email || "").trim()
       const displayName = String(row.label || "").trim() || String(st.userName || "").trim() || email || `${provider} (${plugin.name})`
-      const ownerUserId = userId === "admin" && Boolean(row.is_shared) ? null : userId
+      const ownerUserId =
+        (actor ? actor.isAdmin : userId === "admin") && Boolean(row.is_shared) ? null : userId
       const proxyId = row.proxy_id ? String(row.proxy_id) : null
       const proxyMode = extra.proxyMode || (proxyId ? "specific" : "auto")
       const proxyCountry =
@@ -836,7 +842,9 @@ export class OAuthManager {
     }
 
     const ownerUserId =
-      String(row.user_id) === "admin" && Boolean(row.is_shared) ? null : String(row.user_id)
+      (actor ? actor.isAdmin : String(row.user_id) === "admin") && Boolean(row.is_shared)
+        ? null
+        : String(row.user_id)
 
     const created = await this.accounts.createAccount({
       ownerUserId,
@@ -977,7 +985,10 @@ export class OAuthManager {
     }
   }
 
-  async pollCopilotDeviceFlow(deviceCode: string): Promise<{
+  async pollCopilotDeviceFlow(
+    deviceCode: string,
+    actor?: { userId: string; isAdmin: boolean }
+  ): Promise<{
     status: "pending" | "slow_down" | "completed" | "expired" | "error"
     interval?: number
     error?: string
@@ -989,6 +1000,9 @@ export class OAuthManager {
       [deviceCode]
     )
     if (!row) return { status: "expired" }
+    if (actor && !actor.isAdmin && String(row.user_id) !== actor.userId) {
+      throw new Error("Forbidden: Copilot device flow belongs to another user")
+    }
 
     const proxyId = row.proxy_id ? String(row.proxy_id) : null
     let cpExtra: {
@@ -1124,7 +1138,9 @@ export class OAuthManager {
     }
 
     const ownerUserId =
-      String(row.user_id) === "admin" && Boolean(row.is_shared) ? null : String(row.user_id)
+      (actor ? actor.isAdmin : String(row.user_id) === "admin") && Boolean(row.is_shared)
+        ? null
+        : String(row.user_id)
     const created = await this.accounts.createAccount({
       ownerUserId,
       isShared: Boolean(row.is_shared),
@@ -1278,7 +1294,10 @@ export class OAuthManager {
     }
   }
 
-  async pollZCodeOAuthFlow(flowId: string): Promise<{
+  async pollZCodeOAuthFlow(
+    flowId: string,
+    actor?: { userId: string; isAdmin: boolean }
+  ): Promise<{
     status: "pending" | "completed" | "expired" | "error"
     error?: string
     account?: Awaited<ReturnType<AccountManager["sanitize"]>>
@@ -1289,6 +1308,9 @@ export class OAuthManager {
       [flowId]
     )
     if (!row) return { status: "expired" }
+    if (actor && !actor.isAdmin && String(row.user_id) !== actor.userId) {
+      throw new Error("Forbidden: ZCode OAuth flow belongs to another user")
+    }
     if (new Date(String(row.expires_at)).getTime() < Date.now()) {
       await this.database.execute("DELETE FROM oauth_states WHERE state = ?", [flowId])
       return { status: "expired" }
@@ -1380,7 +1402,9 @@ export class OAuthManager {
     const label = userName ? `ZCode (${userName})` : "ZCode (Z.ai)"
 
     const ownerUserId =
-      String(row.user_id) === "admin" && Boolean(row.is_shared) ? null : String(row.user_id)
+      (actor ? actor.isAdmin : String(row.user_id) === "admin") && Boolean(row.is_shared)
+        ? null
+        : String(row.user_id)
     const created = await this.accounts.createAccount({
       ownerUserId,
       isShared: Boolean(row.is_shared),

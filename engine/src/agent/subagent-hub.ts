@@ -7,11 +7,31 @@ export interface SubagentTranscriptEntry {
   timestamp: string
   role: "user" | "assistant" | "tool" | "peer_message"
   content: string
+  thinking?: string
   toolName?: string
   toolCalls?: Array<{ id: string; name: string; argumentsPreview: string }>
   fromId?: string
   fromName?: string
   fromRole?: string
+  peerMessageId?: string
+}
+
+export interface SubagentRunSummary {
+  subagentId: string
+  name: string
+  role: string
+  model: string
+  requestedModel?: string
+  toolPreset: string
+  status: "running" | "completed" | "error"
+  step: number
+  maxSteps: number
+  taskPreview: string
+  summaryPreview?: string
+  error?: string
+  messageCount: number
+  startedAt: string
+  finishedAt?: string
 }
 
 export interface SubagentRunRecord {
@@ -149,6 +169,14 @@ export class SubagentCollaborationHub {
     }
   }
 
+  clearSession(sessionId: string): void {
+    const st = this.sessions.get(sessionId)
+    if (st) {
+      st.messageWaiters.clear()
+      this.sessions.delete(sessionId)
+    }
+  }
+
   registerRun(
     params: {
       sessionId: string
@@ -214,44 +242,34 @@ export class SubagentCollaborationHub {
     sessionId: string,
     subagentId: string,
     entry: Omit<SubagentTranscriptEntry, "index" | "timestamp">
-  ): void {
+  ): SubagentTranscriptEntry | null {
     const st = this.sessions.get(sessionId)
     const rec = st?.runs.get(subagentId)
-    if (!st || !rec) return
+    if (!st || !rec) return null
     const nextIdx = (rec.transcript[rec.transcript.length - 1]?.index || 0) + 1
-    rec.transcript.push({
+    const created: SubagentTranscriptEntry = {
       index: nextIdx,
       timestamp: new Date().toISOString(),
       role: entry.role,
       content: truncate(entry.content, entry.role === "tool" ? 2400 : 6000),
+      ...(entry.thinking && entry.thinking.trim() ? { thinking: truncate(entry.thinking, 4000) } : {}),
       ...(entry.toolName ? { toolName: entry.toolName } : {}),
       ...(entry.toolCalls && entry.toolCalls.length > 0 ? { toolCalls: entry.toolCalls } : {}),
       ...(entry.fromId ? { fromId: entry.fromId } : {}),
       ...(entry.fromName ? { fromName: entry.fromName } : {}),
       ...(entry.fromRole ? { fromRole: entry.fromRole } : {}),
-    })
+      ...(entry.peerMessageId ? { peerMessageId: entry.peerMessageId } : {}),
+    }
+    rec.transcript.push(created)
     if (rec.transcript.length > MAX_ENTRIES_PER_RUN) {
       // Keep the initial task + most recent turns
       rec.transcript = [rec.transcript[0], ...rec.transcript.slice(-(MAX_ENTRIES_PER_RUN - 1))]
     }
     this.persist(st)
+    return created
   }
 
-  listRuns(sessionId: string, storageDir?: string): Array<{
-    subagentId: string
-    name: string
-    role: string
-    model: string
-    toolPreset: string
-    status: "running" | "completed" | "error"
-    step: number
-    maxSteps: number
-    taskPreview: string
-    summaryPreview?: string
-    messageCount: number
-    startedAt: string
-    finishedAt?: string
-  }> {
+  listRuns(sessionId: string, storageDir?: string): SubagentRunSummary[] {
     const st = this.getState(sessionId, storageDir)
     return Array.from(st.runs.values())
       .slice()
@@ -261,16 +279,58 @@ export class SubagentCollaborationHub {
         name: r.agentName,
         role: r.role,
         model: r.model,
+        ...(r.requestedModel ? { requestedModel: r.requestedModel } : {}),
         toolPreset: r.toolPreset,
         status: r.status,
         step: r.step,
         maxSteps: r.maxSteps,
         taskPreview: r.task.slice(0, 180),
         ...(r.summary ? { summaryPreview: r.summary.slice(0, 240) } : {}),
+        ...(r.error ? { error: r.error.slice(0, 500) } : {}),
         messageCount: r.transcript.length,
         startedAt: r.startedAt,
         ...(r.finishedAt ? { finishedAt: r.finishedAt } : {}),
       }))
+  }
+
+  /**
+   * Non-mutating read of inter-agent peer messages for UI inspection (never marks `readBy`).
+   */
+  listPeerMessages(sessionId: string, storageDir?: string, subagentId?: string): SubagentPeerMessage[] {
+    const st = this.getState(sessionId, storageDir)
+    if (!subagentId) return st.messages.map((m) => ({ ...m, readBy: [...m.readBy] }))
+    const rec = st.runs.get(subagentId)
+    const targetName = rec?.agentName
+    return st.messages
+      .filter(
+        (m) =>
+          m.fromId === subagentId ||
+          normKey(m.to) === normKey(subagentId) ||
+          (targetName && (normKey(m.to) === normKey(targetName) || normKey(m.fromName) === normKey(targetName))) ||
+          normKey(m.to) === "all" ||
+          m.to === "*"
+      )
+      .map((m) => ({ ...m, readBy: [...m.readBy] }))
+  }
+
+  /**
+   * Non-mutating detail lookup for UI inspection strictly within `sessionId`.
+   */
+  getRunDetail(
+    sessionId: string,
+    storageDir: string | undefined,
+    subagentId: string
+  ): { run: SubagentRunRecord; peerMessages: SubagentPeerMessage[] } | null {
+    const st = this.getState(sessionId, storageDir)
+    const rec = st.runs.get(subagentId)
+    if (!rec) return null
+    return {
+      run: {
+        ...rec,
+        transcript: rec.transcript.map((e) => ({ ...e })),
+      },
+      peerMessages: this.listPeerMessages(sessionId, storageDir, subagentId),
+    }
   }
 
   /**
@@ -432,6 +492,7 @@ export class SubagentCollaborationHub {
         fromId: params.fromId,
         fromName: params.fromName,
         fromRole: params.fromRole,
+        peerMessageId: msg.id,
       })
     }
 
@@ -464,12 +525,23 @@ export class SubagentCollaborationHub {
   drainUnreadFor(sessionId: string, subagentId: string, agentName?: string): SubagentPeerMessage[] {
     const st = this.sessions.get(sessionId)
     if (!st) return []
+    const rec = st.runs.get(subagentId)
     const unread: SubagentPeerMessage[] = []
     for (const msg of st.messages) {
       if (msg.readBy.includes(subagentId)) continue
       if (!this.matchesRecipient(msg, subagentId, agentName)) continue
       msg.readBy.push(subagentId)
       unread.push(msg)
+      if (rec && !rec.transcript.some((e) => e.peerMessageId === msg.id)) {
+        this.appendTranscript(sessionId, subagentId, {
+          role: "peer_message",
+          content: `[From ${msg.fromName} (${msg.fromRole})]: ${msg.message}`,
+          fromId: msg.fromId,
+          fromName: msg.fromName,
+          fromRole: msg.fromRole,
+          peerMessageId: msg.id,
+        })
+      }
     }
     if (unread.length > 0) {
       this.persist(st)

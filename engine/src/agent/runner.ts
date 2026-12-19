@@ -93,7 +93,12 @@ import {
   TERMINAL_TOOLS,
   WEB_TOOLS,
 } from "./tools.js"
-import { SubagentCollaborationHub } from "./subagent-hub.js"
+import {
+  SubagentCollaborationHub,
+  type SubagentPeerMessage,
+  type SubagentRunRecord,
+  type SubagentRunSummary,
+} from "./subagent-hub.js"
 import { webFetchUrl, webSearchQuery } from "./web-tools.js"
 
 function safeJsonParse<T>(raw: unknown, fallback: T): T {
@@ -228,6 +233,8 @@ export class AgentSessionRunner {
   private readonly activeRunIds = new Map<string, string>()
   private readonly syncingSessions = new Set<string>()
   private readonly subagentHub = new SubagentCollaborationHub()
+  /** `${sessionId}:${subagentId}` -> AbortController for stopping an individual running subagent */
+  private readonly activeSubagentAborts = new Map<string, AbortController>()
   /** sessionId -> last time a live context snapshot was published to the UI. */
   private readonly contextPublishAt = new Map<string, number>()
   /** sessionId -> active interactive agent questionnaire waiting on user response */
@@ -509,7 +516,7 @@ export class AgentSessionRunner {
     return this.activeRunIds.size
   }
 
-  async getRuntimeTelemetry(): Promise<{
+  async getRuntimeTelemetry(userId?: string): Promise<{
     engine: string
     activeRuns: number
     pendingQuestions: number
@@ -519,16 +526,42 @@ export class AgentSessionRunner {
   }> {
     const settings = this.database.getSettings()
     let queuedMessages = 0
+    let activeRuns = this.activeRunIds.size
+    let pendingQuestions = this.pendingQuestions.size
     try {
-      const rows = await this.database.query<{ metadata_json?: string }>(
-        "SELECT metadata_json FROM sessions WHERE metadata_json LIKE '%queuedMessages%'"
-      )
-      for (const r of rows) {
-        try {
-          const m = JSON.parse(String(r.metadata_json || "{}")) as { queuedMessages?: unknown[] }
-          if (Array.isArray(m.queuedMessages)) queuedMessages += m.queuedMessages.length
-        } catch {
-          // ignore malformed metadata
+      if (userId) {
+        const ownedRows = await this.database.query<{ id: string; metadata_json?: string }>(
+          "SELECT id, metadata_json FROM sessions WHERE user_id = ?",
+          [userId]
+        )
+        const ownedIds = new Set(ownedRows.map((r) => String(r.id)))
+        activeRuns = 0
+        for (const sid of this.activeRunIds.keys()) {
+          if (ownedIds.has(sid)) activeRuns++
+        }
+        pendingQuestions = 0
+        for (const sid of this.pendingQuestions.keys()) {
+          if (ownedIds.has(sid)) pendingQuestions++
+        }
+        for (const r of ownedRows) {
+          try {
+            const m = JSON.parse(String(r.metadata_json || "{}")) as { queuedMessages?: unknown[] }
+            if (Array.isArray(m.queuedMessages)) queuedMessages += m.queuedMessages.length
+          } catch {
+            // ignore malformed metadata
+          }
+        }
+      } else {
+        const rows = await this.database.query<{ metadata_json?: string }>(
+          "SELECT metadata_json FROM sessions WHERE metadata_json LIKE '%queuedMessages%'"
+        )
+        for (const r of rows) {
+          try {
+            const m = JSON.parse(String(r.metadata_json || "{}")) as { queuedMessages?: unknown[] }
+            if (Array.isArray(m.queuedMessages)) queuedMessages += m.queuedMessages.length
+          } catch {
+            // ignore malformed metadata
+          }
         }
       }
     } catch {
@@ -536,8 +569,8 @@ export class AgentSessionRunner {
     }
     return {
       engine: "lessgravity-native",
-      activeRuns: this.activeRunIds.size,
-      pendingQuestions: this.pendingQuestions.size,
+      activeRuns,
+      pendingQuestions,
       queuedMessages,
       autoCompactEnabled: settings.autoCompactEnabled,
       autoCompactAtPct: settings.autoCompactAtPct,
@@ -657,6 +690,9 @@ export class AgentSessionRunner {
     const now = new Date().toISOString()
 
     const project = params.projectId ? await this.getProject(params.projectId) : null
+    if (params.projectId && (!project || (project.userId !== auth.userId && auth.role !== "admin"))) {
+      throw new Error("Forbidden: project not accessible")
+    }
     const resolvedProjectId = project ? project.id : null
     this.sandbox.setSessionScope(id, resolvedProjectId)
     // Sessions of the same project share ONE sandbox workspace (and one temp/ folder).
@@ -760,7 +796,8 @@ export class AgentSessionRunner {
       permissionMode: PcPermissionMode
       reasoningEffort: EffortLevel | ""
       workingDir: string
-    }>
+    }>,
+    actorAuth?: AuthContext
   ): Promise<SessionRecord | null> {
     const existing = await this.getSession(id)
     if (!existing) return null
@@ -792,7 +829,12 @@ export class AgentSessionRunner {
     if (patch.projectId !== undefined) {
       if (patch.projectId) {
         const proj = await this.getProject(patch.projectId)
-        nextProjectId = proj ? proj.id : null
+        const ownerCheckId = actorAuth?.userId || existing.userId
+        const isAdminActor = actorAuth?.role === "admin"
+        if (!proj || (!isAdminActor && proj.userId !== ownerCheckId)) {
+          throw new Error("Forbidden: project not accessible")
+        }
+        nextProjectId = proj.id
         // When moving a session to a project without an explicit workingDir override, adopt project rootPath
         if (proj?.rootPath && patch.workingDir === undefined && !nextMeta.workingDir) {
           nextMeta.workingDir = proj.rootPath
@@ -836,10 +878,71 @@ export class AgentSessionRunner {
   async deleteSession(id: string): Promise<boolean> {
     await this.stopRun(id)
     await this.terminals.closeAllForSession(id)
+    this.subagentHub.clearSession(id)
     this.sandbox.cleanupSessionTemp(id)
     this.sandbox.forgetScopeCache(id)
     const res = await this.database.execute("DELETE FROM sessions WHERE id = ?", [id])
     return Number(res.changes) > 0
+  }
+
+  listSessionSubagents(session: SessionRecord): {
+    runs: SubagentRunSummary[]
+    peerMessages: SubagentPeerMessage[]
+    customSubagents: CustomSubagentDef[]
+  } {
+    const storageDir = this.sandbox.getSessionPersonalTempDir(session.id)
+    return {
+      runs: this.subagentHub.listRuns(session.id, storageDir),
+      peerMessages: this.subagentHub.listPeerMessages(session.id, storageDir),
+      customSubagents: this.extractCustomSubagents(session),
+    }
+  }
+
+  getSessionSubagent(
+    session: SessionRecord,
+    subagentId: string
+  ): { run: SubagentRunRecord; peerMessages: SubagentPeerMessage[] } | null {
+    const storageDir = this.sandbox.getSessionPersonalTempDir(session.id)
+    return this.subagentHub.getRunDetail(session.id, storageDir, subagentId)
+  }
+
+  stopSessionSubagent(session: SessionRecord, subagentId: string): { stopped: boolean } {
+    const key = `${session.id}:${subagentId}`
+    const ctrl = this.activeSubagentAborts.get(key)
+    const storageDir = this.sandbox.getSessionPersonalTempDir(session.id)
+    const detail = this.subagentHub.getRunDetail(session.id, storageDir, subagentId)
+    if (ctrl) {
+      try {
+        ctrl.abort()
+      } catch {
+        // ignore
+      }
+      this.activeSubagentAborts.delete(key)
+      return { stopped: true }
+    }
+    if (detail?.run && detail.run.status === "running") {
+      this.subagentHub.updateRunProgress(session.id, subagentId, {
+        status: "error",
+        error: "Остановлено пользователем",
+      })
+      this.bus.publish({
+        type: "session.subagent",
+        userId: session.userId,
+        sessionId: session.id,
+        payload: {
+          subagentId,
+          agent: detail.run.agentName,
+          role: detail.run.role,
+          model: detail.run.model,
+          status: "error",
+          step: detail.run.step,
+          maxSteps: detail.run.maxSteps,
+          error: "Остановлено пользователем",
+        },
+      })
+      return { stopped: true }
+    }
+    return { stopped: false }
   }
 
   /**
@@ -3827,7 +3930,9 @@ export class AgentSessionRunner {
     const subagentCatalog = opts?.isLocalModel
       ? []
       : await this.getCompactAvailableModelsForSubagents(auth).catch(() => [])
-    const recentSubagentRuns = this.subagentHub.listRuns(session.id, tempInfo.path).slice(0, 8)
+    const recentSubagentRuns = this.subagentHub
+      .listRuns(session.id, this.sandbox.getSessionPersonalTempDir(session.id))
+      .slice(0, 8)
 
     const pluginCtx = this.plugins
       ? await this.plugins.buildPromptContextForUser(auth).catch(() => ({ promptSection: "", skillCount: 0 }))
@@ -4799,6 +4904,12 @@ export class AgentSessionRunner {
 
     const activeRuntime = normalizeHarnessId(session.runtime)
     if (activeRuntime !== "vanilla") {
+      const serverSettings = this.database.getSettings()
+      if (auth.role !== "admin" && !serverSettings.allowUserHarnesses) {
+        throw new Error(
+          `Внешние харнессы («${activeRuntime}») отключены администратором для обычных пользователей. Переключитесь на Vanilla.`
+        )
+      }
       await this.executeExternalHarnessRun(auth, session, activeRuntime, runId, signal)
       return
     }
@@ -6067,6 +6178,10 @@ export class AgentSessionRunner {
       if (runCtx?.isSubagent) {
         return { ok: false, error: "Subagents cannot create nested subagents (max depth = 1)." }
       }
+      const settings = this.database.getSettings()
+      if (!settings.subagentsEnabled) {
+        return { ok: false, error: "Сабагенты отключены администратором в настройках сервера." }
+      }
       const rawName = String(args.name || "").trim()
       const role = String(args.role || rawName).trim()
       const systemPrompt = String(args.system_prompt || "").trim()
@@ -6100,7 +6215,13 @@ export class AgentSessionRunner {
           : {}),
         maxSteps:
           typeof args.max_steps === "number" && Number.isFinite(args.max_steps)
-            ? Math.max(1, Math.min(15, Math.round(args.max_steps)))
+            ? Math.max(
+                1,
+                Math.min(
+                  Math.max(1, Math.min(25, Math.round(settings.maxSubagentSteps || 15))),
+                  Math.round(args.max_steps)
+                )
+              )
             : 10,
         createdAt: new Date().toISOString(),
       }
@@ -6139,9 +6260,9 @@ export class AgentSessionRunner {
             model: a.model || null,
           }))
         )
-      const tempDir = this.getSessionTempInfo(latestSess).path
+      const subagentStorageDir = this.sandbox.getSessionPersonalTempDir(latestSess.id)
       const availableModels = await this.getCompactAvailableModelsForSubagents(auth).catch(() => [])
-      const runs = this.subagentHub.listRuns(session.id, tempDir)
+      const runs = this.subagentHub.listRuns(session.id, subagentStorageDir)
       return {
         ok: true,
         parentModel: runCtx?.parentModel || latestSess.model,
@@ -6157,12 +6278,12 @@ export class AgentSessionRunner {
       if (!target) {
         return { ok: false, error: "subagent_id (or agent name) is required." }
       }
-      const tempDir = this.getSessionTempInfo(session).path
+      const subagentStorageDir = this.sandbox.getSessionPersonalTempDir(session.id)
       return this.subagentHub.readChat(session.id, target, {
         lastMessages: typeof args.last_messages === "number" ? args.last_messages : undefined,
         offset: typeof args.offset === "number" ? args.offset : undefined,
         includeToolOutputs: args.include_tool_outputs !== false,
-        storageDir: tempDir,
+        storageDir: subagentStorageDir,
       })
     }
 
@@ -6175,7 +6296,7 @@ export class AgentSessionRunner {
       const fromId = runCtx?.subagentId || "parent"
       const fromName = runCtx?.subagentName || "coordinator"
       const fromRole = runCtx?.subagentRole || "Parent Agent"
-      const tempDir = this.getSessionTempInfo(session).path
+      const subagentStorageDir = this.sandbox.getSessionPersonalTempDir(session.id)
       const sent = this.subagentHub.sendMessage(
         {
           sessionId: session.id,
@@ -6185,7 +6306,7 @@ export class AgentSessionRunner {
           to,
           message,
         },
-        tempDir
+        subagentStorageDir
       )
       if (!sent.ok || !sent.deliveredMessage) {
         return sent
@@ -6202,6 +6323,7 @@ export class AgentSessionRunner {
           status: "message",
           to: sent.deliveredMessage.to,
           messagePreview: sent.deliveredMessage.message.slice(0, 220),
+          peerMessage: sent.deliveredMessage,
         },
       })
       const waitSec =
@@ -6243,12 +6365,12 @@ export class AgentSessionRunner {
 
     if (name === "subagent_read_messages") {
       const readerId = runCtx?.subagentId || "parent"
-      const tempDir = this.getSessionTempInfo(session).path
+      const subagentStorageDir = this.sandbox.getSessionPersonalTempDir(session.id)
       const msgs = this.subagentHub.readMessages(session.id, readerId, {
         readerName: runCtx?.subagentName || "coordinator",
         onlyUnread: Boolean(args.only_unread),
         limit: typeof args.limit === "number" ? args.limit : 25,
-        storageDir: tempDir,
+        storageDir: subagentStorageDir,
       })
       return {
         ok: true,
@@ -6268,6 +6390,10 @@ export class AgentSessionRunner {
     if (name === "agent_delegate") {
       if (runCtx?.isSubagent) {
         return { ok: false, error: "Nested subagent delegation is disabled (max depth = 1)." }
+      }
+      const settings = this.database.getSettings()
+      if (!settings.subagentsEnabled) {
+        return { ok: false, error: "Сабагенты отключены администратором в настройках сервера." }
       }
       const rawPreset = typeof args.tool_preset === "string" ? args.tool_preset.toLowerCase() : undefined
       const toolPreset =
@@ -6296,11 +6422,16 @@ export class AgentSessionRunner {
       if (runCtx?.isSubagent) {
         return { ok: false, error: "Nested subagent delegation is disabled (max depth = 1)." }
       }
+      const settings = this.database.getSettings()
+      if (!settings.subagentsEnabled) {
+        return { ok: false, error: "Сабагенты отключены администратором в настройках сервера." }
+      }
       const rawTasks = Array.isArray(args.tasks) ? (args.tasks as Array<Record<string, unknown>>) : []
       if (rawTasks.length === 0) {
         return { ok: false, error: "tasks array with 1-5 subagent task objects is required." }
       }
-      const sliced = rawTasks.slice(0, 5)
+      const maxPerTurn = Math.max(1, Math.min(5, Math.round(settings.maxSubagentsPerTurn || 5)))
+      const sliced = rawTasks.slice(0, maxPerTurn)
       const parentModel = runCtx?.parentModel || session.model
       // Pre-assign stable subagent IDs & roster so all parallel teammates know each other immediately!
       const prepared = sliced.map((item, idx) => {
@@ -7191,7 +7322,23 @@ export class AgentSessionRunner {
       pluginAgentHit?.agent.name ||
       (isReadonlyMode ? "Research Subagent" : "Coding Subagent")
 
-    const maxSteps = Math.max(1, Math.min(15, Math.round(opts.maxSteps || customHit?.maxSteps || 10)))
+    const srvSettings = this.database.getSettings()
+    if (!srvSettings.subagentsEnabled) {
+      return {
+        ok: false,
+        subagentId,
+        agent: opts.agentName || "subagent",
+        role: opts.role || "Subagent",
+        model: opts.model || defaultParentModel,
+        toolPreset: opts.toolPreset || "read_only",
+        steps: 0,
+        durationMs: 0,
+        report: "",
+        error: "Сабагенты отключены администратором в настройках сервера.",
+      }
+    }
+    const maxAllowedSteps = Math.max(1, Math.min(25, Math.round(srvSettings.maxSubagentSteps || 15)))
+    const maxSteps = Math.max(1, Math.min(maxAllowedSteps, Math.round(opts.maxSteps || customHit?.maxSteps || 10)))
     const explicitAllowed =
       opts.allowedTools && opts.allowedTools.length > 0
         ? new Set(opts.allowedTools.map((t) => t.toLowerCase()))
@@ -7242,7 +7389,7 @@ export class AgentSessionRunner {
     let finalReport = ""
     let stepsDone = 0
 
-    const tempDir = this.getSessionTempInfo(latestSess).path
+    const tempDir = this.sandbox.getSessionPersonalTempDir(latestSess.id)
     this.subagentHub.registerRun(
       {
         sessionId: session.id,
@@ -7257,6 +7404,15 @@ export class AgentSessionRunner {
       },
       tempDir
     )
+
+    const subAbort = new AbortController()
+    const abortKey = `${session.id}:${subagentId}`
+    this.activeSubagentAborts.set(abortKey, subAbort)
+    const onParentAbort = () => subAbort.abort()
+    if (opts.signal) {
+      if (opts.signal.aborted) subAbort.abort()
+      else opts.signal.addEventListener("abort", onParentAbort, { once: true })
+    }
 
     const teammates = (opts.peerRoster || []).filter((p) => p.subagentId !== subagentId)
     const existingOtherRuns = this.subagentHub
@@ -7320,6 +7476,28 @@ export class AgentSessionRunner {
       },
     })
 
+    const emitTranscriptEntry = (entry: Omit<import("./subagent-hub.js").SubagentTranscriptEntry, "index" | "timestamp">) => {
+      const created = this.subagentHub.appendTranscript(session.id, subagentId, entry)
+      if (created) {
+        this.bus.publish({
+          type: "session.subagent",
+          userId: session.userId,
+          sessionId: session.id,
+          payload: {
+            runId: parentRunId,
+            subagentId,
+            agent: agentLabel,
+            role: roleLabel,
+            model: resolvedSubModel,
+            status: "entry",
+            step: stepsDone,
+            entry: created,
+          },
+        })
+      }
+      return created
+    }
+
     const injectIncomingPeerMessages = () => {
       const incoming = this.subagentHub.drainUnreadFor(session.id, subagentId, agentLabel)
       if (incoming.length === 0) return
@@ -7334,7 +7512,7 @@ export class AgentSessionRunner {
 
     try {
       for (let s = 0; s < maxSteps; s++) {
-        if (opts.signal?.aborted) {
+        if (subAbort.signal.aborted) {
           this.subagentHub.updateRunProgress(session.id, subagentId, {
             status: "error",
             step: stepsDone,
@@ -7401,35 +7579,133 @@ export class AgentSessionRunner {
             maxSteps,
           },
         })
-        const res = await this.router.dispatchChat(
-          auth,
-          {
-            model: subModel,
-            reasoningEffort: subEffort,
-            messages,
-            tools: subTools.length > 0 ? subTools : undefined,
-            stream: false,
-            sessionId: session.id,
-          },
-          "agent_session",
-          opts.signal
-        )
-        if (res.resolvedModel) {
-          resolvedSubModel = res.resolvedModel
+
+        let resContent = ""
+        let resThinking = ""
+        let resThinkingSignature = ""
+        let resResolvedModel: string | undefined
+        const resToolCalls: CanonicalToolCall[] = []
+
+        if (typeof this.router.dispatchChatStream === "function") {
+          const byIdx = new Map<number, CanonicalToolCall>()
+          let pendingText = ""
+          let pendingThinking = ""
+          let lastFlushAt = 0
+          const flushDelta = (force = false) => {
+            if (!pendingText && !pendingThinking) return
+            const now = Date.now()
+            if (!force && now - lastFlushAt < 80) return
+            lastFlushAt = now
+            const textDelta = pendingText
+            const thinkingDelta = pendingThinking
+            pendingText = ""
+            pendingThinking = ""
+            this.bus.publish({
+              type: "session.subagent",
+              userId: session.userId,
+              sessionId: session.id,
+              payload: {
+                runId: parentRunId,
+                subagentId,
+                agent: agentLabel,
+                role: roleLabel,
+                model: resolvedSubModel,
+                status: "delta",
+                step: stepsDone,
+                textDelta,
+                thinkingDelta,
+              },
+            })
+          }
+          for await (const chunk of this.router.dispatchChatStream(
+            auth,
+            {
+              model: subModel,
+              reasoningEffort: subEffort,
+              messages,
+              tools: subTools.length > 0 ? subTools : undefined,
+              stream: true,
+              sessionId: session.id,
+            },
+            "agent_session",
+            subAbort.signal
+          )) {
+            if (chunk.type === "meta") {
+              if (chunk.resolvedModel) {
+                resResolvedModel = chunk.resolvedModel
+                if (chunk.resolvedModel !== resolvedSubModel) {
+                  resolvedSubModel = chunk.resolvedModel
+                  this.subagentHub.updateRunProgress(session.id, subagentId, { model: resolvedSubModel })
+                }
+              }
+            } else if (chunk.type === "thinking") {
+              resThinking += chunk.delta
+              pendingThinking += chunk.delta
+              flushDelta(false)
+            } else if (chunk.type === "thinking_signature") {
+              resThinkingSignature = chunk.isDelta
+                ? resThinkingSignature + chunk.signature
+                : chunk.signature
+            } else if (chunk.type === "text") {
+              resContent += chunk.delta
+              pendingText += chunk.delta
+              flushDelta(false)
+            } else if (chunk.type === "tool_call_delta") {
+              const existing = byIdx.get(chunk.index) || {
+                id: chunk.id || generateId("call"),
+                name: chunk.name || "",
+                arguments: "",
+                thoughtSignature: chunk.thoughtSignature,
+              }
+              if (chunk.id) existing.id = chunk.id
+              if (chunk.name) existing.name = chunk.name
+              if (chunk.argumentsDelta) existing.arguments += chunk.argumentsDelta
+              if (chunk.thoughtSignature) existing.thoughtSignature = chunk.thoughtSignature
+              byIdx.set(chunk.index, existing)
+            }
+          }
+          flushDelta(true)
+          for (const [, tc] of Array.from(byIdx.entries()).sort((a, b) => a[0] - b[0])) {
+            if (tc.name) resToolCalls.push(tc)
+          }
+        } else {
+          const res = await this.router.dispatchChat(
+            auth,
+            {
+              model: subModel,
+              reasoningEffort: subEffort,
+              messages,
+              tools: subTools.length > 0 ? subTools : undefined,
+              stream: false,
+              sessionId: session.id,
+            },
+            "agent_session",
+            subAbort.signal
+          )
+          resContent = res.content || ""
+          resThinking = res.thinking || ""
+          resThinkingSignature = res.thinkingSignature || ""
+          resResolvedModel = res.resolvedModel
+          if (Array.isArray(res.toolCalls)) resToolCalls.push(...res.toolCalls)
+        }
+
+        if (resResolvedModel) {
+          resolvedSubModel = resResolvedModel
           this.subagentHub.updateRunProgress(session.id, subagentId, { model: resolvedSubModel })
         }
-        finalReport = (res.content || "").trim()
-        const calls = res.toolCalls || []
+        finalReport = resContent.trim()
+        const calls = resToolCalls
         messages.push({
           role: "assistant",
-          content: res.content || "",
-          thinking: res.thinking,
-          thinkingSignature: res.thinkingSignature,
+          content: resContent,
+          thinking: resThinking || undefined,
+          thinkingSignature: resThinkingSignature || undefined,
           toolCalls: calls.length > 0 ? calls : undefined,
         })
-        this.subagentHub.appendTranscript(session.id, subagentId, {
+        emitTranscriptEntry({
           role: "assistant",
-          content: res.content || "",
+          content: resContent,
+          ...(resThinking.trim() ? { thinking: resThinking } : {}),
           toolCalls: calls.map((tc) => ({
             id: tc.id,
             name: tc.name,
@@ -7465,7 +7741,7 @@ export class AgentSessionRunner {
               toolName: tc.name,
               content: errStr,
             })
-            this.subagentHub.appendTranscript(session.id, subagentId, {
+            emitTranscriptEntry({
               role: "tool",
               toolName: tc.name,
               content: errStr,
@@ -7486,7 +7762,7 @@ export class AgentSessionRunner {
                 tc.id,
                 tc.name,
                 parsedArgs,
-                opts.signal,
+                subAbort.signal,
                 {
                   activePlugins: opts.activePlugins,
                   isSubagent: true,
@@ -7508,7 +7784,7 @@ export class AgentSessionRunner {
             toolName: tc.name,
             content: trimmedOut,
           })
-          this.subagentHub.appendTranscript(session.id, subagentId, {
+          emitTranscriptEntry({
             role: "tool",
             toolName: tc.name,
             content: trimmedOut,
@@ -7516,7 +7792,11 @@ export class AgentSessionRunner {
         }
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
+      const msg = subAbort.signal.aborted
+        ? "Остановлено пользователем"
+        : err instanceof Error
+          ? err.message
+          : String(err)
       this.subagentHub.updateRunProgress(session.id, subagentId, {
         status: "error",
         step: stepsDone,
@@ -7554,15 +7834,22 @@ export class AgentSessionRunner {
         report: finalReport,
         error: msg,
       }
+    } finally {
+      this.activeSubagentAborts.delete(abortKey)
+      if (opts.signal) {
+        opts.signal.removeEventListener("abort", onParentAbort)
+      }
     }
 
     const reportText = finalReport.slice(0, 16_000) || "(subagent completed without text summary)"
     const durationMs = Date.now() - startedAt
+    const finishedAt = new Date().toISOString()
     this.subagentHub.updateRunProgress(session.id, subagentId, {
       status: "completed",
       step: stepsDone,
       model: resolvedSubModel,
       summary: reportText.slice(0, 2000),
+      finishedAt,
     })
     this.bus.publish({
       type: "session.subagent",
@@ -7579,6 +7866,8 @@ export class AgentSessionRunner {
         step: stepsDone,
         maxSteps,
         durationMs,
+        finishedAt,
+        summary: reportText.slice(0, 2000),
         reportPreview: reportText.slice(0, 300),
       },
     })

@@ -493,9 +493,16 @@ export class PluginManager {
 
   async installPlugin(
     bundle: PluginImportBundle,
-    opts: { userId: string | null; isShared: boolean; source?: PluginSource; sourceUrl?: string }
+    opts: { userId: string | null; isShared: boolean; source?: PluginSource; sourceUrl?: string; actorRole?: "admin" | "user" }
   ): Promise<InstalledPlugin> {
     const norm = normalizePluginImportBundle(bundle)
+    if (
+      opts.actorRole === "user" &&
+      (norm.runtime === "server" || norm.runtime === "cross-platform") &&
+      !this.database.getSettings().allowUserServerPlugins
+    ) {
+      throw new Error("Серверные плагины отключены администратором (allowUserServerPlugins=false)")
+    }
     const now = new Date().toISOString()
 
     // Upsert if the same owner already installed a plugin with the same slug
@@ -955,7 +962,7 @@ export class PluginManager {
    */
   async importFromGitHub(
     repoInput: string,
-    opts: { userId: string | null; isShared: boolean; ref?: string }
+    opts: { userId: string | null; isShared: boolean; ref?: string; actorRole?: "admin" | "user" }
   ): Promise<InstalledPlugin> {
     const spec = parseGitHubRepoSpec(repoInput)
     if (!spec) {
@@ -1093,6 +1100,7 @@ export class PluginManager {
         isShared: opts.isShared,
         source: "github",
         sourceUrl,
+        actorRole: opts.actorRole,
       }
     )
   }

@@ -247,6 +247,7 @@ describe("Universal Lessgravity Plugin Platform v2 (Scopes, Runtimes, Workers & 
     const dir = mkTempDir("lg-plg-worker-")
     const bundle = await createTestBundle(dir)
     try {
+      await bundle.database.updateSettings({ allowUserServerPlugins: true })
       const alice = await createUserAndKey(bundle, "alice_bot")
       const bob = await createUserAndKey(bundle, "bob_bot")
 
@@ -444,6 +445,7 @@ export default {
 
     const bundle = await createTestBundle(dir)
     try {
+      await bundle.database.updateSettings({ allowUserServerPlugins: true })
       const alice = await createUserAndKey(bundle, "alice_mw")
       const bob = await createUserAndKey(bundle, "bob_mw")
 

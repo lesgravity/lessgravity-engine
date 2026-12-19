@@ -182,6 +182,7 @@ export class PcBridgeHub {
     meta?: { engineOrigin?: string | null; serverUrl?: string | null }
   ): void {
     let registeredClientId: string | null = null
+    let registeredClientKey: string | null = null
 
     socket.on("message", (raw) => {
       try {
@@ -189,6 +190,7 @@ export class PcBridgeHub {
         if (msg.type === "register") {
           const clientId = String(msg.clientId || generateId("pc"))
           registeredClientId = clientId
+          registeredClientKey = `${userId}:${clientId}`
           const now = new Date().toISOString()
           const verifiedServerUrl =
             normalizeVerifiedServerUrl(msg.serverUrl) ?? normalizeVerifiedServerUrl(meta?.serverUrl)
@@ -207,7 +209,7 @@ export class PcBridgeHub {
             lastHeartbeatAt: now,
             socket,
           }
-          this.clients.set(clientId, client)
+          this.clients.set(registeredClientKey!, client)
           this.invalidateHarnessCache(userId)
           this.bus.publish({
             type: "pc_bridge.status",
@@ -218,7 +220,7 @@ export class PcBridgeHub {
         }
 
         if (msg.type === "heartbeat" && registeredClientId) {
-          const c = this.clients.get(registeredClientId)
+          const c = this.clients.get(registeredClientKey || registeredClientId)
           if (c) c.lastHeartbeatAt = new Date().toISOString()
           return
         }
@@ -256,7 +258,7 @@ export class PcBridgeHub {
         if (msg.type === "tool_result" && (msg.requestId || msg.reqId)) {
           const reqId = String(msg.requestId || msg.reqId)
           const waiter = this.rpcWaiters.get(reqId)
-          if (waiter) {
+          if (waiter && (!waiter.socket || waiter.socket === socket)) {
             clearTimeout(waiter.timer)
             this.rpcWaiters.delete(reqId)
             waiter.resolve({
@@ -296,8 +298,11 @@ export class PcBridgeHub {
           // already settled
         }
       }
-      if (registeredClientId) {
-        this.clients.delete(registeredClientId)
+      if (registeredClientKey) {
+        const current = this.clients.get(registeredClientKey)
+        if (current && current.socket === socket) {
+          this.clients.delete(registeredClientKey)
+        }
         this.invalidateHarnessCache(userId)
         this.bus.publish({
           type: "pc_bridge.status",

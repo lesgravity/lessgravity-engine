@@ -24,10 +24,27 @@ function resolveInstallOwnership(
   return { userId: isShared ? null : auth.userId, isShared }
 }
 
-function stripHeavyFiles(plugin: InstalledPlugin, includeFiles: boolean): InstalledPlugin {
-  if (includeFiles || !plugin.files) return plugin
-  const { files: _files, ...rest } = plugin
-  return rest
+function sanitizePluginForActor(
+  plugin: InstalledPlugin,
+  auth: { userId: string; role: "admin" | "user" },
+  includeFiles: boolean
+): InstalledPlugin {
+  const isOwnerOrAdmin = auth.role === "admin" || plugin.ownerUserId === auth.userId
+  const allowFiles = includeFiles && isOwnerOrAdmin
+  const base = allowFiles || !plugin.files ? plugin : (({ files: _files, ...rest }) => rest)(plugin)
+  if (isOwnerOrAdmin) return base
+  const safeMcp = Array.isArray(base.mcpServers)
+    ? base.mcpServers.map(({ env: _env, headers: _hdrs, ...restMcp }) => restMcp)
+    : undefined
+  const safeRuntimeStatus = base.runtimeStatus
+    ? (({ logsTail: _lt, pid: _pid, ...restSt }) => restSt)(base.runtimeStatus)
+    : undefined
+  return {
+    ...base,
+    settingsValues: {},
+    ...(safeRuntimeStatus ? { runtimeStatus: safeRuntimeStatus } : {}),
+    ...(safeMcp ? { mcpServers: safeMcp } : {}),
+  }
 }
 
 export function registerPluginRoutes(
@@ -81,7 +98,7 @@ export function registerPluginRoutes(
           }))
       )
     return {
-      plugins: list.map((p) => stripHeavyFiles(p, includeFiles)),
+      plugins: list.map((p) => sanitizePluginForActor(p, req.auth!, includeFiles)),
       activeSkills,
     }
   })
@@ -99,6 +116,7 @@ export function registerPluginRoutes(
         isShared,
         source: body.source || "local",
         sourceUrl: body.sourceUrl || "",
+        actorRole: auth.role,
       })
       await database.addAuditLog({
         actorUserId: auth.userId,
@@ -114,9 +132,12 @@ export function registerPluginRoutes(
         },
         ipAddress: req.ip,
       })
-      return { plugin: stripHeavyFiles(plugin, false) }
+      return { plugin: sanitizePluginForActor(plugin, auth, false) }
     } catch (err) {
-      return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+      const msg = err instanceof Error ? err.message : String(err)
+      return reply.code(/allowUserServerPlugins|отключены администратором/i.test(msg) ? 403 : 400).send({
+        error: { message: msg },
+      })
     }
   })
 
@@ -137,6 +158,7 @@ export function registerPluginRoutes(
         userId,
         isShared,
         ref: body.ref,
+        actorRole: auth.role,
       })
       await database.addAuditLog({
         actorUserId: auth.userId,
@@ -146,9 +168,12 @@ export function registerPluginRoutes(
         details: { repoUrl: body.repoUrl, slug: plugin.slug, scope: plugin.scope, runtime: plugin.runtime },
         ipAddress: req.ip,
       })
-      return { plugin: stripHeavyFiles(plugin, false) }
+      return { plugin: sanitizePluginForActor(plugin, auth, false) }
     } catch (err) {
-      return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+      const msg = err instanceof Error ? err.message : String(err)
+      return reply.code(/allowUserServerPlugins|отключены администратором/i.test(msg) ? 403 : 400).send({
+        error: { message: msg },
+      })
     }
   })
 
@@ -218,7 +243,7 @@ export function registerPluginRoutes(
         },
         ipAddress: req.ip,
       })
-      return { ...result, plugin: stripHeavyFiles(result.plugin, false) }
+      return { ...result, plugin: sanitizePluginForActor(result.plugin, req.auth!, false) }
     } catch (err) {
       return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
     }
@@ -229,7 +254,7 @@ export function registerPluginRoutes(
     const existing = await requirePluginAccess(req, reply, id, true, "Cannot edit another user's or shared plugin")
     if (!existing) return reply
     const updated = await plugins.updatePlugin(id, (req.body || {}) as never)
-    return { plugin: updated ? stripHeavyFiles(updated, false) : null }
+    return { plugin: updated ? sanitizePluginForActor(updated, req.auth!, false) : null }
   })
 
   /**
@@ -267,7 +292,7 @@ export function registerPluginRoutes(
     }
     const nextSkills = [...existing.skills.filter((s) => s.id !== skill.id), skill]
     const updated = await plugins.updatePlugin(id, { skills: nextSkills })
-    return { plugin: updated ? stripHeavyFiles(updated, false) : null, skill }
+    return { plugin: updated ? sanitizePluginForActor(updated, req.auth!, false) : null, skill }
   })
 
   // --- Server Runtime Lifecycle Controls (start / stop / restart / logs) ---
@@ -275,8 +300,11 @@ export function registerPluginRoutes(
     const { id } = req.params as { id: string }
     const existing = await requirePluginAccess(req, reply, id, false)
     if (!existing) return reply
-    const status = pluginRuntime ? pluginRuntime.getStatusForPlugin(existing) : { state: "idle", restarts: 0 }
+    const rawStatus = pluginRuntime ? pluginRuntime.getStatusForPlugin(existing) : { state: "idle", restarts: 0 }
     const canReadLogs = req.auth!.role === "admin" || existing.ownerUserId === req.auth!.userId
+    const status = canReadLogs
+      ? rawStatus
+      : (({ logsTail: _lt, pid: _pid, ...rest }) => rest)(rawStatus as unknown as Record<string, unknown>)
     return {
       status,
       logs: canReadLogs && pluginRuntime ? pluginRuntime.getLogs(id) : [],
@@ -287,6 +315,15 @@ export function registerPluginRoutes(
     const { id, action } = req.params as { id: string; action: string }
     const existing = await requirePluginAccess(req, reply, id, true)
     if (!existing) return reply
+    if (
+      req.auth!.role !== "admin" &&
+      (existing.runtime === "server" || existing.runtime === "cross-platform") &&
+      !database.getSettings().allowUserServerPlugins
+    ) {
+      return reply.code(403).send({
+        error: { message: "Серверные плагины отключены администратором (allowUserServerPlugins=false)" },
+      })
+    }
     if (!pluginRuntime) {
       return reply.code(503).send({ error: { message: "Plugin runtime host unavailable" } })
     }
@@ -313,8 +350,16 @@ export function registerPluginRoutes(
     if (!body.actionId?.trim()) {
       return reply.code(400).send({ error: { message: "actionId is required" } })
     }
+    const actionId = body.actionId.trim()
+    const actionDef = existing.manifest.ui?.actions?.find((a) => a.id === actionId) as
+      | { id: string; scope?: string }
+      | undefined
+    const isWriteOwner = req.auth!.role === "admin" || existing.ownerUserId === req.auth!.userId
+    if (!isWriteOwner && actionDef?.scope !== "user") {
+      return reply.code(403).send({ error: { message: "Forbidden: insufficient rights for plugin action" } })
+    }
     try {
-      const result = await pluginRuntime.invokeAction(existing, body.actionId.trim(), body.payload || {}, req.auth!)
+      const result = await pluginRuntime.invokeAction(existing, actionId, body.payload || {}, req.auth!)
       return { ok: true, result }
     } catch (err) {
       return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
@@ -343,6 +388,9 @@ export function registerPluginRoutes(
       const auth = await authService.authenticateToken(token)
       if (!auth) {
         return reply.code(401).send({ error: { message: "Authentication required" } })
+      }
+      if ((auth.gatewayOnly || auth.scopes.includes("gateway_only")) && !auth.scopes.includes("*")) {
+        return reply.code(403).send({ error: { message: "Forbidden for ephemeral gateway token" } })
       }
       if (declared.auth === "admin" && auth.role !== "admin") {
         return reply.code(403).send({ error: { message: "Admin role required" } })
@@ -393,6 +441,12 @@ export function registerPluginRoutes(
       return reply.code(404).send({
         error: { message: `Provider plugin '${plugin.slug}' does not expose ${req.method} ${subPath}` },
       })
+    }
+    if (declared.auth === "admin" && req.auth!.role !== "admin") {
+      return reply.code(403).send({ error: { message: "Admin role required" } })
+    }
+    if (declared.auth !== "public" && req.auth!.role !== "admin" && !req.auth!.quotas.canAddOwnAccounts) {
+      return reply.code(403).send({ error: { message: "Добавление собственных аккаунтов ограничено вашей ролью" } })
     }
     try {
       const res = await pluginRuntime.invokeHttpRoute(plugin, {

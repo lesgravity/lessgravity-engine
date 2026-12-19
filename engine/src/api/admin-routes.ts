@@ -149,6 +149,59 @@ export function registerAdminAndManagementRoutes(
 ): void {
   const { env, database, authService, accounts, oauth, proxies, router, pcBridge, sessions, bus } = deps
 
+  type AccountRow = Awaited<ReturnType<AccountManager["listVisibleAccounts"]>>[number]
+
+  async function sanitizeAccountForActor(acc: AccountRow, actorAuth: AuthContext) {
+    const sanitized = await accounts.sanitize(acc)
+    if (actorAuth.role === "admin" || acc.ownerUserId === actorAuth.userId) {
+      return sanitized
+    }
+    return {
+      ...sanitized,
+      label: `Общий аккаунт (${sanitized.provider})`,
+      email: "",
+      stickyProxyId: null,
+      stickyProxyName: null,
+      stickyCountry: null,
+      stickyCountryLocked: false,
+      proxyMode: "auto" as const,
+      proxyId: null,
+      lastError: sanitized.lastError ? "Ошибка провайдера" : "",
+      credentialSummary: {
+        hasApiKey: false,
+        hasAccessToken: false,
+        hasRefreshToken: false,
+        expiresAt: null,
+        baseUrl: "",
+        projectId: "",
+        secretHint: "",
+      },
+    }
+  }
+
+  async function validateProxyAssignment(
+    proxyId: unknown,
+    actorAuth: AuthContext
+  ): Promise<{ ok: true; proxyId: string | null } | { ok: false; status: number; message: string }> {
+    const clean = typeof proxyId === "string" ? proxyId.trim() : ""
+    if (!clean) return { ok: true, proxyId: null }
+    if (clean === "direct") {
+      return { ok: true, proxyId: null }
+    }
+    const existingProxy = await proxies.getProxyById(clean)
+    if (!existingProxy) {
+      return { ok: false, status: 404, message: `Proxy '${clean}' not found` }
+    }
+    if (actorAuth.role !== "admin" && existingProxy.ownerUserId !== actorAuth.userId) {
+      return {
+        ok: false,
+        status: 403,
+        message: "Forbidden: cannot bind global or another user's proxy",
+      }
+    }
+    return { ok: true, proxyId: existingProxy.id }
+  }
+
   // --- Auth Identity & Capabilities ---
   app.get("/api/auth/me", { preHandler: authService.requireAuth }, async (req) => {
     const auth = req.auth!
@@ -166,15 +219,21 @@ export function registerAdminAndManagementRoutes(
       server: {
         name: settings.serverName,
         version: ENGINE_VERSION,
-        database: database.getBackendInfo(),
-        isLocalDeploy: env.isLocalDeploy,
-        adminKeySource: auth.role === "admin" ? env.adminKeySource : undefined,
-        singbox: {
-          available: proxies.singbox.getStatus().available,
-          running: proxies.singbox.getStatus().running,
-        },
-        agentCore: await sessions.getRuntimeTelemetry(),
-        pcOnline: pcBridge.isPcOnlineForUser(auth.userId),
+        ...(auth.role === "admin"
+          ? {
+              database: database.getBackendInfo(),
+              isLocalDeploy: env.isLocalDeploy,
+              adminKeySource: env.adminKeySource,
+              singbox: {
+                available: proxies.singbox.getStatus().available,
+                running: proxies.singbox.getStatus().running,
+              },
+            }
+          : {}),
+        agentCore: await sessions.getRuntimeTelemetry(
+          auth.role === "admin" ? undefined : auth.userId
+        ),
+        pcOnline: auth.quotas.canUsePcBridge ? pcBridge.isPcOnlineForUser(auth.userId) : false,
       },
     }
   })
@@ -246,9 +305,14 @@ export function registerAdminAndManagementRoutes(
       req.auth!,
       query.userId
     )
+    const callerIsAdmin = req.auth!.role === "admin"
     const visibleAccounts = await accounts.listVisibleAccounts(auth)
     const models = await router.getUnifiedModelCatalog(auth)
-    const visibleProxies = await proxies.listProxies(strictLogUserId ? strictLogUserId : undefined, true)
+    const visibleProxies = callerIsAdmin
+      ? await proxies.listProxies(strictLogUserId ? strictLogUserId : undefined, true)
+      : auth.quotas.canManageOwnProxies
+        ? await proxies.listProxies(auth.userId, false)
+        : []
     const bestAccount = accounts.recommendBestAccount(visibleAccounts)
 
     // Group average quotas / API billing stats by provider
@@ -404,7 +468,9 @@ export function registerAdminAndManagementRoutes(
         pcOnline: pcBridge.isPcOnlineForUser(auth.userId),
         pendingPcApprovals: (await pcBridge.listApprovals(auth.userId, auth.role === "admin", "pending")).length,
       },
-      bestRecommendedAccount: bestAccount ? await accounts.sanitize(bestAccount) : null,
+      bestRecommendedAccount: bestAccount
+        ? await sanitizeAccountForActor(bestAccount, req.auth!)
+        : null,
       providerStats: cleanProviderStats,
       stats24h: {
         requests: Number(stats24h?.requests || 0),
@@ -417,8 +483,10 @@ export function registerAdminAndManagementRoutes(
         avgLatencyMs: Math.round(Number(stats24h?.avg_latency_ms || 0)),
       },
       fxRates: pricingRegistry.getFxRates(),
-      singbox: proxies.singbox.getStatus(),
-      agentCore: await sessions.getRuntimeTelemetry(),
+      ...(req.auth!.role === "admin" ? { singbox: proxies.singbox.getStatus() } : {}),
+      agentCore: await sessions.getRuntimeTelemetry(
+        strictLogUserId ?? (req.auth!.role === "admin" ? undefined : auth.userId)
+      ),
     }
   })
 
@@ -432,7 +500,7 @@ export function registerAdminAndManagementRoutes(
     const visible = await accounts.listVisibleAccounts(req.auth!)
     const best = accounts.recommendBestAccount(visible)
     return {
-      accounts: await Promise.all(visible.map((a) => accounts.sanitize(a))),
+      accounts: await Promise.all(visible.map((a) => sanitizeAccountForActor(a, req.auth!))),
       recommendedId: best?.id || null,
     }
   })
@@ -708,7 +776,7 @@ export function registerAdminAndManagementRoutes(
     }
 
     const stats = await Promise.all(visible.map(async (acc) => {
-      const sanitized = await accounts.sanitize(acc)
+      const sanitized = await sanitizeAccountForActor(acc, req.auth!)
       const d24 = by24h.get(acc.id)
       const d7 = by7d.get(acc.id)
       const windows: Array<{
@@ -742,8 +810,8 @@ export function registerAdminAndManagementRoutes(
       const nativeCurrency = sanitized.billing?.balanceCurrency || "USD"
       return {
         id: acc.id,
-        label: acc.label,
-        email: acc.email,
+        label: sanitized.label,
+        email: sanitized.email,
         provider: acc.provider,
         authType: acc.authType,
         tier: acc.tier,
@@ -752,8 +820,8 @@ export function registerAdminAndManagementRoutes(
         healthStatus: acc.healthStatus,
         cooldownUntil: acc.cooldownUntil,
         lastUsedAt: acc.lastUsedAt,
-        lastError: acc.lastError,
-        subscriptionName: acc.quota.subscriptionName || null,
+        lastError: sanitized.lastError,
+        subscriptionName: sanitized.subscriptionName || null,
         billing: sanitized.billing || null,
         quota: {
           overallRemainingPct: Number(acc.quota.overallRemainingPct ?? 0),
@@ -977,7 +1045,7 @@ export function registerAdminAndManagementRoutes(
     return {
       generatedAt: new Date().toISOString(),
       fxRates: pricingRegistry.getFxRates(),
-      sweep: accounts.getQuotaSweepStatus(),
+      ...(req.auth!.role === "admin" ? { sweep: accounts.getQuotaSweepStatus() } : {}),
       settings: {
         quotaPollIntervalSec: Number(settings.quotaPollIntervalSec) || 300,
         autoQuotaRefreshEnabled: settings.autoQuotaRefreshEnabled !== false,
@@ -1040,6 +1108,11 @@ export function registerAdminAndManagementRoutes(
     const isShared = auth.role === "admin" ? body.isShared !== false : false
     const ownerUserId = auth.role === "admin" && isShared ? null : auth.userId
 
+    const proxyCheck = await validateProxyAssignment(body.proxyId, auth)
+    if (!proxyCheck.ok) {
+      return reply.code(proxyCheck.status).send({ error: { message: proxyCheck.message } })
+    }
+
     const created = await accounts.createAccount({
       ownerUserId,
       isShared,
@@ -1057,7 +1130,7 @@ export function registerAdminAndManagementRoutes(
             }
           : undefined,
       proxyMode: (body.proxyMode as never) || "auto",
-      proxyId: body.proxyId ? String(body.proxyId) : null,
+      proxyId: proxyCheck.proxyId,
       models: Array.isArray(body.models) ? body.models.map(String) : undefined,
       priority: typeof body.priority === "number" ? body.priority : undefined,
       weight: typeof body.weight === "number" ? body.weight : 100,
@@ -1094,6 +1167,19 @@ export function registerAdminAndManagementRoutes(
       return reply.code(403).send({ error: { message: "Cannot edit another user's account" } })
     }
     const body = { ...((req.body || {}) as Record<string, unknown>) }
+    if (body.proxyId !== undefined) {
+      const proxyCheck = await validateProxyAssignment(body.proxyId, req.auth!)
+      if (!proxyCheck.ok) {
+        return reply.code(proxyCheck.status).send({ error: { message: proxyCheck.message } })
+      }
+      body.proxyId = proxyCheck.proxyId
+    }
+    if (body.stickyProxyId !== undefined) {
+      const stickyCheck = await validateProxyAssignment(body.stickyProxyId, req.auth!)
+      if (!stickyCheck.ok) {
+        return reply.code(stickyCheck.status).send({ error: { message: stickyCheck.message } })
+      }
+    }
     if (req.auth!.role !== "admin") {
       delete body.isShared
       delete body.ownerUserId
@@ -1101,7 +1187,7 @@ export function registerAdminAndManagementRoutes(
       body.ownerUserId = body.isShared ? null : req.auth!.userId
     }
     const updated = await accounts.updateAccount(id, body as never)
-    return { account: updated ? await accounts.sanitize(updated) : null }
+    return { account: updated ? await sanitizeAccountForActor(updated, req.auth!) : null }
   })
 
   app.delete("/api/accounts/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
@@ -1127,18 +1213,18 @@ export function registerAdminAndManagementRoutes(
     const { id } = req.params as { id: string }
     const existing = await accounts.getById(id)
     if (!existing) return reply.code(404).send({ error: { message: "Account not found" } })
-    const canRefresh =
-      auth.role === "admin" ||
-      existing.ownerUserId === auth.userId ||
-      (existing.isShared && existing.ownerUserId === null && auth.quotas.canUseSharedAccounts)
+    const canRefresh = auth.role === "admin" || existing.ownerUserId === auth.userId
     if (!canRefresh) {
-      return reply.code(403).send({ error: { message: "Cannot refresh another user's account" } })
+      return reply.code(403).send({ error: { message: "Cannot refresh another user's or shared account" } })
     }
     return await accounts.refreshAccountQuotaAndModels(id)
   })
 
   app.post("/api/accounts/refresh-all", { preHandler: authService.requireAuth }, async (req) => {
-    const visible = (await accounts.listVisibleAccounts(req.auth!)).filter((a) => a.enabled)
+    const auth = req.auth!
+    const visible = (await accounts.listVisibleAccounts(auth)).filter(
+      (a) => a.enabled && (auth.role === "admin" || a.ownerUserId === auth.userId)
+    )
     const results = []
     for (const acc of visible) {
       results.push(await accounts.refreshAccountQuotaAndModels(acc.id))
@@ -1146,8 +1232,11 @@ export function registerAdminAndManagementRoutes(
     return { refreshed: results.length, results }
   })
 
-  app.post("/api/accounts/discover-local", { preHandler: authService.requireAuth }, async (req) => {
+  app.post("/api/accounts/discover-local", { preHandler: authService.requireAuth }, async (req, reply) => {
     const auth = req.auth!
+    if (auth.role !== "admin" && !auth.quotas.canAddOwnAccounts) {
+      return reply.code(403).send({ error: { message: "Your API key cannot add custom accounts" } })
+    }
     const body = (req.body || {}) as {
       extraUrls?: string[]
       extraPorts?: number[]
@@ -1240,23 +1329,34 @@ export function registerAdminAndManagementRoutes(
     )
     const timeoutMs = typeof body.timeoutMs === "number" ? body.timeoutMs : undefined
 
-    // Run Engine host/Docker scan and PC Bridge RPC scan in parallel
+    // Only admins scan Engine host/Docker network; regular users only scan their own connected PC Bridge
+    const allowServerScan = auth.role === "admin"
+    const emptyEngineScan = {
+      servers: [] as DiscoveredLocalApiServer[],
+      scannedHosts: [] as string[],
+      scannedPorts: [] as number[],
+      runningInDocker: false,
+    }
     const [enginePass1, pcBridgeResult] = await Promise.all([
-      discoverLocalApiServers({
-        extraUrls: requestExtraUrls.length > 0 ? requestExtraUrls : undefined,
-        extraPorts: seedPorts.length > 0 ? seedPorts : undefined,
-        excludePorts,
-        extraHosts: requestPcLanIps.length > 0 ? requestPcLanIps : undefined,
-        existingAccounts,
-        timeoutMs,
-      }),
-      pcBridge
-        .scanLocalApisOnPc(auth.userId, {
-          extraPorts: requestExtraPorts.length > 0 ? requestExtraPorts : undefined,
-          extraUrls: requestExtraUrls.length > 0 ? requestExtraUrls : undefined,
-          timeoutMs,
-        })
-        .catch(() => null),
+      allowServerScan
+        ? discoverLocalApiServers({
+            extraUrls: requestExtraUrls.length > 0 ? requestExtraUrls : undefined,
+            extraPorts: seedPorts.length > 0 ? seedPorts : undefined,
+            excludePorts,
+            extraHosts: requestPcLanIps.length > 0 ? requestPcLanIps : undefined,
+            existingAccounts,
+            timeoutMs,
+          })
+        : Promise.resolve(emptyEngineScan),
+      auth.role === "admin" || auth.quotas.canUsePcBridge
+        ? pcBridge
+            .scanLocalApisOnPc(auth.userId, {
+              extraPorts: requestExtraPorts.length > 0 ? requestExtraPorts : undefined,
+              extraUrls: requestExtraUrls.length > 0 ? requestExtraUrls : undefined,
+              timeoutMs,
+            })
+            .catch(() => null)
+        : Promise.resolve(null),
     ])
 
     const pcBridgeServers = (pcBridgeResult?.servers || [])
@@ -1288,7 +1388,7 @@ export function registerAdminAndManagementRoutes(
     )
 
     let enginePass2: Awaited<ReturnType<typeof discoverLocalApiServers>> | null = null
-    if (newPortsForPass2.length > 0 || (newLanIpsForPass2.length > 0 && allPcActivePorts.length > 0)) {
+    if (allowServerScan && (newPortsForPass2.length > 0 || (newLanIpsForPass2.length > 0 && allPcActivePorts.length > 0))) {
       const pcProcByPort = new Map<number, string>()
       for (const s of [...pcBridgeServers, ...requestPcServers]) {
         if (s.processName && !pcProcByPort.has(s.port)) pcProcByPort.set(s.port, s.processName)
@@ -1585,7 +1685,15 @@ export function registerAdminAndManagementRoutes(
 
         const equivKey = localEndpointEquivalenceKey(normalizedUrl)
         const existing = equivKey
-          ? visible.find((a) => localEndpointEquivalenceKey(a.credentials.baseUrl) === equivKey)
+          ? visible.find(
+              (a) =>
+                localEndpointEquivalenceKey(a.credentials.baseUrl) === equivKey &&
+                (auth.role === "admin"
+                  ? isShared
+                    ? !a.ownerUserId || a.ownerUserId === auth.userId
+                    : a.ownerUserId === auth.userId
+                  : a.ownerUserId === auth.userId)
+            )
           : undefined
 
         if (existing) {
@@ -1674,14 +1782,21 @@ export function registerAdminAndManagementRoutes(
     )
     return {
       exportedAt: new Date().toISOString(),
-      accounts: await Promise.all(visible.map((a) => accounts.sanitize(a))),
+      accounts: await Promise.all(visible.map((a) => sanitizeAccountForActor(a, req.auth!))),
     }
   })
 
   // OAuth Start / Complete / Server Callback
   app.post("/api/accounts/oauth/start", { preHandler: authService.requireAuth }, async (req, reply) => {
     const auth = req.auth!
+    if (auth.role !== "admin" && !auth.quotas.canAddOwnAccounts) {
+      return reply.code(403).send({ error: { message: "Your API key cannot add custom accounts" } })
+    }
     const body = (req.body || {}) as Record<string, unknown>
+    const proxyCheck = await validateProxyAssignment(body.proxyId, auth)
+    if (!proxyCheck.ok) {
+      return reply.code(proxyCheck.status).send({ error: { message: proxyCheck.message } })
+    }
     try {
       const result = await oauth.startFlow({
         provider: String(body.provider || "antigravity") as ProviderId,
@@ -1689,7 +1804,7 @@ export function registerAdminAndManagementRoutes(
         isShared: auth.role === "admin" ? body.isShared !== false : false,
         label: body.label ? String(body.label) : undefined,
         proxyMode: body.proxyMode ? (String(body.proxyMode) as never) : undefined,
-        proxyId: body.proxyId ? String(body.proxyId) : null,
+        proxyId: proxyCheck.proxyId,
         proxyCountry: body.proxyCountry ? String(body.proxyCountry) : null,
         redirectUri: body.redirectUri ? String(body.redirectUri) : undefined,
         clientIdOverride: body.clientId ? String(body.clientId) : undefined,
@@ -1703,6 +1818,10 @@ export function registerAdminAndManagementRoutes(
   })
 
   app.post("/api/accounts/oauth/complete", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const auth = req.auth!
+    if (auth.role !== "admin" && !auth.quotas.canAddOwnAccounts) {
+      return reply.code(403).send({ error: { message: "Your API key cannot add custom accounts" } })
+    }
     const body = (req.body || {}) as { state?: string; code?: string; callbackUrl?: string }
     let state = body.state || ""
     let code = body.code || ""
@@ -1719,9 +1838,14 @@ export function registerAdminAndManagementRoutes(
       return reply.code(400).send({ error: { message: "Both state and authorization code are required" } })
     }
     try {
-      return await oauth.completeFlow({ state, code })
+      return await oauth.completeFlow({
+        state,
+        code,
+        actor: { userId: auth.userId, isAdmin: auth.role === "admin" },
+      })
     } catch (err) {
-      return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+      const msg = err instanceof Error ? err.message : String(err)
+      return reply.code(msg.includes("Forbidden") ? 403 : 400).send({ error: { message: msg } })
     }
   })
 
@@ -1750,18 +1874,25 @@ export function registerAdminAndManagementRoutes(
   // GitHub Copilot 1-Click Device Flow
   app.post("/api/accounts/oauth/device/start", { preHandler: authService.requireAuth }, async (req, reply) => {
     const auth = req.auth!
+    if (auth.role !== "admin" && !auth.quotas.canAddOwnAccounts) {
+      return reply.code(403).send({ error: { message: "Your API key cannot add custom accounts" } })
+    }
     const body = (req.body || {}) as {
       isShared?: boolean
       proxyMode?: "auto" | "direct" | "specific" | "pool"
       proxyId?: string | null
       proxyCountry?: string | null
     }
+    const proxyCheck = await validateProxyAssignment(body.proxyId, auth)
+    if (!proxyCheck.ok) {
+      return reply.code(proxyCheck.status).send({ error: { message: proxyCheck.message } })
+    }
     try {
       return await oauth.startCopilotDeviceFlow({
         userId: auth.userId,
         isShared: auth.role === "admin" ? body.isShared !== false : false,
         proxyMode: body.proxyMode,
-        proxyId: body.proxyId ?? null,
+        proxyId: proxyCheck.proxyId,
         proxyCountry: body.proxyCountry ?? null,
       })
     } catch (err) {
@@ -1770,20 +1901,31 @@ export function registerAdminAndManagementRoutes(
   })
 
   app.post("/api/accounts/oauth/device/poll", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const auth = req.auth!
+    if (auth.role !== "admin" && !auth.quotas.canAddOwnAccounts) {
+      return reply.code(403).send({ error: { message: "Your API key cannot add custom accounts" } })
+    }
     const body = (req.body || {}) as { deviceCode?: string }
     if (!body.deviceCode) {
       return reply.code(400).send({ error: { message: "deviceCode is required" } })
     }
     try {
-      return await oauth.pollCopilotDeviceFlow(body.deviceCode)
+      return await oauth.pollCopilotDeviceFlow(body.deviceCode, {
+        userId: auth.userId,
+        isAdmin: auth.role === "admin",
+      })
     } catch (err) {
-      return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+      const msg = err instanceof Error ? err.message : String(err)
+      return reply.code(msg.includes("Forbidden") ? 403 : 400).send({ error: { message: msg } })
     }
   })
 
   // ZCode (Z.ai) 1-Click Browser OAuth Polling Flow
   app.post("/api/accounts/oauth/zcode/start", { preHandler: authService.requireAuth }, async (req, reply) => {
     const auth = req.auth!
+    if (auth.role !== "admin" && !auth.quotas.canAddOwnAccounts) {
+      return reply.code(403).send({ error: { message: "Your API key cannot add custom accounts" } })
+    }
     const body = (req.body || {}) as {
       isShared?: boolean
       zcodeProvider?: "zai" | "bigmodel"
@@ -1791,13 +1933,17 @@ export function registerAdminAndManagementRoutes(
       proxyId?: string | null
       proxyCountry?: string | null
     }
+    const proxyCheck = await validateProxyAssignment(body.proxyId, auth)
+    if (!proxyCheck.ok) {
+      return reply.code(proxyCheck.status).send({ error: { message: proxyCheck.message } })
+    }
     try {
       return await oauth.startZCodeOAuthFlow({
         userId: auth.userId,
         isShared: auth.role === "admin" ? body.isShared !== false : false,
         zcodeProvider: body.zcodeProvider,
         proxyMode: body.proxyMode,
-        proxyId: body.proxyId ?? null,
+        proxyId: proxyCheck.proxyId,
         proxyCountry: body.proxyCountry ?? null,
       })
     } catch (err) {
@@ -1806,35 +1952,40 @@ export function registerAdminAndManagementRoutes(
   })
 
   app.post("/api/accounts/oauth/zcode/poll", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const auth = req.auth!
+    if (auth.role !== "admin" && !auth.quotas.canAddOwnAccounts) {
+      return reply.code(403).send({ error: { message: "Your API key cannot add custom accounts" } })
+    }
     const body = (req.body || {}) as { flowId?: string }
     if (!body.flowId) {
       return reply.code(400).send({ error: { message: "flowId is required" } })
     }
     try {
-      return await oauth.pollZCodeOAuthFlow(body.flowId)
+      return await oauth.pollZCodeOAuthFlow(body.flowId, {
+        userId: auth.userId,
+        isAdmin: auth.role === "admin",
+      })
     } catch (err) {
-      return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+      const msg = err instanceof Error ? err.message : String(err)
+      return reply.code(msg.includes("Forbidden") ? 403 : 400).send({ error: { message: msg } })
     }
   })
 
   // --- Proxies, Subscriptions, sing-box, Bypass Rules & DoH ---
   app.get("/api/proxies", { preHandler: authService.requireAuth }, async (req) => {
     const auth = req.auth!
-    const list = await proxies.listProxies(auth.role === "admin" ? undefined : auth.userId, true)
-    const rawSubs = await proxies.listSubscriptions()
-    const subscriptions =
-      auth.role === "admin"
-        ? rawSubs
-        : rawSubs.map((s) => ({
-            id: s.id,
-            name: s.name,
-            url: "",
-            autoUpdateMinutes: s.autoUpdateMinutes,
-            enabled: s.enabled,
-            lastSyncedAt: s.lastSyncedAt,
-            lastError: "",
-            nodeCount: s.nodeCount,
-          }))
+    if (auth.role !== "admin") {
+      if (!auth.quotas.canManageOwnProxies) {
+        return { proxies: [], subscriptions: [] }
+      }
+      const ownList = await proxies.listProxies(auth.userId, false)
+      return {
+        proxies: ownList.map((p) => proxies.sanitizeProxy(p)),
+        subscriptions: [],
+      }
+    }
+    const list = await proxies.listProxies(undefined, true)
+    const subscriptions = await proxies.listSubscriptions()
     const subscriptionHwid = await proxies.getOrCreateSubscriptionHwid()
     return {
       proxies: list.map((p) => proxies.sanitizeProxy(p)),
@@ -1919,6 +2070,9 @@ export function registerAdminAndManagementRoutes(
   })
 
   app.patch("/api/proxies/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
+    if (req.auth!.role !== "admin" && !req.auth!.quotas.canManageOwnProxies) {
+      return reply.code(403).send({ error: { message: "Forbidden: cannot manage proxies" } })
+    }
     const { id } = req.params as { id: string }
     const existing = await proxies.getProxyById(id)
     if (!existing) return reply.code(404).send({ error: { message: "Proxy not found" } })
@@ -1930,6 +2084,9 @@ export function registerAdminAndManagementRoutes(
   })
 
   app.delete("/api/proxies/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
+    if (req.auth!.role !== "admin" && !req.auth!.quotas.canManageOwnProxies) {
+      return reply.code(403).send({ error: { message: "Forbidden: cannot manage proxies" } })
+    }
     const { id } = req.params as { id: string }
     const existing = await proxies.getProxyById(id)
     if (!existing) return reply.code(404).send({ error: { message: "Proxy not found" } })
@@ -1942,18 +2099,21 @@ export function registerAdminAndManagementRoutes(
 
   app.post("/api/proxies/:id/probe", { preHandler: authService.requireAuth }, async (req, reply) => {
     const auth = req.auth!
+    if (auth.role !== "admin" && !auth.quotas.canManageOwnProxies) {
+      return reply.code(403).send({ error: { message: "Forbidden: cannot probe proxies" } })
+    }
     const { id } = req.params as { id: string }
     const body = (req.body || {}) as { canaryUrl?: string }
     const proxyId = id === "direct" ? null : id
 
-    if (proxyId !== null) {
+    if (proxyId === null) {
+      if (auth.role !== "admin") {
+        return reply.code(403).send({ error: { message: "Forbidden: cannot probe direct server egress" } })
+      }
+    } else {
       const existing = await proxies.getProxyById(proxyId)
       if (!existing) return reply.code(404).send({ error: { message: "Proxy not found" } })
-      if (
-        auth.role !== "admin" &&
-        existing.ownerUserId !== null &&
-        existing.ownerUserId !== auth.userId
-      ) {
+      if (auth.role !== "admin" && existing.ownerUserId !== auth.userId) {
         return reply.code(403).send({ error: { message: "Forbidden" } })
       }
     }
@@ -2026,7 +2186,7 @@ export function registerAdminAndManagementRoutes(
     return { singbox: proxies.singbox.getStatus() }
   })
 
-  app.post("/api/doh/test", { preHandler: authService.requireAuth }, async (req) => {
+  app.post("/api/doh/test", { preHandler: authService.requireAdmin }, async (req) => {
     const body = (req.body || {}) as { hostname?: string }
     const settings = database.getSettings()
     return await proxies.doh.resolve(body.hostname || "api.anthropic.com", {
@@ -2463,10 +2623,16 @@ export function registerAdminAndManagementRoutes(
 
   // --- Admin: Full Server Settings & Runtime Controls (no SSH needed!) ---
   app.get("/api/settings", { preHandler: authService.requireAuth }, async (req) => {
+    if (req.auth!.role !== "admin") {
+      return {
+        settings: database.getPublicSettingsSnapshot(),
+        canEdit: false,
+      }
+    }
     const settings = database.getSettings()
     return {
       settings,
-      canEdit: req.auth!.role === "admin",
+      canEdit: true,
       database: database.getBackendInfo(),
       singbox: proxies.singbox.getStatus(),
     }
@@ -2527,6 +2693,14 @@ export function registerAdminAndManagementRoutes(
       socket.close(4401, "Unauthorized")
       return
     }
+    if (
+      auth.gatewayOnly ||
+      auth.scopes.includes("gateway_only") ||
+      (auth.role !== "admin" && !auth.quotas.canManageOwnProxies)
+    ) {
+      socket.close(4403, "Forbidden: proxy tunnel permission required")
+      return
+    }
 
     const parsedUrl = new URL(req.url || "/ws/proxy-tunnel", "http://localhost")
     const hostParam = parsedUrl.searchParams.get("host") || ""
@@ -2540,6 +2714,20 @@ export function registerAdminAndManagementRoutes(
     const preferGoogleClean =
       parsedUrl.searchParams.get("preferGoogleClean") === "1" ||
       parsedUrl.searchParams.get("preferGoogleClean") === "true"
+
+    if (auth.role !== "admin") {
+      if (proxyMode === "direct" || proxyId === "direct") {
+        socket.close(4403, "Forbidden: direct server egress is admin-only")
+        return
+      }
+      if (proxyId) {
+        const ownedProxy = await proxies.getProxyById(proxyId)
+        if (!ownedProxy || ownedProxy.ownerUserId !== auth.userId) {
+          socket.close(4403, "Forbidden: proxy does not belong to current user")
+          return
+        }
+      }
+    }
 
     const targetCheck = validateTunnelTarget(hostParam, portParam)
     if (!targetCheck.ok) {

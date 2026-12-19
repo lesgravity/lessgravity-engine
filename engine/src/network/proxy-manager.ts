@@ -17,6 +17,7 @@ import { DohResolver } from "./doh.js"
 import { SmartDnsUnlocker } from "./smart-dns.js"
 import {
   detectCountryFromName,
+  isAutoRouterProxy,
   isSingboxProtocol,
   parseProxyUri,
   parseSubscriptionPayload,
@@ -55,6 +56,7 @@ export interface ProxyRecord {
   cooldownUntil: string | null
   lastCheckedAt: string | null
   lastError: string
+  isAutoRouter?: boolean
   createdAt: string
   updatedAt: string
 }
@@ -633,17 +635,22 @@ export class ProxyManager {
     } else if (provenTag === "smart_dns:auto") {
       this.proxyRequiresSmartDns.set(id, "proxy_smart")
     }
+    const name = String(row.name)
+    const country = String(row.country || "")
+    const tags = JSON.parse(String(row.tags_json || "[]")) as string[]
+    const subscriptionId = row.subscription_id ? String(row.subscription_id) : null
+    const isAutoRouter = isAutoRouterProxy({ name, country, tags, subscriptionId })
     return {
       id,
       ownerUserId: row.owner_user_id ? String(row.owner_user_id) : null,
-      name: String(row.name),
+      name,
       protocol: String(row.protocol) as ProxyProtocol,
       rawUri: this.vault.decryptSafe(String(row.raw_uri_enc || ""), ""),
       host: String(row.host || ""),
       port: Number(row.port || 0),
-      country: String(row.country || ""),
-      tags: JSON.parse(String(row.tags_json || "[]")),
-      subscriptionId: row.subscription_id ? String(row.subscription_id) : null,
+      country: isAutoRouter ? "" : country,
+      tags,
+      subscriptionId,
       localPort: row.local_port != null ? Number(row.local_port) : null,
       enabled: Boolean(row.enabled),
       healthStatus: String(row.health_status || "unchecked") as ProxyRecord["healthStatus"],
@@ -653,6 +660,7 @@ export class ProxyManager {
       cooldownUntil: row.cooldown_until ? String(row.cooldown_until) : null,
       lastCheckedAt: row.last_checked_at ? String(row.last_checked_at) : null,
       lastError: String(row.last_error || ""),
+      isAutoRouter,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     }
@@ -1023,7 +1031,13 @@ export class ProxyManager {
               e.port === node.port
           )
 
-        const country = node.country || detectCountryFromName(node.name) || match?.country || ""
+        const autoRouter = isAutoRouterProxy({ name: node.name, country: node.country, subscriptionId: id })
+        const country = autoRouter ? "" : node.country || detectCountryFromName(node.name) || match?.country || ""
+        const baseTags = new Set<string>(match?.tags?.length ? match.tags : ["subscription"])
+        baseTags.add("subscription")
+        if (autoRouter) baseTags.add("auto_router")
+        else baseTags.delete("auto_router")
+        const tagsJson = JSON.stringify(Array.from(baseTags))
         if (match) {
           claimedIds.add(match.id)
           // Reset health/cooldown when host, port, OR transport/REALITY keys changed (ignoring `#fragment`
@@ -1052,7 +1066,7 @@ export class ProxyManager {
           }
           await this.database.execute(
             `UPDATE proxies SET
-              name = ?, protocol = ?, raw_uri_enc = ?, host = ?, port = ?, country = ?,
+              name = ?, protocol = ?, raw_uri_enc = ?, host = ?, port = ?, country = ?, tags_json = ?,
               health_status = ?, verified_domains_json = ?, fail_count = ?, cooldown_until = ?,
               last_error = ?, updated_at = ?
              WHERE id = ?`,
@@ -1063,6 +1077,7 @@ export class ProxyManager {
               node.host,
               node.port,
               country,
+              tagsJson,
               configChanged ? "unchecked" : match.healthStatus,
               configChanged ? "{}" : JSON.stringify(match.verifiedDomains),
               configChanged ? 0 : match.failCount,
@@ -1078,7 +1093,7 @@ export class ProxyManager {
               id, owner_user_id, name, protocol, raw_uri_enc, host, port, country, tags_json,
               subscription_id, local_port, enabled, health_status, verified_domains_json,
               fail_count, created_at, updated_at
-            ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, '["subscription"]', ?, NULL, 1, 'unchecked', '{}', 0, ?, ?)`,
+            ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, 'unchecked', '{}', 0, ?, ?)`,
             [
               generateId("prx"),
               node.name,
@@ -1087,6 +1102,7 @@ export class ProxyManager {
               node.host,
               node.port,
               country,
+              tagsJson,
               id,
               now,
               now,
@@ -1168,6 +1184,7 @@ export class ProxyManager {
             const stale = !p.lastCheckedAt || now - Date.parse(p.lastCheckedAt) > 10 * 60_000
             return p.healthStatus === "unchecked" || stale
           })
+          .sort((a, b) => Number(isAutoRouterProxy(a)) - Number(isAutoRouterProxy(b)))
           .slice(0, options?.maxNodes ?? 60)
 
         if (targets.length === 0) return
@@ -1240,7 +1257,9 @@ export class ProxyManager {
         cooldownUntil: null,
       }
     }
-    const nextCountry = fresh.country || (/^[A-Z]{2}$/.test(country) ? country : "")
+    // NEVER overwrite an auto-router's empty country with a transient runtime trace country
+    const autoRouter = isAutoRouterProxy(fresh)
+    const nextCountry = autoRouter ? "" : fresh.country || (/^[A-Z]{2}$/.test(country) ? country : "")
     await this.database.execute(
       `UPDATE proxies SET
         country = ?, health_status = 'healthy', latency_ms = ?, verified_domains_json = ?,
@@ -1415,7 +1434,7 @@ export class ProxyManager {
       }
       // Software regional bypass works even in "direct" (no-VPN) mode when a verified Smart-DNS route is cached!
       const cachedSmart =
-        geoRestrictedTarget && parsed.protocol === "https:"
+        settings.smartDnsBypassEnabled !== false && geoRestrictedTarget && parsed.protocol === "https:"
           ? this.smartDns.getCachedAddresses(hostname)
           : []
       return {
@@ -1429,8 +1448,13 @@ export class ProxyManager {
       }
     }
 
+    const avoidAutoRouters = settings.avoidAutoRouterProxies !== false
+
     if (options?.preferredProxyMode === "specific" && options.preferredProxyId) {
       const bound = await this.getProxyById(options.preferredProxyId)
+      if (bound && options.ownerUserId && bound.ownerUserId !== null && bound.ownerUserId !== options.ownerUserId) {
+        throw new Error("Forbidden: выбранный прокси принадлежит другому пользователю")
+      }
       if (bound && bound.enabled && !excluded.has(bound.id)) {
         if (ipGuard.isBlocked(bound)) {
           const dupIp = this.getKnownExitIp(bound)
@@ -1445,6 +1469,9 @@ export class ProxyManager {
 
     if (options?.preferredProxyMode === "auto" && options.stickyProxyId && !excluded.has(options.stickyProxyId)) {
       const pinned = await this.getProxyById(options.stickyProxyId)
+      const pinnedOwnedOrGlobal =
+        !pinned || !options.ownerUserId || pinned.ownerUserId === null || pinned.ownerUserId === options.ownerUserId
+      const pinnedAutoBlocked = Boolean(avoidAutoRouters && pinned && isAutoRouterProxy(pinned))
       const pinnedCountry = pinned ? (pinned.country || detectCountryFromName(pinned.name)).trim().toUpperCase() : ""
       const wrongLockedCountry = Boolean(strictCountry && pinnedCountry && pinnedCountry !== stickyCountry)
       const restrictedSticky = Boolean(geoRestrictedTarget && pinnedCountry && RESTRICTED_ORIGIN_COUNTRIES.has(pinnedCountry))
@@ -1453,6 +1480,8 @@ export class ProxyManager {
       const domainCooled = Boolean(dc?.cooldownUntil && !isNonTransportStatus && Date.parse(dc.cooldownUntil) > nowMs)
       const pinnedAlive =
         pinned &&
+        pinnedOwnedOrGlobal &&
+        !pinnedAutoBlocked &&
         pinned.enabled &&
         pinned.healthStatus !== "blocked" &&
         !ipGuard.isBlocked(pinned) &&
@@ -1550,6 +1579,7 @@ export class ProxyManager {
           if (p.healthStatus === "degraded" || p.healthStatus === "blocked") return false
           if (p.cooldownUntil && new Date(p.cooldownUntil).getTime() > now) return false
           if (isSingboxProtocol(p.protocol) && !this.singbox.getStatus().running) return false
+          if (avoidAutoRouters && isAutoRouterProxy(p) && countryFilter) return false
           const pCountry = (p.country || detectCountryFromName(p.name)).trim().toUpperCase()
           if (countryFilter) {
             return Boolean(pCountry && pCountry === countryFilter)
@@ -1557,6 +1587,10 @@ export class ProxyManager {
           if (geoRestrictedTarget && pCountry && RESTRICTED_ORIGIN_COUNTRIES.has(pCountry)) return false
           return true
         })
+        if (avoidAutoRouters && !countryFilter) {
+          const nonAutoBenched = list.filter((p) => !isAutoRouterProxy(p))
+          if (nonAutoBenched.length > 0) list.splice(0, list.length, ...nonAutoBenched)
+        }
         if (list.length > 1) {
           const earliestExpiry = (p: ProxyRecord): number => {
             const times: number[] = []
@@ -1582,6 +1616,13 @@ export class ProxyManager {
         }
       }
 
+      if (avoidAutoRouters && allCandidates.length > 0) {
+        const nonAutoCandidates = allCandidates.filter((p) => !isAutoRouterProxy(p))
+        if (nonAutoCandidates.length > 0) {
+          allCandidates = nonAutoCandidates
+        }
+      }
+
       let candidates = allCandidates
       if (lockedPoolId && allCandidates.length > 0) {
         const inLockedPool = allCandidates.filter(matchesLockedPool)
@@ -1591,6 +1632,7 @@ export class ProxyManager {
         } else {
           // Locked pool has no healthy nodes left -> fail over to another pool with the SAME country!
           const sameCountryFallback = allCandidates.filter((p) => {
+            if (avoidAutoRouters && isAutoRouterProxy(p)) return false
             const c = (p.country || detectCountryFromName(p.name)).trim().toUpperCase()
             if (!c) return false
             if (stickyCountry && c === stickyCountry) return true
@@ -1602,6 +1644,7 @@ export class ProxyManager {
         // Stay strictly inside `stickyCountry` across ALL retry attempts while that country has
         // legally usable unique-IP proxies, so normal failovers NEVER hop countries unnecessarily!
         const sameCountryNodes = allCandidates.filter((p) => {
+          if (avoidAutoRouters && isAutoRouterProxy(p)) return false
           const c = (p.country || detectCountryFromName(p.name)).trim().toUpperCase()
           return Boolean(c && c === stickyCountry)
         })
@@ -1613,6 +1656,7 @@ export class ProxyManager {
           if (!this.getEffectiveProxyUrl(p)) return false
           if (isSingboxProtocol(p.protocol) && !this.singbox.getStatus().running) return false
           if (poolIpGuard.isBlocked(p)) return false
+          if (avoidAutoRouters && isAutoRouterProxy(p)) return false
           const c = (p.country || detectCountryFromName(p.name)).trim().toUpperCase()
           return Boolean(c && c === stickyCountry)
         })
@@ -1679,6 +1723,14 @@ export class ProxyManager {
               s += 3_500
             }
             // 3. Per-service IP isolation is already hard-enforced above via `poolIpGuard.isBlocked(p)`.
+            // 3b. Heavily penalize auto-routers / undeclared-country nodes when avoidAutoRouterProxies is active
+            if (avoidAutoRouters) {
+              if (isAutoRouterProxy(p)) {
+                s -= 15_000
+              } else if (!pCountry) {
+                s -= 2_000
+              }
+            }
             // 4. Deprioritize geo-blocked origin countries (RU/BY/CN/HK/IR) for Western AI APIs
             if (geoRestrictedTarget && pCountry && RESTRICTED_ORIGIN_COUNTRIES.has(pCountry)) {
               s -= 8_000
@@ -2067,7 +2119,7 @@ export class ProxyManager {
           .execute("UPDATE proxies SET verified_domains_json = ? WHERE id = ?", [JSON.stringify(nextVd), proxy.id])
           .catch(() => {})
       }
-      if (!proxy.country && /^[A-Z]{2}$/.test(exitCountry)) {
+      if (!proxy.country && !isAutoRouterProxy(proxy) && /^[A-Z]{2}$/.test(exitCountry)) {
         this.database
           .execute("UPDATE proxies SET country = ? WHERE id = ?", [exitCountry, proxy.id])
           .catch(() => {})
@@ -2612,7 +2664,10 @@ export class ProxyManager {
     triedExitIps: ReadonlySet<string>,
     maxBatch = 10
   ): Promise<ProxyRecord[]> {
-    const batch = candidates.slice(0, maxBatch)
+    const ordered = [...candidates].sort(
+      (a, b) => Number(isAutoRouterProxy(a)) - Number(isAutoRouterProxy(b))
+    )
+    const batch = ordered.slice(0, maxBatch)
     if (batch.length === 0) return []
     const live: Array<{ proxy: ProxyRecord; latencyMs: number; exitIp?: string }> = []
 
@@ -2632,8 +2687,18 @@ export class ProxyManager {
         if (trace.ok && trace.loc) {
           await this.persistProxyTraceHealthy(p, trace.ip, trace.loc, trace.latencyMs).catch(() => {})
           const exitCountry = trace.loc.toUpperCase()
+          const autoRouter = isAutoRouterProxy(p)
           if (!RESTRICTED_ORIGIN_COUNTRIES.has(exitCountry)) {
-            live.push({ proxy: { ...p, healthStatus: "healthy", latencyMs: trace.latencyMs, country: p.country || exitCountry }, latencyMs: trace.latencyMs, exitIp: trace.ip })
+            live.push({
+              proxy: {
+                ...p,
+                healthStatus: "healthy",
+                latencyMs: trace.latencyMs,
+                country: autoRouter ? "" : p.country || exitCountry,
+              },
+              latencyMs: trace.latencyMs,
+              exitIp: trace.ip,
+            })
           }
         } else {
           await this.recordProxyOutcome(p.id, "__liveness__", {
@@ -2669,7 +2734,7 @@ export class ProxyManager {
     isGoogleCloudCodeHost: boolean,
     blockedIps?: ReadonlySet<string>
   ): Promise<{ route: ResolvedRoute; smartIp: string; fbKey: string } | null> {
-    if (!route.proxy) return null
+    if (!route.proxy || this.database.getSettings().smartDnsBypassEnabled === false) return null
     const mode = this.proxyRequiresSmartDns.get(route.proxy.id)
     if (!mode) return null
     const hostLower = hostname.toLowerCase()
@@ -2788,7 +2853,13 @@ export class ProxyManager {
       blockedExitIps,
       attemptNumber,
     } = params
-    if (parsedUrl.protocol !== "https:" || options.signal?.aborted) return null
+    if (
+      parsedUrl.protocol !== "https:" ||
+      options.signal?.aborted ||
+      this.database.getSettings().smartDnsBypassEnabled === false
+    ) {
+      return null
+    }
 
     const originProxy = params.originProxy ?? route.proxy ?? null
     const hostLower = hostname.toLowerCase()
@@ -3343,7 +3414,8 @@ export class ProxyManager {
     }
 
     // Count unchecked sing-box/xray subscription nodes so we decide when to use fast parallel pre-probing
-    const uncheckedSingboxNodes = allEnabled.filter(
+    const avoidAutoRouters = this.database.getSettings().avoidAutoRouterProxies !== false
+    const allUncheckedSingbox = allEnabled.filter(
       (p) =>
         p.healthStatus === "unchecked" &&
         !triedProxyIds.has(p.id) &&
@@ -3352,6 +3424,8 @@ export class ProxyManager {
         Boolean(this.getEffectiveProxyUrl(p)) &&
         !(geoRestrictedTarget && p.country && RESTRICTED_ORIGIN_COUNTRIES.has(p.country.toUpperCase()))
     )
+    const nonAutoUnchecked = avoidAutoRouters ? allUncheckedSingbox.filter((p) => !isAutoRouterProxy(p)) : []
+    const uncheckedSingboxNodes = nonAutoUnchecked.length > 0 ? nonAutoUnchecked : allUncheckedSingbox
     const shouldBatchUnchecked = uncheckedSingboxNodes.length > 3
 
     // PHASE 1: Sticky / proven / known-healthy proxies (same-country first, then cross-country fallback
@@ -3604,7 +3678,12 @@ export class ProxyManager {
 
     // PHASE 3: Parallel bounded software Smart-DNS bypass (direct substituted IPv4 + carrier-SNI in <= 6.5s!)
     // Smart-DNS routes through external proxy IPs (never the blocked VPN IP or local server IP).
-    if (geoRestrictedTarget && parsedUrl.protocol === "https:" && !options.signal?.aborted) {
+    if (
+      this.database.getSettings().smartDnsBypassEnabled !== false &&
+      geoRestrictedTarget &&
+      parsedUrl.protocol === "https:" &&
+      !options.signal?.aborted
+    ) {
       options.onProgress?.({
         phase: "smart_dns",
         message: "Программный обход через Smart-DNS...",

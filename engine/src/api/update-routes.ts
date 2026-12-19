@@ -456,22 +456,31 @@ export function registerUpdateRoutes(
       serverUpdateAvailable,
       availableDesktopVersions: catalog.desktopReleases.slice(0, 15),
       availableEngineVersions: catalog.engineReleases.slice(0, 15),
-      serverAutoUpdateEnabled: settings.serverAutoUpdateEnabled !== false,
-      serverAutoUpdatePolicy:
-        settings.serverAutoUpdatePolicy ||
-        (settings.serverAutoUpdateEnabled === false ? "manual" : "incompatible_only"),
-      pinnedServerVersion: settings.pinnedServerVersion || "",
-      dockerImage: DOCKER_IMAGE,
-      isLocalDeploy: env.isLocalDeploy,
-      selfUpdateSupported,
-      bootId,
-      serverUpdateProgress: selfUpdater.getProgress(),
+      ...(req.auth?.role === "admin"
+        ? {
+            serverAutoUpdateEnabled: settings.serverAutoUpdateEnabled !== false,
+            serverAutoUpdatePolicy:
+              settings.serverAutoUpdatePolicy ||
+              (settings.serverAutoUpdateEnabled === false ? "manual" : "incompatible_only"),
+            pinnedServerVersion: settings.pinnedServerVersion || "",
+            dockerImage: DOCKER_IMAGE,
+            isLocalDeploy: env.isLocalDeploy,
+            selfUpdateSupported,
+            bootId,
+            serverUpdateProgress: selfUpdater.getProgress(),
+          }
+        : {}),
       checkedAt: new Date(catalog.fetchedAt).toISOString(),
       fetchError: catalog.error || null,
     }
   })
 
-  app.get("/api/updates/server-progress", { preHandler: authService.requireAuth }, async () => {
+  app.get("/api/updates/server-progress", { preHandler: authService.requireAuth }, async (req) => {
+    if (req.auth?.role !== "admin") {
+      return {
+        serverVersion: ENGINE_VERSION,
+      }
+    }
     const supported = await selfUpdater.isSupported()
     return {
       supported,

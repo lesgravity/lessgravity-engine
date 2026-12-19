@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import type { PcBridgeHub } from "../agent/pc-bridge.js"
 import type { AgentSessionRunner, SessionRecord } from "../agent/runner.js"
 import type { SandboxManager } from "../agent/sandbox.js"
+import type { EngineDatabase, ServerSettings } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
 import type { HarnessExecutionTarget, HarnessId } from "../harnesses/types.js"
 import type { AuthService } from "../security/auth.js"
@@ -53,9 +54,10 @@ export function registerSessionAndBridgeRoutes(
     sandbox: SandboxManager
     pcBridge: PcBridgeHub
     bus: EventBus
+    database?: EngineDatabase
   }
 ): void {
-  const { authService, sessions, sandbox, pcBridge, bus } = deps
+  const { authService, sessions, sandbox, pcBridge, bus, database } = deps
 
   async function requireOwnedSession(
     req: FastifyRequest,
@@ -156,7 +158,7 @@ export function registerSessionAndBridgeRoutes(
     }
   })
 
-  app.post("/api/sessions", { preHandler: authService.requireAuth }, async (req) => {
+  app.post("/api/sessions", { preHandler: authService.requireAuth }, async (req, reply) => {
     const body = (req.body || {}) as {
       title?: string
       projectId?: string | null
@@ -170,8 +172,13 @@ export function registerSessionAndBridgeRoutes(
       gitRepoUrl?: string
       gitBranch?: string
     }
-    const session = await sessions.createSession(req.auth!, body)
-    return { session }
+    try {
+      const session = await sessions.createSession(req.auth!, body)
+      return { session }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return reply.code(/Forbidden/i.test(msg) ? 403 : 400).send({ error: { message: msg } })
+    }
   })
 
   app.get("/api/sessions/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
@@ -196,15 +203,79 @@ export function registerSessionAndBridgeRoutes(
       pendingQuestion: sessions.getPendingQuestion(id),
       queue: await sessions.getQueuedMessages(id),
       terminals: sessions.terminals.listForSession(id),
+      subagents: sessions.listSessionSubagents(session),
       pcOnline: pcBridge.isPcOnlineForUser(session.userId),
     }
+  })
+
+  app.get("/api/sessions/:id/subagents", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
+    return sessions.listSessionSubagents(session)
+  })
+
+  app.get("/api/sessions/:id/subagents/:subagentId", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const { id, subagentId } = req.params as { id: string; subagentId: string }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
+    const detail = sessions.getSessionSubagent(session, subagentId)
+    if (!detail) {
+      return reply.code(404).send({ error: { message: "Subagent run not found" } })
+    }
+    return detail
+  })
+
+  app.post("/api/sessions/:id/subagents/:subagentId/stop", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const { id, subagentId } = req.params as { id: string; subagentId: string }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
+    return sessions.stopSessionSubagent(session, subagentId)
   })
 
   app.patch("/api/sessions/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
     const existing = await requireOwnedSession(req, reply, id)
     if (!existing) return
-    const updated = await sessions.updateSession(id, (req.body || {}) as never)
+    const rawBody = (req.body || {}) as Record<string, unknown>
+    const allowedPatch: Partial<{
+      title: string
+      projectId: string | null
+      model: string
+      runtime: HarnessId | "native"
+      harnessTarget: HarnessExecutionTarget
+      systemPrompt: string
+      permissionMode: "ask_always" | "ask_smart" | "full_access"
+      reasoningEffort: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | ""
+      workingDir: string
+    }> = {}
+    if (typeof rawBody.title === "string") allowedPatch.title = rawBody.title
+    if (rawBody.projectId === null || typeof rawBody.projectId === "string") allowedPatch.projectId = rawBody.projectId
+    if (typeof rawBody.model === "string") allowedPatch.model = rawBody.model
+    if (typeof rawBody.runtime === "string") allowedPatch.runtime = rawBody.runtime as HarnessId | "native"
+    if (rawBody.harnessTarget === "pc" || rawBody.harnessTarget === "sandbox") {
+      allowedPatch.harnessTarget = rawBody.harnessTarget
+    }
+    if (typeof rawBody.systemPrompt === "string") allowedPatch.systemPrompt = rawBody.systemPrompt
+    if (
+      rawBody.permissionMode === "ask_always" ||
+      rawBody.permissionMode === "ask_smart" ||
+      rawBody.permissionMode === "full_access"
+    ) {
+      allowedPatch.permissionMode = rawBody.permissionMode
+    }
+    if (typeof rawBody.reasoningEffort === "string") {
+      allowedPatch.reasoningEffort = rawBody.reasoningEffort as typeof allowedPatch.reasoningEffort
+    }
+    if (typeof rawBody.workingDir === "string") allowedPatch.workingDir = rawBody.workingDir
+
+    let updated: SessionRecord | null
+    try {
+      updated = await sessions.updateSession(id, allowedPatch, req.auth!)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return reply.code(/Forbidden/i.test(msg) ? 403 : 400).send({ error: { message: msg } })
+    }
     if (!updated) return { session: updated }
     let context: Awaited<ReturnType<typeof sessions.getContextStatus>> | undefined
     try {
@@ -638,6 +709,18 @@ export function registerSessionAndBridgeRoutes(
     if (!session) return
     const body = (req.body || {}) as { name?: string; target?: "sandbox" | "pc"; cwd?: string }
     const target = body.target === "pc" ? "pc" : "sandbox"
+    const auth = req.auth!
+    if (target === "sandbox" && auth.role !== "admin" && !auth.quotas.canUseSandbox) {
+      return reply.code(403).send({ error: { message: "Доступ к серверной песочнице ограничен вашей ролью" } })
+    }
+    if (target === "pc") {
+      if (auth.role !== "admin" && !auth.quotas.canUsePcBridge) {
+        return reply.code(403).send({ error: { message: "Доступ к PC Bridge ограничен вашей ролью" } })
+      }
+      if (database && !database.getSettings().allowPcBridge) {
+        return reply.code(403).send({ error: { message: "PC Bridge отключён на этом сервере" } })
+      }
+    }
     try {
       const { rootPath } = await sessions.getResolvedProjectRoot(session)
       const terminal = await sessions.terminals.openTerminal({
@@ -807,9 +890,62 @@ export function registerSessionAndBridgeRoutes(
 
     const unsubscribe = bus.subscribe((event) => {
       if (socket.readyState !== 1) return
-      const visible =
-        auth.role === "admin" || event.userId === null || event.userId === undefined || event.userId === auth.userId
+      const isAdmin = auth.role === "admin"
+      const visible = isAdmin || event.userId === null || event.userId === undefined || event.userId === auth.userId
       if (!visible) return
+      if (!isAdmin) {
+        if (event.type === "proxy.updated" && (event.userId === null || event.userId === undefined)) {
+          return
+        }
+        if (event.type === "settings.updated" && event.payload?.settings && typeof event.payload.settings === "object") {
+          const s = event.payload.settings as ServerSettings
+          socket.send(
+            JSON.stringify({
+              ...event,
+              payload: {
+                settings: database
+                  ? database.getPublicSettingsSnapshot()
+                  : {
+                      serverName: s.serverName,
+                      allowPcBridge: s.allowPcBridge,
+                      allowUserServerPlugins: s.allowUserServerPlugins,
+                      allowUserHarnesses: s.allowUserHarnesses,
+                      subagentsEnabled: s.subagentsEnabled,
+                      autoCompactEnabled: s.autoCompactEnabled,
+                      autoCompactAtPct: s.autoCompactAtPct,
+                      serverAutoUpdatePolicy: s.serverAutoUpdatePolicy,
+                    },
+              },
+            })
+          )
+          return
+        }
+        if (event.type === "harnesses.updated" && event.payload && typeof event.payload === "object") {
+          const rawP = event.payload as Record<string, unknown>
+          if (rawP.settings && typeof rawP.settings === "object") {
+            const { extraEnv: _env, customBinaryPath: _bin, ...safeSettings } = rawP.settings as Record<
+              string,
+              unknown
+            >
+            socket.send(JSON.stringify({ ...event, payload: { ...rawP, settings: safeSettings } }))
+            return
+          }
+        }
+        if (event.type === "account.updated" && (event.userId === null || event.userId === undefined)) {
+          if (!auth.quotas.canUseSharedAccounts) return
+          const rawAcc = event.payload?.account as Record<string, unknown> | undefined
+          if (rawAcc && typeof rawAcc === "object") {
+            const { email: _e, billing: _b, stickyExitIp: _ip, lastError: _le, ...safeAcc } = rawAcc
+            if (safeAcc.credentialSummary && typeof safeAcc.credentialSummary === "object") {
+              const cs = safeAcc.credentialSummary as Record<string, unknown>
+              const { secretHint: _sh, baseUrl: _bu, projectId: _pid, ...safeCs } = cs
+              safeAcc.credentialSummary = safeCs
+            }
+            socket.send(JSON.stringify({ ...event, payload: { ...event.payload, account: safeAcc } }))
+            return
+          }
+        }
+      }
       socket.send(JSON.stringify(event))
     })
 
