@@ -386,4 +386,190 @@ describe("Regional bypass (Smart-DNS, Cloudflare exit-trace, proven routes & fai
     assert.ok(parsedVerify.shortReason.includes("VALIDATION_REQUIRED"))
     assert.ok(parsedVerify.shortReason.includes("https://accounts.google.com/signin/continue?sarp=1"))
   })
+
+  it("accepts multi-/16 Smart-DNS egresses (sibling /16 outside Google blocks), ranks direct answers first, and tunnels CONNECT <smartDnsIp>:443 with authentic TLS SNI over the same proxy", async () => {
+    // 1) SmartDnsUnlocker must accept a dedicated Cloud Code /16 (31.58.216.201) even when
+    //    dns-ai.ru previously learned a different /16 (31.31.207.68) from chatgpt.com!
+    const smart = new SmartDnsUnlocker()
+    ;(
+      smart as unknown as {
+        learnedProxyIps: Map<string, { ips: Set<string>; updatedAt: number }>
+      }
+    ).learnedProxyIps.set("dns-ai.ru", { ips: new Set(["31.31.207.68"]), updatedAt: Date.now() })
+    ;(
+      smart as unknown as { queryReferenceIps: (domain: string) => Promise<string[]> }
+    ).queryReferenceIps = async () => ["172.217.113.4", "142.250.0.1", "172.217.0.1"]
+    let dnsRound = 0
+    ;(
+      smart as unknown as {
+        askProvider: (slot: { name: string }, domain: string) => Promise<string[]>
+      }
+    ).askProvider = async (slot) => {
+      if (slot.name === "dns-ai.ru") {
+        dnsRound++
+        return dnsRound === 1 ? ["31.58.216.201"] : ["31.58.216.202"]
+      }
+      return []
+    }
+    smart.probeSubstitutedEndpoint = async (_host, ip) => ({
+      reachable: true,
+      refused: false,
+      latencyMs: ip === "31.58.216.201" ? 180 : 120,
+    })
+
+    const discovered = await smart.resolveSubstitutedAddresses("daily-cloudcode-pa.googleapis.com")
+    assert.deepEqual(discovered, ["31.58.216.201"])
+
+    // If 31.58.216.201 gets refused at generation time, forceRefresh immediately discovers rotated 31.58.216.202
+    smart.feedback("daily-cloudcode-pa.googleapis.com", "31.58.216.201", false)
+    const rotated = await smart.resolveSubstitutedAddresses("daily-cloudcode-pa.googleapis.com", ["31.58.216.201"], {
+      forceRefresh: true,
+    })
+    assert.deepEqual(rotated, ["31.58.216.202"])
+
+    // Direct answer strictly outranks faster borrowed cross-domain IP
+    const epMap = (
+      smart as unknown as {
+        hostEndpoints: Map<
+          string,
+          Map<
+            string,
+            {
+              ip: string
+              provider: string
+              checkedAt: number
+              latencyMs: number
+              reachable: boolean
+              refused: boolean
+              proven: boolean
+              directAnswer?: boolean
+            }
+          >
+        >
+      }
+    ).hostEndpoints.get("daily-cloudcode-pa.googleapis.com")!
+    epMap.set("31.31.207.68", {
+      ip: "31.31.207.68",
+      provider: "dns-ai.ru",
+      checkedAt: Date.now(),
+      latencyMs: 10,
+      reachable: true,
+      refused: false,
+      proven: false,
+      directAnswer: false,
+    })
+    assert.equal(smart.getCachedAddresses("daily-cloudcode-pa.googleapis.com")[0], "31.58.216.202")
+
+    // 2) Wire-level check: when route.mode === "proxy" && route.smartDnsIp is set, ProxyManager sends
+    //    CONNECT <smartDnsIp>:443 through the user's proxy AND sets TLS SNI = daily-cloudcode-pa.googleapis.com!
+    const netMod = await import("node:net")
+    let observedConnectTarget = ""
+    let observedTlsSni = ""
+    const inspectProxy = netMod.createServer((socket) => {
+      let phase: "connect" | "tls" = "connect"
+      let buf = Buffer.alloc(0)
+      socket.on("data", (chunk) => {
+        buf = Buffer.concat([buf, chunk])
+        if (phase === "connect") {
+          const idx = buf.indexOf("\r\n\r\n")
+          if (idx === -1) return
+          const firstLine = buf.subarray(0, idx).toString("latin1").split("\r\n")[0] || ""
+          observedConnectTarget = firstLine.split(" ")[1] || ""
+          buf = buf.subarray(idx + 4)
+          phase = "tls"
+          socket.write("HTTP/1.1 200 Connection Established\r\n\r\n")
+        }
+        if (phase === "tls" && buf.length > 45) {
+          const ascii = buf.toString("latin1")
+          if (ascii.includes("generativelanguage.googleapis.com")) {
+            observedTlsSni = "generativelanguage.googleapis.com"
+          } else if (ascii.includes("daily-cloudcode-pa.googleapis.com")) {
+            observedTlsSni = "daily-cloudcode-pa.googleapis.com"
+          }
+          socket.destroy()
+        }
+      })
+    })
+    await new Promise<void>((r) => inspectProxy.listen(0, "127.0.0.1", r))
+    const inspectPort = (inspectProxy.address() as net.AddressInfo).port
+
+    const dataDir = mkdtempSync(join(tmpdir(), "lg-smartdns-proxy-wire-"))
+    dirsToClean.push(dataDir)
+    const env = makeTestEnv(dataDir)
+    const db = await EngineDatabase.create(env)
+    const vault = new CryptoVault(env.encryptionSecret)
+    const bus = new EventBus()
+    const proxies = new ProxyManager(env, db, vault, bus)
+    try {
+      const p = await proxies.addProxy({ name: "EE Soda Test", uri: `http://127.0.0.1:${inspectPort}`, country: "EE" })
+      await (
+        proxies as unknown as {
+          executeSingleRoutedFetch: (
+            url: string,
+            route: Record<string, unknown>,
+            opts: Record<string, unknown>
+          ) => Promise<unknown>
+        }
+      )
+        .executeSingleRoutedFetch(
+          "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+          {
+            mode: "proxy",
+            proxy: p,
+            effectiveProxyUrl: `http://127.0.0.1:${inspectPort}`,
+            forceIpv4: false,
+            dohEnabled: false,
+            matchedRule: null,
+            smartDnsIp: "31.58.216.201",
+          },
+          { method: "POST", body: "{}", timeoutMs: 3000, skipRecordOutcome: true }
+        )
+        .catch(() => {})
+
+      assert.equal(observedConnectTarget, "31.58.216.201:443")
+      assert.equal(observedTlsSni, "daily-cloudcode-pa.googleapis.com")
+
+      // 3) Wire-level check for proxy_carrier: CONNECT <smartDnsIp>:443 + TLS SNI = generativelanguage.googleapis.com!
+      observedConnectTarget = ""
+      observedTlsSni = ""
+      await (
+        proxies as unknown as {
+          executeSingleRoutedFetch: (
+            url: string,
+            route: Record<string, unknown>,
+            opts: Record<string, unknown>
+          ) => Promise<unknown>
+        }
+      )
+        .executeSingleRoutedFetch(
+          "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+          {
+            mode: "proxy",
+            proxy: p,
+            effectiveProxyUrl: `http://127.0.0.1:${inspectPort}`,
+            forceIpv4: false,
+            dohEnabled: false,
+            matchedRule: null,
+            smartDnsIp: "31.31.207.68",
+            carrierSni: "generativelanguage.googleapis.com",
+          },
+          { method: "POST", body: "{}", timeoutMs: 3000, skipRecordOutcome: true }
+        )
+        .catch(() => {})
+
+      assert.equal(observedConnectTarget, "31.31.207.68:443")
+      assert.equal(observedTlsSni, "generativelanguage.googleapis.com")
+
+      // 4) markProxyProven persists smart_dns:proxy_carrier and re-hydrates across restarts
+      await proxies.markProxyProven(p.id, "daily-cloudcode-pa.googleapis.com", 420, {
+        smartDnsBypass: "proxy_carrier",
+      })
+      const reloaded = await proxies.getProxyById(p.id)
+      assert.equal(reloaded?.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]?.blockedReason, "smart_dns:proxy_carrier")
+    } finally {
+      proxies.shutdown()
+      await db.close()
+      inspectProxy.close()
+    }
+  })
 })

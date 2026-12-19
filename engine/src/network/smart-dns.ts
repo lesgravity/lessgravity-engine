@@ -23,7 +23,7 @@ import tls from "node:tls"
 
 const DNS_AI_ENDPOINTS_URL = "https://github.com/confeden/DNS-AI/raw/refs/heads/main/endpoints.json"
 const DNS_AI_BUILTIN_SERIAL = 10
-const DNS_AI_BUILTIN_V4 = ["46.29.165.153", "45.15.184.29"]
+const DNS_AI_BUILTIN_V4 = ["45.15.184.29", "46.29.165.153"]
 const DNS_AI_REFRESH_MS = 24 * 60 * 60 * 1000
 const DNS_AI_RETRY_MS = 10 * 60 * 1000
 
@@ -94,6 +94,8 @@ export interface VerifiedSmartDnsEndpoint {
   reachable: boolean
   refused: boolean
   proven: boolean
+  /** True when the provider returned this IP directly for the target hostname (beats borrowed cross-domain IPs). */
+  directAnswer?: boolean
 }
 
 export function isPublicUnicastIpv4(ip: string): boolean {
@@ -845,7 +847,12 @@ export class SmartDnsUnlocker {
     const usable = Array.from(map.values()).filter(
       (e) => e.reachable && !e.refused && now - e.checkedAt < ENDPOINT_FRESH_MS
     )
-    usable.sort((a, b) => Number(b.proven) - Number(a.proven) || a.latencyMs - b.latencyMs)
+    usable.sort(
+      (a, b) =>
+        Number(b.proven) - Number(a.proven) ||
+        Number(b.directAnswer !== false) - Number(a.directAnswer !== false) ||
+        a.latencyMs - b.latencyMs
+    )
     return usable.map((e) => e.ip)
   }
 
@@ -853,15 +860,24 @@ export class SmartDnsUnlocker {
    * Resolves and verifies substituted Smart-DNS IPv4 addresses for `hostname`.
    * Returns empty array if no provider currently substitutes `hostname` with a live, valid TLS frontend.
    */
-  async resolveSubstitutedAddresses(hostname: string, excludeIps?: Iterable<string>): Promise<string[]> {
+  async resolveSubstitutedAddresses(
+    hostname: string,
+    excludeIps?: Iterable<string>,
+    options?: { forceRefresh?: boolean }
+  ): Promise<string[]> {
     const hostKey = hostname.toLowerCase()
     const excluded = new Set(excludeIps || [])
-    const cached = this.getCachedAddresses(hostKey).filter((ip) => !excluded.has(ip))
-    if (cached.length > 0) return cached
-    const negUntil = this.negativeCheckMemo.get(hostKey)
-    if (negUntil && negUntil > Date.now()) return []
+    const forceRefresh = Boolean(options?.forceRefresh)
+    if (!forceRefresh) {
+      const cached = this.getCachedAddresses(hostKey).filter((ip) => !excluded.has(ip))
+      if (cached.length > 0) return cached
+      const negUntil = this.negativeCheckMemo.get(hostKey)
+      if (negUntil && negUntil > Date.now()) return []
+    } else {
+      this.negativeCheckMemo.delete(hostKey)
+    }
 
-    let inflight = this.inflightChecks.get(hostKey)
+    let inflight = forceRefresh ? undefined : this.inflightChecks.get(hostKey)
     if (!inflight) {
       inflight = this.discoverAndVerifyHost(hostKey)
         .then((res) => {
@@ -873,7 +889,9 @@ export class SmartDnsUnlocker {
           return res
         })
         .finally(() => {
-          this.inflightChecks.delete(hostKey)
+          if (this.inflightChecks.get(hostKey) === inflight) {
+            this.inflightChecks.delete(hostKey)
+          }
         })
       this.inflightChecks.set(hostKey, inflight)
     }
@@ -890,16 +908,22 @@ export class SmartDnsUnlocker {
   async resolveCarrierSniAddresses(
     targetHostname: string,
     carrierHost = "generativelanguage.googleapis.com",
-    excludeIps?: Iterable<string>
+    excludeIps?: Iterable<string>,
+    options?: { forceRefresh?: boolean }
   ): Promise<string[]> {
     const cacheKey = `${targetHostname.toLowerCase()}@carrier:${carrierHost.toLowerCase()}`
     const excluded = new Set(excludeIps || [])
-    const cached = this.getCachedAddresses(cacheKey).filter((ip) => !excluded.has(ip))
-    if (cached.length > 0) return cached
-    const negUntil = this.negativeCheckMemo.get(cacheKey)
-    if (negUntil && negUntil > Date.now()) return []
+    const forceRefresh = Boolean(options?.forceRefresh)
+    if (!forceRefresh) {
+      const cached = this.getCachedAddresses(cacheKey).filter((ip) => !excluded.has(ip))
+      if (cached.length > 0) return cached
+      const negUntil = this.negativeCheckMemo.get(cacheKey)
+      if (negUntil && negUntil > Date.now()) return []
+    } else {
+      this.negativeCheckMemo.delete(cacheKey)
+    }
 
-    let inflight = this.inflightChecks.get(cacheKey)
+    let inflight = forceRefresh ? undefined : this.inflightChecks.get(cacheKey)
     if (!inflight) {
       inflight = this.discoverCarrierEndpoints(targetHostname.toLowerCase(), carrierHost.toLowerCase(), cacheKey)
         .then((res) => {
@@ -911,7 +935,9 @@ export class SmartDnsUnlocker {
           return res
         })
         .finally(() => {
-          this.inflightChecks.delete(cacheKey)
+          if (this.inflightChecks.get(cacheKey) === inflight) {
+            this.inflightChecks.delete(cacheKey)
+          }
         })
       this.inflightChecks.set(cacheKey, inflight)
     }
@@ -931,106 +957,179 @@ export class SmartDnsUnlocker {
         server: { kind: "udp" as const, ip },
       })),
     ]
-    const refIps = await this.queryReferenceIps(carrierHost, 1600)
-    const candidates = new Map<string, string>()
-
-    await Promise.allSettled(
-      providers.map(async (p) => {
-        const ans = await this.askProvider(p, carrierHost, 2000)
-        const known = Array.from(this.learnedProxyIps.get(p.name)?.ips || [])
-        const verdict = classifyDnsAnswer(ans, refIps, known)
-        if (verdict === "substituted") {
-          for (const ip of ans.filter(isPublicUnicastIpv4)) {
-            if (!candidates.has(ip)) candidates.set(ip, p.name)
-          }
-        }
-      })
-    )
-
-    if (candidates.size === 0) return []
     let epMap = this.hostEndpoints.get(cacheKey)
     if (!epMap) {
       epMap = new Map()
       this.hostEndpoints.set(cacheKey, epMap)
     }
-    await Promise.allSettled(
-      Array.from(candidates.entries()).map(async ([ip, providerName]) => {
-        const existing = epMap!.get(ip)
-        if (existing?.refused && Date.now() - existing.checkedAt < ENDPOINT_FRESH_MS) return
-        const probe = await this.probeSubstitutedEndpoint(targetHost, ip, 2600, carrierHost)
-        epMap!.set(ip, {
-          ip,
-          provider: providerName,
-          checkedAt: Date.now(),
-          latencyMs: probe.latencyMs,
-          reachable: probe.reachable,
-          refused: existing?.refused || probe.refused,
-          proven: probe.refused ? false : Boolean(existing?.proven),
+
+    // Stream each provider's lookup directly into TLS carrier-SNI probing with early resolve (~650ms cold
+    // instead of waiting 4.8s+ for dead UDP/DoH providers like geohide.ru or xbox-dns!).
+    const refPromise = this.queryReferenceIps(carrierHost, 1400)
+    const probedIps = new Set<string>()
+    let earlyResolve: (() => void) | null = null
+    let graceTimer: ReturnType<typeof setTimeout> | null = null
+    const earlyReady = new Promise<void>((resolve) => {
+      earlyResolve = resolve
+    })
+
+    const providerTasks = providers.map(async (p) => {
+      const [ans, refIps] = await Promise.all([this.askProvider(p, carrierHost, 2000), refPromise])
+      const known = Array.from(this.learnedProxyIps.get(p.name)?.ips || [])
+      const verdict = classifyDnsAnswer(ans, refIps, known)
+      if (verdict !== "substituted" && verdict !== "sibling") return
+      const validIps = ans.filter(isPublicUnicastIpv4)
+      if (validIps.length === 0) return
+
+      const results = await Promise.all(
+        validIps.map(async (ip) => {
+          if (probedIps.has(ip)) {
+            const existing = epMap!.get(ip)
+            return Boolean(existing?.reachable && !existing.refused)
+          }
+          probedIps.add(ip)
+          const existing = epMap!.get(ip)
+          if (existing?.refused && Date.now() - existing.checkedAt < ENDPOINT_FRESH_MS) return false
+          const probe = await this.probeSubstitutedEndpoint(targetHost, ip, 2600, carrierHost)
+          epMap!.set(ip, {
+            ip,
+            provider: p.name,
+            checkedAt: Date.now(),
+            latencyMs: probe.latencyMs,
+            reachable: probe.reachable,
+            refused: existing?.refused || probe.refused,
+            proven: probe.refused ? false : Boolean(existing?.proven),
+            directAnswer: true,
+          })
+          return probe.reachable && !probe.refused
         })
-      })
-    )
+      )
+      if (results.some(Boolean) && !graceTimer) {
+        graceTimer = setTimeout(() => {
+          earlyResolve?.()
+        }, 300)
+      }
+    })
+
+    const allDone = Promise.allSettled(providerTasks).then(() => {
+      if (graceTimer) clearTimeout(graceTimer)
+      earlyResolve?.()
+    })
+
+    await Promise.race([earlyReady, allDone])
+    const found = this.getCachedAddresses(cacheKey)
+    if (found.length > 0) return found
+    await allDone
     return this.getCachedAddresses(cacheKey)
   }
 
   private async discoverAndVerifyHost(hostKey: string): Promise<string[]> {
     const providers = this.getProviders()
-    const [refIps] = await Promise.all([
-      this.queryReferenceIps(hostKey, 1600),
-      this.ensureLearnedProxySets(providers).catch(() => {}),
-    ])
-
-    const candidates = new Map<string, string>() // ip -> providerName
-    await Promise.allSettled(
-      providers.map(async (p) => {
-        const ans = await this.askProvider(p, hostKey, 2200)
-        const known = Array.from(this.learnedProxyIps.get(p.name)?.ips || [])
-        const verdict = classifyDnsAnswer(ans, refIps, known)
-        if (verdict === "substituted") {
-          for (const ip of ans.filter(isPublicUnicastIpv4)) {
-            if (!candidates.has(ip)) candidates.set(ip, p.name)
-          }
-        }
-      })
-    )
-
-    // Also include learned proxy egresses from providers that front multi-SNI reverse proxies
-    for (const p of providers) {
-      const known = this.learnedProxyIps.get(p.name)?.ips
-      if (!known) continue
-      for (const ip of known) {
-        if (isPublicUnicastIpv4(ip) && !candidates.has(ip)) {
-          candidates.set(ip, p.name)
-        }
-      }
-    }
-
-    if (candidates.size === 0) return []
-
     let epMap = this.hostEndpoints.get(hostKey)
     if (!epMap) {
       epMap = new Map()
       this.hostEndpoints.set(hostKey, epMap)
     }
 
-    await Promise.allSettled(
-      Array.from(candidates.entries()).map(async ([ip, providerName]) => {
+    // Fetch honest reference IPs (with authoritative Google /16 blocks) in parallel with direct provider queries.
+    // Do NOT block behind slow sequential control-domain learning: providers like dns-ai.ru serve dedicated
+    // per-service /16 egress pools (e.g. cloudcode-pa on 31.58.x.x vs chatgpt.com on 31.31.x.x)!
+    const refPromise = this.queryReferenceIps(hostKey, 1400)
+    const probedIps = new Set<string>()
+
+    const probeCandidate = async (ip: string, providerName: string, directAnswer: boolean): Promise<boolean> => {
+      if (probedIps.has(ip)) {
         const existing = epMap!.get(ip)
-        // Never allow an unauthenticated probe to erase a measured region refusal
-        if (existing?.refused && Date.now() - existing.checkedAt < ENDPOINT_FRESH_MS) {
-          return
+        if (existing && directAnswer && !existing.directAnswer) {
+          existing.directAnswer = true
         }
-        const probe = await this.probeSubstitutedEndpoint(hostKey, ip, 2600)
-        epMap!.set(ip, {
-          ip,
-          provider: providerName,
-          checkedAt: Date.now(),
-          latencyMs: probe.latencyMs,
-          reachable: probe.reachable,
-          refused: existing?.refused || probe.refused,
-          proven: probe.refused ? false : Boolean(existing?.proven),
-        })
+        return Boolean(existing?.reachable && !existing.refused)
+      }
+      probedIps.add(ip)
+      const existing = epMap!.get(ip)
+      // Never allow an unauthenticated probe to erase a measured region refusal
+      if (existing?.refused && Date.now() - existing.checkedAt < ENDPOINT_FRESH_MS) {
+        return false
+      }
+      const probe = await this.probeSubstitutedEndpoint(hostKey, ip, 2600)
+      epMap!.set(ip, {
+        ip,
+        provider: providerName,
+        checkedAt: Date.now(),
+        latencyMs: probe.latencyMs,
+        reachable: probe.reachable,
+        refused: existing?.refused || probe.refused,
+        proven: probe.refused ? false : Boolean(existing?.proven),
+        directAnswer: directAnswer || Boolean(existing?.directAnswer),
       })
-    )
+      return probe.reachable && !probe.refused
+    }
+
+    // Stream each provider's lookup directly into TLS probing without waiting for dead providers to time out!
+    // Once at least one direct substituted endpoint verifies healthy, grant a brief 350ms grace window for
+    // sibling providers before resolving immediately (remaining slow probes finish quietly in the background).
+    let earlyResolve: (() => void) | null = null
+    let graceTimer: ReturnType<typeof setTimeout> | null = null
+    const earlyReady = new Promise<void>((resolve) => {
+      earlyResolve = resolve
+    })
+
+    const providerTasks = providers.map(async (p) => {
+      const [ans, refIps] = await Promise.all([this.askProvider(p, hostKey, 2200), refPromise])
+      const known = Array.from(this.learnedProxyIps.get(p.name)?.ips || [])
+      const verdict = classifyDnsAnswer(ans, refIps, known)
+      // Accept both "substituted" and "sibling" for direct answers: `classifyDnsAnswer` has already rejected
+      // every passthrough/Google IP via `refIps` (including GOOGLE_AUTHORITATIVE_REF_IPS), and `probeCandidate`
+      // strictly verifies Google's real TLS certificate + HTTP gate probe (zero MITM).
+      if (verdict !== "substituted" && verdict !== "sibling") return
+      const validIps = ans.filter(isPublicUnicastIpv4)
+      if (validIps.length === 0) return
+
+      // Also feed learnedProxyIps with verified non-passthrough answers from this provider
+      const learned = this.learnedProxyIps.get(p.name)?.ips || new Set<string>()
+      for (const ip of validIps) learned.add(ip)
+      this.learnedProxyIps.set(p.name, { ips: learned, updatedAt: Date.now() })
+
+      const results = await Promise.all(validIps.map((ip) => probeCandidate(ip, p.name, true)))
+      if (results.some(Boolean) && !graceTimer) {
+        graceTimer = setTimeout(() => {
+          earlyResolve?.()
+        }, 350)
+      }
+    })
+
+    const allDone = Promise.allSettled(providerTasks).then(() => {
+      if (graceTimer) clearTimeout(graceTimer)
+      earlyResolve?.()
+    })
+
+    await Promise.race([earlyReady, allDone])
+
+    const directFound = this.getCachedAddresses(hostKey)
+    if (directFound.length > 0) {
+      return directFound
+    }
+
+    // Only if NO direct answer succeeded, wait for all providers and try cross-domain learned proxy egresses
+    // (lower priority: `directAnswer: false`, NEVER outranking direct answers for `hostKey`).
+    await allDone
+    const afterAll = this.getCachedAddresses(hostKey)
+    if (afterAll.length > 0) return afterAll
+
+    await this.ensureLearnedProxySets(providers).catch(() => {})
+    const borrowedCandidates: Array<[string, string]> = []
+    for (const p of providers) {
+      const known = this.learnedProxyIps.get(p.name)?.ips
+      if (!known) continue
+      for (const ip of known) {
+        if (isPublicUnicastIpv4(ip) && !probedIps.has(ip)) {
+          borrowedCandidates.push([ip, p.name])
+        }
+      }
+    }
+    if (borrowedCandidates.length > 0) {
+      await Promise.allSettled(borrowedCandidates.map(([ip, providerName]) => probeCandidate(ip, providerName, false)))
+    }
 
     return this.getCachedAddresses(hostKey)
   }

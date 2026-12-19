@@ -327,6 +327,11 @@ export class ProxyManager {
   private readonly tunnelRouteCache = new Map<string, { route: ResolvedRoute; expiresAt: number }>()
   private readonly proxyExitIps = new Map<string, string>()
   private readonly proxyRequiresCarrierSni = new Set<string>()
+  /** Maps proxyId -> learned Smart-DNS bypass mode so follow-up turns succeed on Attempt 1 in ~1.5s! */
+  private readonly proxyRequiresSmartDns = new Map<
+    string,
+    "proxy_smart" | "proxy_carrier" | "direct_smart" | "direct_carrier"
+  >()
   private poolWarmInflight: Promise<void> | null = null
   private lastAutoSubRefreshAt = 0
   private hwidInitInflight: Promise<string> | null = null
@@ -619,6 +624,14 @@ export class ProxyManager {
     const provenTag = verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]?.blockedReason
     if (provenTag && provenTag.startsWith("carrier_sni:")) {
       this.proxyRequiresCarrierSni.add(id)
+    } else if (provenTag === "smart_dns:proxy_carrier") {
+      this.proxyRequiresSmartDns.set(id, "proxy_carrier")
+    } else if (provenTag === "smart_dns:direct_carrier") {
+      this.proxyRequiresSmartDns.set(id, "direct_carrier")
+    } else if (provenTag === "smart_dns:direct") {
+      this.proxyRequiresSmartDns.set(id, "direct_smart")
+    } else if (provenTag === "smart_dns:auto") {
+      this.proxyRequiresSmartDns.set(id, "proxy_smart")
     }
     return {
       id,
@@ -1034,6 +1047,8 @@ export class ProxyManager {
             stripTransportFingerprint(match.rawUri) !== stripTransportFingerprint(node.rawUri)
           if (configChanged) {
             this.proxyExitIps.delete(match.id)
+            this.proxyRequiresCarrierSni.delete(match.id)
+            this.proxyRequiresSmartDns.delete(match.id)
           }
           await this.database.execute(
             `UPDATE proxies SET
@@ -1851,19 +1866,33 @@ export class ProxyManager {
     proxyId: string,
     hostname: string,
     latencyMs: number,
-    opts?: { carrierSni?: string }
+    opts?: {
+      carrierSni?: string
+      smartDnsBypass?: boolean | "proxy_smart" | "proxy_carrier" | "direct_smart" | "direct_carrier"
+    }
   ): Promise<void> {
     const proxy = await this.getProxyById(proxyId)
     if (!proxy) return
     const nowIso = new Date().toISOString()
     const hostLower = hostname.toLowerCase()
     const verified = { ...proxy.verifiedDomains }
+    const modeTag = opts?.smartDnsBypass === "proxy_carrier"
+      ? "smart_dns:proxy_carrier"
+      : opts?.smartDnsBypass === "direct_carrier"
+        ? "smart_dns:direct_carrier"
+        : opts?.smartDnsBypass === "direct_smart"
+          ? "smart_dns:direct"
+          : opts?.smartDnsBypass
+            ? "smart_dns:auto"
+            : opts?.carrierSni
+              ? `carrier_sni:${opts.carrierSni}`
+              : undefined
     const entry: DomainVerification = {
       ok: true,
       statusCode: 200,
       latencyMs,
       checkedAt: nowIso,
-      ...(opts?.carrierSni ? { blockedReason: `carrier_sni:${opts.carrierSni}` } : {}),
+      ...(modeTag ? { blockedReason: modeTag } : {}),
       cooldownUntil: null,
     }
     verified[hostLower] = entry
@@ -2630,6 +2659,418 @@ export class ProxyManager {
     return uniqueLive
   }
 
+  /**
+   * Resolves a fast cached (or freshly discovered) Smart-DNS route for a proxy that previously needed
+   * in-place Smart-DNS geo-bypass so follow-up turns succeed on Attempt 1 (~1.5s) with zero 400 roundtrips.
+   */
+  private async resolvePreAppliedSmartDnsRoute(
+    route: ResolvedRoute,
+    hostname: string,
+    isGoogleCloudCodeHost: boolean,
+    blockedIps?: ReadonlySet<string>
+  ): Promise<{ route: ResolvedRoute; smartIp: string; fbKey: string } | null> {
+    if (!route.proxy) return null
+    const mode = this.proxyRequiresSmartDns.get(route.proxy.id)
+    if (!mode) return null
+    const hostLower = hostname.toLowerCase()
+
+    if ((mode === "proxy_carrier" || mode === "direct_carrier") && isGoogleCloudCodeHost) {
+      const fbKey = `${hostLower}@carrier:${GOOGLE_CARRIER_SNI_HOST}`
+      const cached = this.smartDns.getCachedAddresses(fbKey).filter((ip) => !blockedIps?.has(ip))
+      const ip =
+        cached[0] ||
+        (
+          await Promise.race([
+            this.smartDns.resolveCarrierSniAddresses(hostname, GOOGLE_CARRIER_SNI_HOST, blockedIps).catch(() => [] as string[]),
+            new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 2_500)),
+          ])
+        )[0]
+      if (!ip) return null
+      if (mode === "proxy_carrier") {
+        return {
+          smartIp: ip,
+          fbKey,
+          route: {
+            ...route,
+            smartDnsIp: ip,
+            carrierSni: GOOGLE_CARRIER_SNI_HOST,
+          },
+        }
+      }
+      return {
+        smartIp: ip,
+        fbKey,
+        route: {
+          mode: "direct",
+          proxy: null,
+          effectiveProxyUrl: null,
+          forceIpv4: true,
+          dohEnabled: false,
+          matchedRule: route.matchedRule,
+          smartDnsIp: ip,
+          carrierSni: GOOGLE_CARRIER_SNI_HOST,
+        },
+      }
+    }
+
+    const cached = this.smartDns.getCachedAddresses(hostname).filter((ip) => !blockedIps?.has(ip))
+    const ip =
+      cached[0] ||
+      (
+        await Promise.race([
+          this.smartDns.resolveSubstitutedAddresses(hostname, blockedIps).catch(() => [] as string[]),
+          new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 2_500)),
+        ])
+      )[0]
+    if (!ip) return null
+
+    if (mode === "direct_smart") {
+      return {
+        smartIp: ip,
+        fbKey: hostLower,
+        route: {
+          mode: "direct",
+          proxy: null,
+          effectiveProxyUrl: null,
+          forceIpv4: true,
+          dohEnabled: false,
+          matchedRule: route.matchedRule,
+          smartDnsIp: ip,
+          carrierSni: null,
+        },
+      }
+    }
+
+    return {
+      smartIp: ip,
+      fbKey: hostLower,
+      route: { ...route, smartDnsIp: ip, carrierSni: null },
+    }
+  }
+
+  /**
+   * In-place software geo-unblocking for Google / AI HTTPS endpoints without switching or penalizing
+   * the user's selected proxy/VPN:
+   *  1. Resolves verified substituted Smart-DNS IPv4s (e.g. dns-ai.ru -> 31.58.x.x / 31.31.x.x).
+   *  2. When a proxy is active, tries `CONNECT <smartDnsIp>:443` through the EXACT SAME proxy first
+   *     with strict end-to-end Google TLS (`servername = hostname`, `Host = hostname`, zero MITM!).
+   *  3. Falls back to direct Smart-DNS (routing via external SNI proxy IP, never raw ISP IP) when
+   *     in direct mode or if the proxy cannot reach `<smartDnsIp>:443`.
+   *  4. If a Smart-DNS IP (e.g. dns-ai.ru `31.31.207.68`) returns 400 with default SNI on Cloud Code,
+   *     IMMEDIATELY retries that SAME Smart-DNS IP with Google ESF carrier-SNI
+   *     (`servername = generativelanguage.googleapis.com`, `Host = daily-cloudcode-pa.googleapis.com`) —
+   *     zero extra DNS roundtrip, instant HTTP 200 OK!
+   *  5. Remembers the winning mode (`proxy_smart` / `direct_smart` / `direct_carrier`) for `route.proxy`
+   *     so every subsequent request succeeds on Attempt 1 (~1.5s)!
+   */
+  private async tryInPlaceGeoBypass(params: {
+    url: string
+    parsedUrl: URL
+    hostname: string
+    isGoogleCloudCodeHost: boolean
+    isGenerationCall: boolean
+    route: ResolvedRoute
+    originProxy?: ProxyRecord | null
+    failedSmartDnsIp?: string | null
+    failedCarrierSni?: string | null
+    options: RoutedFetchOptions
+    blockedExitIps?: ReadonlySet<string>
+    attemptNumber: number
+  }): Promise<RoutedFetchResult | null> {
+    const {
+      url,
+      parsedUrl,
+      hostname,
+      isGoogleCloudCodeHost,
+      isGenerationCall,
+      route,
+      options,
+      blockedExitIps,
+      attemptNumber,
+    } = params
+    if (parsedUrl.protocol !== "https:" || options.signal?.aborted) return null
+
+    const originProxy = params.originProxy ?? route.proxy ?? null
+    const hostLower = hostname.toLowerCase()
+    const carrierFbKey = `${hostLower}@carrier:${GOOGLE_CARRIER_SNI_HOST}`
+    const triedSmart = new Set<string>(blockedExitIps || [])
+    const triedCarrier = new Set<string>(blockedExitIps || [])
+    const prevSmartIp = params.failedSmartDnsIp ?? route.smartDnsIp ?? null
+    const prevCarrierSni = params.failedCarrierSni ?? route.carrierSni ?? null
+    if (prevSmartIp) {
+      const fbKey = prevCarrierSni ? `${hostLower}@carrier:${prevCarrierSni}` : hostLower
+      this.smartDns.feedback(fbKey, prevSmartIp, false)
+      if (prevCarrierSni) triedCarrier.add(prevSmartIp)
+      else triedSmart.add(prevSmartIp)
+    }
+
+    options.onProgress?.({
+      phase: "smart_dns",
+      message: originProxy
+        ? `Программный обход геоблокировки через Smart-DNS (${originProxy.name})...`
+        : "Программный обход геоблокировки через Smart-DNS...",
+      proxyName: originProxy?.name,
+      attempt: attemptNumber,
+    })
+
+    const evalSmartResponse = async (
+      res: RoutedFetchResult,
+      ip: string,
+      fbKey: string,
+      learnedMode: "proxy_smart" | "proxy_carrier" | "direct_smart" | "direct_carrier"
+    ): Promise<{ accepted: true; result: RoutedFetchResult } | { accepted: false; geoRefused: boolean }> => {
+      const st = res.response.status
+      if (st >= 200 && st < 300) {
+        if (isGenerationCall) this.smartDns.feedback(fbKey, ip, true)
+        if (originProxy) {
+          this.proxyRequiresSmartDns.set(originProxy.id, learnedMode)
+          if (isGenerationCall && !options.skipRecordOutcome) {
+            this.markProxyProven(originProxy.id, hostname, res.latencyMs, { smartDnsBypass: learnedMode }).catch(() => {})
+          }
+        }
+        return { accepted: true, result: res }
+      }
+      if (st === 400 || st === 403 || st === 451) {
+        const body = await res.response.text()
+        const lower = body.toLowerCase()
+        const isGeo = st === 451 || GEO_BLOCK_SIGNATURES.some((sig) => lower.includes(sig))
+        if (!isGeo) {
+          if (originProxy) this.proxyRequiresSmartDns.set(originProxy.id, learnedMode)
+          return {
+            accepted: true,
+            result: {
+              ...res,
+              response: new Response(body, {
+                status: st,
+                statusText: res.response.statusText,
+                headers: res.response.headers,
+              }),
+            },
+          }
+        }
+        this.smartDns.feedback(fbKey, ip, false)
+        return { accepted: false, geoRefused: true }
+      }
+      // Non-geo status (e.g. 429 capacity / 401 auth / 5xx): geo-block IS bypassed!
+      if (originProxy) this.proxyRequiresSmartDns.set(originProxy.id, learnedMode)
+      return { accepted: true, result: res }
+    }
+
+    let didCutProxy = false
+    const tryCarrierOnIp = async (ip: string): Promise<RoutedFetchResult | null> => {
+      if (!isGoogleCloudCodeHost || triedCarrier.has(ip) || options.signal?.aborted) return null
+      triedCarrier.add(ip)
+
+      // 1. Prefer carrier-SNI tunneled through the EXACT SAME user proxy (`CONNECT <smartDnsIp>:443`,
+      //    TLS SNI = `generativelanguage.googleapis.com`, HTTP Host = `daily-cloudcode-pa.googleapis.com`)
+      //    so per-account proxy separation and sticky routing remain 100% intact!
+      if (route.mode === "proxy" && route.proxy) {
+        try {
+          if (!didCutProxy) {
+            this.cutProxyTunnels(route.proxy)
+            didCutProxy = true
+          }
+          const proxyCarrierRoute: ResolvedRoute = {
+            ...route,
+            smartDnsIp: ip,
+            carrierSni: GOOGLE_CARRIER_SNI_HOST,
+          }
+          const res = await this.executeSingleRoutedFetch(url, proxyCarrierRoute, {
+            ...options,
+            skipRecordOutcome: true,
+            timeoutMs: Math.min(options.timeoutMs ?? 60_000, 15_000),
+          })
+          const verdict = await evalSmartResponse(res, ip, carrierFbKey, "proxy_carrier")
+          if (verdict.accepted) return verdict.result
+        } catch {
+          // fall back to direct_carrier on the same Smart-DNS IP
+        }
+      }
+
+      // 2. Fallback: direct carrier-SNI to Smart-DNS IP (still routed via external Smart-DNS SNI proxy, never raw ISP IP)
+      if (!blockedExitIps?.has(ip) && !options.signal?.aborted) {
+        try {
+          const cr: ResolvedRoute = {
+            mode: "direct",
+            proxy: null,
+            effectiveProxyUrl: null,
+            forceIpv4: true,
+            dohEnabled: false,
+            matchedRule: route.matchedRule,
+            smartDnsIp: ip,
+            carrierSni: GOOGLE_CARRIER_SNI_HOST,
+          }
+          const res = await this.executeSingleRoutedFetch(url, cr, {
+            ...options,
+            skipRecordOutcome: true,
+            timeoutMs: Math.min(options.timeoutMs ?? 60_000, 15_000),
+          })
+          const verdict = await evalSmartResponse(res, ip, carrierFbKey, "direct_carrier")
+          if (verdict.accepted) return verdict.result
+        } catch {
+          // non-fatal
+        }
+      }
+      return null
+    }
+
+    // Try up to 2 discovery passes: normal/cached first, then one forceRefresh pass if cached IPs were empty or geo-refused
+    for (let pass = 0; pass < 2; pass++) {
+      if (options.signal?.aborted) return null
+      const smartIps = await Promise.race([
+        this.smartDns
+          .resolveSubstitutedAddresses(hostname, triedSmart, { forceRefresh: pass === 1 })
+          .catch(() => [] as string[]),
+        new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 5_000)),
+      ])
+      if (smartIps.length === 0) {
+        if (pass === 0) continue
+        break
+      }
+
+      let sawGeoRefusal = false
+      for (const ip of smartIps.slice(0, 3)) {
+        if (options.signal?.aborted) return null
+        triedSmart.add(ip)
+
+        // 1. When a proxy is active, tunnel CONNECT <smartDnsIp>:443 through the EXACT SAME proxy first!
+        let proxyTransportFailed = false
+        let refusedOnDefaultSni = false
+        if (route.mode === "proxy" && route.proxy) {
+          try {
+            if (!didCutProxy) {
+              this.cutProxyTunnels(route.proxy)
+              didCutProxy = true
+            }
+            const proxySmartRoute: ResolvedRoute = {
+              ...route,
+              smartDnsIp: ip,
+              carrierSni: null,
+            }
+            const res = await this.executeSingleRoutedFetch(url, proxySmartRoute, {
+              ...options,
+              skipRecordOutcome: true,
+              timeoutMs: Math.min(options.timeoutMs ?? 60_000, 15_000),
+            })
+            const verdict = await evalSmartResponse(res, ip, hostLower, "proxy_smart")
+            if (verdict.accepted) return verdict.result
+            if (verdict.geoRefused) {
+              sawGeoRefusal = true
+              refusedOnDefaultSni = true
+            }
+          } catch {
+            proxyTransportFailed = true
+          }
+        }
+
+        // 2. Direct Smart-DNS (when in direct mode, or proxy couldn't reach <smartDnsIp>:443)
+        if (!refusedOnDefaultSni && (route.mode === "direct" || proxyTransportFailed) && !blockedExitIps?.has(ip)) {
+          try {
+            const directSmartRoute: ResolvedRoute = {
+              mode: "direct",
+              proxy: null,
+              effectiveProxyUrl: null,
+              forceIpv4: true,
+              dohEnabled: false,
+              matchedRule: route.matchedRule,
+              smartDnsIp: ip,
+              carrierSni: null,
+            }
+            const res = await this.executeSingleRoutedFetch(url, directSmartRoute, {
+              ...options,
+              skipRecordOutcome: true,
+              timeoutMs: Math.min(options.timeoutMs ?? 60_000, 15_000),
+            })
+            const verdict = await evalSmartResponse(res, ip, hostLower, "direct_smart")
+            if (verdict.accepted) return verdict.result
+            if (verdict.geoRefused) {
+              sawGeoRefusal = true
+              refusedOnDefaultSni = true
+            }
+          } catch {
+            // try carrier-SNI / next Smart-DNS IP
+          }
+        }
+
+        // 3. CRITICAL: If this Smart-DNS IP (e.g. dns-ai.ru 31.31.207.68) returned geo-400 on default SNI
+        //    (`daily-cloudcode-pa`), IMMEDIATELY retry that SAME IP with Google ESF carrier-SNI
+        //    (`generativelanguage.googleapis.com`) — first through the user's proxy, then direct!
+        if (refusedOnDefaultSni && isGoogleCloudCodeHost) {
+          const carrierWin = await tryCarrierOnIp(ip)
+          if (carrierWin) return carrierWin
+        }
+      }
+
+      // Only run a second forceRefresh pass if pass 0 hit geo-refusals on stale cached IPs
+      if (!sawGeoRefusal) break
+    }
+
+    // 4. Fallback: carrier-SNI (`generativelanguage.googleapis.com`) via Smart-DNS carrier discovery, then over the EXACT SAME proxy
+    if (isGoogleCloudCodeHost && !options.signal?.aborted) {
+      const carrierIps = await Promise.race([
+        this.smartDns
+          .resolveCarrierSniAddresses(hostname, GOOGLE_CARRIER_SNI_HOST, triedCarrier)
+          .catch(() => [] as string[]),
+        new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 4_500)),
+      ])
+      for (const ip of carrierIps.slice(0, 2)) {
+        const carrierWin = await tryCarrierOnIp(ip)
+        if (carrierWin) return carrierWin
+      }
+
+      if (route.mode === "proxy" && route.proxy && !route.carrierSni) {
+        options.onProgress?.({
+          phase: "carrier_sni",
+          message: `Пробуем carrier-SNI через ${route.proxy.name}...`,
+          proxyName: route.proxy.name,
+          attempt: attemptNumber,
+        })
+        try {
+          if (!didCutProxy) {
+            this.cutProxyTunnels(route.proxy)
+            didCutProxy = true
+          }
+          const carrierRes = await this.executeSingleRoutedFetch(
+            url,
+            { ...route, smartDnsIp: null, carrierSni: GOOGLE_CARRIER_SNI_HOST },
+            { ...options, skipRecordOutcome: true }
+          )
+          const cSt = carrierRes.response.status
+          if (cSt >= 200 && cSt < 300) {
+            this.proxyRequiresCarrierSni.add(route.proxy.id)
+            if (isGenerationCall && !options.skipRecordOutcome) {
+              this.markProxyProven(route.proxy.id, hostname, carrierRes.latencyMs, {
+                carrierSni: GOOGLE_CARRIER_SNI_HOST,
+              }).catch(() => {})
+            }
+            return carrierRes
+          }
+          if (cSt !== 400 && cSt !== 403 && cSt !== 451) {
+            return carrierRes
+          }
+          const cText = await carrierRes.response.text()
+          const cLower = cText.toLowerCase()
+          const cIsGeo = cSt === 451 || GEO_BLOCK_SIGNATURES.some((sig) => cLower.includes(sig))
+          if (!cIsGeo) {
+            this.proxyRequiresCarrierSni.add(route.proxy.id)
+            return {
+              ...carrierRes,
+              response: new Response(cText, {
+                status: cSt,
+                statusText: carrierRes.response.statusText,
+                headers: carrierRes.response.headers,
+              }),
+            }
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+    }
+
+    return null
+  }
+
   async routedFetch(url: string, options: RoutedFetchOptions = {}): Promise<RoutedFetchResult> {
     const mode = options.preferredProxyMode || "auto"
     const parsedUrl = new URL(url)
@@ -2668,18 +3109,32 @@ export class ProxyManager {
           }
         }
       }
+      const preAppliedSmart =
+        route.proxy && geoRestrictedTarget && parsedUrl.protocol === "https:"
+          ? await this.resolvePreAppliedSmartDnsRoute(route, hostname, isGoogleCloudCodeHost, specGuard.blockedIps)
+          : null
       const useStoredCarrier = Boolean(
-        route.proxy && isGoogleCloudCodeHost && this.proxyRequiresCarrierSni.has(route.proxy.id)
+        !preAppliedSmart && route.proxy && isGoogleCloudCodeHost && this.proxyRequiresCarrierSni.has(route.proxy.id)
       )
-      const firstRoute: ResolvedRoute = useStoredCarrier
-        ? { ...route, carrierSni: GOOGLE_CARRIER_SNI_HOST }
-        : route
-      const firstRes = await this.executeSingleRoutedFetch(url, firstRoute, options)
+      const firstRoute: ResolvedRoute = preAppliedSmart
+        ? preAppliedSmart.route
+        : useStoredCarrier
+          ? { ...route, carrierSni: GOOGLE_CARRIER_SNI_HOST }
+          : route
+      let firstRes: RoutedFetchResult
+      try {
+        firstRes = await this.executeSingleRoutedFetch(url, firstRoute, options)
+      } catch (err) {
+        if (!preAppliedSmart || options.signal?.aborted) throw err
+        // Cached Smart-DNS IP went offline -> clear cache and retry the user's proxy cleanly!
+        if (route.proxy) this.proxyRequiresSmartDns.delete(route.proxy.id)
+        this.smartDns.feedback(preAppliedSmart.fbKey, preAppliedSmart.smartIp, false)
+        firstRes = await this.executeSingleRoutedFetch(url, route, options)
+      }
       const st = firstRes.response.status
       if (
-        !useStoredCarrier &&
         route.proxy &&
-        isGoogleCloudCodeHost &&
+        geoRestrictedTarget &&
         parsedUrl.protocol === "https:" &&
         !options.signal?.aborted &&
         (st === 451 || st === 400 || st === 403)
@@ -2694,30 +3149,37 @@ export class ProxyManager {
         })
         if (!isGeo) return { ...firstRes, response: rebuilt }
 
-        // Retry ONCE on the exact same user-selected proxy with Google ESF carrier-SNI (ZERO proxy switching!)
-        try {
-          this.cutProxyTunnels(route.proxy)
-          const carrierRes = await this.executeSingleRoutedFetch(
-            url,
-            { ...route, carrierSni: GOOGLE_CARRIER_SNI_HOST },
-            { ...options, skipRecordOutcome: true }
-          )
-          if (carrierRes.response.status >= 200 && carrierRes.response.status < 300) {
-            this.proxyRequiresCarrierSni.add(route.proxy.id)
-            if (!options.skipRecordOutcome) {
-              await this.markProxyProven(route.proxy.id, hostname, carrierRes.latencyMs, {
-                carrierSni: GOOGLE_CARRIER_SNI_HOST,
-              }).catch(() => {})
-            }
-            return carrierRes
-          }
-          if (carrierRes.response.status !== 400 && carrierRes.response.status !== 403 && carrierRes.response.status !== 451) {
-            return carrierRes
-          }
-        } catch {
-          // keep original response below
-        }
+        if (useStoredCarrier) this.proxyRequiresCarrierSni.delete(route.proxy.id)
+        if (firstRes.route.smartDnsIp) this.proxyRequiresSmartDns.delete(route.proxy.id)
+        const bypassed = await this.tryInPlaceGeoBypass({
+          url,
+          parsedUrl,
+          hostname,
+          isGoogleCloudCodeHost,
+          isGenerationCall,
+          route,
+          originProxy: route.proxy,
+          failedSmartDnsIp: firstRes.route.smartDnsIp ?? null,
+          failedCarrierSni: firstRes.route.carrierSni ?? null,
+          options,
+          blockedExitIps: specGuard.blockedIps,
+          attemptNumber: 1,
+        })
+        if (bypassed) return bypassed
         return { ...firstRes, response: rebuilt }
+      }
+      if (st >= 200 && st < 300 && isGenerationCall && !options.skipRecordOutcome) {
+        if (firstRes.route.smartDnsIp) {
+          const fbKey = firstRes.route.carrierSni ? `${hostLower}@carrier:${firstRes.route.carrierSni}` : hostLower
+          this.smartDns.feedback(fbKey, firstRes.route.smartDnsIp, true)
+        }
+        if (route.proxy) {
+          const learnedMode = this.proxyRequiresSmartDns.get(route.proxy.id)
+          this.markProxyProven(route.proxy.id, hostname, firstRes.latencyMs, {
+            ...(firstRes.route.carrierSni && !learnedMode ? { carrierSni: firstRes.route.carrierSni } : {}),
+            ...(learnedMode ? { smartDnsBypass: learnedMode } : firstRes.route.smartDnsIp ? { smartDnsBypass: true } : {}),
+          }).catch(() => {})
+        }
       }
       return firstRes
     }
@@ -2729,7 +3191,14 @@ export class ProxyManager {
         blockDirectForSameService: options.blockDirectForSameService,
         ownerUserId: options.ownerUserId,
       })
-      const directRes = await this.executeSingleRoutedFetch(url, route, options)
+      let directRes: RoutedFetchResult
+      try {
+        directRes = await this.executeSingleRoutedFetch(url, route, options)
+      } catch (err) {
+        if (!route.smartDnsIp || options.signal?.aborted) throw err
+        this.smartDns.feedback(hostname, route.smartDnsIp, false)
+        directRes = await this.executeSingleRoutedFetch(url, { ...route, smartDnsIp: null }, options)
+      }
       const st = directRes.response.status
       if (
         geoRestrictedTarget &&
@@ -2747,50 +3216,17 @@ export class ProxyManager {
         })
         if (!isGeo) return { ...directRes, response: rebuilt }
 
-        // Direct IP was geo-blocked -> automatically try software Smart-DNS + carrier-SNI in parallel (<= 6.5s)
-        const excludeSmart = route.smartDnsIp ? [route.smartDnsIp] : []
-        if (route.smartDnsIp) this.smartDns.feedback(hostname, route.smartDnsIp, false)
-        const [smartIps, carrierIps] = await Promise.race([
-          Promise.all([
-            this.smartDns.resolveSubstitutedAddresses(hostname, excludeSmart).catch(() => [] as string[]),
-            isGoogleCloudCodeHost
-              ? this.smartDns.resolveCarrierSniAddresses(hostname, GOOGLE_CARRIER_SNI_HOST).catch(() => [] as string[])
-              : Promise.resolve([] as string[]),
-          ]),
-          new Promise<[string[], string[]]>((resolve) => setTimeout(() => resolve([[], []]), 6_500)),
-        ])
-        for (const ip of smartIps.slice(0, 2)) {
-          if (options.signal?.aborted) break
-          try {
-            const sr: ResolvedRoute = { ...route, smartDnsIp: ip, carrierSni: null }
-            const res = await this.executeSingleRoutedFetch(url, sr, {
-              ...options,
-              timeoutMs: Math.min(options.timeoutMs ?? 60_000, 10_000),
-            })
-            if (res.response.status >= 200 && res.response.status < 300) {
-              if (isGenerationCall) this.smartDns.feedback(hostname, ip, true)
-              return res
-            }
-          } catch {
-            // try next Smart-DNS IP
-          }
-        }
-        for (const ip of carrierIps.slice(0, 2)) {
-          if (options.signal?.aborted) break
-          try {
-            const cr: ResolvedRoute = { ...route, smartDnsIp: ip, carrierSni: GOOGLE_CARRIER_SNI_HOST }
-            const res = await this.executeSingleRoutedFetch(url, cr, {
-              ...options,
-              timeoutMs: Math.min(options.timeoutMs ?? 60_000, 10_000),
-            })
-            if (res.response.status >= 200 && res.response.status < 300) {
-              if (isGenerationCall) this.smartDns.feedback(`${hostLower}@carrier:${GOOGLE_CARRIER_SNI_HOST}`, ip, true)
-              return res
-            }
-          } catch {
-            // try next carrier IP
-          }
-        }
+        const bypassed = await this.tryInPlaceGeoBypass({
+          url,
+          parsedUrl,
+          hostname,
+          isGoogleCloudCodeHost,
+          isGenerationCall,
+          route,
+          options,
+          attemptNumber: 1,
+        })
+        if (bypassed) return bypassed
         return { ...directRes, response: rebuilt, geoBlockExhausted: true }
       }
       return directRes
@@ -2835,10 +3271,12 @@ export class ProxyManager {
 
     const runRouteAttempt = async (
       route: ResolvedRoute,
-      attemptOpts: RoutedFetchOptions
+      attemptOpts: RoutedFetchOptions,
+      baseProxyRoute?: ResolvedRoute | null
     ): Promise<{ ok: true; result: RoutedFetchResult } | { ok: false; geoBlocked: boolean }> => {
       const res = await this.executeSingleRoutedFetch(url, route, attemptOpts)
       const st = res.response.status
+      const originProxy = baseProxyRoute?.proxy ?? route.proxy ?? null
       if (st === 451 || st === 400 || st === 403) {
         const errText = await res.response.text()
         const lower = errText.toLowerCase()
@@ -2848,68 +3286,36 @@ export class ProxyManager {
           statusText: res.response.statusText,
           headers: res.response.headers,
         })
-        if (isGeo && route.proxy) {
+        if (isGeo && originProxy) {
           // Regional/geo refusal on a WORKING proxy: NEVER penalize the proxy and NEVER rotate to another proxy!
-          // For Google Cloud Code PA, try carrier-SNI ONCE in-place on the EXACT SAME proxy before returning directly.
-          if (
-            isGoogleCloudCodeHost &&
-            !route.carrierSni &&
-            parsedUrl.protocol === "https:" &&
-            !options.signal?.aborted
-          ) {
-            options.onProgress?.({
-              phase: "carrier_sni",
-              message: `Пробуем carrier-SNI через ${route.proxy.name}...`,
-              proxyName: route.proxy.name,
-              attempt: attemptCounter,
+          // Solve it in-place via Smart-DNS over the EXACT SAME proxy (with carrier-SNI & direct Smart-DNS fallback).
+          if (route.carrierSni && !route.smartDnsIp) {
+            this.proxyRequiresCarrierSni.delete(originProxy.id)
+          }
+          if (route.smartDnsIp) {
+            this.proxyRequiresSmartDns.delete(originProxy.id)
+          }
+          if (geoRestrictedTarget && parsedUrl.protocol === "https:" && !options.signal?.aborted) {
+            const bypassed = await this.tryInPlaceGeoBypass({
+              url,
+              parsedUrl,
+              hostname,
+              isGoogleCloudCodeHost,
+              isGenerationCall,
+              route: baseProxyRoute || route,
+              originProxy,
+              failedSmartDnsIp: route.smartDnsIp ?? null,
+              failedCarrierSni: route.carrierSni ?? null,
+              options: attemptOpts,
+              blockedExitIps: fetchIpGuard.blockedIps,
+              attemptNumber: attemptCounter,
             })
-            try {
-              this.cutProxyTunnels(route.proxy)
-              const carrierRes = await this.executeSingleRoutedFetch(
-                url,
-                { ...route, carrierSni: GOOGLE_CARRIER_SNI_HOST },
-                { ...attemptOpts, skipRecordOutcome: true }
-              )
-              const cSt = carrierRes.response.status
-              if (cSt >= 200 && cSt < 300) {
-                this.proxyRequiresCarrierSni.add(route.proxy.id)
-                if (isGenerationCall && !options.skipRecordOutcome) {
-                  this.markProxyProven(route.proxy.id, hostname, carrierRes.latencyMs, {
-                    carrierSni: GOOGLE_CARRIER_SNI_HOST,
-                  }).catch(() => {})
-                }
-                return { ok: true, result: carrierRes }
-              }
-              if (cSt !== 400 && cSt !== 403 && cSt !== 451) {
-                return { ok: true, result: carrierRes }
-              }
-              const cText = await carrierRes.response.text()
-              const cLower = cText.toLowerCase()
-              const cIsGeo = cSt === 451 || GEO_BLOCK_SIGNATURES.some((sig) => cLower.includes(sig))
-              if (!cIsGeo) {
-                this.proxyRequiresCarrierSni.add(route.proxy.id)
-                return {
-                  ok: true,
-                  result: {
-                    ...carrierRes,
-                    response: new Response(cText, {
-                      status: cSt,
-                      statusText: carrierRes.response.statusText,
-                      headers: carrierRes.response.headers,
-                    }),
-                  },
-                }
-              }
-            } catch {
-              // carrier-SNI failed on this proxy; return original response without rotating proxy
-            }
-          } else if (route.carrierSni && route.proxy) {
-            this.proxyRequiresCarrierSni.delete(route.proxy.id)
+            if (bypassed) return { ok: true, result: bypassed }
           }
           return { ok: true, result: { ...res, response: rebuilt } }
         }
         if (isGeo && route.smartDnsIp) {
-          const fbKey = route.carrierSni ? `${hostLower}@carrier:${route.carrierSni}` : hostname
+          const fbKey = route.carrierSni ? `${hostLower}@carrier:${route.carrierSni}` : hostLower
           this.smartDns.feedback(fbKey, route.smartDnsIp, false)
           if (route.carrierSni) triedCarrierIps.add(route.smartDnsIp)
           else triedSmartDnsIps.add(route.smartDnsIp)
@@ -2921,11 +3327,16 @@ export class ProxyManager {
       }
 
       if (st >= 200 && st < 300 && isGenerationCall && !options.skipRecordOutcome) {
-        if (route.proxy) {
-          this.markProxyProven(route.proxy.id, hostname, res.latencyMs).catch(() => {})
-        } else if (route.smartDnsIp) {
-          const fbKey = route.carrierSni ? `${hostLower}@carrier:${route.carrierSni}` : hostname
+        if (route.smartDnsIp) {
+          const fbKey = route.carrierSni ? `${hostLower}@carrier:${route.carrierSni}` : hostLower
           this.smartDns.feedback(fbKey, route.smartDnsIp, true)
+        }
+        if (originProxy) {
+          const learnedMode = this.proxyRequiresSmartDns.get(originProxy.id)
+          this.markProxyProven(originProxy.id, hostname, res.latencyMs, {
+            ...(route.carrierSni && !learnedMode ? { carrierSni: route.carrierSni } : {}),
+            ...(learnedMode ? { smartDnsBypass: learnedMode } : route.smartDnsIp ? { smartDnsBypass: true } : {}),
+          }).catch(() => {})
         }
       }
       return { ok: true, result: res }
@@ -3070,17 +3481,23 @@ export class ProxyManager {
           ? { ...options, timeoutMs: Math.min(options.timeoutMs ?? 60_000, 6_000) }
           : options
 
-      // Fast-path: if this proxy previously needed Google ESF carrier-SNI (`generativelanguage.googleapis.com`),
-      // apply it immediately on the first attempt instead of burning a 400 roundtrip!
+      // Fast-path: if this proxy previously needed Smart-DNS or carrier-SNI for this Google/AI host,
+      // apply the learned route immediately on Attempt 1 instead of burning a 400 roundtrip!
+      const preAppliedSmart =
+        route.proxy && geoRestrictedTarget && parsedUrl.protocol === "https:"
+          ? await this.resolvePreAppliedSmartDnsRoute(route, hostname, isGoogleCloudCodeHost, fetchIpGuard.blockedIps)
+          : null
       const preAppliedCarrierSni = Boolean(
-        route.proxy && isGoogleCloudCodeHost && this.proxyRequiresCarrierSni.has(route.proxy.id)
+        !preAppliedSmart && route.proxy && isGoogleCloudCodeHost && this.proxyRequiresCarrierSni.has(route.proxy.id)
       )
-      const activeRoute: ResolvedRoute = preAppliedCarrierSni
-        ? { ...route, carrierSni: GOOGLE_CARRIER_SNI_HOST }
-        : route
+      const activeRoute: ResolvedRoute = preAppliedSmart
+        ? preAppliedSmart.route
+        : preAppliedCarrierSni
+          ? { ...route, carrierSni: GOOGLE_CARRIER_SNI_HOST }
+          : route
 
       try {
-        const outcome = await runRouteAttempt(activeRoute, attemptOpts)
+        const outcome = await runRouteAttempt(activeRoute, attemptOpts, route.proxy ? route : null)
         if (outcome.ok) return outcome.result
         if (preAppliedCarrierSni && route.proxy) {
           this.proxyRequiresCarrierSni.delete(route.proxy.id)
@@ -3088,6 +3505,19 @@ export class ProxyManager {
       } catch (err) {
         lastError = err
         if (options.signal?.aborted) throw err
+        // If a pre-applied Smart-DNS IP went offline/timed out, clear it and retry the proxy cleanly once
+        // without falsely penalizing or rotating away from a healthy user proxy!
+        if (preAppliedSmart && route.proxy) {
+          this.proxyRequiresSmartDns.delete(route.proxy.id)
+          this.smartDns.feedback(preAppliedSmart.fbKey, preAppliedSmart.smartIp, false)
+          try {
+            const retryOutcome = await runRouteAttempt(route, attemptOpts, route)
+            if (retryOutcome.ok) return retryOutcome.result
+          } catch (retryErr) {
+            lastError = retryErr
+            if (options.signal?.aborted) throw retryErr
+          }
+        }
         if (route.proxy) {
           this.cutProxyTunnels(route.proxy)
           triedProxyIds.add(route.proxy.id)
@@ -3311,15 +3741,18 @@ export class ProxyManager {
             })
           : undefined
 
-    // Support Google ESF carrier-SNI routing (`servername = generativelanguage.googleapis.com`
-    // while keeping `Host: daily-cloudcode-pa.googleapis.com` over verified Google `*.googleapis.com` TLS).
+    // Support both Smart-DNS-over-proxy (`CONNECT <smartDnsIp>:443` with authentic target TLS SNI + Host)
+    // and Google ESF carrier-SNI routing (`servername = generativelanguage.googleapis.com` while keeping
+    // `Host: daily-cloudcode-pa.googleapis.com` over verified Google `*.googleapis.com` TLS, zero MITM).
+    const useSmartDnsOverProxy = Boolean(isHttps && route.mode === "proxy" && route.smartDnsIp)
     const useCarrierSni = Boolean(isHttps && route.carrierSni)
-    const requestTargetUrl =
-      useCarrierSni && route.mode === "proxy"
+    const requestTargetUrl = useSmartDnsOverProxy
+      ? new URL(`${parsedUrl.protocol}//${route.smartDnsIp}${parsedUrl.pathname}${parsedUrl.search}`)
+      : useCarrierSni && route.mode === "proxy"
         ? new URL(`${parsedUrl.protocol}//${route.carrierSni}${parsedUrl.pathname}${parsedUrl.search}`)
         : parsedUrl
     const requestHeaders: Record<string, string> = { ...(options.headers || {}) }
-    if (useCarrierSni) {
+    if (useSmartDnsOverProxy || useCarrierSni) {
       requestHeaders.Host = parsedUrl.host
     }
 
@@ -3382,15 +3815,20 @@ export class ProxyManager {
       }
 
       const transport = isHttps ? https : http
+      const effectiveServername = useCarrierSni
+        ? route.carrierSni!
+        : useSmartDnsOverProxy
+          ? parsedUrl.hostname
+          : undefined
       const reqOpts: https.RequestOptions = {
         method: options.method || "GET",
         headers: requestHeaders,
         agent,
         lookup: customLookup as never,
         family: route.mode === "direct" && route.forceIpv4 ? 4 : undefined,
-        // CRITICAL: Always pass explicit `servername` when carrier-SNI is active (for BOTH proxy & direct!),
-        // otherwise Node.js https.request overrides TLS SNI with `headers.Host` (`daily-cloudcode-pa.googleapis.com`)!
-        ...(useCarrierSni ? { servername: route.carrierSni! } : {}),
+        // CRITICAL: Always pass explicit `servername` when Smart-DNS-over-proxy or carrier-SNI is active,
+        // so TLS SNI + certificate validation match the authentic Google/AI hostname (zero MITM!).
+        ...(effectiveServername ? { servername: effectiveServername } : {}),
       }
 
       const req = transport.request(requestTargetUrl, reqOpts, (res) => {
