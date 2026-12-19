@@ -686,33 +686,138 @@ function createToolIdNormalizer(maxLen = 64) {
   }
 }
 
+const GEMINI_ALLOWED_FORMATS: Record<string, Set<string>> = {
+  string: new Set(["enum", "date-time"]),
+  number: new Set(["float", "double"]),
+  integer: new Set(["int32", "int64"]),
+}
+
+const GEMINI_SCHEMA_ALLOWED_KEYS = new Set([
+  "type",
+  "description",
+  "enum",
+  "properties",
+  "required",
+  "items",
+  "nullable",
+  "minimum",
+  "maximum",
+  "minItems",
+  "maxItems",
+  "minLength",
+  "maxLength",
+  "pattern",
+  "format",
+])
+
 /**
  * Recursively sanitizes JSON Schema objects for Gemini / Vertex `functionDeclarations.parameters`,
- * removing fields that cause HTTP 400 Invalid Argument errors ($schema, additionalProperties, etc.).
+ * flattening `allOf` / `anyOf` / `oneOf` / `const` and stripping unsupported JSON Schema 2020-12
+ * fields ($schema, additionalProperties, propertyNames, unsupported formats) that trigger HTTP 400.
  */
-function sanitizeGeminiSchema(schema: unknown): Record<string, unknown> {
-  if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
+export function sanitizeGeminiSchema(schema: unknown, depth = 0): Record<string, unknown> {
+  if (depth > 20 || !schema || typeof schema !== "object" || Array.isArray(schema)) {
     return { type: "object", properties: {} }
   }
-  const src = schema as Record<string, unknown>
-  const out: Record<string, unknown> = {}
-  const forbidden = new Set([
-    "$schema",
-    "$id",
-    "$defs",
-    "definitions",
-    "additionalProperties",
-    "default",
-    "const",
-    "examples",
-    "title",
-    "exclusiveMinimum",
-    "exclusiveMaximum",
-    "propertyNames",
-  ])
+  const src: Record<string, unknown> = { ...(schema as Record<string, unknown>) }
 
+  // 1. Flatten `allOf` branches into `src` (merging nested properties/required while keeping top-level keys)
+  if (Array.isArray(src.allOf)) {
+    const mergedAllOf: Record<string, unknown> = {}
+    const mergedProps: Record<string, unknown> = {}
+    const mergedRequired: string[] = []
+    for (const part of src.allOf) {
+      if (!part || typeof part !== "object" || Array.isArray(part)) continue
+      const pObj = part as Record<string, unknown>
+      for (const [k, v] of Object.entries(pObj)) {
+        if (k === "properties" && v && typeof v === "object" && !Array.isArray(v)) {
+          Object.assign(mergedProps, v as Record<string, unknown>)
+        } else if (k === "required" && Array.isArray(v)) {
+          for (const reqItem of v) {
+            if (typeof reqItem === "string") mergedRequired.push(reqItem)
+          }
+        } else if (mergedAllOf[k] === undefined) {
+          mergedAllOf[k] = v
+        }
+      }
+    }
+    delete src.allOf
+    for (const [k, v] of Object.entries(mergedAllOf)) {
+      if (src[k] === undefined) src[k] = v
+    }
+    if (Object.keys(mergedProps).length > 0) {
+      const ownProps =
+        src.properties && typeof src.properties === "object" && !Array.isArray(src.properties)
+          ? (src.properties as Record<string, unknown>)
+          : {}
+      src.properties = { ...mergedProps, ...ownProps }
+    }
+    if (mergedRequired.length > 0) {
+      const ownReq = Array.isArray(src.required) ? src.required.filter((r): r is string => typeof r === "string") : []
+      src.required = Array.from(new Set([...mergedRequired, ...ownReq]))
+    }
+  }
+
+  // 2. Collapse `anyOf` / `oneOf` into either a merged string enum or the first non-null branch (+ nullable)
+  const unionRaw = Array.isArray(src.anyOf) ? src.anyOf : Array.isArray(src.oneOf) ? src.oneOf : null
+  if (unionRaw) {
+    const branches = unionRaw.filter(
+      (b): b is Record<string, unknown> => Boolean(b) && typeof b === "object" && !Array.isArray(b)
+    )
+    const hasNull = branches.some((b) => b.type === "null")
+    const nonNull = branches.filter((b) => b.type !== "null")
+
+    const isStringLiteralOrEnumBranch = (b: Record<string, unknown>): boolean =>
+      (b.type === "string" || typeof b.const === "string" || Array.isArray(b.enum)) &&
+      (typeof b.const === "string" || Array.isArray(b.enum))
+
+    if (nonNull.length > 0 && nonNull.every(isStringLiteralOrEnumBranch)) {
+      const vals: string[] = []
+      for (const b of nonNull) {
+        if (Array.isArray(b.enum)) {
+          for (const ev of b.enum) vals.push(String(ev))
+        } else if (b.const !== undefined) {
+          vals.push(String(b.const))
+        }
+      }
+      const collapsed: Record<string, unknown> = {
+        type: "string",
+        enum: Array.from(new Set(vals)),
+      }
+      if (typeof src.description === "string" && src.description) collapsed.description = src.description
+      if (hasNull || src.nullable === true) collapsed.nullable = true
+      return collapsed
+    }
+
+    const picked: Record<string, unknown> = nonNull[0] ? { ...nonNull[0] } : { type: "string" }
+    if (typeof picked.description !== "string" && typeof src.description === "string" && src.description) {
+      picked.description = src.description
+    }
+    if (hasNull || src.nullable === true) {
+      picked.nullable = true
+    }
+    return sanitizeGeminiSchema(picked, depth + 1)
+  }
+
+  // 3. Convert standalone `const` into a Gemini-compatible typed schema / enum
+  if (src.const !== undefined) {
+    const cVal = src.const
+    if (typeof cVal === "string") {
+      src.type = "string"
+      src.enum = [cVal]
+    } else if (typeof cVal === "number") {
+      src.type = Number.isInteger(cVal) ? "integer" : "number"
+    } else if (typeof cVal === "boolean") {
+      src.type = "boolean"
+    } else {
+      src.type = "string"
+    }
+    delete src.const
+  }
+
+  const out: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(src)) {
-    if (forbidden.has(k) || v === undefined) continue
+    if (!GEMINI_SCHEMA_ALLOWED_KEYS.has(k) || k === "format" || v === undefined) continue
     if (k === "type" && Array.isArray(v)) {
       const nonNull = v.find((t) => t !== "null")
       out.type = typeof nonNull === "string" ? nonNull : "string"
@@ -722,16 +827,36 @@ function sanitizeGeminiSchema(schema: unknown): Record<string, unknown> {
     if (k === "properties" && v && typeof v === "object" && !Array.isArray(v)) {
       const cleanProps: Record<string, unknown> = {}
       for (const [pk, pv] of Object.entries(v as Record<string, unknown>)) {
-        cleanProps[pk] = sanitizeGeminiSchema(pv)
+        cleanProps[pk] = sanitizeGeminiSchema(pv, depth + 1)
       }
       out.properties = cleanProps
       continue
     }
-    if (k === "items" && v && typeof v === "object") {
-      out.items = sanitizeGeminiSchema(v)
+    if (k === "items") {
+      const itemSchema = Array.isArray(v) ? v[0] : v
+      if (itemSchema && typeof itemSchema === "object") {
+        out.items = sanitizeGeminiSchema(itemSchema, depth + 1)
+      }
+      continue
+    }
+    if (k === "enum" && Array.isArray(v)) {
+      out.enum = Array.from(new Set(v.map((x) => String(x))))
+      if (!out.type) out.type = "string"
       continue
     }
     out[k] = v
+  }
+
+  if (out.enum && !out.type) {
+    out.type = "string"
+  }
+
+  // Validate `format` AFTER resolving `out.type` so unsupported JSON Schema formats ("uri", "uuid", etc.) never reach Gemini
+  if (typeof src.format === "string" && typeof out.type === "string") {
+    const allowedFormats = GEMINI_ALLOWED_FORMATS[out.type]
+    if (allowedFormats?.has(src.format)) {
+      out.format = src.format
+    }
   }
 
   if (out.type === "object" && !out.properties) {

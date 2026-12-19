@@ -713,6 +713,9 @@ function parseClaudeCodeLine(obj: Record<string, unknown>): HarnessParsedEvent[]
   }
 
   if (type === "assistant") {
+    if (obj.is_api_error_message === true) {
+      return events
+    }
     const message = asRecord(obj.message)
     const blocks = Array.isArray(message.content) ? message.content : []
     for (let i = 0; i < blocks.length; i++) {

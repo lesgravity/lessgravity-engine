@@ -236,6 +236,39 @@ function inferHttpError(err: unknown): {
   }
 }
 
+function buildAnthropicGatewayErrorResponse(
+  auth: AuthContext | undefined,
+  info: ReturnType<typeof inferHttpError>
+): {
+  statusCode: number
+  anthropicType: string
+  message: string
+  noRetryHeader: boolean
+} {
+  const keyId = String(auth?.apiKeyId || "")
+  const isEphemeralHarness = keyId.startsWith("ephemeral:")
+  const isEphemeralClaudeCode = keyId.startsWith("ephemeral:claude-code:")
+  const isAntigravity429 =
+    isEphemeralClaudeCode && info.statusCode === 429 && /\bantigravity\b/i.test(info.message)
+
+  if (isAntigravity429) {
+    return {
+      statusCode: 403,
+      anthropicType: "permission_error",
+      noRetryHeader: true,
+      message:
+        `Google Antigravity отклонил запрос от Claude Code (HTTP 429 RESOURCE_EXHAUSTED). Серверы Antigravity блокируют системный промпт стороннего CLI Claude Code — для моделей Antigravity используйте оболочку Vanilla, либо выберите для Claude Code модель другого провайдера (Anthropic, Copilot, OpenRouter, ZCode, DeepSeek, локальный API или ключ Google AI Studio).\n\n${info.message}`,
+    }
+  }
+
+  return {
+    statusCode: info.statusCode,
+    anthropicType: info.anthropicType,
+    noRetryHeader: isEphemeralHarness,
+    message: info.message,
+  }
+}
+
 function parseOpenAIToolChoice(raw: unknown): CanonicalChatRequest["toolChoice"] {
   if (typeof raw === "string") {
     if (raw === "auto" || raw === "none" || raw === "required") return raw
@@ -2281,18 +2314,21 @@ export function registerGatewayRoutes(
         if (ac.signal.aborted && (reply.raw.destroyed || reply.raw.writableEnded)) {
           return
         }
-        const info = inferHttpError(err)
+        const errPayload = buildAnthropicGatewayErrorResponse(req.auth, inferHttpError(err))
         if (!streamStarted) {
-          return reply.code(info.statusCode).send({
+          if (errPayload.noRetryHeader) {
+            reply.header("x-should-retry", "false")
+          }
+          return reply.code(errPayload.statusCode).send({
             type: "error",
-            error: { type: info.anthropicType, message: info.message },
+            error: { type: errPayload.anthropicType, message: errPayload.message },
           })
         }
         if (!reply.raw.writableEnded) {
           reply.raw.write(
             `event: error\ndata: ${JSON.stringify({
               type: "error",
-              error: { type: info.anthropicType, message: info.message },
+              error: { type: errPayload.anthropicType, message: errPayload.message },
             })}\n\n`
           )
         }
@@ -2365,10 +2401,13 @@ export function registerGatewayRoutes(
       if (ac.signal.aborted && (reply.raw.destroyed || reply.raw.writableEnded)) {
         return
       }
-      const info = inferHttpError(err)
-      return reply.code(info.statusCode).send({
+      const errPayload = buildAnthropicGatewayErrorResponse(req.auth, inferHttpError(err))
+      if (errPayload.noRetryHeader) {
+        reply.header("x-should-retry", "false")
+      }
+      return reply.code(errPayload.statusCode).send({
         type: "error",
-        error: { type: info.anthropicType, message: info.message },
+        error: { type: errPayload.anthropicType, message: errPayload.message },
       })
     } finally {
       cleanupAbort()
