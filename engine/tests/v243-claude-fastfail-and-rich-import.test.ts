@@ -151,6 +151,16 @@ describe("v2.43 Claude Code Fast-Fail, Socket Timer Hygiene & Rich Untruncated I
         "Модель недоступна на этом аккаунте"
       )
 
+      const modelsRes = await bundle.app.inject({
+        method: "GET",
+        url: "/v1/models",
+        headers: { authorization: "Bearer test-v243-admin-key" },
+      })
+      assert.equal(modelsRes.statusCode, 200)
+      const catalogIds = ((modelsRes.json() as { data: Array<{ id: string }> }).data || []).map((m) => m.id)
+      assert.ok(!catalogIds.includes("claude-haiku-4.5"), "Unavailable model must be excluded from /v1/models")
+      assert.ok(catalogIds.includes("gpt-4.1"))
+
       const authService = (
         bundle.sessions as unknown as {
           harnessDeps: {
@@ -622,6 +632,77 @@ describe("v2.43 Claude Code Fast-Fail, Socket Timer Hygiene & Rich Untruncated I
       const listedIds = ((listRes.json() as { sessions: Array<{ id: string }> }).sessions || []).map((s) => s.id)
       assert.ok(!listedIds.includes(sessionId))
       assert.ok(!listedIds.includes(sessionId2))
+
+      // 3b. Verify PostgreSQL/PGlite NUL byte (0x00) + lone surrogate sanitization on import
+      const nulRes = await bundle.app.inject({
+        method: "POST",
+        url: "/api/import/sessions",
+        headers,
+        payload: {
+          items: [
+            {
+              externalKey: "antigravity:test-nul-bytes",
+              sourceApp: "Antigravity IDE",
+              title: "Binary\u0000Title",
+              model: "gpt-4.1",
+              messages: [
+                { role: "user", content: "Check \u0000 nul byte \uD800 surrogate" },
+                {
+                  role: "assistant",
+                  content: "Output ok",
+                  thinking: "Think\u0000ing",
+                  toolCalls: [{ id: "tc_nul", name: "run_command", arguments: "{\"cmd\":\"cat\u0000bin\"}" }],
+                },
+                { role: "tool", content: "ELF\u0000\u0000binary\u0000output", toolCallId: "tc_nul", toolName: "run_command" },
+              ],
+            },
+          ],
+        },
+      })
+      assert.equal(nulRes.statusCode, 200, nulRes.body)
+      const nulSid = (nulRes.json() as { sessionIds: string[] }).sessionIds[0]
+      assert.ok(nulSid)
+      const nulDetail = await bundle.app.inject({ method: "GET", url: `/api/sessions/${nulSid}`, headers })
+      assert.equal(nulDetail.statusCode, 200)
+      const nulMsgs = (nulDetail.json() as { messages: Array<{ content: string }> }).messages
+      assert.equal(nulMsgs.length, 3)
+      assert.ok(!nulMsgs[2].content.includes("\u0000"))
+
+      // 3c. Verify continueSession deletes trailing error bubbles & NEVER adds fake user message
+      const contSess = await bundle.app.inject({
+        method: "POST",
+        url: "/api/sessions",
+        headers,
+        payload: { title: "Continue Clean Test", model: "gpt-4.1" },
+      })
+      const contSid = (contSess.json() as { session: { id: string } }).session.id
+      await bundle.sessions.appendMessage({
+        sessionId: contSid,
+        userId: "admin",
+        role: "user",
+        content: "Реальная задача пользователя",
+      })
+      await bundle.sessions.appendMessage({
+        sessionId: contSid,
+        userId: "admin",
+        role: "assistant",
+        content: "Google Antigravity отклонил запрос от Claude Code (HTTP 429)",
+        usage: { isError: true, error: true },
+      })
+      const contRes = await bundle.app.inject({
+        method: "POST",
+        url: `/api/sessions/${contSid}/continue`,
+        headers,
+        payload: { model: "gpt-4.1", runtime: "vanilla" },
+      })
+      assert.equal(contRes.statusCode, 200, contRes.body)
+      assert.equal((contRes.json() as { removedErrorMessages: number }).removedErrorMessages, 1)
+      await bundle.sessions.stopRun(contSid)
+      const contMsgsRes = await bundle.app.inject({ method: "GET", url: `/api/sessions/${contSid}`, headers })
+      const contMsgs = (contMsgsRes.json() as { messages: Array<{ role: string; content: string }> }).messages
+      const userMsgs = contMsgs.filter((m) => m.role === "user")
+      assert.equal(userMsgs.length, 1, "Must NEVER append a fake 'Продолжай выполнение задачи...' user message!")
+      assert.equal(userMsgs[0].content, "Реальная задача пользователя")
     } finally {
       await bundle.close()
     }

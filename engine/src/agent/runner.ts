@@ -3507,11 +3507,38 @@ export class AgentSessionRunner {
    * Resumes an interrupted session (after an error, manual stop, or step limit)
    * without losing prior tool calls or completed work.
    */
+  private isErrorAssistantMessage(msg: SessionMessageRecord, sessionHadError = false): boolean {
+    if (msg.role !== "assistant") return false
+    const u = (msg.usage || {}) as Record<string, unknown>
+    if (u.isError === true || u.error === true) return true
+    const text = (msg.content || "").trim()
+    if (
+      text.startsWith("Error during agent execution:") ||
+      text.startsWith("Ошибка выполнения:") ||
+      text.startsWith("API Error:") ||
+      text.startsWith("Google Antigravity отклонил") ||
+      /^(?:Claude Code|Codex|OpenCode|Gemini CLI)\s+завершил/i.test(text)
+    ) {
+      return true
+    }
+    if (
+      sessionHadError &&
+      (!msg.toolCalls || msg.toolCalls.length === 0) &&
+      Number(u.inputTokens || 0) === 0 &&
+      Number(u.outputTokens || 0) === 0
+    ) {
+      return true
+    }
+    return false
+  }
+
   async continueSession(
     auth: AuthContext,
     sessionId: string,
     params?: {
       model?: string
+      runtime?: HarnessId | "native"
+      harnessTarget?: HarnessExecutionTarget
       permissionMode?: PcPermissionMode
       reasoningEffort?: EffortLevel
     }
@@ -3522,23 +3549,35 @@ export class AgentSessionRunner {
       throw new Error("Forbidden: session belongs to another user")
     }
 
+    const sessionPatch: Parameters<AgentSessionRunner["updateSession"]>[1] = {}
     if (params?.model && params.model !== session.model) {
-      await this.updateSession(sessionId, { model: params.model })
+      sessionPatch.model = params.model
+    }
+    if (params?.runtime && normalizeHarnessId(params.runtime) !== normalizeHarnessId(session.runtime)) {
+      sessionPatch.runtime = params.runtime
+    }
+    if (params?.harnessTarget) {
+      sessionPatch.harnessTarget = params.harnessTarget
     }
     if (params?.permissionMode) {
-      await this.updateSession(sessionId, { permissionMode: params.permissionMode })
+      sessionPatch.permissionMode = params.permissionMode
     }
     if (params?.reasoningEffort) {
-      await this.updateSession(sessionId, { reasoningEffort: params.reasoningEffort })
+      sessionPatch.reasoningEffort = params.reasoningEffort
+    }
+    if (Object.keys(sessionPatch).length > 0) {
+      await this.updateSession(sessionId, sessionPatch, auth)
     }
 
-    // 1. Remove trailing synthetic error bubbles so the model resumes from clean history
+    // 1. Remove trailing synthetic error bubbles so the model resumes cleanly from the original turn
+    const interruptedMeta = session.metadata?.interrupted as { reason?: string } | undefined
+    const sessionHadError =
+      session.status === "error" || interruptedMeta?.reason === "error"
     let msgs = await this.listMessages(sessionId)
     let removedErrorMessages = 0
     while (
       msgs.length > 0 &&
-      msgs[msgs.length - 1].role === "assistant" &&
-      msgs[msgs.length - 1].content.startsWith("Error during agent execution:")
+      this.isErrorAssistantMessage(msgs[msgs.length - 1], sessionHadError && removedErrorMessages === 0)
     ) {
       const errMsg = msgs.pop()!
       await this.database.execute("DELETE FROM session_messages WHERE id = ?", [errMsg.id])
@@ -3587,17 +3626,7 @@ export class AgentSessionRunner {
       msgs = await this.listMessages(sessionId)
     }
 
-    // 3. If the last message is a plain assistant reply (no tool calls), add a concise continuation turn
-    const tail = msgs[msgs.length - 1]
-    if (tail && tail.role === "assistant" && (!tail.toolCalls || tail.toolCalls.length === 0)) {
-      await this.appendMessage({
-        sessionId,
-        userId: session.userId,
-        role: "user",
-        content: "Продолжай выполнение задачи с того места, где остановился.",
-      })
-    }
-
+    // Never insert a fake visible user message into session_messages — resume directly in-place!
     await this.patchSessionMetadata(sessionId, { interrupted: null })
     this.bus.publish({
       type: "session.updated",
@@ -3606,7 +3635,11 @@ export class AgentSessionRunner {
       payload: { action: "edited" },
     })
 
-    const runId = await this.launchBackgroundRun(auth, (await this.getSession(sessionId)) || session)
+    const runId = await this.launchBackgroundRun(
+      auth,
+      (await this.getSession(sessionId)) || session,
+      { isResume: true }
+    )
     return { runId, removedErrorMessages }
   }
 
@@ -3624,13 +3657,17 @@ export class AgentSessionRunner {
     )
   }
 
-  private async launchBackgroundRun(auth: AuthContext, session: SessionRecord): Promise<string> {
+  private async launchBackgroundRun(
+    auth: AuthContext,
+    session: SessionRecord,
+    opts?: { isResume?: boolean }
+  ): Promise<string> {
     const runId = generateId("run")
     await this.stopRun(session.id)
     const abortController = new AbortController()
     this.activeAbortControllers.set(session.id, abortController)
     this.activeRunIds.set(session.id, runId)
-    this.executeRun(auth, session.id, runId, abortController.signal).catch(async (err) => {
+    this.executeRun(auth, session.id, runId, abortController.signal, opts).catch(async (err) => {
       const latestSess = (await this.getSession(session.id)) || session
       const isCurrentRun = this.isRunActive(session.id, runId)
       this.releaseRun(session.id, runId)
@@ -3647,11 +3684,11 @@ export class AgentSessionRunner {
         })
         return
       }
-      const msg = err instanceof Error ? err.message : String(err)
-      const trimmedMsg = msg.trim()
+      const rawMsg = err instanceof Error ? err.message : String(err)
+      const msg = rawMsg.replace(/^API Error:\s*\d{3}\s+/i, "").trim() || rawMsg
       const displayMsg =
-        /[А-Яа-яЁё]/.test(trimmedMsg) ||
-        /^(?:Google |Claude Code |Codex |OpenCode |Gemini )/i.test(trimmedMsg)
+        /[А-Яа-яЁё]/.test(msg) ||
+        /^(?:Google |Claude Code |Codex |OpenCode |Gemini )/i.test(msg)
           ? msg
           : `Ошибка выполнения: ${msg}`
       await this.patchSessionMetadata(session.id, {
@@ -3662,6 +3699,7 @@ export class AgentSessionRunner {
         userId: session.userId,
         role: "assistant",
         content: displayMsg,
+        usage: { isError: true, error: true },
       })
       await this.setSessionStatus(session.id, session.userId, "error", null, {
         reason: "error",
@@ -4760,7 +4798,8 @@ export class AgentSessionRunner {
     session: SessionRecord,
     harnessId: ExternalHarnessId,
     runId: string,
-    signal: AbortSignal
+    signal: AbortSignal,
+    opts?: { isResume?: boolean }
   ): Promise<void> {
     const sessionId = session.id
     const runStartedAt = Date.now()
@@ -4826,8 +4865,12 @@ export class AgentSessionRunner {
     }
 
     const msgs = await this.listMessages(sessionId)
+    const lastDbMsg = msgs[msgs.length - 1]
     const latestUserMsg = [...msgs].reverse().find((m) => m.role === "user")
-    const basePromptText = latestUserMsg?.content?.trim() || "Продолжай выполнение текущей задачи."
+    const isResumingAfterAssistantOrTool = Boolean(opts?.isResume && lastDbMsg && lastDbMsg.role !== "user")
+    const basePromptText = isResumingAfterAssistantOrTool
+      ? "Продолжи выполнение предыдущей незавершённой задачи ровно с того места, где остановился."
+      : latestUserMsg?.content?.trim() || "Продолжай выполнение текущей задачи."
     const { rootPath: pcRootPath } = await this.getResolvedProjectRoot(session)
     const permMode = (session.metadata?.permissionMode as PcPermissionMode | undefined) || "ask_smart"
     const previousHarnessSessionId =
@@ -4995,6 +5038,7 @@ export class AgentSessionRunner {
             : `Ошибка выполнения: ${result.error}`
           : ""
         const finalText = result.text.trim() || formattedErr
+        const isErrorOnlyReply = !result.text.trim() && Boolean(formattedErr)
         // Always append a final assistant message (even after tool-only runs) so the session
         // never ends on a trailing `tool` role that falsely triggers "Задача не была завершена".
         await this.appendMessage({
@@ -5013,6 +5057,7 @@ export class AgentSessionRunner {
             durationMs: Date.now() - runStartedAt,
             harnessId,
             harnessTarget: target,
+            ...(isErrorOnlyReply ? { isError: true, error: true } : {}),
           },
         })
 
@@ -5076,7 +5121,8 @@ export class AgentSessionRunner {
     auth: AuthContext,
     sessionId: string,
     runId: string,
-    signal: AbortSignal
+    signal: AbortSignal,
+    opts?: { isResume?: boolean }
   ): Promise<void> {
     const session = await this.getSession(sessionId)
     if (!session) return
@@ -5094,7 +5140,7 @@ export class AgentSessionRunner {
           `Внешние харнессы («${activeRuntime}») отключены администратором для обычных пользователей. Переключитесь на Vanilla.`
         )
       }
-      await this.executeExternalHarnessRun(auth, session, activeRuntime, runId, signal)
+      await this.executeExternalHarnessRun(auth, session, activeRuntime, runId, signal, opts)
       return
     }
 
@@ -5181,6 +5227,18 @@ export class AgentSessionRunner {
     const recentCallSignatures: string[] = []
     const appliedGlobRuleIds = new Set<string>()
     const pendingInternalNudges: string[] = [...hookPromptFeedback]
+    const lastInitialMsg = initialMsgs[initialMsgs.length - 1]
+    if (
+      opts?.isResume &&
+      lastInitialMsg &&
+      lastInitialMsg.role === "assistant" &&
+      (!lastInitialMsg.toolCalls || lastInitialMsg.toolCalls.length === 0)
+    ) {
+      // Ephemeral in-memory resume cue — NEVER persisted as a fake user bubble in session_messages!
+      pendingInternalNudges.push(
+        "Предыдущий запуск был остановлен до завершения. Продолжи выполнение задачи ровно с того места, где остановился, не повторяя уже сделанное."
+      )
+    }
 
     let autoCompactAttempts = 0
     // Prefix-cache stability: pin `messages[0]` per (orchestratorRole, pcOnline) within a run so

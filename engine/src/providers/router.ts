@@ -449,6 +449,16 @@ export class GatewayRouter {
         const rawBaseId = parsed.baseId
         const baseId = canonicalModelKey(rawBaseId) || rawBaseId
 
+        // Skip models the upstream provider explicitly rejected as unavailable on this account's plan
+        // (e.g. Copilot advertising `claude-haiku-4.5` that returns 400/404 model_not_supported).
+        const preBucket = acc.quota.perModel?.[rawModelId] || acc.quota.perModel?.[baseId]
+        if (
+          preBucket?.lastError &&
+          /недоступн|unavailable|not supported|not_supported/i.test(preBucket.lastError)
+        ) {
+          continue
+        }
+
         if (
           !auth.isMasterAdmin &&
           auth.quotas.allowedModels.length > 0 &&

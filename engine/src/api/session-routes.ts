@@ -519,12 +519,16 @@ export function registerSessionAndBridgeRoutes(
     const { id } = req.params as { id: string }
     const body = (req.body || {}) as {
       model?: string
+      runtime?: HarnessId | "native"
+      harnessTarget?: HarnessExecutionTarget
       permissionMode?: "ask_always" | "ask_smart" | "full_access"
       reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
     }
     try {
       return await sessions.continueSession(req.auth!, id, {
         model: body.model,
+        runtime: body.runtime,
+        harnessTarget: body.harnessTarget,
         permissionMode: body.permissionMode,
         reasoningEffort: body.reasoningEffort,
       })

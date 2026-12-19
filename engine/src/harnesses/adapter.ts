@@ -590,6 +590,11 @@ function unwrapHarnessApiErrorText(msg: string): string {
       // ignore invalid JSON suffix
     }
   }
+  // Strip bare "API Error: 403 " prefix when the inner message is already human-readable text
+  const bareMatch = /^API Error:\s*\d{3}\s+([\s\S]+)$/i.exec(raw)
+  if (bareMatch?.[1] && bareMatch[1].trim()) {
+    return bareMatch[1].trim()
+  }
   return raw
 }
 
