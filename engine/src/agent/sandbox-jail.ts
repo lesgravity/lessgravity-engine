@@ -35,7 +35,7 @@ export interface SandboxIsolationDiagnostics {
   platform: NodeJS.Platform
   effectiveMode: SandboxIsolationMode
   bwrapAvailable: boolean
-  bwrapProcMode: "proc" | "tmpfs" | "none"
+  bwrapProcMode: "proc" | "ro-proc" | "tmpfs" | "none"
   bwrapUseUserNs: boolean
   bwrapError: string | null
   uidIsolationAvailable: boolean
@@ -60,7 +60,7 @@ export interface CompactOutputOptions {
 interface BwrapProbeResult {
   available: boolean
   useUserNs: boolean
-  procMode: "proc" | "tmpfs" | "none"
+  procMode: "proc" | "ro-proc" | "tmpfs" | "none"
   error: string | null
 }
 
@@ -258,7 +258,8 @@ function probeBubblewrap(): BwrapProbeResult {
   }
 
   const baseRo = buildSystemMountArgs(["/usr", "/bin", "/lib"])
-  const probePlans: Array<{ useUserNs: boolean; procMode: "proc" | "tmpfs"; args: string[] }> = [
+  const roProcArgs = ["--ro-bind", "/proc", "/proc", ...(existsSync("/proc/1") ? ["--tmpfs", "/proc/1"] : [])]
+  const probePlans: Array<{ useUserNs: boolean; procMode: "proc" | "ro-proc" | "tmpfs"; args: string[] }> = [
     {
       useUserNs: true,
       procMode: "proc",
@@ -277,6 +278,31 @@ function probeBubblewrap(): BwrapProbeResult {
         ...baseRo,
         "--proc",
         "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--",
+        "/bin/true",
+      ],
+    },
+    {
+      useUserNs: true,
+      procMode: "ro-proc",
+      args: [
+        "--unshare-user",
+        "--uid",
+        "1000",
+        "--gid",
+        "1000",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--die-with-parent",
+        "--cap-drop",
+        "ALL",
+        ...baseRo,
+        ...roProcArgs,
         "--dev",
         "/dev",
         "--tmpfs",
@@ -324,6 +350,26 @@ function probeBubblewrap(): BwrapProbeResult {
         ...baseRo,
         "--proc",
         "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--",
+        "/bin/true",
+      ],
+    },
+    {
+      useUserNs: false,
+      procMode: "ro-proc",
+      args: [
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--die-with-parent",
+        "--cap-drop",
+        "ALL",
+        ...baseRo,
+        ...roProcArgs,
         "--dev",
         "/dev",
         "--tmpfs",
@@ -972,6 +1018,11 @@ function buildBwrapBaseArgs(workspaceReal: string, probe: BwrapProbeResult, inte
   }
   if (probe.procMode === "proc") {
     bwrapArgs.push("--proc", "/proc")
+  } else if (probe.procMode === "ro-proc") {
+    bwrapArgs.push("--ro-bind", "/proc", "/proc")
+    if (existsSync("/proc/1")) {
+      bwrapArgs.push("--tmpfs", "/proc/1")
+    }
   } else {
     bwrapArgs.push("--tmpfs", "/proc")
   }

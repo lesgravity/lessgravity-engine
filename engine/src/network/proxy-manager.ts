@@ -3966,6 +3966,24 @@ export class ProxyManager {
         resolvePromise({ response, route, latencyMs })
       })
 
+      req.on("error", (err) => {
+        if (settled) return
+        settled = true
+        cleanupAll()
+        if (!options.skipRecordOutcome && route.proxy) {
+          this.recordProxyOutcome(route.proxy.id, parsedUrl.hostname, {
+            ok: false,
+            statusCode: 0,
+            latencyMs: Date.now() - started,
+            error: err.message,
+          })
+            .catch(() => {})
+            .finally(() => reject(err))
+          return
+        }
+        reject(err)
+      })
+
       if (options.signal) {
         if (options.signal.aborted) {
           destroyReqAndSocket(new Error("Request aborted"))
@@ -3992,24 +4010,6 @@ export class ProxyManager {
         } else {
           sock.once("connect", clearConnectTimer)
         }
-      })
-
-      req.on("error", (err) => {
-        if (settled) return
-        settled = true
-        cleanupAll()
-        if (!options.skipRecordOutcome && route.proxy) {
-          this.recordProxyOutcome(route.proxy.id, parsedUrl.hostname, {
-            ok: false,
-            statusCode: 0,
-            latencyMs: Date.now() - started,
-            error: err.message,
-          })
-            .catch(() => {})
-            .finally(() => reject(err))
-          return
-        }
-        reject(err)
       })
 
       if (options.body) req.write(options.body)

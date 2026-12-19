@@ -44,11 +44,19 @@ function resolveGatewayEffectiveModel(auth: AuthContext, requestedModel: string)
 
 function resolveGatewayEffectiveEffort(
   auth: AuthContext,
-  requestedEffort?: EffortLevel
+  requestedEffort?: EffortLevel,
+  effectiveModel?: string
 ): EffortLevel | undefined {
   const sessionEffort = normalizeEffortLevel(auth.ephemeralReasoningEffort)
   if (auth.ephemeralEnforceModel && sessionEffort) {
     return sessionEffort
+  }
+  if (
+    effectiveModel &&
+    /(?:^|[-:])(minimal|low|medium|high|xhigh|max)$/i.test(effectiveModel.trim()) &&
+    !sessionEffort
+  ) {
+    return undefined
   }
   return requestedEffort ?? sessionEffort
 }
@@ -2015,7 +2023,7 @@ export function registerGatewayRoutes(
           thinkingBudget = thinking.budget_tokens
         }
       }
-      reasoningEffort = resolveGatewayEffectiveEffort(req.auth!, normalizeEffortLevel(outputConfig?.effort))
+      reasoningEffort = resolveGatewayEffectiveEffort(req.auth!, normalizeEffortLevel(outputConfig?.effort), model)
     }
 
     const rawBeta = req.headers["anthropic-beta"]
