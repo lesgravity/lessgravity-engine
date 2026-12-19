@@ -227,6 +227,49 @@ export interface SessionContextStatus {
   updatedAt: string
 }
 
+export interface RichExternalSessionImportItem {
+  externalKey: string
+  sourceApp: string
+  title: string
+  projectName?: string
+  projectRootPath?: string
+  migratedAppDataDir?: string
+  importedFiles?: Array<{ path: string; encoding?: "base64" | "utf8"; data: string }>
+  importedTempFiles?: Array<{ path: string; encoding?: "base64" | "utf8"; data: string }>
+  model?: string
+  runtime?: string
+  harnessSessionId?: string
+  systemPrompt?: string
+  gitRepoUrl?: string
+  gitBranch?: string
+  reasoningEffort?: string
+  permissionMode?: PcPermissionMode
+  plan?: SessionPlan
+  customSubagents?: CustomSubagentDef[]
+  subagents?: Array<Partial<SubagentRunRecord> & { name?: string }>
+  subagentMessages?: Array<Partial<SubagentPeerMessage>>
+  createdAt?: string
+  updatedAt?: string
+  messages: Array<{
+    role: "user" | "assistant" | "system" | "tool"
+    content: string
+    thinking?: string
+    toolCalls?: CanonicalToolCall[] | null
+    toolCallId?: string | null
+    toolName?: string | null
+    model?: string
+    usage?: Record<string, unknown>
+    attachments?: ChatAttachment[]
+    createdAt?: string
+  }>
+}
+
+export interface SessionBundleExportPayload {
+  format: "lessgravity-session-v1"
+  exportedAt: string
+  item: RichExternalSessionImportItem
+}
+
 export class AgentSessionRunner {
   private readonly activeAbortControllers = new Map<string, AbortController>()
   /** sessionId -> runId of the run that currently owns the session (guards stale runs from clobbering state) */
@@ -883,6 +926,78 @@ export class AgentSessionRunner {
     this.sandbox.forgetScopeCache(id)
     const res = await this.database.execute("DELETE FROM sessions WHERE id = ?", [id])
     return Number(res.changes) > 0
+  }
+
+  async batchDeleteSessions(
+    auth: AuthContext,
+    rawIds: string[]
+  ): Promise<{ deletedCount: number; deletedIds: string[] }> {
+    const ids = Array.from(
+      new Set((Array.isArray(rawIds) ? rawIds : []).map((x) => String(x || "").trim()).filter(Boolean))
+    ).slice(0, 500)
+    const deletedIds: string[] = []
+    for (const id of ids) {
+      const existing = await this.getSession(id)
+      if (!existing) continue
+      if (existing.userId !== auth.userId && auth.role !== "admin") continue
+      const ok = await this.deleteSession(id)
+      if (ok) deletedIds.push(id)
+    }
+    if (deletedIds.length > 0) {
+      this.bus.publish({
+        type: "session.updated",
+        userId: auth.userId,
+        payload: { action: "batch_deleted", deletedIds },
+      })
+    }
+    return { deletedCount: deletedIds.length, deletedIds }
+  }
+
+  async batchMoveSessions(
+    auth: AuthContext,
+    rawIds: string[],
+    targetProjectId: string | null
+  ): Promise<{ movedCount: number; movedIds: string[]; projectId: string | null }> {
+    const cleanProjectId =
+      typeof targetProjectId === "string" && targetProjectId.trim() ? targetProjectId.trim() : null
+    let targetProject: ProjectRecord | null = null
+    if (cleanProjectId) {
+      targetProject = await this.getProject(cleanProjectId)
+      if (!targetProject) throw new Error("Target project not found")
+      if (targetProject.userId !== auth.userId && auth.role !== "admin") {
+        throw new Error("Forbidden: target project belongs to another user")
+      }
+    }
+
+    const ids = Array.from(
+      new Set((Array.isArray(rawIds) ? rawIds : []).map((x) => String(x || "").trim()).filter(Boolean))
+    ).slice(0, 500)
+
+    const movedIds: string[] = []
+    for (const id of ids) {
+      const existing = await this.getSession(id)
+      if (!existing) continue
+      if (existing.userId !== auth.userId && auth.role !== "admin") continue
+      const oldProj = existing.projectId ? await this.getProject(existing.projectId) : null
+      const curWorkingDir =
+        typeof existing.metadata?.workingDir === "string" ? existing.metadata.workingDir.trim() : ""
+      const patch: Parameters<AgentSessionRunner["updateSession"]>[1] = {
+        projectId: cleanProjectId,
+      }
+      if (targetProject?.rootPath) {
+        patch.workingDir = targetProject.rootPath
+      } else if (!cleanProjectId && oldProj?.rootPath && curWorkingDir === oldProj.rootPath) {
+        patch.workingDir = ""
+      }
+      const updated = await this.updateSession(id, patch, auth)
+      if (updated) movedIds.push(id)
+    }
+
+    return {
+      movedCount: movedIds.length,
+      movedIds,
+      projectId: cleanProjectId,
+    }
   }
 
   listSessionSubagents(session: SessionRecord): {
@@ -2523,17 +2638,20 @@ export class AgentSessionRunner {
       role: string
       model: string | null
       account_id: string | null
+      tool_call_id: string | null
       tool_name: string | null
+      tool_calls_json: string | null
       usage_json: string | null
       created_at: string
     }>(
-      "SELECT role, model, account_id, tool_name, usage_json, created_at FROM session_messages WHERE session_id = ? ORDER BY seq ASC",
+      "SELECT role, model, account_id, tool_call_id, tool_name, tool_calls_json, usage_json, created_at FROM session_messages WHERE session_id = ? ORDER BY seq ASC",
       [sessionId]
     )
 
     let user = 0
     let assistant = 0
     let tool = 0
+    let totalToolCallCount = 0
     let inputTokens = 0
     let outputTokens = 0
     let cachedTokens = 0
@@ -2546,24 +2664,65 @@ export class AgentSessionRunner {
     let maxLatency = 0
     let lastLatency = 0
     const toolCounter = new Map<string, number>()
+    const countedToolCallIds = new Set<string>()
     const modelAgg = new Map<string, { steps: number; inputTokens: number; outputTokens: number; costUsd: number }>()
     const providerAgg = new Map<string, { steps: number; costUsd: number }>()
     const accountAgg = new Map<string, { label: string; provider: string; steps: number }>()
     let lastStep: Awaited<ReturnType<AgentSessionRunner["getSessionUsageStats"]>>["lastStep"] = null
     let firstActivityAt: string | null = null
     let lastActivityAt: string | null = null
+    let activeDurationMs = 0
+    let prevActiveTs = 0
+
+    const importedMeta = session.metadata?.importedFrom as { sourceApp?: string } | undefined
+    const fallbackImportedProvider = this.inferProviderName(
+      session.model || "",
+      importedMeta?.sourceApp || ""
+    )
 
     for (const row of rows) {
       if (!firstActivityAt) firstActivityAt = row.created_at
       lastActivityAt = row.created_at
+      const rowTs = Date.parse(row.created_at)
+      if (Number.isFinite(rowTs) && rowTs > 0) {
+        if (prevActiveTs > 0) {
+          const gap = rowTs - prevActiveTs
+          if (gap > 0 && gap <= 15 * 60_000) {
+            activeDurationMs += gap
+          }
+        }
+        prevActiveTs = rowTs
+      }
+
       if (row.role === "user") user++
       else if (row.role === "tool") {
         tool++
-        const name = String(row.tool_name || "tool")
-        toolCounter.set(name, (toolCounter.get(name) || 0) + 1)
-      } else if (row.role === "assistant") assistant++
+        const tcId = String(row.tool_call_id || "").trim()
+        if (!tcId || !countedToolCallIds.has(tcId)) {
+          totalToolCallCount++
+          const name = String(row.tool_name || "tool")
+          toolCounter.set(name, (toolCounter.get(name) || 0) + 1)
+        }
+      } else if (row.role === "assistant") {
+        assistant++
+      }
 
       if (row.role !== "assistant") continue
+
+      if (row.tool_calls_json) {
+        const tcs = safeJsonParse<CanonicalToolCall[]>(row.tool_calls_json, [])
+        if (Array.isArray(tcs)) {
+          for (const tc of tcs) {
+            if (!tc || typeof tc !== "object" || !tc.name) continue
+            const tcId = String(tc.id || "").trim()
+            if (tcId) countedToolCallIds.add(tcId)
+            totalToolCallCount++
+            const name = String(tc.name || "tool")
+            toolCounter.set(name, (toolCounter.get(name) || 0) + 1)
+          }
+        }
+      }
+
       let usage: Record<string, unknown> = {}
       try {
         usage = JSON.parse(String(row.usage_json || "{}")) as Record<string, unknown>
@@ -2574,14 +2733,16 @@ export class AgentSessionRunner {
         const v = usage[key]
         return typeof v === "number" && Number.isFinite(v) ? v : 0
       }
-      const inTok = num("inputTokens")
+      const rawInTok = num("inputTokens")
       const outTok = num("outputTokens")
-      const cachedTok = num("cachedTokens")
+      const rawCachedTok = num("cachedTokens")
+      const inTok = Math.max(rawInTok, rawCachedTok)
+      const cachedTok = Math.min(rawCachedTok, inTok)
       const stepCost = num("costUsd")
-      const latency = num("latencyMs")
+      const latency = num("latencyMs") || num("turnDurationMs") || num("durationMs")
       if (stepCost > 0) {
         paidSteps++
-      } else if (usage.billingMode === "subscription") {
+      } else if (usage.billingMode === "subscription" || importedMeta?.sourceApp) {
         subscriptionSteps++
       }
       if (inTok > 0 || outTok > 0 || String(row.model || "")) steps++
@@ -2595,7 +2756,7 @@ export class AgentSessionRunner {
         maxLatency = Math.max(maxLatency, latency)
         lastLatency = latency
       }
-      const modelKey = String(row.model || usage.model || "unknown")
+      const modelKey = String(row.model || usage.model || session.model || "unknown")
       const m = modelAgg.get(modelKey) || { steps: 0, inputTokens: 0, outputTokens: 0, costUsd: 0 }
       m.steps++
       m.inputTokens += inTok
@@ -2603,7 +2764,10 @@ export class AgentSessionRunner {
       m.costUsd += stepCost
       modelAgg.set(modelKey, m)
 
-      const providerKey = typeof usage.provider === "string" ? usage.provider : "unknown"
+      const providerKey =
+        (typeof usage.provider === "string" && usage.provider.trim() && usage.provider !== "unknown"
+          ? usage.provider.trim()
+          : this.inferProviderName(modelKey, importedMeta?.sourceApp || "")) || "unknown"
       const p = providerAgg.get(providerKey) || { steps: 0, costUsd: 0 }
       p.steps++
       p.costUsd += stepCost
@@ -2636,6 +2800,10 @@ export class AgentSessionRunner {
       }
     }
 
+    if (providerAgg.size === 0 && fallbackImportedProvider) {
+      providerAgg.set(fallbackImportedProvider, { steps: Math.max(1, steps), costUsd })
+    }
+
     // Disambiguate distinct accounts that share the exact same display name (e.g. re-added "Артём")
     const rawAccounts = Array.from(accountAgg.entries())
       .map(([accountId, v]) => ({ accountId, label: v.label, provider: v.provider, steps: v.steps }))
@@ -2659,7 +2827,13 @@ export class AgentSessionRunner {
 
     const first = firstActivityAt ? new Date(firstActivityAt).getTime() : 0
     const last = lastActivityAt ? new Date(lastActivityAt).getTime() : 0
-    const durationMs = first && last ? Math.max(0, last - first) : 0
+    const fallbackSpanMs = first && last ? Math.max(0, last - first) : 0
+    const durationMs =
+      activeDurationMs > 0
+        ? activeDurationMs
+        : latencySamples > 0
+          ? totalLatency
+          : fallbackSpanMs
 
     return {
       sessionId,
@@ -2683,7 +2857,7 @@ export class AgentSessionRunner {
       },
       steps,
       toolCalls: {
-        total: tool,
+        total: totalToolCallCount,
         byTool: Array.from(toolCounter.entries())
           .map(([name, count]) => ({ name, count }))
           .sort((a, b) => b.count - a.count)
@@ -3474,6 +3648,12 @@ export class AgentSessionRunner {
         return
       }
       const msg = err instanceof Error ? err.message : String(err)
+      const trimmedMsg = msg.trim()
+      const displayMsg =
+        /[А-Яа-яЁё]/.test(trimmedMsg) ||
+        /^(?:Google |Claude Code |Codex |OpenCode |Gemini )/i.test(trimmedMsg)
+          ? msg
+          : `Ошибка выполнения: ${msg}`
       await this.patchSessionMetadata(session.id, {
         interrupted: { reason: "error", error: msg, at: new Date().toISOString() },
       })
@@ -3481,7 +3661,7 @@ export class AgentSessionRunner {
         sessionId: session.id,
         userId: session.userId,
         role: "assistant",
-        content: `Error during agent execution: ${msg}`,
+        content: displayMsg,
       })
       await this.setSessionStatus(session.id, session.userId, "error", null, {
         reason: "error",
@@ -4808,9 +4988,13 @@ export class AgentSessionRunner {
           }
         }
 
-        const finalText =
-          result.text.trim() ||
-          (result.error ? `Error during agent execution: ${result.error}` : "")
+        const formattedErr = result.error
+          ? /[А-Яа-яЁё]/.test(result.error) ||
+            /^(?:Google |Claude Code |Codex |OpenCode |Gemini )/i.test(result.error.trim())
+            ? result.error
+            : `Ошибка выполнения: ${result.error}`
+          : ""
+        const finalText = result.text.trim() || formattedErr
         // Always append a final assistant message (even after tool-only runs) so the session
         // never ends on a trailing `tool` role that falsely triggers "Задача не была завершена".
         await this.appendMessage({
@@ -7998,38 +8182,232 @@ export class AgentSessionRunner {
     }
   }
 
+  private normalizeSafeRelativeImportPath(rawPath: string): string | null {
+    const clean = String(rawPath || "")
+      .replace(/\\/g, "/")
+      .replace(/^\/+/, "")
+      .trim()
+    if (!clean || clean.includes("\0")) return null
+    const segments = clean.split("/").filter(Boolean)
+    if (segments.length === 0 || segments.some((s) => s === "." || s === "..")) return null
+    return segments.join("/")
+  }
+
+  private sanitizeImportedPlan(raw?: SessionPlan | null): SessionPlan | undefined {
+    if (!raw || typeof raw !== "object" || !Array.isArray(raw.steps)) return undefined
+    const validStatuses = new Set<SessionPlanStepStatus>([
+      "pending",
+      "in_progress",
+      "done",
+      "failed",
+      "skipped",
+    ])
+    const steps: SessionPlanStep[] = raw.steps
+      .slice(0, 40)
+      .map((s, idx) => {
+        const obj = s && typeof s === "object" ? (s as unknown as Record<string, unknown>) : {}
+        const title = String(obj.title || "").replace(/\s+/g, " ").trim().slice(0, 180)
+        const stRaw = String(obj.status || "pending") as SessionPlanStepStatus
+        const status: SessionPlanStepStatus = validStatuses.has(stRaw) ? stRaw : "pending"
+        const detail =
+          typeof obj.detail === "string" && obj.detail.trim()
+            ? obj.detail.replace(/\s+/g, " ").trim().slice(0, 240)
+            : undefined
+        const id =
+          typeof obj.id === "string" && obj.id.trim() ? obj.id.trim().slice(0, 32) : String(idx + 1)
+        return { id, title, status, ...(detail ? { detail } : {}) }
+      })
+      .filter((s) => s.title.length > 0)
+    if (steps.length === 0) return undefined
+    return {
+      title: String(raw.title || "План выполнения").replace(/\s+/g, " ").trim().slice(0, 100) || "План выполнения",
+      steps,
+      updatedAt: typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : new Date().toISOString(),
+    }
+  }
+
+  private sanitizeImportedCustomSubagents(raw?: CustomSubagentDef[] | null): CustomSubagentDef[] | undefined {
+    if (!Array.isArray(raw) || raw.length === 0) return undefined
+    const validPresets = new Set<SubagentToolPreset>(["read_only", "research", "coding", "full"])
+    const out: CustomSubagentDef[] = []
+    for (const item of raw.slice(0, 25)) {
+      if (!item || typeof item !== "object" || typeof item.name !== "string" || !item.name.trim()) continue
+      const preset = validPresets.has(item.toolPreset) ? item.toolPreset : "full"
+      out.push({
+        id: typeof item.id === "string" && item.id.trim() ? item.id.trim() : generateId("csub"),
+        name: item.name.trim().slice(0, 64),
+        role: String(item.role || item.name).trim().slice(0, 80),
+        ...(typeof item.description === "string" && item.description.trim()
+          ? { description: item.description.trim().slice(0, 240) }
+          : {}),
+        systemPrompt: String(item.systemPrompt || "").slice(0, 8000),
+        ...(typeof item.model === "string" && item.model.trim() ? { model: item.model.trim() } : {}),
+        ...(item.effort ? { effort: item.effort } : {}),
+        toolPreset: preset,
+        ...(Array.isArray(item.allowedTools) ? { allowedTools: item.allowedTools.map(String) } : {}),
+        ...(typeof item.maxSteps === "number" && item.maxSteps > 0 ? { maxSteps: item.maxSteps } : {}),
+        createdAt: typeof item.createdAt === "string" && item.createdAt ? item.createdAt : new Date().toISOString(),
+      })
+    }
+    return out.length > 0 ? out : undefined
+  }
+
   /**
-   * Batch-imports external sessions & projects discovered on the user's PC
-   * (Claude Code, Codex CLI, Antigravity IDE, Gemini CLI, VS Code Copilot Chat, ZCode)
-   * into PostgreSQL, auto-matching projects by `rootPath` and deduplicating by `externalKey`.
+   * Exports a full, self-contained Lessgravity session bundle including messages (with thinking,
+   * tool calls/results, usage, attachments), execution plan, custom subagents, subagent runs/chats,
+   * session-temp artifacts, and (for standalone sessions) workspace files.
+   */
+  async exportSessionBundle(_auth: AuthContext, session: SessionRecord): Promise<SessionBundleExportPayload> {
+    const msgs = await this.listMessages(session.id)
+    const { project, rootPath } = await this.getResolvedProjectRoot(session)
+    const personalTempDir = this.sandbox.getSessionPersonalTempDir(session.id)
+    const subagentSnap = this.subagentHub.exportSnapshot(session.id, personalTempDir)
+
+    const MAX_BUNDLE_FILES = 80
+    const MAX_FILE_BYTES = 5 * 1024 * 1024
+    const MAX_TOTAL_BYTES = 15 * 1024 * 1024
+    let remainingBytes = MAX_TOTAL_BYTES
+    let remainingFiles = MAX_BUNDLE_FILES
+
+    const importedTempFiles: Array<{ path: string; encoding: "base64"; data: string }> = []
+    try {
+      const tempList = this.sandbox.listSessionTempFiles(session.id)
+      const personalPrefix = this.sandbox.personalTempPrefix(session.id)
+      for (const entry of tempList.files) {
+        if (remainingFiles <= 0 || remainingBytes <= 0) break
+        if (entry.type !== "file") continue
+        const rawRel = entry.path.replace(/\\/g, "/").replace(/^\/+/, "")
+        let rel = rawRel
+        if (personalPrefix) {
+          if (!rawRel.startsWith(personalPrefix)) continue
+          rel = rawRel.slice(personalPrefix.length)
+        }
+        if (!rel || rel === "subagents/hub.json" || rel.startsWith("subagents/hub.json")) continue
+        try {
+          const raw = this.sandbox.readSessionTempRawFile(session.id, rawRel, MAX_FILE_BYTES)
+          if (raw.data.byteLength > remainingBytes) continue
+          importedTempFiles.push({
+            path: rel,
+            encoding: "base64",
+            data: raw.data.toString("base64"),
+          })
+          remainingBytes -= raw.data.byteLength
+          remainingFiles--
+        } catch {
+          // skip unreadable or oversized temp file
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+
+    const importedFiles: Array<{ path: string; encoding: "base64"; data: string }> = []
+    if (!session.projectId && session.sandboxPath && existsSync(session.sandboxPath)) {
+      try {
+        const wsEntries = this.sandbox.listFiles(session.sandboxPath, ".", 5, 200)
+        for (const entry of wsEntries) {
+          if (remainingFiles <= 0 || remainingBytes <= 0) break
+          if (entry.type !== "file") continue
+          const rel = entry.path.replace(/\\/g, "/").replace(/^\/+/, "")
+          if (!rel || rel.startsWith(".git/") || rel.startsWith(".lg_checkpoints/")) continue
+          try {
+            const raw = this.sandbox.readRawFile(session.sandboxPath, rel, MAX_FILE_BYTES)
+            if (raw.data.byteLength > remainingBytes) continue
+            importedFiles.push({
+              path: rel,
+              encoding: "base64",
+              data: raw.data.toString("base64"),
+            })
+            remainingBytes -= raw.data.byteLength
+            remainingFiles--
+          } catch {
+            // skip unreadable or oversized workspace file
+          }
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+
+    const meta = (session.metadata || {}) as Record<string, unknown>
+    const imp = meta.importedFrom as { sourceApp?: string; externalKey?: string; migratedAppDataDir?: string } | undefined
+    const reasoningEffort =
+      typeof meta.reasoningEffort === "string" && meta.reasoningEffort.trim()
+        ? meta.reasoningEffort.trim()
+        : undefined
+    const permissionMode =
+      meta.permissionMode === "ask_always" ||
+      meta.permissionMode === "ask_smart" ||
+      meta.permissionMode === "full_access"
+        ? meta.permissionMode
+        : undefined
+    const harnessSessionId =
+      typeof meta.harnessSessionId === "string" && meta.harnessSessionId.trim()
+        ? meta.harnessSessionId.trim()
+        : undefined
+    const plan = this.extractSessionPlan(session) || undefined
+    const customSubagents = this.extractCustomSubagents(session)
+    const isRealRoot = Boolean(rootPath) && !this.isEphemeralOrAppWorkspacePath(rootPath)
+
+    return {
+      format: "lessgravity-session-v1",
+      exportedAt: new Date().toISOString(),
+      item: {
+        externalKey: imp?.externalKey ? String(imp.externalKey) : `lessgravity:${session.id}`,
+        sourceApp: imp?.sourceApp ? String(imp.sourceApp) : "Lessgravity",
+        title: session.title,
+        ...(project?.name ? { projectName: project.name } : {}),
+        ...(isRealRoot ? { projectRootPath: rootPath } : {}),
+        ...(imp?.migratedAppDataDir ? { migratedAppDataDir: imp.migratedAppDataDir } : {}),
+        model: session.model,
+        runtime: normalizeHarnessId(session.runtime),
+        ...(harnessSessionId ? { harnessSessionId } : {}),
+        ...(session.systemPrompt ? { systemPrompt: session.systemPrompt } : {}),
+        ...(session.gitRepoUrl ? { gitRepoUrl: session.gitRepoUrl } : {}),
+        ...(session.gitBranch ? { gitBranch: session.gitBranch } : {}),
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+        ...(permissionMode ? { permissionMode } : {}),
+        ...(plan ? { plan } : {}),
+        ...(customSubagents.length > 0 ? { customSubagents } : {}),
+        ...(subagentSnap.runs.length > 0 ? { subagents: subagentSnap.runs } : {}),
+        ...(subagentSnap.messages.length > 0 ? { subagentMessages: subagentSnap.messages } : {}),
+        ...(importedFiles.length > 0 ? { importedFiles } : {}),
+        ...(importedTempFiles.length > 0 ? { importedTempFiles } : {}),
+        createdAt: session.createdAt,
+        updatedAt: session.updatedAt,
+        messages: msgs.map((m) => ({
+          role: m.role,
+          content: m.content,
+          ...(m.thinking ? { thinking: m.thinking } : {}),
+          ...(m.toolCalls && m.toolCalls.length > 0 ? { toolCalls: m.toolCalls } : {}),
+          ...(m.toolCallId ? { toolCallId: m.toolCallId } : {}),
+          ...(m.toolName ? { toolName: m.toolName } : {}),
+          ...(m.model ? { model: m.model } : {}),
+          ...(m.usage && Object.keys(m.usage).length > 0 ? { usage: m.usage } : {}),
+          ...(m.attachments && m.attachments.length > 0 ? { attachments: m.attachments } : {}),
+          createdAt: m.createdAt,
+        })),
+      },
+    }
+  }
+
+  /**
+   * Imports sessions & linked projects from external PC AI applications (Claude Code, Codex,
+   * Antigravity, Gemini CLI, Copilot, ZCode, OpenCode) or native Lessgravity JSON bundles —
+   * preserving messages, thinking, tool calls/results, token/cost usage, attachments, execution
+   * plans, subagent transcripts, workspace files, and session-temp artifacts.
    */
   async importExternalSessions(
     auth: AuthContext,
-    items: Array<{
-      externalKey: string
-      sourceApp: string
-      title: string
-      projectName?: string
-      projectRootPath?: string
-      migratedAppDataDir?: string
-      importedFiles?: Array<{ path: string; encoding?: "base64" | "utf8"; data: string }>
-      model?: string
-      createdAt?: string
-      updatedAt?: string
-      messages: Array<{
-        role: "user" | "assistant" | "system" | "tool"
-        content: string
-        thinking?: string
-        model?: string
-        toolName?: string
-        createdAt?: string
-      }>
-    }>
+    items: RichExternalSessionImportItem[],
+    opts?: { overwriteExisting?: boolean }
   ): Promise<{
     importedSessions: number
+    updatedSessions: number
     skippedDuplicates: number
     createdProjects: number
     importedMessages: number
+    importedSubagents: number
     importedFiles: number
     sessionIds: string[]
   }> {
@@ -8042,28 +8420,39 @@ export class AgentSessionRunner {
     }
 
     const existingSessions = await this.listSessions(auth)
-    const existingKeys = new Set<string>()
+    const existingByKey = new Map<string, SessionRecord>()
     for (const s of existingSessions) {
       const imp = s.metadata?.importedFrom as { externalKey?: string } | undefined
-      if (imp?.externalKey) existingKeys.add(String(imp.externalKey))
+      if (imp?.externalKey) existingByKey.set(String(imp.externalKey), s)
     }
 
     let importedSessions = 0
+    let updatedSessions = 0
     let skippedDuplicates = 0
     let createdProjects = 0
     let importedMessages = 0
+    let importedSubagents = 0
     let importedFilesCount = 0
     const sessionIds: string[] = []
 
     for (const item of items.slice(0, 200)) {
       const extKey = String(item.externalKey || "").trim()
-      if (!extKey || !Array.isArray(item.messages) || item.messages.length === 0) continue
-      if (existingKeys.has(extKey)) {
+      const hasMsgs = Array.isArray(item.messages) && item.messages.length > 0
+      const hasSubs = Array.isArray(item.subagents) && item.subagents.length > 0
+      if (!extKey || (!hasMsgs && !hasSubs)) continue
+
+      const existingSess = existingByKey.get(extKey)
+      const isOverwrite = Boolean(existingSess && opts?.overwriteExisting)
+      if (existingSess && !isOverwrite) {
+        skippedDuplicates++
+        continue
+      }
+      if (existingSess && existingSess.status === "running") {
         skippedDuplicates++
         continue
       }
 
-      let projectId: string | null = null
+      let projectId: string | null = existingSess?.projectId ?? null
       const rawRoot = (item.projectRootPath || "").trim().replace(/[/\\]+$/, "")
       const isRealProjectRoot = Boolean(rawRoot) && !this.isEphemeralOrAppWorkspacePath(rawRoot)
       const normRoot = isRealProjectRoot ? rawRoot : ""
@@ -8086,16 +8475,30 @@ export class AgentSessionRunner {
         projectId = proj.id
       }
 
-      const id = generateId("sess")
-      const createdAt = item.createdAt || new Date().toISOString()
+      const id = existingSess ? existingSess.id : generateId("sess")
+      const createdAt = item.createdAt || existingSess?.createdAt || new Date().toISOString()
       const updatedAt = item.updatedAt || createdAt
       this.sandbox.setSessionScope(id, projectId)
       const sandboxPath = projectId
         ? this.sandbox.ensureProjectWorkspace(projectId)
         : this.sandbox.ensureSessionWorkspace(id)
-      const title = (item.title || "").trim().slice(0, 96) || `${item.sourceApp} (${createdAt.slice(0, 10)})`
+      const title =
+        (item.title || "").trim().slice(0, 96) ||
+        existingSess?.title ||
+        `${item.sourceApp} (${createdAt.slice(0, 10)})`
       const migratedDir = (item.migratedAppDataDir || "").trim()
+      const runtime = item.runtime ? normalizeHarnessId(item.runtime) : "vanilla"
+      const sanitizedPlan = this.sanitizeImportedPlan(item.plan)
+      const sanitizedCustomSubs = this.sanitizeImportedCustomSubagents(item.customSubagents)
+      const permMode: PcPermissionMode | undefined =
+        item.permissionMode === "ask_always" ||
+        item.permissionMode === "ask_smart" ||
+        item.permissionMode === "full_access"
+          ? item.permissionMode
+          : undefined
+
       const metadata: Record<string, unknown> = {
+        ...(existingSess?.metadata || {}),
         importedFrom: {
           sourceApp: item.sourceApp,
           externalKey: extKey,
@@ -8103,89 +8506,486 @@ export class AgentSessionRunner {
           ...(migratedDir ? { migratedAppDataDir: migratedDir } : {}),
         },
         ...(normRoot ? { workingDir: normRoot } : migratedDir ? { workingDir: migratedDir } : {}),
+        ...(typeof item.harnessSessionId === "string" && item.harnessSessionId.trim()
+          ? { harnessSessionId: item.harnessSessionId.trim() }
+          : {}),
+        ...(typeof item.reasoningEffort === "string" && item.reasoningEffort.trim()
+          ? { reasoningEffort: item.reasoningEffort.trim() }
+          : {}),
+        ...(permMode ? { permissionMode: permMode } : {}),
+        ...(sanitizedPlan ? { plan: sanitizedPlan } : {}),
+        ...(sanitizedCustomSubs ? { customSubagents: sanitizedCustomSubs } : {}),
       }
 
-      if (Array.isArray(item.importedFiles) && item.importedFiles.length > 0) {
-        for (const f of item.importedFiles.slice(0, 150)) {
-          if (!f?.path || typeof f.data !== "string") continue
-          try {
-            const buf =
-              f.encoding === "utf8" ? Buffer.from(f.data, "utf8") : Buffer.from(f.data, "base64")
-            if (buf.byteLength > 10 * 1024 * 1024) continue
-            this.sandbox.writeBinaryFile(sandboxPath, f.path, buf)
-            importedFilesCount++
-          } catch {
-            // skip unsafe or invalid path cleanly
-          }
+      if (existingSess) {
+        await this.database.execute("DELETE FROM session_messages WHERE session_id = ?", [id])
+        await this.database.execute(
+          `UPDATE sessions
+           SET project_id = ?, title = ?, model = ?, runtime = ?, system_prompt = ?,
+               sandbox_path = ?, git_repo_url = ?, git_branch = ?, metadata_json = ?, updated_at = ?
+           WHERE id = ?`,
+          [
+            projectId,
+            title,
+            item.model?.trim() || existingSess.model || "auto",
+            runtime,
+            typeof item.systemPrompt === "string" ? item.systemPrompt : existingSess.systemPrompt || "",
+            sandboxPath,
+            typeof item.gitRepoUrl === "string" ? item.gitRepoUrl : existingSess.gitRepoUrl || "",
+            typeof item.gitBranch === "string" ? item.gitBranch : existingSess.gitBranch || "",
+            JSON.stringify(metadata),
+            updatedAt,
+            id,
+          ]
+        )
+      } else {
+        await this.database.execute(
+          `INSERT INTO sessions (
+            id, user_id, project_id, title, model, runtime, system_prompt, sandbox_path,
+            git_repo_url, git_branch, status, metadata_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?)`,
+          [
+            id,
+            auth.userId,
+            projectId,
+            title,
+            item.model?.trim() || "auto",
+            runtime,
+            typeof item.systemPrompt === "string" ? item.systemPrompt : "",
+            sandboxPath,
+            typeof item.gitRepoUrl === "string" ? item.gitRepoUrl : "",
+            typeof item.gitBranch === "string" ? item.gitBranch : "",
+            JSON.stringify(metadata),
+            createdAt,
+            updatedAt,
+          ]
+        )
+      }
+
+      if (sanitizedPlan) {
+        try {
+          this.sandbox.writeSessionTempFile(id, "PLAN.md", this.formatPlanMarkdown(sanitizedPlan))
+        } catch {
+          // non-fatal
         }
       }
 
-      await this.database.execute(
-        `INSERT INTO sessions (
-          id, user_id, project_id, title, model, runtime, system_prompt, sandbox_path,
-          git_repo_url, git_branch, status, metadata_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'vanilla', '', ?, '', '', 'idle', ?, ?, ?)`,
-        [
+      const personalTempDir = this.sandbox.getSessionPersonalTempDir(id)
+      const hasSubagentsField = Array.isArray(item.subagents) || Array.isArray(item.subagentMessages)
+      if (
+        (Array.isArray(item.subagents) && item.subagents.length > 0) ||
+        (isOverwrite && hasSubagentsField)
+      ) {
+        importedSubagents += this.subagentHub.importRuns(
           id,
-          auth.userId,
-          projectId,
-          title,
-          item.model?.trim() || "auto",
-          sandboxPath,
-          JSON.stringify(metadata),
-          createdAt,
-          updatedAt,
-        ]
-      )
-
-      let seq = 0
-      for (const m of item.messages.slice(0, 400)) {
-        const text = String(m.content || "")
-        const think = String(m.thinking || "")
-        if (!text.trim() && !think.trim()) continue
-        seq++
-        const msgId = generateId("msg")
-        const role = m.role === "assistant" || m.role === "system" || m.role === "tool" ? m.role : "user"
-        await this.database.execute(
-          `INSERT INTO session_messages (
-            id, session_id, seq, role, content, thinking, tool_calls_json,
-            tool_call_id, tool_name, model, account_id, usage_json, attachments_json, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, '', '{}', '[]', ?)`,
-          [
-            msgId,
-            id,
-            seq,
-            role,
-            text,
-            think,
-            m.toolName || null,
-            m.model || "",
-            m.createdAt || createdAt,
-          ]
+          personalTempDir,
+          Array.isArray(item.subagents) ? item.subagents : [],
+          Array.isArray(item.subagentMessages) ? item.subagentMessages : [],
+          { replace: isOverwrite }
         )
-        importedMessages++
       }
 
-      existingKeys.add(extKey)
-      importedSessions++
+      const written = await this.writeImportedFilesAndMessages(id, sandboxPath, {
+        defaultCreatedAt: createdAt,
+        defaultModel: item.model?.trim() || existingSess?.model || "auto",
+        sourceApp: item.sourceApp,
+        importedFiles: item.importedFiles,
+        importedTempFiles: item.importedTempFiles,
+        messages: item.messages,
+        startSeq: 0,
+        initialPromptTokens: 0,
+      })
+      importedFilesCount += written.importedFiles
+      importedMessages += written.importedMessages
+
+      if (isOverwrite) {
+        updatedSessions++
+      } else {
+        existingByKey.set(extKey, (await this.getSession(id)) || existingSess!)
+        importedSessions++
+      }
       sessionIds.push(id)
     }
 
-    if (importedSessions > 0) {
+    if (importedSessions > 0 || updatedSessions > 0) {
       this.bus.publish({
         type: "session.updated",
         userId: auth.userId,
-        payload: { action: "imported", importedSessions, createdProjects },
+        payload: { action: "imported", importedSessions, updatedSessions, createdProjects },
       })
     }
 
     return {
       importedSessions,
+      updatedSessions,
       skippedDuplicates,
       createdProjects,
       importedMessages,
+      importedSubagents,
       importedFiles: importedFilesCount,
       sessionIds,
+    }
+  }
+
+  private inferProviderName(model: string, sourceApp = ""): string {
+    const src = String(sourceApp || "").toLowerCase()
+    const mdl = String(model || "").trim().toLowerCase()
+    if (src.includes("antigravity")) return "antigravity"
+    if (src.includes("copilot")) return "copilot"
+    if (src.includes("zcode")) return "zcode"
+    if (src.includes("codex")) return "codex"
+    if (src.includes("opencode")) return "opencode"
+    if (src.includes("gemini")) return "gemini"
+    if (src.includes("claude")) return "claude"
+    if (mdl.startsWith("gemini-")) return "gemini"
+    if (mdl.startsWith("claude-")) return "claude"
+    if (/^(?:gpt-|o[134](?:-|$)|codex)/.test(mdl)) return "openai"
+    if (mdl.startsWith("glm-")) return "zcode"
+    if (mdl.startsWith("deepseek")) return "deepseek"
+    if (mdl.startsWith("kimi")) return "kimi"
+    if (mdl.startsWith("grok")) return "xai"
+    return ""
+  }
+
+  private normalizeImportedUsage(
+    m: RichExternalSessionImportItem["messages"][number],
+    role: SessionMessageRecord["role"],
+    sourceApp: string,
+    defaultModel: string,
+    runningPromptTokens: number,
+    prevMsgTs: number
+  ): { usageObj: Record<string, unknown>; nextRunningPromptTokens: number; curTs: number } {
+    const text = String(m.content || "")
+    const think = String(m.thinking || "")
+    const toolCallsStr =
+      Array.isArray(m.toolCalls) && m.toolCalls.length > 0 ? JSON.stringify(m.toolCalls) : ""
+    const curTs = m.createdAt ? Date.parse(m.createdAt) : 0
+    const nextPromptTok =
+      runningPromptTokens +
+      Math.max(1, estimateTokens(text) + estimateTokens(think) + estimateTokens(toolCallsStr))
+
+    if (role !== "assistant") {
+      return { usageObj: {}, nextRunningPromptTokens: nextPromptTok, curTs }
+    }
+
+    const baseUsage =
+      m.usage && typeof m.usage === "object" && !Array.isArray(m.usage) ? { ...m.usage } : {}
+    const msgModel = String(m.model || baseUsage.model || defaultModel || "auto")
+    const inferredProv = this.inferProviderName(msgModel, sourceApp)
+    const provider =
+      typeof baseUsage.provider === "string" && baseUsage.provider.trim() && baseUsage.provider !== "unknown"
+        ? baseUsage.provider.trim()
+        : inferredProv
+
+    let inTok =
+      typeof baseUsage.inputTokens === "number" && Number.isFinite(baseUsage.inputTokens)
+        ? Math.max(0, Math.round(baseUsage.inputTokens))
+        : 0
+    let outTok =
+      typeof baseUsage.outputTokens === "number" && Number.isFinite(baseUsage.outputTokens)
+        ? Math.max(0, Math.round(baseUsage.outputTokens))
+        : 0
+    let cachedTok =
+      typeof baseUsage.cachedTokens === "number" && Number.isFinite(baseUsage.cachedTokens)
+        ? Math.max(0, Math.round(baseUsage.cachedTokens))
+        : 0
+
+    if (cachedTok > inTok) {
+      inTok = inTok + cachedTok
+    }
+
+    let estimated = false
+    if (inTok === 0 && outTok === 0) {
+      outTok = Math.max(1, estimateTokens(text) + estimateTokens(think) + estimateTokens(toolCallsStr))
+      inTok = Math.max(1, runningPromptTokens)
+      estimated = true
+    }
+
+    let latencyMs =
+      typeof baseUsage.latencyMs === "number" && Number.isFinite(baseUsage.latencyMs) && baseUsage.latencyMs > 0
+        ? Math.round(baseUsage.latencyMs)
+        : 0
+    if (latencyMs === 0 && Number.isFinite(curTs) && curTs > 0 && Number.isFinite(prevMsgTs) && prevMsgTs > 0) {
+      const gap = curTs - prevMsgTs
+      if (gap > 0 && gap <= 10 * 60_000) {
+        latencyMs = Math.round(gap)
+      }
+    }
+
+    let costUsd =
+      typeof baseUsage.costUsd === "number" && Number.isFinite(baseUsage.costUsd)
+        ? baseUsage.costUsd
+        : undefined
+    let billingMode = typeof baseUsage.billingMode === "string" ? baseUsage.billingMode : ""
+
+    if (costUsd === undefined) {
+      const srcLower = String(sourceApp || "").toLowerCase()
+      const isSubApp =
+        srcLower.includes("antigravity") ||
+        srcLower.includes("copilot") ||
+        srcLower.includes("zcode") ||
+        srcLower.includes("codex") ||
+        srcLower.includes("claude") ||
+        srcLower.includes("opencode") ||
+        srcLower.includes("gemini")
+      if (isSubApp) {
+        billingMode = billingMode || "subscription"
+        costUsd = 0
+      } else {
+        const resolved = pricingRegistry.resolveRequestCost({
+          modelId: msgModel,
+          provider: (provider || "openai") as ProviderId,
+          authType: "api_key",
+          usage: { inputTokens: inTok, outputTokens: outTok, cachedTokens: cachedTok },
+        })
+        billingMode = resolved.costSource === "subscription" || resolved.costUsd <= 0 ? "subscription" : "per_token"
+        costUsd = resolved.costUsd
+      }
+    } else if (!billingMode) {
+      billingMode = costUsd > 0 ? "per_token" : "subscription"
+    }
+
+    return {
+      usageObj: {
+        ...baseUsage,
+        inputTokens: inTok,
+        outputTokens: outTok,
+        cachedTokens: Math.min(cachedTok, inTok),
+        ...(latencyMs > 0 ? { latencyMs } : {}),
+        ...(provider ? { provider } : {}),
+        costUsd,
+        billingMode,
+        ...(estimated ? { estimated: true } : {}),
+      },
+      nextRunningPromptTokens: nextPromptTok,
+      curTs,
+    }
+  }
+
+  private async writeImportedFilesAndMessages(
+    sessionId: string,
+    sandboxPath: string,
+    opts: {
+      defaultCreatedAt: string
+      defaultModel: string
+      sourceApp: string
+      importedFiles?: RichExternalSessionImportItem["importedFiles"]
+      importedTempFiles?: RichExternalSessionImportItem["importedTempFiles"]
+      messages?: RichExternalSessionImportItem["messages"]
+      startSeq?: number
+      initialPromptTokens?: number
+    }
+  ): Promise<{ importedMessages: number; importedFiles: number }> {
+    let importedFilesCount = 0
+    let importedMessages = 0
+
+    if (Array.isArray(opts.importedFiles) && opts.importedFiles.length > 0) {
+      for (const f of opts.importedFiles) {
+        const cleanRel = this.normalizeSafeRelativeImportPath(f?.path || "")
+        if (!cleanRel || typeof f.data !== "string") continue
+        try {
+          const buf =
+            f.encoding === "utf8" ? Buffer.from(f.data, "utf8") : Buffer.from(f.data, "base64")
+          if (buf.byteLength > 10 * 1024 * 1024) continue
+          this.sandbox.writeBinaryFile(sandboxPath, cleanRel, buf)
+          importedFilesCount++
+        } catch {
+          // skip unsafe or invalid path cleanly
+        }
+      }
+    }
+
+    if (Array.isArray(opts.importedTempFiles) && opts.importedTempFiles.length > 0) {
+      for (const f of opts.importedTempFiles) {
+        const cleanRel = this.normalizeSafeRelativeImportPath(f?.path || "")
+        if (!cleanRel || cleanRel === "subagents/hub.json" || typeof f.data !== "string") continue
+        try {
+          const buf =
+            f.encoding === "utf8" ? Buffer.from(f.data, "utf8") : Buffer.from(f.data, "base64")
+          if (buf.byteLength > 10 * 1024 * 1024) continue
+          this.sandbox.writeSessionTempBinary(sessionId, cleanRel, buf)
+          importedFilesCount++
+        } catch {
+          // skip unsafe or invalid temp path cleanly
+        }
+      }
+    }
+
+    const rawMessages = Array.isArray(opts.messages) ? opts.messages : []
+    if (rawMessages.length === 0) {
+      return { importedMessages, importedFiles: importedFilesCount }
+    }
+
+    let seq = opts.startSeq ?? 0
+    let runningPromptTokens = opts.initialPromptTokens ?? 0
+    let prevMsgTs = 0
+
+    const preparedRows: Array<unknown[]> = []
+    for (const m of rawMessages) {
+      const text = String(m.content || "")
+      const think = String(m.thinking || "")
+      const validToolCalls: CanonicalToolCall[] = Array.isArray(m.toolCalls)
+        ? m.toolCalls
+            .filter(
+              (tc): tc is CanonicalToolCall =>
+                Boolean(tc) &&
+                typeof tc === "object" &&
+                typeof tc.name === "string" &&
+                tc.name.trim().length > 0
+            )
+            .map((tc, idx) => ({
+              id: typeof tc.id === "string" && tc.id.trim() ? tc.id.trim() : generateId(`imp_${idx}`),
+              name: tc.name.trim(),
+              arguments:
+                typeof tc.arguments === "string" ? tc.arguments : JSON.stringify(tc.arguments ?? {}),
+              ...(typeof tc.thoughtSignature === "string" && tc.thoughtSignature
+                ? { thoughtSignature: tc.thoughtSignature }
+                : {}),
+            }))
+        : []
+      const rawAttachments = Array.isArray(m.attachments)
+        ? m.attachments.filter((att) => {
+            if (!att || typeof att !== "object" || typeof att.name !== "string") return false
+            const textBytes =
+              typeof att.textContent === "string" ? Buffer.byteLength(att.textContent, "utf8") : 0
+            const dataBytes =
+              typeof att.dataUrl === "string" ? Math.floor((att.dataUrl.length * 3) / 4) : 0
+            return textBytes <= 6 * 1024 * 1024 && dataBytes <= 6 * 1024 * 1024
+          })
+        : []
+      const storedAttachments =
+        rawAttachments.length > 0 ? this.persistUploadedAttachments(sessionId, rawAttachments) : []
+
+      if (
+        !text.trim() &&
+        !think.trim() &&
+        validToolCalls.length === 0 &&
+        storedAttachments.length === 0
+      ) {
+        continue
+      }
+
+      seq++
+      const msgId = generateId("msg")
+      const role = m.role === "assistant" || m.role === "system" || m.role === "tool" ? m.role : "user"
+      const enriched = this.normalizeImportedUsage(
+        m,
+        role,
+        opts.sourceApp,
+        opts.defaultModel,
+        runningPromptTokens,
+        prevMsgTs
+      )
+      runningPromptTokens = enriched.nextRunningPromptTokens
+      if (Number.isFinite(enriched.curTs) && enriched.curTs > 0) prevMsgTs = enriched.curTs
+
+      preparedRows.push([
+        msgId,
+        sessionId,
+        seq,
+        role,
+        text,
+        think,
+        validToolCalls.length > 0 ? JSON.stringify(validToolCalls) : null,
+        m.toolCallId || null,
+        m.toolName || null,
+        m.model || "",
+        JSON.stringify(enriched.usageObj),
+        JSON.stringify(storedAttachments),
+        m.createdAt || opts.defaultCreatedAt,
+      ])
+    }
+
+    const SQL_BATCH_SIZE = 200
+    for (let i = 0; i < preparedRows.length; i += SQL_BATCH_SIZE) {
+      const batch = preparedRows.slice(i, i + SQL_BATCH_SIZE)
+      const placeholders = batch
+        .map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)")
+        .join(", ")
+      const flatParams: unknown[] = []
+      for (const r of batch) flatParams.push(...r)
+      await this.database.execute(
+        `INSERT INTO session_messages (
+          id, session_id, seq, role, content, thinking, tool_calls_json,
+          tool_call_id, tool_name, model, account_id, usage_json, attachments_json, created_at
+        ) VALUES ${placeholders}`,
+        flatParams
+      )
+      importedMessages += batch.length
+    }
+
+    return { importedMessages, importedFiles: importedFilesCount }
+  }
+
+  /**
+   * Appends additional chunked messages, subagents, or files onto an existing imported session
+   * so arbitrarily large sessions (1000s of turns or dozens of MB of artifacts) import cleanly
+   * without triggering HTTP 413 payload limits.
+   */
+  async appendImportedSessionData(
+    auth: AuthContext,
+    sessionId: string,
+    chunk: {
+      messages?: RichExternalSessionImportItem["messages"]
+      subagents?: RichExternalSessionImportItem["subagents"]
+      subagentMessages?: RichExternalSessionImportItem["subagentMessages"]
+      importedFiles?: RichExternalSessionImportItem["importedFiles"]
+      importedTempFiles?: RichExternalSessionImportItem["importedTempFiles"]
+    }
+  ): Promise<{ appendedMessages: number; appendedSubagents: number; appendedFiles: number }> {
+    const session = await this.getSession(sessionId)
+    if (!session) throw new Error("Session not found")
+    if (session.userId !== auth.userId && auth.role !== "admin") {
+      throw new Error("Forbidden")
+    }
+
+    const maxSeqRow = await this.database.queryOne<{ max_seq: number | null; cnt: number | null }>(
+      "SELECT COALESCE(MAX(seq), 0) AS max_seq, COUNT(*) AS cnt FROM session_messages WHERE session_id = ?",
+      [sessionId]
+    )
+    const startSeq = Number(maxSeqRow?.max_seq || 0)
+    const existingApproxTokens = Number(maxSeqRow?.cnt || 0) * 120
+
+    const importedMeta = session.metadata?.importedFrom as { sourceApp?: string } | undefined
+    const res = await this.writeImportedFilesAndMessages(sessionId, session.sandboxPath, {
+      defaultCreatedAt: session.createdAt,
+      defaultModel: session.model,
+      sourceApp: importedMeta?.sourceApp || "Lessgravity",
+      importedFiles: chunk.importedFiles,
+      importedTempFiles: chunk.importedTempFiles,
+      messages: chunk.messages,
+      startSeq,
+      initialPromptTokens: existingApproxTokens,
+    })
+
+    let appendedSubagents = 0
+    if (
+      (Array.isArray(chunk.subagents) && chunk.subagents.length > 0) ||
+      (Array.isArray(chunk.subagentMessages) && chunk.subagentMessages.length > 0)
+    ) {
+      const personalTempDir = this.sandbox.getSessionPersonalTempDir(sessionId)
+      appendedSubagents = this.subagentHub.importRuns(
+        sessionId,
+        personalTempDir,
+        Array.isArray(chunk.subagents) ? chunk.subagents : [],
+        Array.isArray(chunk.subagentMessages) ? chunk.subagentMessages : [],
+        { replace: false }
+      )
+    }
+
+    if (res.importedMessages > 0 || appendedSubagents > 0) {
+      this.bus.publish({
+        type: "session.updated",
+        userId: session.userId,
+        sessionId,
+        payload: { session },
+      })
+    }
+
+    return {
+      appendedMessages: res.importedMessages,
+      appendedSubagents,
+      appendedFiles: res.importedFiles,
     }
   }
 }

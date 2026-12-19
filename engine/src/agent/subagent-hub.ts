@@ -74,9 +74,9 @@ interface SessionSubagentState {
   messageWaiters: Set<(msg: SubagentPeerMessage) => void>
 }
 
-const MAX_RUNS_PER_SESSION = 25
-const MAX_ENTRIES_PER_RUN = 80
-const MAX_MESSAGES_PER_SESSION = 120
+const MAX_RUNS_PER_SESSION = 250
+const MAX_ENTRIES_PER_RUN = 2000
+const MAX_MESSAGES_PER_SESSION = 500
 
 function normKey(s: string): string {
   return String(s || "").trim().toLowerCase()
@@ -618,5 +618,171 @@ export class SubagentCollaborationHub {
       st.messageWaiters.add(onMsg)
       signal?.addEventListener("abort", onAbort, { once: true })
     })
+  }
+
+  /**
+   * Imports subagent runs & peer messages into a session (persisting to `temp/subagents/hub.json`).
+   * Used for external session import and Lessgravity session bundle restore/overwrite.
+   */
+  importRuns(
+    sessionId: string,
+    storageDir: string,
+    runs: Array<Partial<SubagentRunRecord> & { name?: string }>,
+    messages?: Array<Partial<SubagentPeerMessage>>,
+    opts?: { replace?: boolean }
+  ): number {
+    const st = this.getState(sessionId, storageDir)
+    st.storagePath = join(storageDir, "subagents", "hub.json")
+    if (opts?.replace) {
+      st.runs.clear()
+      st.messages.length = 0
+    }
+
+    let importedCount = 0
+    const now = new Date().toISOString()
+    for (const rawRun of runs.slice(-MAX_RUNS_PER_SESSION)) {
+      if (!rawRun || typeof rawRun !== "object") continue
+      const subagentId =
+        typeof rawRun.subagentId === "string" && rawRun.subagentId.trim()
+          ? rawRun.subagentId.trim().slice(0, 80)
+          : generateId("sub")
+      const rawTranscript = Array.isArray(rawRun.transcript) ? rawRun.transcript : []
+      const normalizedTranscript: SubagentTranscriptEntry[] = rawTranscript
+        .slice(-MAX_ENTRIES_PER_RUN)
+        .map((entry, idx) => {
+          const role: SubagentTranscriptEntry["role"] =
+            entry.role === "user" ||
+            entry.role === "assistant" ||
+            entry.role === "tool" ||
+            entry.role === "peer_message"
+              ? entry.role
+              : "assistant"
+          return {
+            index: idx + 1,
+            timestamp: typeof entry.timestamp === "string" && entry.timestamp ? entry.timestamp : rawRun.startedAt || now,
+            role,
+            content: truncate(String(entry.content || ""), role === "tool" ? 12_000 : 32_000),
+            ...(typeof entry.thinking === "string" && entry.thinking.trim()
+              ? { thinking: truncate(entry.thinking, 12_000) }
+              : {}),
+            ...(typeof entry.toolName === "string" && entry.toolName ? { toolName: entry.toolName } : {}),
+            ...(Array.isArray(entry.toolCalls) && entry.toolCalls.length > 0
+              ? { toolCalls: entry.toolCalls.slice(0, 40) }
+              : {}),
+            ...(typeof entry.fromId === "string" && entry.fromId ? { fromId: entry.fromId } : {}),
+            ...(typeof entry.fromName === "string" && entry.fromName ? { fromName: entry.fromName } : {}),
+            ...(typeof entry.fromRole === "string" && entry.fromRole ? { fromRole: entry.fromRole } : {}),
+            ...(typeof entry.peerMessageId === "string" && entry.peerMessageId
+              ? { peerMessageId: entry.peerMessageId }
+              : {}),
+          }
+        })
+
+      const stepCount =
+        typeof rawRun.step === "number" && Number.isFinite(rawRun.step)
+          ? rawRun.step
+          : normalizedTranscript.length
+      const maxSteps =
+        typeof rawRun.maxSteps === "number" && rawRun.maxSteps > 0
+          ? rawRun.maxSteps
+          : Math.max(12, stepCount, normalizedTranscript.length)
+      const agentName =
+        (typeof rawRun.agentName === "string" && rawRun.agentName.trim()) ||
+        (typeof rawRun.name === "string" && rawRun.name.trim()) ||
+        (typeof rawRun.role === "string" && rawRun.role.trim()) ||
+        "Subagent"
+      const role =
+        (typeof rawRun.role === "string" && rawRun.role.trim()) ||
+        agentName
+
+      const record: SubagentRunRecord = {
+        subagentId,
+        sessionId,
+        agentName,
+        role,
+        model: typeof rawRun.model === "string" && rawRun.model.trim() ? rawRun.model.trim() : "auto",
+        ...(typeof rawRun.requestedModel === "string" && rawRun.requestedModel.trim()
+          ? { requestedModel: rawRun.requestedModel.trim() }
+          : {}),
+        toolPreset:
+          typeof rawRun.toolPreset === "string" && rawRun.toolPreset.trim()
+            ? rawRun.toolPreset.trim()
+            : "full",
+        status: rawRun.status === "error" ? "error" : "completed",
+        step: stepCount,
+        maxSteps,
+        task: truncate(String(rawRun.task || normalizedTranscript[0]?.content || ""), 4000),
+        startedAt: typeof rawRun.startedAt === "string" && rawRun.startedAt ? rawRun.startedAt : now,
+        ...(typeof rawRun.finishedAt === "string" && rawRun.finishedAt
+          ? { finishedAt: rawRun.finishedAt }
+          : { finishedAt: typeof rawRun.startedAt === "string" && rawRun.startedAt ? rawRun.startedAt : now }),
+        ...(typeof rawRun.summary === "string" && rawRun.summary.trim()
+          ? { summary: truncate(rawRun.summary, 4000) }
+          : {}),
+        ...(typeof rawRun.error === "string" && rawRun.error.trim()
+          ? { error: truncate(rawRun.error, 1500) }
+          : {}),
+        transcript: normalizedTranscript,
+      }
+      st.runs.set(record.subagentId, record)
+      importedCount++
+    }
+
+    if (st.runs.size > MAX_RUNS_PER_SESSION) {
+      const keys = Array.from(st.runs.keys())
+      for (const oldKey of keys.slice(0, st.runs.size - MAX_RUNS_PER_SESSION)) {
+        st.runs.delete(oldKey)
+      }
+    }
+
+    if (Array.isArray(messages) && messages.length > 0) {
+      const existingIds = new Set(st.messages.map((m) => m.id))
+      for (const rawMsg of messages.slice(-MAX_MESSAGES_PER_SESSION)) {
+        if (!rawMsg || typeof rawMsg !== "object" || !String(rawMsg.message || "").trim()) continue
+        const id = typeof rawMsg.id === "string" && rawMsg.id.trim() ? rawMsg.id.trim() : generateId("pmsg")
+        if (existingIds.has(id)) continue
+        existingIds.add(id)
+        st.messages.push({
+          id,
+          sessionId,
+          fromId: String(rawMsg.fromId || "parent"),
+          fromName: String(rawMsg.fromName || "Agent"),
+          fromRole: String(rawMsg.fromRole || "Coordinator"),
+          to: String(rawMsg.to || "all"),
+          message: truncate(String(rawMsg.message || ""), 3000),
+          timestamp: typeof rawMsg.timestamp === "string" && rawMsg.timestamp ? rawMsg.timestamp : now,
+          readBy: Array.isArray(rawMsg.readBy) ? rawMsg.readBy.map(String) : ["parent"],
+        })
+      }
+      if (st.messages.length > MAX_MESSAGES_PER_SESSION) {
+        st.messages = st.messages.slice(-MAX_MESSAGES_PER_SESSION)
+      }
+    }
+
+    this.persist(st)
+    return importedCount
+  }
+
+  /**
+   * Non-mutating deep export snapshot of all subagent runs and peer messages for bundle export.
+   */
+  exportSnapshot(
+    sessionId: string,
+    storageDir: string
+  ): { runs: SubagentRunRecord[]; messages: SubagentPeerMessage[] } {
+    const st = this.getState(sessionId, storageDir)
+    return {
+      runs: Array.from(st.runs.values()).map((r) => ({
+        ...r,
+        transcript: r.transcript.map((entry) => ({
+          ...entry,
+          ...(entry.toolCalls ? { toolCalls: entry.toolCalls.map((tc) => ({ ...tc })) } : {}),
+        })),
+      })),
+      messages: st.messages.map((m) => ({
+        ...m,
+        readBy: [...m.readBy],
+      })),
+    }
   }
 }

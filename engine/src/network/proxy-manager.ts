@@ -326,6 +326,8 @@ export class ProxyManager {
   private machineExitCache: { country: string; ip: string; checkedAt: number } | null = null
   private machineExitInflight: Promise<{ country: string; ip: string } | null> | null = null
   private readonly agentCache = new Map<string, http.Agent>()
+  private readonly freeSocketTimers = new WeakMap<net.Socket, ReturnType<typeof setTimeout>>()
+  private readonly freeSocketCloseHooked = new WeakSet<net.Socket>()
   private readonly tunnelRouteCache = new Map<string, { route: ResolvedRoute; expiresAt: number }>()
   private readonly proxyExitIps = new Map<string, string>()
   private readonly proxyRequiresCarrierSni = new Set<string>()
@@ -392,6 +394,14 @@ export class ProxyManager {
     this.tunnelRouteCache.clear()
   }
 
+  private clearFreeSocketTimer(sock: net.Socket): void {
+    const existing = this.freeSocketTimers.get(sock)
+    if (existing) {
+      clearTimeout(existing)
+      this.freeSocketTimers.delete(sock)
+    }
+  }
+
   private getOrCreateProxyAgent(proxyUrl: string): http.Agent {
     let cached = this.agentCache.get(proxyUrl)
     if (!cached) {
@@ -399,15 +409,30 @@ export class ProxyManager {
       cached = proxyUrl.startsWith("socks")
         ? new SocksProxyAgent(proxyUrl, agentOpts)
         : new HttpsProxyAgent(proxyUrl, agentOpts)
-      // Evict idle free sockets after 25s so half-open NAT/VLESS tunnels can never silently blackhole later requests
+      // Evict idle free sockets after 25s using WeakMap timers (0 "timeout" listeners on TLSSocket!)
+      const agentRef = cached
       cached.on("free", (sock: net.Socket) => {
-        sock.setTimeout(25_000, () => {
-          try {
-            sock.destroy()
-          } catch {
-            // ignore
+        this.clearFreeSocketTimer(sock)
+        const timer = setTimeout(() => {
+          this.freeSocketTimers.delete(sock)
+          const freeBuckets = Object.values(
+            (agentRef as unknown as { freeSockets?: Record<string, net.Socket[]> }).freeSockets || {}
+          )
+          const stillIdle = freeBuckets.some((bucket) => Array.isArray(bucket) && bucket.includes(sock))
+          if (stillIdle && !sock.destroyed) {
+            try {
+              sock.destroy()
+            } catch {
+              // ignore
+            }
           }
-        })
+        }, 25_000)
+        timer.unref?.()
+        this.freeSocketTimers.set(sock, timer)
+        if (!this.freeSocketCloseHooked.has(sock)) {
+          this.freeSocketCloseHooked.add(sock)
+          sock.once("close", () => this.clearFreeSocketTimer(sock))
+        }
       })
       if (this.agentCache.size > 64) {
         const firstKey = this.agentCache.keys().next().value

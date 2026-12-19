@@ -302,6 +302,29 @@ export function registerSessionAndBridgeRoutes(
     return { ok: true }
   })
 
+  app.post("/api/sessions/batch-delete", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const body = (req.body || {}) as { sessionIds?: string[] }
+    if (!Array.isArray(body.sessionIds) || body.sessionIds.length === 0) {
+      return reply.code(400).send({ error: { message: "sessionIds array is required" } })
+    }
+    return await sessions.batchDeleteSessions(req.auth!, body.sessionIds)
+  })
+
+  app.post("/api/sessions/batch-move", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const body = (req.body || {}) as { sessionIds?: string[]; projectId?: string | null }
+    if (!Array.isArray(body.sessionIds) || body.sessionIds.length === 0) {
+      return reply.code(400).send({ error: { message: "sessionIds array is required" } })
+    }
+    try {
+      return await sessions.batchMoveSessions(req.auth!, body.sessionIds, body.projectId ?? null)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return reply
+        .code(msg.includes("Forbidden") ? 403 : msg.includes("not found") ? 404 : 400)
+        .send({ error: { message: msg } })
+    }
+  })
+
   app.post("/api/sessions/:id/messages", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
     const body = (req.body || {}) as {
@@ -661,39 +684,58 @@ export function registerSessionAndBridgeRoutes(
     return sandbox.getGitDiff(session.sandboxPath)
   })
 
-  // --- Import External Sessions & Projects from PC AI Apps ---
-  app.post("/api/import/sessions", { preHandler: authService.requireAuth }, async (req, reply) => {
-    const body = (req.body || {}) as {
-      items?: Array<{
-        externalKey: string
-        sourceApp: string
-        title: string
-        projectName?: string
-        projectRootPath?: string
-        migratedAppDataDir?: string
-        importedFiles?: Array<{ path: string; encoding?: "base64" | "utf8"; data: string }>
-        model?: string
-        createdAt?: string
-        updatedAt?: string
-        messages: Array<{
-          role: "user" | "assistant" | "system" | "tool"
-          content: string
-          thinking?: string
-          model?: string
-          toolName?: string
-          createdAt?: string
-        }>
-      }>
-    }
-    if (!Array.isArray(body.items) || body.items.length === 0) {
-      return reply.code(400).send({ error: { message: "items array with at least one session is required" } })
-    }
-    try {
-      return await sessions.importExternalSessions(req.auth!, body.items)
-    } catch (err) {
-      return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
-    }
+  // --- Export Complete Lessgravity Session Bundle (JSON) ---
+  app.get("/api/sessions/:id/export", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
+    return await sessions.exportSessionBundle(req.auth!, session)
   })
+
+  // --- Import External Sessions & Projects from PC AI Apps (or Lessgravity JSON Bundles) ---
+  app.post(
+    "/api/import/sessions",
+    { preHandler: authService.requireAuth, bodyLimit: 512 * 1024 * 1024 },
+    async (req, reply) => {
+      const body = (req.body || {}) as {
+        items?: import("../agent/runner.js").RichExternalSessionImportItem[]
+        overwriteExisting?: boolean
+      }
+      if (!Array.isArray(body.items) || body.items.length === 0) {
+        return reply.code(400).send({ error: { message: "items array with at least one session is required" } })
+      }
+      try {
+        return await sessions.importExternalSessions(req.auth!, body.items, {
+          overwriteExisting: Boolean(body.overwriteExisting),
+        })
+      } catch (err) {
+        return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+      }
+    }
+  )
+
+  app.post(
+    "/api/import/sessions/:id/append",
+    { preHandler: authService.requireAuth, bodyLimit: 512 * 1024 * 1024 },
+    async (req, reply) => {
+      const { id } = req.params as { id: string }
+      const body = (req.body || {}) as {
+        messages?: import("../agent/runner.js").RichExternalSessionImportItem["messages"]
+        subagents?: import("../agent/runner.js").RichExternalSessionImportItem["subagents"]
+        subagentMessages?: import("../agent/runner.js").RichExternalSessionImportItem["subagentMessages"]
+        importedFiles?: import("../agent/runner.js").RichExternalSessionImportItem["importedFiles"]
+        importedTempFiles?: import("../agent/runner.js").RichExternalSessionImportItem["importedTempFiles"]
+      }
+      try {
+        return await sessions.appendImportedSessionData(req.auth!, id, body)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        return reply
+          .code(msg.includes("Forbidden") ? 403 : msg.includes("not found") ? 404 : 400)
+          .send({ error: { message: msg } })
+      }
+    }
+  )
 
   // --- Session Persistent Terminals (sandbox jailed OR PC Bridge) ---
   app.get("/api/sessions/:id/terminals", { preHandler: authService.requireAuth }, async (req, reply) => {

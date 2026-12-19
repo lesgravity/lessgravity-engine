@@ -573,6 +573,26 @@ function extractTextFromContentParts(content: unknown): string {
   return parts.join("")
 }
 
+function unwrapHarnessApiErrorText(msg: string): string {
+  const raw = String(msg || "").trim()
+  if (!raw) return raw
+  const jsonStart = raw.indexOf("{")
+  if (/^(?:API Error|Claude Code)/i.test(raw) && jsonStart > 0) {
+    const candidate = raw.slice(jsonStart)
+    try {
+      const parsed = JSON.parse(candidate) as { error?: { message?: unknown }; message?: unknown }
+      const inner =
+        (typeof parsed?.error?.message === "string" && parsed.error.message.trim()) ||
+        (typeof parsed?.message === "string" && parsed.message.trim()) ||
+        ""
+      if (inner) return inner
+    } catch {
+      // ignore invalid JSON suffix
+    }
+  }
+  return raw
+}
+
 function parseClaudeCodeLine(obj: Record<string, unknown>): HarnessParsedEvent[] {
   const events: HarnessParsedEvent[] = []
   const type = asNonEmptyString(obj.type)
@@ -630,6 +650,12 @@ function parseClaudeCodeLine(obj: Record<string, unknown>): HarnessParsedEvent[]
           type: "stage",
           phase: "compacting",
           label: "Сжатие контекста Claude Code...",
+        })
+      } else if (statusVal === "requesting") {
+        events.push({
+          type: "stage",
+          phase: "waiting_api",
+          label: "Ожидание ответа модели через API шлюз...",
         })
       } else {
         events.push({
@@ -800,11 +826,12 @@ function parseClaudeCodeLine(obj: Record<string, unknown>): HarnessParsedEvent[]
     }
     const isError = Boolean(obj.is_error) || obj.subtype === "error" || obj.subtype === "error_during_execution"
     if (isError) {
-      const msg =
+      const msg = unwrapHarnessApiErrorText(
         asNonEmptyString(obj.result) ||
-        asNonEmptyString(obj.error) ||
-        (Array.isArray(obj.errors) ? obj.errors.map(String).join("; ") : "") ||
-        "Ошибка выполнения Claude Code"
+          asNonEmptyString(obj.error) ||
+          (Array.isArray(obj.errors) ? obj.errors.map(String).join("; ") : "") ||
+          "Ошибка выполнения Claude Code"
+      )
       events.push({ type: "error", message: msg })
     } else if (typeof obj.result === "string" && obj.result.trim()) {
       events.push({ type: "text_delta", delta: obj.result, isComplete: true, source: "result" })
@@ -814,7 +841,9 @@ function parseClaudeCodeLine(obj: Record<string, unknown>): HarnessParsedEvent[]
 
   if (type === "error") {
     const errRec = asRecord(obj.error)
-    const msg = asNonEmptyString(errRec.message || obj.message || obj.error) || "Ошибка Claude Code"
+    const msg = unwrapHarnessApiErrorText(
+      asNonEmptyString(errRec.message || obj.message || obj.error) || "Ошибка Claude Code"
+    )
     events.push({ type: "error", message: msg })
   }
 
