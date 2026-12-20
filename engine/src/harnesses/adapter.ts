@@ -53,7 +53,7 @@ export interface HarnessRunParams {
   onThinkingDelta: (delta: string) => void
   onTextDelta: (delta: string) => void
   onToolCall: (call: { id: string; name: string; args: Record<string, unknown> }) => void
-  onToolResult: (res: { id: string; name: string; result: unknown }) => void
+  onToolResult: (res: { id: string; name: string; result: unknown; isError?: boolean }) => void
   onHarnessSessionId?: (nativeId: string) => void
   /** Optional PC Bridge executor (required when `target === "pc"`). */
   runOnPc?: (spec: PcHarnessExecSpec) => Promise<{ exitCode: number; stderr: string }>
@@ -1685,6 +1685,7 @@ export async function executeHarnessTurn(params: HarnessRunParams): Promise<Harn
             id: ev.id,
             name: resolvedName,
             result: ev.result,
+            ...(ev.isError ? { isError: true } : {}),
           })
           break
         }

@@ -862,6 +862,114 @@ main().catch((e) => { console.error(e); process.exit(1); });
       assert.ok(!tempFilesAfter.some((p) => p.endsWith("MEMORY.md")), "Dead MEMORY.md should be cleared on full revert")
       assert.ok(!tempFilesAfter.some((p) => p.endsWith("PLAN.md")), "Dead PLAN.md should be cleared on full revert")
       assert.ok(tempFilesAfter.some((p) => p.endsWith(".followg")), "User .followg config MUST be preserved")
+
+      // 5. Verify live incremental step streaming & persistence for OpenCode WHILE process is still running!
+      const ocBinDir = join(dataDir, "fake-opencode")
+      mkdirSync(ocBinDir, { recursive: true })
+      const fakeOcBin = join(ocBinDir, "opencode")
+      writeFileSync(
+        fakeOcBin,
+        `#!/usr/bin/env node
+const baseUrl = process.env.OPENAI_BASE_URL;
+const token = process.env.OPENAI_API_KEY;
+(async () => {
+  // Emit step 1 tool_use immediately, then sleep 400ms before step 2 & final text
+  console.log(JSON.stringify({ type: "step_start", sessionID: "ses_live_oc_1" }));
+  console.log(JSON.stringify({
+    type: "tool_use",
+    sessionID: "ses_live_oc_1",
+    part: {
+      callID: "call_live_1",
+      tool: "lessgravity_pc_list_dir",
+      state: { status: "completed", input: { path: "/Applications" }, output: "{\\"ok\\":true}" }
+    }
+  }));
+  await new Promise(r => setTimeout(r, 400));
+  console.log(JSON.stringify({
+    type: "tool_use",
+    sessionID: "ses_live_oc_1",
+    part: {
+      callID: "call_live_2",
+      tool: "lessgravity_pc_read_file",
+      state: { status: "completed", input: { path: "/Applications/Info.plist" }, output: "{\\"ok\\":true}" }
+    }
+  }));
+  console.log(JSON.stringify({ type: "text", sessionID: "ses_live_oc_1", part: { text: "Live steps OK" } }));
+  console.log(JSON.stringify({
+    type: "step_finish",
+    sessionID: "ses_live_oc_1",
+    part: { reason: "stop", tokens: { total: 500, input: 100, output: 20, reasoning: 0, cache: { read: 380, write: 0 } } }
+  }));
+})();
+`,
+        "utf8"
+      )
+      chmodSync(fakeOcBin, 0o755)
+      bundle.harnesses.updateHarnessSettings("opencode", { customBinaryPath: fakeOcBin, defaultTarget: "engine" })
+
+      const ocAuthService = (bundle.sessions as unknown as { harnessDeps: { authService: any } }).harnessDeps.authService
+      bundle.sessions.setHarnessDeps({
+        harnesses: bundle.harnesses,
+        authService: ocAuthService,
+        enginePort,
+        dataDir,
+      })
+
+      const ocSessResp = (await (
+        await fetch(`${baseUrl}/api/sessions`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ title: "OpenCode Live Steps Test", model: "mock-empty-retry", runtime: "opencode" }),
+        })
+      ).json()) as { session: { id: string } }
+      const ocSid = ocSessResp.session.id
+
+      const liveEvents: Array<{ type: string; payload: any; t: number }> = []
+      const bus = (bundle.sessions as unknown as { bus: { subscribe: (fn: (ev: any) => void) => () => void } }).bus
+      const unsub = bus.subscribe((ev) => {
+        if (ev.sessionId === ocSid) {
+          liveEvents.push({ type: ev.type, payload: ev.payload, t: Date.now() })
+        }
+      })
+
+      try {
+        await fetch(`${baseUrl}/api/sessions/${ocSid}/messages`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ content: "Check live steps", runtime: "opencode" }),
+        })
+
+        // Verify step 1 is persisted mid-run BEFORE session goes idle!
+        let sawMidRunStep = false
+        for (let i = 0; i < 40; i++) {
+          await new Promise((r) => setTimeout(r, 60))
+          const d = (await (await fetch(`${baseUrl}/api/sessions/${ocSid}`, { headers })).json()) as any
+          if (d.session.status === "running" && d.messages.some((m: any) => m.role === "tool" && m.toolCallId === "call_live_1")) {
+            sawMidRunStep = true
+          }
+          if (d.session.status === "idle" || d.session.status === "error") break
+        }
+
+        const finalOc = (await (await fetch(`${baseUrl}/api/sessions/${ocSid}`, { headers })).json()) as any
+        assert.equal(finalOc.session.status, "idle")
+        assert.ok(sawMidRunStep, "Step 1 MUST be persisted & visible mid-run while OpenCode is still running!")
+        const toolMsgs = finalOc.messages.filter((m: any) => m.role === "tool")
+        assert.equal(toolMsgs.length, 2, "Both incremental tool steps must be persisted without duplicates")
+        const finalReply = [...finalOc.messages].reverse().find((m: any) => m.role === "assistant")
+        assert.equal(finalReply?.content, "Live steps OK")
+        assert.equal(finalReply?.usage?.inputTokens, 480, "OpenCode cached+uncached input tokens must sum cleanly")
+        assert.equal(finalReply?.usage?.cachedTokens, 380)
+        assert.ok(
+          liveEvents.some((e) => e.type === "session.tool_call" && e.payload?.toolCallId === "call_live_1"),
+          "Live session.tool_call event must be published"
+        )
+        assert.ok(
+          liveEvents.some((e) => e.type === "session.message" && e.payload?.message?.toolCallId === "call_live_1"),
+          "Live incremental session.message must be published as soon as step 1 finishes"
+        )
+      } finally {
+        unsub()
+      }
     } finally {
       await bundle.close()
       await new Promise<void>((resolve) => upstream.close(() => resolve()))

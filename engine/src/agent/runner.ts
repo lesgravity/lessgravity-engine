@@ -286,6 +286,14 @@ export class AgentSessionRunner {
   private readonly activeSubagentAborts = new Map<string, AbortController>()
   /** sessionId -> last time a live context snapshot was published to the UI. */
   private readonly contextPublishAt = new Map<string, number>()
+  /** sessionId -> live MCP tool hook registered by an active external harness run */
+  private readonly activeHarnessMcpHooks = new Map<
+    string,
+    {
+      onStart: (toolName: string, args: Record<string, unknown>) => void
+      onEnd: (toolName: string, result: unknown, isError: boolean) => void
+    }
+  >()
   /** sessionId -> active interactive agent questionnaire waiting on user response */
   private readonly pendingQuestions = new Map<
     string,
@@ -5212,6 +5220,9 @@ export class AgentSessionRunner {
       signal && runSignal && signal !== runSignal && typeof AbortSignal.any === "function"
         ? AbortSignal.any([signal, runSignal])
         : signal ?? runSignal
+    const mcpHook = this.activeHarnessMcpHooks.get(sessionId)
+    const safeArgs = args && typeof args === "object" ? args : {}
+    mcpHook?.onStart(toolName, safeArgs)
     try {
       const result = await this.executeToolCall(
         auth,
@@ -5219,27 +5230,30 @@ export class AgentSessionRunner {
         runId,
         toolCallId,
         toolName,
-        args && typeof args === "object" ? args : {},
+        safeArgs,
         combinedSignal,
         { parentModel: session.model }
       )
       const isErr = Boolean(
         result && typeof result === "object" && (result as Record<string, unknown>).ok === false
       )
+      mcpHook?.onEnd(toolName, result, isErr)
       const text = typeof result === "string" ? result : JSON.stringify(result, null, 2)
       return {
         content: [{ type: "text", text }],
         ...(isErr ? { isError: true } : {}),
       }
     } catch (err) {
+      const errObj = {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      }
+      mcpHook?.onEnd(toolName, errObj, true)
       return {
         content: [
           {
             type: "text",
-            text: JSON.stringify({
-              ok: false,
-              error: err instanceof Error ? err.message : String(err),
-            }),
+            text: JSON.stringify(errObj),
           },
         ],
         isError: true,
@@ -5384,9 +5398,54 @@ export class AgentSessionRunner {
 
     let currentStreamPhase = ""
     let hasSeenToolResult = false
+    let stepThinkingBuf = ""
+    let gatewayThinkingActiveForStep = false
+    let persistChain: Promise<void> = Promise.resolve()
+    const persistedToolCallIds = new Set<string>()
+    const announcedToolCalls = new Map<string, { id: string; name: string; args: Record<string, unknown> }>()
+
     const getActiveResolvedModel = () =>
       (routeState.main || routeState.last)?.resolvedModel ||
       (session.model && session.model !== "auto" ? session.model : undefined)
+
+    const formatHarnessToolStageLabel = (rawName: string): string => {
+      const clean = String(rawName || "tool")
+        .replace(/^mcp__lessgravity__/i, "")
+        .replace(/^lessgravity[_:]/i, "")
+      return `Выполняет: ${clean}`
+    }
+
+    const announceLiveToolCall = (call: { id: string; name: string; args: Record<string, unknown> }) => {
+      if (!call.id) return
+      const prev = announcedToolCalls.get(call.id)
+      const mergedArgs =
+        call.args && Object.keys(call.args).length > 0 ? call.args : prev?.args || {}
+      const resolvedName = call.name || prev?.name || "tool"
+      announcedToolCalls.set(call.id, { id: call.id, name: resolvedName, args: mergedArgs })
+      currentStreamPhase = "tool"
+      const activeModel = getActiveResolvedModel()
+      this.publishStage(
+        session.userId,
+        sessionId,
+        runId,
+        "tool",
+        formatHarnessToolStageLabel(resolvedName),
+        activeModel,
+        activeModel
+      )
+      this.bus.publish({
+        type: "session.tool_call",
+        userId: session.userId,
+        sessionId,
+        payload: { runId, toolCallId: call.id, name: resolvedName, args: mergedArgs },
+      })
+    }
+
+    // OpenCode (`run --format json`) buffers `reasoning` and only emits `tool_use` AFTER a tool completes,
+    // while preserving 100% identical Gateway `callID`s. Streaming thinking + tool_calls directly from Gateway
+    // gives real-time live progress identical to Vanilla before OpenCode even flushes stdout!
+    const enableGatewayLiveThinking = harnessId === "opencode" || harnessId === "codex" || harnessId === "gemini-cli"
+    const enableGatewayLiveToolCalls = harnessId === "opencode"
 
     const minted = authService.mintEphemeralGatewayToken({
       userId: session.userId,
@@ -5419,6 +5478,7 @@ export class AgentSessionRunner {
         routeState.last = info
         if (!info.isTinyProbe) {
           routeState.main = info
+          gatewayThinkingActiveForStep = false
           const detailParts = [info.resolvedModel, info.accountLabel].filter(Boolean)
           currentStreamPhase = "waiting_api"
           this.publishStage(
@@ -5434,6 +5494,41 @@ export class AgentSessionRunner {
           )
         }
       },
+      ...(enableGatewayLiveThinking
+        ? {
+            onGatewayThinkingDelta: (delta: string) => {
+              if (!delta) return
+              gatewayThinkingActiveForStep = true
+              stepThinkingBuf += delta
+              if (currentStreamPhase !== "thinking") {
+                currentStreamPhase = "thinking"
+                const activeModel = getActiveResolvedModel()
+                this.publishStage(
+                  session.userId,
+                  sessionId,
+                  runId,
+                  "thinking",
+                  "Модель размышляет...",
+                  activeModel,
+                  activeModel
+                )
+              }
+              this.bus.publish({
+                type: "session.thinking",
+                userId: session.userId,
+                sessionId,
+                payload: { runId, delta },
+              })
+            },
+          }
+        : {}),
+      ...(enableGatewayLiveToolCalls
+        ? {
+            onGatewayToolCall: (call: { id: string; name: string; args: Record<string, unknown> }) => {
+              announceLiveToolCall(call)
+            },
+          }
+        : {}),
       onRequestCompleted: (info) => {
         routeState.last = info
         if (!info.isTinyProbe) {
@@ -5498,6 +5593,37 @@ export class AgentSessionRunner {
           !candidate.startsWith("/data/workspaces/")
       ) || null
 
+    this.activeHarnessMcpHooks.set(sessionId, {
+      onStart: (toolName, args) => {
+        currentStreamPhase = "tool"
+        const activeModel = getActiveResolvedModel()
+        this.publishStage(
+          session.userId,
+          sessionId,
+          runId,
+          "tool",
+          formatHarnessToolStageLabel(toolName),
+          activeModel,
+          activeModel
+        )
+        // If this tool was already announced live by Gateway SSE with its exact callID, enrich args if needed
+        const cleanTarget = toolName.replace(/^mcp__lessgravity__/i, "").replace(/^lessgravity[_:]/i, "")
+        for (const existing of announcedToolCalls.values()) {
+          if (persistedToolCallIds.has(existing.id)) continue
+          const existingClean = existing.name
+            .replace(/^mcp__lessgravity__/i, "")
+            .replace(/^lessgravity[_:]/i, "")
+          if (existingClean === cleanTarget && Object.keys(existing.args || {}).length === 0 && Object.keys(args).length > 0) {
+            announceLiveToolCall({ id: existing.id, name: existing.name, args })
+            break
+          }
+        }
+      },
+      onEnd: () => {
+        // Tool completion persistence is handled cleanly when harness emits `onToolResult` with exact callID
+      },
+    })
+
     let finishedNaturally = false
     try {
       const result = await executeHarnessTurn({
@@ -5545,6 +5671,9 @@ export class AgentSessionRunner {
           )
         },
         onThinkingDelta: (delta) => {
+          // If Gateway already streamed live thinking deltas for this LLM step, skip duplicate buffered dumps
+          if (gatewayThinkingActiveForStep) return
+          if (delta) stepThinkingBuf += delta
           if (currentStreamPhase !== "thinking") {
             currentStreamPhase = "thinking"
             const activeModel = getActiveResolvedModel()
@@ -5587,23 +5716,7 @@ export class AgentSessionRunner {
           })
         },
         onToolCall: (call) => {
-          currentStreamPhase = "tool"
-          const activeModel = getActiveResolvedModel()
-          this.publishStage(
-            session.userId,
-            sessionId,
-            runId,
-            "tool",
-            `Выполняет: ${call.name}`,
-            activeModel,
-            activeModel
-          )
-          this.bus.publish({
-            type: "session.tool_call",
-            userId: session.userId,
-            sessionId,
-            payload: { runId, toolCallId: call.id, name: call.name, args: call.args },
-          })
+          announceLiveToolCall(call)
         },
         onToolResult: (res) => {
           hasSeenToolResult = true
@@ -5622,10 +5735,73 @@ export class AgentSessionRunner {
             type: "session.tool_result",
             userId: session.userId,
             sessionId,
-            payload: { runId, toolCallId: res.id, name: res.name, result: res.result },
+            payload: {
+              runId,
+              toolCallId: res.id,
+              name: res.name,
+              result: res.result,
+              ...(res.isError ? { isError: true } : {}),
+            },
           })
+
+          // Incrementally persist each completed tool step right away (identical to Vanilla!) so:
+          //  1) Every step appears live in «Ход действий» as soon as it finishes (never disappearing!)
+          //  2) Completed steps survive Stop / page refresh / tab switches mid-run!
+          if (res.id && !persistedToolCallIds.has(res.id)) {
+            persistedToolCallIds.add(res.id)
+            const resolvedRouteNow = routeState.main || routeState.last
+            const stepModel = resolvedRouteNow?.resolvedModel || session.model
+            const stepAccountId = resolvedRouteNow?.accountId || ""
+            const callRec = announcedToolCalls.get(res.id)
+            const stepToolName = res.name || callRec?.name || "tool"
+            const stepToolArgs = callRec?.args || {}
+            const thinkingForStep = stepThinkingBuf.trim()
+            stepThinkingBuf = ""
+            const resultContent =
+              typeof res.result === "string"
+                ? res.result
+                : JSON.stringify(res.result ?? { ok: true })
+            persistChain = persistChain
+              .then(async () => {
+                await this.appendMessage({
+                  sessionId,
+                  userId: session.userId,
+                  role: "assistant",
+                  content: "",
+                  thinking: thinkingForStep,
+                  toolCalls: [
+                    {
+                      id: res.id,
+                      name: stepToolName,
+                      arguments: JSON.stringify(stepToolArgs),
+                    },
+                  ],
+                  model: stepModel,
+                  accountId: stepAccountId,
+                  usage: {
+                    ...(resolvedRouteNow?.provider ? { provider: resolvedRouteNow.provider } : {}),
+                    ...(resolvedRouteNow?.accountLabel ? { accountLabel: resolvedRouteNow.accountLabel } : {}),
+                    ...(sessionEffort ? { reasoningEffort: sessionEffort } : {}),
+                    harnessId,
+                    harnessTarget: target,
+                  },
+                })
+                await this.appendMessage({
+                  sessionId,
+                  userId: session.userId,
+                  role: "tool",
+                  content: resultContent,
+                  toolCallId: res.id,
+                  toolName: stepToolName,
+                })
+              })
+              .catch(() => {})
+          }
         },
       })
+
+      // Ensure all incrementally persisted tool steps have flushed to DB before appending final reply
+      await persistChain
 
       // Only persist native harnessSessionId AFTER a successful turn so a failed Turn 1
       // never poisons Turn 2 with a broken `--resume <id>`!
@@ -5664,21 +5840,25 @@ export class AgentSessionRunner {
           harnessTarget: target,
         }
 
-        const mappedToolCalls: CanonicalToolCall[] = result.toolCalls.map((tc) => ({
+        // Persist any leftover tool calls that didn't emit an incremental `onToolResult`
+        const remainingToolCalls = result.toolCalls.filter((tc) => !persistedToolCallIds.has(tc.id))
+        const mappedRemaining: CanonicalToolCall[] = remainingToolCalls.map((tc) => ({
           id: tc.id,
           name: tc.name,
           arguments: JSON.stringify(tc.args || {}),
         }))
 
-        if (mappedToolCalls.length > 0) {
+        if (mappedRemaining.length > 0) {
+          const thinkingForRemaining = stepThinkingBuf.trim() || (persistedToolCallIds.size === 0 ? result.thinking || "" : "")
+          stepThinkingBuf = ""
           // Do NOT duplicate tokens/cost/duration on the intermediate tool-call record (avoids 2x counts in timeline!)
           await this.appendMessage({
             sessionId,
             userId: session.userId,
             role: "assistant",
             content: "",
-            thinking: result.thinking || "",
-            toolCalls: mappedToolCalls,
+            thinking: thinkingForRemaining,
+            toolCalls: mappedRemaining,
             model: resolvedModelName,
             accountId: resolvedAccountId,
             usage: {
@@ -5689,7 +5869,8 @@ export class AgentSessionRunner {
               harnessTarget: target,
             },
           })
-          for (const tc of result.toolCalls) {
+          for (const tc of remainingToolCalls) {
+            persistedToolCallIds.add(tc.id)
             await this.appendMessage({
               sessionId,
               userId: session.userId,
@@ -5704,6 +5885,7 @@ export class AgentSessionRunner {
           }
         }
 
+        const totalPersistedTools = persistedToolCallIds.size
         const formattedErr = result.error
           ? /[А-Яа-яЁё]/.test(result.error) ||
             /^(?:Google |Claude Code |Codex |OpenCode |Gemini )/i.test(result.error.trim())
@@ -5712,6 +5894,8 @@ export class AgentSessionRunner {
           : ""
         const finalText = result.text.trim() || formattedErr
         const isErrorOnlyReply = !result.text.trim() && Boolean(formattedErr)
+        const finalThinking =
+          stepThinkingBuf.trim() || (totalPersistedTools === 0 ? result.thinking || "" : "")
         // Always append a final assistant message (even after tool-only runs) so the session
         // never ends on a trailing `tool` role that falsely triggers "Задача не была завершена".
         await this.appendMessage({
@@ -5720,10 +5904,10 @@ export class AgentSessionRunner {
           role: "assistant",
           content:
             finalText ||
-            (mappedToolCalls.length > 0
+            (totalPersistedTools > 0
               ? "(Выполнение завершено)"
               : "(Оболочка завершила выполнение без текстового ответа)"),
-          thinking: mappedToolCalls.length === 0 ? result.thinking || "" : "",
+          thinking: finalThinking,
           model: resolvedModelName,
           accountId: resolvedAccountId,
           usage: {
@@ -5735,6 +5919,8 @@ export class AgentSessionRunner {
         finishedNaturally = true
       }
     } finally {
+      await persistChain.catch(() => {})
+      this.activeHarnessMcpHooks.delete(sessionId)
       minted.revoke()
     }
 

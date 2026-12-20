@@ -1928,6 +1928,30 @@ export class GatewayRouter {
           let pendingMeta: CanonicalStreamChunk | null = null
           let pendingUsage: CanonicalStreamChunk | null = null
           let pendingDone: CanonicalStreamChunk | null = null
+          const gatewayToolAcc = new Map<number, { id: string; name: string; argsBuf: string }>()
+          let gatewayToolsFlushed = false
+
+          const flushGatewayToolCalls = () => {
+            if (gatewayToolsFlushed || !auth.onGatewayToolCall || gatewayToolAcc.size === 0) return
+            gatewayToolsFlushed = true
+            for (const tc of gatewayToolAcc.values()) {
+              if (!tc.id || !tc.name) continue
+              let parsedArgs: Record<string, unknown> = {}
+              try {
+                const p = JSON.parse(tc.argsBuf || "{}")
+                if (p && typeof p === "object" && !Array.isArray(p)) {
+                  parsedArgs = p as Record<string, unknown>
+                }
+              } catch {
+                parsedArgs = {}
+              }
+              try {
+                auth.onGatewayToolCall({ id: tc.id, name: tc.name, args: parsedArgs })
+              } catch {
+                // non-fatal telemetry hook
+              }
+            }
+          }
 
           const isTinyProbe = req.maxTokens !== undefined && req.maxTokens <= 128
           while (true) {
@@ -1965,6 +1989,7 @@ export class GatewayRouter {
             }
             if (next.value.type === "done") {
               if (emittedAny) {
+                if (!isTinyProbe) flushGatewayToolCalls()
                 yield next.value
               } else {
                 pendingDone = next.value
@@ -1988,6 +2013,22 @@ export class GatewayRouter {
                   pendingUsage = null
                 }
               }
+              if (!isTinyProbe) {
+                if (next.value.type === "thinking" && next.value.delta && auth.onGatewayThinkingDelta) {
+                  try {
+                    auth.onGatewayThinkingDelta(next.value.delta)
+                  } catch {
+                    // non-fatal
+                  }
+                } else if (next.value.type === "tool_call_delta" && auth.onGatewayToolCall) {
+                  const idx = Number(next.value.index ?? 0)
+                  const cur = gatewayToolAcc.get(idx) || { id: "", name: "", argsBuf: "" }
+                  if (next.value.id) cur.id = next.value.id
+                  if (next.value.name) cur.name = next.value.name
+                  if (typeof next.value.argumentsDelta === "string") cur.argsBuf += next.value.argumentsDelta
+                  gatewayToolAcc.set(idx, cur)
+                }
+              }
             }
             if (emittedAny) {
               yield next.value
@@ -1997,6 +2038,7 @@ export class GatewayRouter {
           if (!emittedAny) {
             throw new EmptyUpstreamResponseError(rawFinishReason, usage.inputTokens, routeRef)
           }
+          if (!isTinyProbe) flushGatewayToolCalls()
           if (pendingDone) {
             yield pendingDone
             pendingDone = null

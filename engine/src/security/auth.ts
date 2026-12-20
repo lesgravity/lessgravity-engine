@@ -41,6 +41,8 @@ export interface MintEphemeralGatewayTokenParams {
   onRouteResolved?: (info: EphemeralRouteResolvedInfo) => void
   onRequestCompleted?: (info: EphemeralRequestCompletedInfo) => void
   onStage?: (stage: { phase: string; label: string; detail?: string }) => void
+  onGatewayThinkingDelta?: (delta: string) => void
+  onGatewayToolCall?: (call: { id: string; name: string; args: Record<string, unknown> }) => void
 }
 
 export interface MintedEphemeralGatewayToken {
@@ -63,6 +65,8 @@ interface EphemeralGatewayTokenEntry {
   onRouteResolved?: (info: EphemeralRouteResolvedInfo) => void
   onRequestCompleted?: (info: EphemeralRequestCompletedInfo) => void
   onStage?: (stage: { phase: string; label: string; detail?: string }) => void
+  onGatewayThinkingDelta?: (delta: string) => void
+  onGatewayToolCall?: (call: { id: string; name: string; args: Record<string, unknown> }) => void
 }
 
 export interface AuthContext {
@@ -83,6 +87,8 @@ export interface AuthContext {
   onRouteResolved?: (info: EphemeralRouteResolvedInfo) => void
   onRequestCompleted?: (info: EphemeralRequestCompletedInfo) => void
   onStage?: (stage: { phase: string; label: string; detail?: string }) => void
+  onGatewayThinkingDelta?: (delta: string) => void
+  onGatewayToolCall?: (call: { id: string; name: string; args: Record<string, unknown> }) => void
 }
 
 function modelMatchesPattern(pattern: string, candidate: string): boolean {
@@ -178,6 +184,8 @@ export class AuthService {
       onRouteResolved: params.onRouteResolved,
       onRequestCompleted: params.onRequestCompleted,
       onStage: params.onStage,
+      onGatewayThinkingDelta: params.onGatewayThinkingDelta,
+      onGatewayToolCall: params.onGatewayToolCall,
     })
 
     return {
@@ -282,6 +290,8 @@ export class AuthService {
         ...(entry.onRouteResolved ? { onRouteResolved: entry.onRouteResolved } : {}),
         ...(entry.onRequestCompleted ? { onRequestCompleted: entry.onRequestCompleted } : {}),
         ...(entry.onStage ? { onStage: entry.onStage } : {}),
+        ...(entry.onGatewayThinkingDelta ? { onGatewayThinkingDelta: entry.onGatewayThinkingDelta } : {}),
+        ...(entry.onGatewayToolCall ? { onGatewayToolCall: entry.onGatewayToolCall } : {}),
       }
     }
 
