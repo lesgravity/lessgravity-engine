@@ -24,6 +24,8 @@ import {
 } from "../src/network/smart-dns.js"
 import { AccountManager } from "../src/providers/accounts.js"
 import { parseUpstreamError, UpstreamHttpError } from "../src/providers/adapters.js"
+import { OAuthManager } from "../src/providers/oauth.js"
+import { GatewayRouter } from "../src/providers/router.js"
 import { CryptoVault } from "../src/security/crypto.js"
 
 function makeTestEnv(dataDir: string): EngineEnv {
@@ -317,11 +319,19 @@ describe("Regional bypass (Smart-DNS, Cloudflare exit-trace, proven routes & fai
       assert.equal(resolved.mode, "proxy")
       assert.equal(resolved.proxy?.id, nlBefore.id)
 
-      // 2) pinStickyProxy({ provenByModel: true }) still migrates cleanly when a new model-proven proxy is explicitly pinned!
+      // 2) In "auto" ("🔒 1 страна · 1 прокси"), pinStickyProxy MUST NOT hop countries (NL -> SE) while NL
+      //    still has a live unique-IP proxy — EVEN when `provenByModel: true`! It migrates ONLY once NL has none.
+      await accounts.pinStickyProxy(acc.id, seAfterSync, { provenByModel: true })
+      const accStayedNl = (await accounts.getById(acc.id))!
+      assert.equal(accStayedNl.quota.stickyProxyId, nlBefore.id)
+      assert.equal(accStayedNl.quota.stickyCountry, "NL")
+
+      await db.execute("UPDATE proxies SET health_status = 'degraded' WHERE id = ?", [nlBefore.id])
       await accounts.pinStickyProxy(acc.id, seAfterSync, { provenByModel: true })
       const accMigrated = (await accounts.getById(acc.id))!
       assert.equal(accMigrated.quota.stickyProxyId, seBefore.id)
       assert.equal(accMigrated.quota.stickyCountry, "SE")
+      await db.execute("UPDATE proxies SET health_status = 'healthy' WHERE id = ?", [nlBefore.id])
 
       // 3) Even after geo error callbacks, proxies NEVER disappear onto raw Russian `direct`!
       proxies.smartDns.resolveSubstitutedAddresses = async () => []
@@ -570,6 +580,222 @@ describe("Regional bypass (Smart-DNS, Cloudflare exit-trace, proven routes & fai
       proxies.shutdown()
       await db.close()
       inspectProxy.close()
+    }
+  })
+
+  it("proactively uses Smart-DNS in direct (no-VPN) mode, never hops CH -> EE or poisons Smart-DNS on proxy TLS errors, and keeps geo-bypass statuses silent in GatewayRouter", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "lg-proactive-geo-"))
+    dirsToClean.push(dataDir)
+    const env = makeTestEnv(dataDir)
+    const db = await EngineDatabase.create(env)
+    const vault = new CryptoVault(env.encryptionSecret)
+    const bus = new EventBus()
+    const proxies = new ProxyManager(env, db, vault, bus)
+    const accounts = new AccountManager(db, vault, proxies, bus)
+    const oauth = new OAuthManager(env, db, accounts, proxies)
+    const router = new GatewayRouter(db, accounts, oauth, proxies, bus)
+    await db.updateSettings({ autoProxyEnabled: true, smartDnsBypassEnabled: true })
+
+    try {
+      // 1) warmGateHosts warms direct + carrier-SNI, and direct (no-VPN) mode proactively uses Smart-DNS on Attempt #1
+      const warmed: string[] = []
+      proxies.smartDns.resolveSubstitutedAddresses = async (host) => {
+        warmed.push(`direct:${host}`)
+        return ["191.217.212.117"]
+      }
+      proxies.smartDns.resolveCarrierSniAddresses = async (host, carrier) => {
+        warmed.push(`carrier:${host}@${carrier}`)
+        return ["31.31.207.68"]
+      }
+      await proxies.smartDns.warmGateHosts()
+      assert.ok(warmed.includes("direct:daily-cloudcode-pa.googleapis.com"))
+      assert.ok(warmed.includes("carrier:daily-cloudcode-pa.googleapis.com@generativelanguage.googleapis.com"))
+
+      const attemptedRoutes: Array<{ mode: string; proxyId: string | null; smartDnsIp: string | null }> = []
+      const pmAny = proxies as unknown as {
+        executeSingleRoutedFetch: (
+          url: string,
+          route: { mode: string; proxy: { id: string; country: string; name: string } | null; smartDnsIp?: string | null },
+          opts: Record<string, unknown>
+        ) => Promise<{ response: Response; route: unknown; latencyMs: number }>
+      }
+      pmAny.executeSingleRoutedFetch = async (_url, route) => {
+        attemptedRoutes.push({
+          mode: route.mode,
+          proxyId: route.proxy?.id || null,
+          smartDnsIp: route.smartDnsIp || null,
+        })
+        return {
+          response: new Response(JSON.stringify({ ok: true }), { status: 200 }),
+          route,
+          latencyMs: 120,
+        }
+      }
+      const directRes = await proxies.routedFetch(
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+        { preferredProxyMode: "direct", method: "POST", body: "{}" }
+      )
+      assert.equal(directRes.response.status, 200)
+      assert.equal(attemptedRoutes.length, 1)
+      assert.equal(attemptedRoutes[0].mode, "direct")
+      assert.equal(attemptedRoutes[0].smartDnsIp, "191.217.212.117")
+
+      // 2) CH proxy whose proxy_smart TLS tunnel fails (like EU VPN -> RU Smart-DNS bad record mac) MUST:
+      //    - NOT poison 191.217.212.117 in SmartDnsUnlocker
+      //    - Immediately fall back in-place to direct_smart on 191.217.212.117 preserving CH proxy metadata
+      //    - NEVER hop to EE proxy!
+      const ch1 = await proxies.addProxy({ name: "CH Node 1", uri: "http://127.0.0.1:29951", country: "CH" })
+      const ee1 = await proxies.addProxy({ name: "EE Node 1", uri: "http://127.0.0.1:29952", country: "EE" })
+      await db.execute("UPDATE proxies SET health_status = 'healthy', latency_ms = 20 WHERE id IN (?, ?)", [ch1.id, ee1.id])
+
+      const smartEndpoints = (
+        proxies.smartDns as unknown as { hostEndpoints: Map<string, Map<string, Record<string, unknown>>> }
+      ).hostEndpoints
+      smartEndpoints.set(
+        "daily-cloudcode-pa.googleapis.com",
+        new Map([
+          [
+            "191.217.212.117",
+            {
+              ip: "191.217.212.117",
+              provider: "dns-ai.ru",
+              checkedAt: Date.now(),
+              latencyMs: 150,
+              reachable: true,
+              refused: false,
+              proven: true,
+              directAnswer: true,
+            },
+          ],
+        ])
+      )
+
+      attemptedRoutes.length = 0
+      const progressMessages: string[] = []
+      pmAny.executeSingleRoutedFetch = async (_url, route) => {
+        attemptedRoutes.push({
+          mode: route.mode,
+          proxyId: route.proxy?.id || null,
+          smartDnsIp: route.smartDnsIp || null,
+        })
+        if (route.mode === "proxy" && route.smartDnsIp === "191.217.212.117") {
+          throw new Error("SSL routines:decryption failed or bad record mac")
+        }
+        return {
+          response: new Response(JSON.stringify({ ok: true }), { status: 200 }),
+          route,
+          latencyMs: 140,
+        }
+      }
+      const chRes = await proxies.routedFetch(
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+        {
+          preferredProxyMode: "auto",
+          stickyProxyId: ch1.id,
+          stickyCountry: "CH",
+          method: "POST",
+          body: "{}",
+          onProgress: (info) => progressMessages.push(info.message),
+        }
+      )
+      assert.equal(chRes.response.status, 200)
+      // Must preserve CH proxy metadata and NEVER touch EE proxy or emit noisy geo/proxy banners
+      assert.equal(chRes.route.proxy?.id, ch1.id)
+      assert.equal(attemptedRoutes.some((r) => r.proxyId === ee1.id), false)
+      assert.equal(progressMessages.length, 0)
+      // 191.217.212.117 must NOT be poisoned!
+      assert.deepEqual(proxies.smartDns.getCachedAddresses("daily-cloudcode-pa.googleapis.com"), ["191.217.212.117"])
+
+      // Follow-up request uses learned direct_smart on Attempt #1 (1 call total!)
+      attemptedRoutes.length = 0
+      const chFollowup = await proxies.routedFetch(
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+        {
+          preferredProxyMode: "auto",
+          stickyProxyId: ch1.id,
+          stickyCountry: "CH",
+          method: "POST",
+          body: "{}",
+        }
+      )
+      assert.equal(chFollowup.response.status, 200)
+      assert.equal(attemptedRoutes.length, 1)
+      assert.equal(attemptedRoutes[0].mode, "direct")
+      assert.equal(attemptedRoutes[0].proxyId, ch1.id)
+      assert.equal(attemptedRoutes[0].smartDnsIp, "191.217.212.117")
+
+      // 3) GatewayRouter stops rotating same-provider Antigravity accounts on geo_block AND emits zero geo stage banners
+      const ag1 = await accounts.createAccount({
+        ownerUserId: null,
+        isShared: true,
+        provider: "antigravity",
+        authType: "oauth",
+        label: "AG-One",
+        email: "ag1@example.com",
+        credentials: { accessToken: "ya29.1", projectId: "proj-1" },
+        models: ["gemini-helium"],
+        proxyMode: "direct",
+      })
+      const ag2 = await accounts.createAccount({
+        ownerUserId: null,
+        isShared: true,
+        provider: "antigravity",
+        authType: "oauth",
+        label: "AG-Two",
+        email: "ag2@example.com",
+        credentials: { accessToken: "ya29.2", projectId: "proj-2" },
+        models: ["gemini-helium"],
+        proxyMode: "direct",
+      })
+      assert.ok(ag1.id && ag2.id)
+
+      let geoFetchCalls = 0
+      proxies.routedFetch = async () => {
+        geoFetchCalls++
+        return {
+          response: new Response(
+            JSON.stringify({ error: { code: 400, message: "User location is not supported for the API use." } }),
+            { status: 400, headers: { "content-type": "application/json" } }
+          ),
+          route: {
+            mode: "direct",
+            proxy: null,
+            effectiveProxyUrl: null,
+            forceIpv4: true,
+            dohEnabled: false,
+            matchedRule: null,
+          },
+          latencyMs: 50,
+        }
+      }
+
+      const stageLabels: string[] = []
+      await assert.rejects(
+        async () => {
+          const gen = router.dispatchChatStream(
+            { userId: "admin", role: "admin", apiKeyId: null },
+            { model: "gemini-helium", messages: [{ role: "user", content: "hi" }], stream: true },
+            "openai",
+            undefined,
+            (s) => stageLabels.push(s.label)
+          )
+          for await (const _chunk of gen) {
+            // consume
+          }
+        },
+        /геоблок|локац|location/i
+      )
+      // Must NOT waste cycles rotating to AG-Two (same provider!) when geo_block occurred!
+      assert.equal(geoFetchCalls, 1)
+      // Must emit ZERO noisy geo-block / Smart-DNS / proxy-switch status labels!
+      assert.equal(
+        stageLabels.some((l) => /геоблок|smart-dns|carrier-sni|переключени|резервных узлов/i.test(l)),
+        false,
+        `Unexpected noisy stage labels: ${JSON.stringify(stageLabels)}`
+      )
+    } finally {
+      proxies.shutdown()
+      await db.close()
     }
   })
 })

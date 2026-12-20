@@ -1462,18 +1462,37 @@ export class AccountManager {
       if (lockedCountry && incomingCountry && incomingCountry !== lockedCountry) {
         return
       }
-      // In "auto" ("🔒 1 страна · 1 прокси"), NEVER let background quota probes migrate an account
-      // out of its established non-restricted stickyCountry onto a random foreign country (unless resolving a collision)!
+      // In "auto" ("🔒 1 страна · 1 прокси"), NEVER hop a pinned account out of its established
+      // non-restricted stickyCountry (e.g. CH -> EE) while that country STILL has at least one live
+      // (non-blocked/non-degraded) enabled proxy with a unique exit IP — EVEN when `provenByModel` is true!
       if (
-        !options?.provenByModel &&
-        !pinnedConflicted &&
         acc.proxyMode === "auto" &&
+        acc.quota.stickyProxyId &&
         existingCountry &&
         !(isWesternGeoAcc && restrictedCountries.has(existingCountry)) &&
         incomingCountry &&
         incomingCountry !== existingCountry
       ) {
-        return
+        if (!options?.provenByModel && !pinnedConflicted) {
+          return
+        }
+        const avoidAutoRouters = this.database.getSettings().avoidAutoRouterProxies !== false
+        const allAvailable = await this.proxies.listProxies(acc.ownerUserId, true)
+        const usedIds = new Set(constraints.usedProxyIds)
+        const blockedIps = new Set(constraints.blockedExitIps)
+        const existingCountryHasLiveUniqueProxy = allAvailable.some((p) => {
+          if (!p.enabled) return false
+          if (p.healthStatus === "degraded" || p.healthStatus === "blocked") return false
+          if (avoidAutoRouters && p.isAutoRouter) return false
+          if ((p.country || "").trim().toUpperCase() !== existingCountry) return false
+          const pExitTag = p.verifiedDomains?.["__exit__"]?.blockedReason
+          const pExitIp = pExitTag && pExitTag.startsWith("ip:") ? pExitTag.slice(3).trim() : null
+          if (pExitIp) return !blockedIps.has(pExitIp)
+          return !usedIds.has(p.id)
+        })
+        if (existingCountryHasLiveUniqueProxy) {
+          return
+        }
       }
       const nextCountry =
         lockedCountry ||

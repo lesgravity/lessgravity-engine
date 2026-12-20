@@ -1261,6 +1261,7 @@ export class GatewayRouter {
       geoPatchRetried?: boolean
       hasMoreCandidates?: boolean
       hasDifferentModelRemaining?: boolean
+      hasDifferentProviderRemaining?: boolean
     }
   ): Promise<{
     retrySameAccount: boolean
@@ -1430,7 +1431,14 @@ export class GatewayRouter {
           }
         }
 
-        return { retrySameAccount: false, parsed }
+        // Do NOT rotate across other accounts of the SAME provider on geo_block (in-place Smart-DNS +
+        // carrier-SNI already ran; cycling 3 Antigravity accounts only burns time and triggers proxy churn).
+        // Still allow `auto` model mode to fail over to a different provider if one remains.
+        return {
+          retrySameAccount: false,
+          stopRotating: !opts?.hasDifferentProviderRemaining,
+          parsed,
+        }
       }
 
       // 5. Context too long -> stop only when no remaining candidate targets a different model
@@ -1691,11 +1699,15 @@ export class GatewayRouter {
           const hasDifferentModelRemaining = candidates
             .slice(i + 1)
             .some((c) => c.resolvedModel !== resolvedModel)
+          const hasDifferentProviderRemaining = candidates
+            .slice(i + 1)
+            .some((c) => c.account.provider !== account.provider)
           const recovery = await this.handleAccountError(account, resolvedModel, err, excludeProxyIds, auth.userId, {
             capacityRetryCount: capacityRetries,
             geoPatchRetried,
             hasMoreCandidates,
             hasDifferentModelRemaining,
+            hasDifferentProviderRemaining,
           })
           if (recovery.retrySameAccount) {
             if (recovery.isGeoPatchRetry) {
@@ -1819,8 +1831,12 @@ export class GatewayRouter {
         const attemptStarted = Date.now()
         try {
           const prevFail = failedAttempts[failedAttempts.length - 1]
+          const prevIsSilentGeo = prevFail?.parsed.kind === "geo_block"
           onStage?.({
-            phase: i === 0 && attempt === 0 ? "waiting_api" : "retrying",
+            phase:
+              (i === 0 && attempt === 0) || (emptyRetries === 0 && capacityRetries === 0 && (!prevFail || prevIsSilentGeo))
+                ? "waiting_api"
+                : "retrying",
             label:
               i === 0 && attempt === 0
                 ? "Ожидание ответа от API..."
@@ -1828,9 +1844,9 @@ export class GatewayRouter {
                   ? `Модель вернула пустой ответ — повтор (${emptyRetries}/2)...`
                   : capacityRetries > 0
                     ? `Повтор запроса после перегрузки серверов модели (${capacityRetries}/${maxCapRetries})...`
-                    : prevFail
+                    : prevFail && !prevIsSilentGeo
                       ? `${prevFail.parsed.shortReason} — переключение на ${account.label}...`
-                      : "Переключение маршрута и повторный запрос к API...",
+                      : "Ожидание ответа от API...",
             detail: `${resolvedModel} · ${account.label}`,
           })
           const ipConstraints = await this.accounts.getSameServiceIpConstraints(account.provider, account.id)
@@ -1847,13 +1863,6 @@ export class GatewayRouter {
             blockDirectForSameService,
             excludeProxyIds,
             signal,
-            onRouteProgress: (info) => {
-              onStage?.({
-                phase: "retrying",
-                label: info.message,
-                detail: `${resolvedModel} · ${account.label}${info.proxyName ? ` · ${info.proxyName}` : ""}`,
-              })
-            },
             transformBuiltRequest: this.pluginRuntime
               ? async (built) => {
                   let proxyUrl: string | null = null
@@ -2144,20 +2153,19 @@ export class GatewayRouter {
           const hasDifferentModelRemaining = candidates
             .slice(i + 1)
             .some((c) => c.resolvedModel !== resolvedModel)
+          const hasDifferentProviderRemaining = candidates
+            .slice(i + 1)
+            .some((c) => c.account.provider !== account.provider)
           const recovery = await this.handleAccountError(account, resolvedModel, err, excludeProxyIds, auth.userId, {
             capacityRetryCount: capacityRetries,
             geoPatchRetried,
             hasMoreCandidates,
             hasDifferentModelRemaining,
+            hasDifferentProviderRemaining,
           })
           if (recovery.retrySameAccount) {
             if (recovery.isGeoPatchRetry) {
               geoPatchRetried = true
-              onStage?.({
-                phase: "retrying",
-                label: "Применён локальный гео-патч Antigravity — повтор запроса...",
-                detail: `${resolvedModel} · ${account.label}`,
-              })
               continue
             }
             if (recovery.isCapacityRetry && capacityRetries < maxCapRetries) {

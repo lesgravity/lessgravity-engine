@@ -70,7 +70,13 @@ const BENCH_FIRST_MS = 30_000
 const BENCH_MAX_MS = 15 * 60 * 1000
 const ENDPOINT_FRESH_MS = 25 * 60 * 1000
 const PROXY_SET_TTL_MS = 30 * 60 * 1000
-const NEGATIVE_DISCOVERY_TTL_MS = 2 * 60 * 1000
+const NEGATIVE_DISCOVERY_TTL_MS = 20_000
+
+const GATE_WARM_HOSTS = [
+  "daily-cloudcode-pa.googleapis.com",
+  "cloudcode-pa.googleapis.com",
+] as const
+const GATE_CARRIER_SNI_HOST = "generativelanguage.googleapis.com"
 
 export type SmartDnsVerdict = "substituted" | "sibling" | "passthrough" | "unknown"
 
@@ -890,6 +896,20 @@ export class SmartDnsUnlocker {
     }
     const discovered = await inflight
     return discovered.filter((ip) => !excluded.has(ip))
+  }
+
+  /**
+   * Proactively warms verified substituted IPv4 routes (both direct SNI and Google ESF carrier-SNI)
+   * for Google Cloud Code gate hosts at engine startup and periodically in the background, mirroring
+   * confeden/Antigravity's pre-warmed route table so Attempt #1 succeeds with zero 400 geo roundtrips
+   * in both direct (no-VPN) and proxy modes.
+   */
+  async warmGateHosts(): Promise<void> {
+    this.maybeRefreshDnsAiEndpoints()
+    await Promise.allSettled([
+      ...GATE_WARM_HOSTS.map((host) => this.resolveSubstitutedAddresses(host).catch(() => [] as string[])),
+      this.resolveCarrierSniAddresses(GATE_WARM_HOSTS[0], GATE_CARRIER_SNI_HOST).catch(() => [] as string[]),
+    ])
   }
 
   /**
