@@ -5,6 +5,7 @@ import type { AuthContext } from "../security/auth.js"
 import { generateId } from "../security/crypto.js"
 import type { AccountManager } from "./accounts.js"
 import {
+  EmptyUpstreamResponseError,
   formatFriendlyFailureMessage,
   invokeUpstreamChat,
   parseUpstreamError,
@@ -1521,6 +1522,7 @@ export class GatewayRouter {
 
       let capacityRetries = 0
       let nonCapacityRetries = 0
+      let emptyRetries = 0
       let geoPatchRetried = false
       for (let attempt = 0; attempt < 6; attempt++) {
         try {
@@ -1596,6 +1598,13 @@ export class GatewayRouter {
                   })
               : undefined,
           })
+          if (
+            !response.content.trim() &&
+            !response.thinking?.trim() &&
+            response.toolCalls.length === 0
+          ) {
+            throw new EmptyUpstreamResponseError(response.finishReason, response.usage.inputTokens, route)
+          }
           if (route.proxy) {
             await this.accounts.pinStickyProxy(account.id, route.proxy, { provenByModel: true })
           }
@@ -1658,6 +1667,26 @@ export class GatewayRouter {
           lastError = err instanceof Error ? err : new Error(String(err))
           if (signal?.aborted) throw lastError
           retries++
+          if (err instanceof EmptyUpstreamResponseError) {
+            if (emptyRetries < 2) {
+              emptyRetries++
+              await this.sleepAbortable(700 * emptyRetries, signal)
+              continue
+            }
+            failedAttempts.push({
+              accountLabel: account.label,
+              provider: account.provider,
+              resolvedModel,
+              parsed: {
+                kind: "upstream_5xx",
+                statusCode: 502,
+                isModelSpecific: true,
+                shortReason: `Модель вернула пустой ответ (0 токенов${err.rawFinishReason ? `, ${err.rawFinishReason}` : ""})`,
+                rawSummary: err.message,
+              },
+            })
+            break
+          }
           const hasMoreCandidates = i < candidates.length - 1
           const hasDifferentModelRemaining = candidates
             .slice(i + 1)
@@ -1782,6 +1811,7 @@ export class GatewayRouter {
 
       let capacityRetries = 0
       let nonCapacityRetries = 0
+      let emptyRetries = 0
       let geoPatchRetried = false
       const hasMoreCandidates = i < candidates.length - 1
       const maxCapRetries = hasMoreCandidates ? 1 : 3
@@ -1794,11 +1824,13 @@ export class GatewayRouter {
             label:
               i === 0 && attempt === 0
                 ? "Ожидание ответа от API..."
-                : capacityRetries > 0
-                  ? `Повтор запроса после перегрузки серверов модели (${capacityRetries}/${maxCapRetries})...`
-                  : prevFail
-                    ? `${prevFail.parsed.shortReason} — переключение на ${account.label}...`
-                    : "Переключение маршрута и повторный запрос к API...",
+                : emptyRetries > 0
+                  ? `Модель вернула пустой ответ — повтор (${emptyRetries}/2)...`
+                  : capacityRetries > 0
+                    ? `Повтор запроса после перегрузки серверов модели (${capacityRetries}/${maxCapRetries})...`
+                    : prevFail
+                      ? `${prevFail.parsed.shortReason} — переключение на ${account.label}...`
+                      : "Переключение маршрута и повторный запрос к API...",
             detail: `${resolvedModel} · ${account.label}`,
           })
           const ipConstraints = await this.accounts.getSameServiceIpConstraints(account.provider, account.id)
@@ -1885,7 +1917,17 @@ export class GatewayRouter {
           let proxyId: string | null = null
           let proxyName = "direct"
           let rateLimit: import("./types.js").AccountRateLimitSnapshot | undefined
+          let rawFinishReason: string | undefined
+          let routeRef: import("../network/proxy-manager.js").ResolvedRoute | undefined
           let firstTokenLatencyMs: number | null = null
+
+          // Hold synthetic pre-output chunks (`meta`, `usage`, `done`) until real model output arrives.
+          // If an upstream model emits a completely blank HTTP 200 (0 text, 0 thinking, 0 tool calls —
+          // e.g. Gemini Cloud Code PA empty STOP / MALFORMED_FUNCTION_CALL), we catch it BEFORE flushing
+          // any SSE bytes and transparently retry so OpenCode / Claude Code / Codex never exit prematurely!
+          let pendingMeta: CanonicalStreamChunk | null = null
+          let pendingUsage: CanonicalStreamChunk | null = null
+          let pendingDone: CanonicalStreamChunk | null = null
 
           const isTinyProbe = req.maxTokens !== undefined && req.maxTokens <= 128
           while (true) {
@@ -1895,14 +1937,14 @@ export class GatewayRouter {
               proxyId = next.value.route.proxy?.id || null
               proxyName = next.value.route.proxy?.name || "direct"
               rateLimit = next.value.rateLimit
-              if (next.value.route.proxy) {
-                await this.accounts.pinStickyProxy(account.id, next.value.route.proxy, { provenByModel: true })
-              }
+              rawFinishReason = next.value.rawFinishReason
+              routeRef = next.value.route
               break
             }
             if (next.value.type === "meta") {
               proxyId = next.value.proxyId
               proxyName = next.value.proxyName
+              pendingMeta = next.value
               auth.onRouteResolved?.({
                 resolvedModel: next.value.resolvedModel || resolvedModel,
                 provider: account.provider,
@@ -1911,18 +1953,56 @@ export class GatewayRouter {
                 proxyName: proxyName || "direct",
                 isTinyProbe,
               })
-            } else if (
+              continue
+            }
+            if (next.value.type === "usage") {
+              if (emittedAny) {
+                yield next.value
+              } else {
+                pendingUsage = next.value
+              }
+              continue
+            }
+            if (next.value.type === "done") {
+              if (emittedAny) {
+                yield next.value
+              } else {
+                pendingDone = next.value
+              }
+              continue
+            }
+            if (
               next.value.type === "text" ||
               next.value.type === "thinking" ||
               next.value.type === "tool_call_delta"
             ) {
-              // Only mark emittedAny once REAL model output arrived (NOT on synthetic meta!)
               if (!emittedAny) {
                 emittedAny = true
                 firstTokenLatencyMs = Date.now() - attemptStarted
+                if (pendingMeta) {
+                  yield pendingMeta
+                  pendingMeta = null
+                }
+                if (pendingUsage) {
+                  yield pendingUsage
+                  pendingUsage = null
+                }
               }
             }
-            yield next.value
+            if (emittedAny) {
+              yield next.value
+            }
+          }
+
+          if (!emittedAny) {
+            throw new EmptyUpstreamResponseError(rawFinishReason, usage.inputTokens, routeRef)
+          }
+          if (pendingDone) {
+            yield pendingDone
+            pendingDone = null
+          }
+          if (routeRef?.proxy) {
+            await this.accounts.pinStickyProxy(account.id, routeRef.proxy, { provenByModel: true })
           }
 
           const streamCost = pricingRegistry.resolveRequestCost({
@@ -1980,6 +2060,31 @@ export class GatewayRouter {
           if (signal?.aborted) throw lastError
           if (emittedAny) throw lastError
           retries++
+          if (err instanceof EmptyUpstreamResponseError) {
+            if (emptyRetries < 2) {
+              emptyRetries++
+              onStage?.({
+                phase: "retrying",
+                label: `Модель вернула пустой ответ — повтор (${emptyRetries}/2)...`,
+                detail: `${resolvedModel} · ${account.label}`,
+              })
+              await this.sleepAbortable(700 * emptyRetries, signal)
+              continue
+            }
+            failedAttempts.push({
+              accountLabel: account.label,
+              provider: account.provider,
+              resolvedModel,
+              parsed: {
+                kind: "upstream_5xx",
+                statusCode: 502,
+                isModelSpecific: true,
+                shortReason: `Модель вернула пустой ответ (0 токенов${err.rawFinishReason ? `, ${err.rawFinishReason}` : ""})`,
+                rawSummary: err.message,
+              },
+            })
+            break
+          }
           // Transient mid-stream network/proxy disconnect before any content was emitted -> retry!
           const msgLower = lastError.message.toLowerCase()
           const isTransientDrop =

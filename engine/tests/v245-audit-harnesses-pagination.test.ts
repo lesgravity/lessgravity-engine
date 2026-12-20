@@ -7,7 +7,13 @@ import { join } from "node:path"
 import { after, describe, it } from "node:test"
 import { buildHarnessCommandSpec, parseHarnessJsonLine } from "../src/harnesses/adapter.js"
 import { parseProxyUri, parseSubscriptionPayload } from "../src/network/singbox.js"
-import { sanitizeSystemInstructionForCloudCode } from "../src/providers/adapters.js"
+import {
+  buildUpstreamRequest,
+  clearToolCallThoughtSignatureCache,
+  lookupToolCallThoughtSignature,
+  rememberToolCallThoughtSignature,
+  sanitizeSystemInstructionForCloudCode,
+} from "../src/providers/adapters.js"
 import { createEngineServer } from "../src/index.js"
 
 const dirsToClean: string[] = []
@@ -592,6 +598,270 @@ main().catch((e) => { console.error(e); process.exit(1); });
       } finally {
         ;(bundle.pcBridge as any).isPcOnlineForUser = origIsPcOnline
       }
+    } finally {
+      await bundle.close()
+      await new Promise<void>((resolve) => upstream.close(() => resolve()))
+    }
+  })
+
+  it("preserves Gemini thoughtSignature across OpenAI tool turns, normalizes OpenCode cached token totals, retries blank 0-output streams, and resets harness/context state on revert", async () => {
+    // 1. OpenCode step_finish token accounting: input (uncached) + cache.read -> total inputTokens (>= cachedTokens)
+    const ocEvents = parseHarnessJsonLine(
+      "opencode",
+      JSON.stringify({
+        type: "step_finish",
+        part: {
+          reason: "stop",
+          tokens: { total: 8780, input: 2398, output: 20, reasoning: 0, cache: { read: 6362, write: 0 } },
+        },
+      })
+    )
+    const ocUsage = ocEvents.find((e) => e.type === "usage") as
+      | { type: "usage"; inputTokens: number; outputTokens: number; cachedTokens?: number }
+      | undefined
+    assert.ok(ocUsage, "OpenCode step_finish must emit usage")
+    assert.equal(ocUsage.inputTokens, 8760, "inputTokens must include cache.read + cache.write")
+    assert.equal(ocUsage.cachedTokens, 6362, "cachedTokens must equal cache.read")
+    assert.equal(ocUsage.outputTokens, 20)
+
+    // 2. Gemini thoughtSignature cache transparently restores real cryptographic signature for OpenAI/OpenCode tool history
+    clearToolCallThoughtSignatureCache()
+    rememberToolCallThoughtSignature("call_oc_real_123", "REAL_CRYPTO_THOUGHT_SIG_XYZ")
+    assert.equal(lookupToolCallThoughtSignature("call_oc_real_123"), "REAL_CRYPTO_THOUGHT_SIG_XYZ")
+    const fakeAcc: any = {
+      id: "acc_ag",
+      provider: "antigravity",
+      authType: "oauth",
+      credentials: { accessToken: "tok", projectId: "proj-1" },
+      models: ["gemini-helium-xhigh"],
+      quota: {},
+    }
+    const builtGem = buildUpstreamRequest(
+      fakeAcc,
+      {
+        model: "gemini-helium-xhigh",
+        messages: [
+          { role: "user", content: "Inspect files" },
+          {
+            role: "assistant",
+            content: "",
+            toolCalls: [{ id: "call_oc_real_123", name: "pc_list_dir", arguments: '{"path":"/tmp"}' }],
+          },
+          { role: "tool", toolCallId: "call_oc_real_123", toolName: "pc_list_dir", content: '{"ok":true}' },
+        ],
+      },
+      "gemini-helium-xhigh",
+      true
+    )
+    const gemBody = JSON.parse(builtGem.body)
+    const fcPart = gemBody.request.contents[1].parts[0]
+    assert.equal(
+      fcPart.thoughtSignature,
+      "REAL_CRYPTO_THOUGHT_SIG_XYZ",
+      "buildGeminiBody must restore cached cryptographic thoughtSignature instead of dummy validator!"
+    )
+
+    // 3. Blank HTTP 200 SSE (0 output tokens, 0 text, 0 tool calls) triggers automatic retry in GatewayRouter
+    //    AND reverting a session back to message #1 clears harnessSessionId, compaction, plan, memory & context!
+    const dataDir = mkdtempSync(join(tmpdir(), "lg-v245-empty-revert-"))
+    dirsToClean.push(dataDir)
+
+    let streamHits = 0
+    const upstream = http.createServer((req, res) => {
+      if (req.url === "/v1/chat/completions" && req.method === "POST") {
+        let raw = ""
+        req.on("data", (c) => (raw += c))
+        req.on("end", () => {
+          streamHits++
+          res.writeHead(200, { "Content-Type": "text/event-stream" })
+          if (streamHits === 1) {
+            // Simulate Gemini / Cloud Code PA blank HTTP 200 response with output_tokens = 0
+            res.write(
+              `data: ${JSON.stringify({
+                id: "chatcmpl-blank",
+                object: "chat.completion.chunk",
+                model: "mock-empty-retry",
+                choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+                usage: { prompt_tokens: 15000, completion_tokens: 0, prompt_tokens_details: { cached_tokens: 12000 } },
+              })}\n\n`
+            )
+            res.write("data: [DONE]\n\n")
+            res.end()
+            return
+          }
+          res.write(
+            `data: ${JSON.stringify({
+              id: "chatcmpl-recovered",
+              object: "chat.completion.chunk",
+              model: "mock-empty-retry",
+              choices: [{ index: 0, delta: { role: "assistant", content: "Recovered answer!" }, finish_reason: null }],
+            })}\n\n`
+          )
+          res.write(
+            `data: ${JSON.stringify({
+              id: "chatcmpl-recovered",
+              object: "chat.completion.chunk",
+              model: "mock-empty-retry",
+              choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+              usage: { prompt_tokens: 15000, completion_tokens: 42 },
+            })}\n\n`
+          )
+          res.write("data: [DONE]\n\n")
+          res.end()
+        })
+        return
+      }
+      res.writeHead(404).end()
+    })
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve))
+    const upstreamPort = (upstream.address() as net.AddressInfo).port
+
+    const bundle = await createEngineServer({
+      port: 0,
+      host: "127.0.0.1",
+      dataDir,
+      sandboxRoot: join(dataDir, "workspaces"),
+      adminApiKey: "test-admin-key-v245b",
+      encryptionSecret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      logLevel: "silent",
+      canaryIntervalSec: 0,
+      quotaSweepIntervalSec: 0,
+    })
+    await bundle.app.listen({ port: 0, host: "127.0.0.1" })
+    const enginePort = (bundle.app.server.address() as net.AddressInfo).port
+    const baseUrl = `http://127.0.0.1:${enginePort}`
+    const headers = {
+      Authorization: "Bearer test-admin-key-v245b",
+      "Content-Type": "application/json",
+    }
+
+    try {
+      await fetch(`${baseUrl}/api/accounts`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          provider: "custom_openai",
+          label: "Mock Empty Retry",
+          authType: "api_key",
+          credentials: { apiKey: "sk-local", baseUrl: `http://127.0.0.1:${upstreamPort}/v1` },
+          models: ["mock-empty-retry"],
+          proxyMode: "direct",
+          isShared: true,
+        }),
+      })
+
+      // Call /v1/chat/completions streaming -> attempt 1 returns 0 output tokens -> router retries -> attempt 2 succeeds!
+      const sseRes = await fetch(`${baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: "mock-empty-retry",
+          stream: true,
+          messages: [{ role: "user", content: "Hello" }],
+        }),
+      })
+      assert.equal(sseRes.status, 200)
+      const sseText = await sseRes.text()
+      assert.equal(streamHits, 2, "GatewayRouter MUST transparently retry when upstream returns 0 output tokens")
+      assert.ok(sseText.includes("Recovered answer!"), "Client must receive the recovered completion cleanly")
+
+      // 4. Revert-to-message-#1 state synchronization test
+      const sessResp = await (
+        await fetch(`${baseUrl}/api/sessions`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ title: "Revert Context Test", model: "mock-empty-retry", runtime: "opencode" }),
+        })
+      ).json() as { session: { id: string } }
+      const sid = sessResp.session.id
+
+      const m1 = await bundle.sessions.appendMessage({
+        sessionId: sid,
+        userId: "admin",
+        role: "user",
+        content: "First short message",
+      })
+      await bundle.sessions.appendMessage({
+        sessionId: sid,
+        userId: "admin",
+        role: "assistant",
+        content: "Huge dead assistant response ".repeat(400),
+        model: "mock-empty-retry",
+        usage: { inputTokens: 25_000, outputTokens: 1_200 },
+      })
+      await bundle.sessions.appendMessage({
+        sessionId: sid,
+        userId: "admin",
+        role: "user",
+        content: "Second dead user message",
+      })
+      await bundle.sessions.appendMessage({
+        sessionId: sid,
+        userId: "admin",
+        role: "assistant",
+        content: "Second dead assistant reply",
+        model: "mock-empty-retry",
+        usage: { inputTokens: 31_000, outputTokens: 400 },
+      })
+
+      // Seed stale harnessSessionId, contextCompaction, plan, temp/MEMORY.md, temp/PLAN.md, temp/.followg
+      bundle.sessions.sandbox.writeSessionTempFile(sid, "MEMORY.md", "# Stale dead memory from reverted turns\n" + "dead ".repeat(300))
+      bundle.sessions.sandbox.writeSessionTempFile(sid, "PLAN.md", "# Old plan\n1. [x] Done")
+      bundle.sessions.sandbox.writeSessionTempFile(sid, ".followg", "/tmp/keep-me.txt\n")
+      bundle.sessions.sandbox.writeSessionTempFile(sid, "context/compaction-old.md", "Dead summary", { rootRelative: true })
+      await bundle.sessions.patchSessionMetadata(sid, {
+        harnessSessionId: "ses_dead_opencode_123",
+        plan: {
+          title: "Stale Plan",
+          updatedAt: new Date().toISOString(),
+          steps: [{ id: "s1", title: "Dead step", status: "done" }],
+        },
+        contextCompaction: {
+          id: "cmp_dead",
+          upToSeq: 2,
+          coveredMessages: 2,
+          mode: "manual",
+          createdAt: new Date().toISOString(),
+          tokensBefore: 25_000,
+          tokensAfter: 1_200,
+          summaryPath: "context/compaction-old.md",
+          transcriptPath: "context/compaction-old.md",
+          summary: "Dead compacted history summary ".repeat(50),
+        },
+      })
+
+      const beforeDetail = await (await fetch(`${baseUrl}/api/sessions/${sid}`, { headers })).json() as any
+      assert.equal(beforeDetail.session.metadata.harnessSessionId, "ses_dead_opencode_123")
+      assert.equal(beforeDetail.context.lastRequestInputTokens, 31_000)
+      assert.ok(beforeDetail.context.summaryTokens > 0)
+
+      // Revert strictly back to message #1 (keeping message #1, removing messages 2..4)
+      const revRes = await fetch(`${baseUrl}/api/sessions/${sid}/messages/${m1.id}/revert`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ removeTarget: false, revertFiles: true }),
+      })
+      assert.equal(revRes.status, 200)
+
+      const afterDetail = await (await fetch(`${baseUrl}/api/sessions/${sid}`, { headers })).json() as any
+      assert.equal(afterDetail.messages.length, 1)
+      assert.equal(afterDetail.session.metadata.harnessSessionId, null, "harnessSessionId MUST be cleared on revert!")
+      assert.equal(afterDetail.session.metadata.plan, null, "Stale plan MUST be cleared when reverting to msg #1!")
+      assert.equal(afterDetail.session.metadata.contextCompaction, null, "Stale compaction MUST be cleared on revert!")
+      assert.equal(afterDetail.context.summaryTokens, 0, "Dead compaction summary must not remain in context!")
+      assert.equal(afterDetail.context.compactedMessages, 0)
+      assert.equal(afterDetail.context.lastRequestInputTokens, null, "Dead lastRequestInputTokens must be null!")
+      assert.equal(afterDetail.context.messagesTotal, 1)
+      assert.equal(afterDetail.context.messagesInPrompt, 1)
+      assert.ok(
+        afterDetail.context.usedTokens < beforeDetail.context.usedTokens,
+        "Context token usage must drop after reverting dead turns"
+      )
+      // Verify MEMORY.md and PLAN.md were removed while user `.followg` was preserved!
+      const tempFilesAfter = bundle.sessions.sandbox.listSessionTempFiles(sid).files.map((f) => f.path)
+      assert.ok(!tempFilesAfter.some((p) => p.endsWith("MEMORY.md")), "Dead MEMORY.md should be cleared on full revert")
+      assert.ok(!tempFilesAfter.some((p) => p.endsWith("PLAN.md")), "Dead PLAN.md should be cleared on full revert")
+      assert.ok(tempFilesAfter.some((p) => p.endsWith(".followg")), "User .followg config MUST be preserved")
     } finally {
       await bundle.close()
       await new Promise<void>((resolve) => upstream.close(() => resolve()))

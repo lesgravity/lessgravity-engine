@@ -785,4 +785,41 @@ export class SubagentCollaborationHub {
       })),
     }
   }
+
+  /**
+   * Prunes subagent runs and peer messages created after a conversation revert/edit cutoff.
+   * When `cutoffIso` is `null` (reverted before any assistant turn), clears all runs & messages.
+   */
+  pruneAfterTimestamp(sessionId: string, storageDir: string, cutoffIso: string | null): boolean {
+    const st = this.getState(sessionId, storageDir)
+    let changed = false
+    if (!cutoffIso) {
+      if (st.runs.size > 0 || st.messages.length > 0) {
+        st.runs.clear()
+        st.messages = []
+        changed = true
+      }
+    } else {
+      const cutoffMs = Date.parse(cutoffIso)
+      if (Number.isFinite(cutoffMs)) {
+        for (const [id, run] of st.runs.entries()) {
+          const startedMs = Date.parse(run.startedAt)
+          if (Number.isFinite(startedMs) && startedMs > cutoffMs + 1000) {
+            st.runs.delete(id)
+            changed = true
+          }
+        }
+        const prevLen = st.messages.length
+        st.messages = st.messages.filter((m) => {
+          const ts = Date.parse(m.timestamp)
+          return !Number.isFinite(ts) || ts <= cutoffMs + 1000
+        })
+        if (st.messages.length !== prevLen) changed = true
+      }
+    }
+    if (changed) {
+      this.persist(st)
+    }
+    return changed
+  }
 }

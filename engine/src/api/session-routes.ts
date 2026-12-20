@@ -237,7 +237,12 @@ export function registerSessionAndBridgeRoutes(
       project,
       workingDir: rootPath,
       tempDir,
-      context: await sessions.getContextStatus(req.auth!, session, messages, totalMessages),
+      context: await sessions.getContextStatus(
+        req.auth!,
+        session,
+        hasMoreMessages ? undefined : messages,
+        totalMessages
+      ),
       messages,
       totalMessages,
       hasMoreMessages,

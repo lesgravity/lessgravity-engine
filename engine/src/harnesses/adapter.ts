@@ -1171,15 +1171,28 @@ function parseOpenCodeLine(obj: Record<string, unknown>): HarnessParsedEvent[] {
   if (type === "step_finish") {
     const tokens = asRecord(part.tokens || obj.tokens)
     const cache = asRecord(tokens.cache)
-    const inTok = Number(tokens.input || 0)
+    // OpenCode / Vercel AI SDK splits prompt tokens into uncached `tokens.input` + `cache.read` + `cache.write`.
+    // Recombine them into total prompt input tokens so Lessgravity usage & cache-% stay exact (never >100% cache!).
+    const rawInTok = Number(tokens.input || 0)
+    const cacheRead = Number(cache.read || 0)
+    const cacheWrite = Number(cache.write || 0)
+    const inTok = rawInTok + cacheRead + cacheWrite
     const outTok = Number(tokens.output || 0) + Number(tokens.reasoning || 0)
-    const cachedTok = Number(cache.read || 0) + Number(cache.write || 0)
+    const cachedTok = cacheRead
     if (inTok > 0 || outTok > 0 || cachedTok > 0) {
       events.push({
         type: "usage",
         inputTokens: inTok,
         outputTokens: outTok,
         cachedTokens: cachedTok,
+      })
+    }
+    const reason = asNonEmptyString(part.reason || obj.reason).toLowerCase()
+    if (reason === "error") {
+      events.push({
+        type: "stage",
+        phase: "retrying",
+        label: "OpenCode завершил шаг с ошибкой...",
       })
     }
     return events

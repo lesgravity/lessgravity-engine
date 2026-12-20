@@ -91,6 +91,63 @@ export interface ParsedUpstreamError {
   appealUrl?: string | null
 }
 
+const TOOL_CALL_THOUGHT_SIGNATURES = new Map<string, { sig: string; ts: number }>()
+const THOUGHT_SIG_CACHE_MAX = 2000
+const THOUGHT_SIG_CACHE_TTL_MS = 2 * 60 * 60 * 1000
+
+/**
+ * Caches real cryptographic Gemini `thoughtSignature` tokens keyed by `toolCallId` so stateless
+ * OpenAI/Anthropic clients (OpenCode, Codex, Claude Code) transparently preserve Gemini 3/4
+ * thinking continuity across multi-step tool chains instead of degrading to dummy validators.
+ */
+export function rememberToolCallThoughtSignature(toolCallId: string | undefined, signature: string | undefined): void {
+  const id = String(toolCallId || "").trim()
+  const sig = String(signature || "").trim()
+  if (!id || !sig || sig === "skip_thought_signature_validator") return
+  if (TOOL_CALL_THOUGHT_SIGNATURES.has(id)) {
+    TOOL_CALL_THOUGHT_SIGNATURES.delete(id)
+  }
+  TOOL_CALL_THOUGHT_SIGNATURES.set(id, { sig, ts: Date.now() })
+  if (TOOL_CALL_THOUGHT_SIGNATURES.size > THOUGHT_SIG_CACHE_MAX) {
+    const oldestKey = TOOL_CALL_THOUGHT_SIGNATURES.keys().next().value
+    if (oldestKey !== undefined) TOOL_CALL_THOUGHT_SIGNATURES.delete(oldestKey)
+  }
+}
+
+export function lookupToolCallThoughtSignature(toolCallId: string | undefined): string | undefined {
+  const id = String(toolCallId || "").trim()
+  if (!id) return undefined
+  const entry = TOOL_CALL_THOUGHT_SIGNATURES.get(id)
+  if (!entry) return undefined
+  if (Date.now() - entry.ts > THOUGHT_SIG_CACHE_TTL_MS) {
+    TOOL_CALL_THOUGHT_SIGNATURES.delete(id)
+    return undefined
+  }
+  return entry.sig
+}
+
+export function clearToolCallThoughtSignatureCache(): void {
+  TOOL_CALL_THOUGHT_SIGNATURES.clear()
+}
+
+/**
+ * Thrown when an upstream provider returns HTTP 200 with zero text, zero thinking,
+ * and zero tool calls (e.g. Gemini Cloud Code PA empty `STOP` / `MALFORMED_FUNCTION_CALL`),
+ * allowing GatewayRouter to retry transparently before any SSE bytes are flushed.
+ */
+export class EmptyUpstreamResponseError extends Error {
+  constructor(
+    public readonly rawFinishReason: string | undefined,
+    public readonly inputTokens: number,
+    public readonly route?: ResolvedRoute
+  ) {
+    super(
+      `Upstream model returned empty response (0 output tokens${rawFinishReason ? `, finishReason=${rawFinishReason}` : ""})`
+    )
+    this.name = "EmptyUpstreamResponseError"
+  }
+}
+
 export class UpstreamHttpError extends Error {
   public readonly retryAfterHeader: string | null
   public readonly resetHeader: string | null
@@ -1466,16 +1523,25 @@ function buildGeminiBody(
           } catch {
             args = {}
           }
+          const normalizedFcId = includeFunctionCallIds
+            ? normId(tc.id, isClaudeModel ? "toolu" : "call")
+            : undefined
           const fcObj: Record<string, unknown> = { name: tc.name, args }
-          if (includeFunctionCallIds) {
-            fcObj.id = normId(tc.id, isClaudeModel ? "toolu" : "call")
+          if (includeFunctionCallIds && normalizedFcId) {
+            fcObj.id = normalizedFcId
           }
           const part: Record<string, unknown> = {
             functionCall: fcObj,
           }
           // Gemini 3 / Gemini 4 strictly require thoughtSignature on every functionCall part in conversation history.
-          if (tc.thoughtSignature) {
-            part.thoughtSignature = tc.thoughtSignature
+          // Restore real cached cryptographic signatures for OpenAI/Anthropic clients (OpenCode/Claude Code/Codex)
+          // before falling back to the sentinel validator.
+          const resolvedSig =
+            tc.thoughtSignature ||
+            lookupToolCallThoughtSignature(tc.id) ||
+            (normalizedFcId ? lookupToolCallThoughtSignature(normalizedFcId) : undefined)
+          if (resolvedSig) {
+            part.thoughtSignature = resolvedSig
           } else if (isGeminiModel) {
             part.thoughtSignature = "skip_thought_signature_validator"
           }
@@ -2097,11 +2163,14 @@ export async function invokeUpstreamChat(params: UpstreamChatCallParams): Promis
       }
       if (p.functionCall && typeof p.functionCall === "object") {
         const fc = p.functionCall as Record<string, unknown>
+        const callId = typeof fc.id === "string" && fc.id ? fc.id : generateId("call")
+        const resolvedSig = partSig || lastThoughtSignature
+        rememberToolCallThoughtSignature(callId, resolvedSig)
         toolCalls.push({
-          id: typeof fc.id === "string" && fc.id ? fc.id : generateId("call"),
+          id: callId,
           name: String(fc.name || ""),
           arguments: JSON.stringify(fc.args || {}),
-          thoughtSignature: partSig || lastThoughtSignature,
+          thoughtSignature: resolvedSig,
         })
       }
     }
@@ -2142,7 +2211,7 @@ export async function invokeUpstreamChat(params: UpstreamChatCallParams): Promis
 
 export async function* streamUpstreamChat(params: UpstreamChatCallParams): AsyncGenerator<
   CanonicalStreamChunk,
-  { usage: CanonicalUsage; route: ResolvedRoute; rateLimit?: AccountRateLimitSnapshot },
+  { usage: CanonicalUsage; route: ResolvedRoute; rateLimit?: AccountRateLimitSnapshot; rawFinishReason?: string },
   void
 > {
   const { built, fetchRes } = await prepareAndFetchUpstream(params, true, 180_000)
@@ -2172,10 +2241,11 @@ export async function* streamUpstreamChat(params: UpstreamChatCallParams): Async
 
   const usage: CanonicalUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 }
   let finishReason: "stop" | "tool_calls" | "length" = "stop"
+  let rawFinishReason: string | undefined
   const reader = response.body?.getReader()
   if (!reader) {
     yield { type: "done", finishReason }
-    return { usage, route, rateLimit }
+    return { usage, route, rateLimit, rawFinishReason }
   }
 
   const decoder = new TextDecoder()
@@ -2225,6 +2295,9 @@ export async function* streamUpstreamChat(params: UpstreamChatCallParams): Async
             }
           }
           finishReason = "tool_calls"
+        }
+        if (typeof choice?.finish_reason === "string" && choice.finish_reason) {
+          rawFinishReason = choice.finish_reason
         }
         if (choice?.finish_reason === "tool_calls") finishReason = "tool_calls"
         if (choice?.finish_reason === "length") finishReason = "length"
@@ -2324,6 +2397,9 @@ export async function* streamUpstreamChat(params: UpstreamChatCallParams): Async
           }
           usage.outputTokens = Number(u.output_tokens || usage.outputTokens)
           const delta = (parsed.delta as Record<string, unknown>) || {}
+          if (typeof delta.stop_reason === "string" && delta.stop_reason) {
+            rawFinishReason = delta.stop_reason
+          }
           if (delta.stop_reason === "tool_use") finishReason = "tool_calls"
           if (delta.stop_reason === "max_tokens") finishReason = "length"
           yield { type: "usage", usage: { ...usage } }
@@ -2331,6 +2407,9 @@ export async function* streamUpstreamChat(params: UpstreamChatCallParams): Async
       } else {
         const inner = (parsed.response as Record<string, unknown>) || parsed
         const cand = (inner.candidates as Array<Record<string, unknown>> | undefined)?.[0]
+        if (typeof cand?.finishReason === "string" && cand.finishReason) {
+          rawFinishReason = cand.finishReason
+        }
         if (cand?.finishReason === "MAX_TOKENS" && finishReason !== "tool_calls") {
           finishReason = "length"
         }
@@ -2354,14 +2433,17 @@ export async function* streamUpstreamChat(params: UpstreamChatCallParams): Async
           }
           if (p.functionCall && typeof p.functionCall === "object") {
             const fc = p.functionCall as Record<string, unknown>
+            const callId = typeof fc.id === "string" && fc.id ? fc.id : generateId("call")
+            const resolvedSig = partSig || lastThoughtSignature
+            rememberToolCallThoughtSignature(callId, resolvedSig)
             finishReason = "tool_calls"
             yield {
               type: "tool_call_delta",
               index: toolIndexCounter++,
-              id: typeof fc.id === "string" && fc.id ? fc.id : generateId("call"),
+              id: callId,
               name: String(fc.name || ""),
               argumentsDelta: JSON.stringify(fc.args || {}),
-              thoughtSignature: partSig || lastThoughtSignature,
+              thoughtSignature: resolvedSig,
             }
           }
         }
@@ -2378,5 +2460,5 @@ export async function* streamUpstreamChat(params: UpstreamChatCallParams): Async
   }
 
   yield { type: "done", finishReason }
-  return { usage, route, rateLimit }
+  return { usage, route, rateLimit, rawFinishReason }
 }
