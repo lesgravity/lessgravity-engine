@@ -1,5 +1,6 @@
 import { spawn, execFileSync, type ChildProcess } from "node:child_process"
 import { mkdirSync, writeFileSync } from "node:fs"
+import { createConnection } from "node:net"
 import { resolve } from "node:path"
 import type { EngineEnv } from "../config/env.js"
 
@@ -168,6 +169,11 @@ function sanitizeXrayProxyOutbound(raw: unknown): Record<string, unknown> | null
 
   const cloned = JSON.parse(JSON.stringify(rec)) as Record<string, unknown>
   delete cloned.tag
+  // Xray 26+ removed `allowInsecure` and aborts startup if `allowInsecure: true` appears in tlsSettings
+  const clonedStream = cloned.streamSettings as Record<string, unknown> | undefined
+  if (clonedStream?.tlsSettings && typeof clonedStream.tlsSettings === "object") {
+    delete (clonedStream.tlsSettings as Record<string, unknown>).allowInsecure
+  }
   if (!cloned.mux || typeof cloned.mux !== "object") {
     cloned.mux = { enabled: false }
   }
@@ -350,12 +356,28 @@ export function parseProxyUri(rawInput: string, fallbackName?: string): ParsedPr
         spiderX: params.get("spx") || "/",
       }
     } else if (security === "tls") {
-      streamSettings.tlsSettings = {
+      const pcsX = (
+        params.get("pcs") ||
+        params.get("pinnedPeerCertSha256") ||
+        params.get("pinnedPeerCertificateChainSha256") ||
+        ""
+      ).trim()
+      const vcnX = (params.get("vcn") || params.get("verifyPeerCertByName") || "").trim()
+      const echX = (params.get("ech") || params.get("echConfigList") || "").trim()
+      const esrParam = params.get("esr")
+      const tlsSettingsX: Record<string, unknown> = {
         serverName: sniX,
-        allowInsecure: allowInsecureX,
         fingerprint: fpX,
         ...(alpnX && alpnX.length > 0 ? { alpn: alpnX } : {}),
+        ...(pcsX ? { pinnedPeerCertSha256: pcsX } : {}),
+        ...(vcnX ? { verifyPeerCertByName: vcnX } : {}),
+        ...(echX ? { echConfigList: echX } : {}),
+        ...(esrParam === "0" || esrParam === "false" ? { enableSessionResumption: false } : {}),
       }
+      // Note: Xray 26+ removed `allowInsecure` (replaced by `pinnedPeerCertSha256` / `verifyPeerCertByName`)
+      // and refuses to boot if `allowInsecure: true` is present in tlsSettings!
+      void allowInsecureX
+      streamSettings.tlsSettings = tlsSettingsX
     }
     if (xrayNetwork === "ws") {
       streamSettings.wsSettings = {
@@ -628,6 +650,30 @@ export function parseSubscriptionPayload(rawBody: string): ParsedProxyUri[] {
           if (ts.fingerprint) q.set("fp", String(ts.fingerprint))
           if (ts.allowInsecure) q.set("allowInsecure", "1")
           if (Array.isArray(ts.alpn) && ts.alpn.length > 0) q.set("alpn", ts.alpn.join(","))
+          const pcsVal =
+            typeof ts.pinnedPeerCertSha256 === "string"
+              ? ts.pinnedPeerCertSha256
+              : Array.isArray(ts.pinnedPeerCertSha256)
+                ? ts.pinnedPeerCertSha256.join(",")
+                : typeof ts.pinnedPeerCertificateChainSha256 === "string"
+                  ? ts.pinnedPeerCertificateChainSha256
+                  : Array.isArray(ts.pinnedPeerCertificateChainSha256)
+                    ? ts.pinnedPeerCertificateChainSha256.join(",")
+                    : ""
+          if (pcsVal.trim()) q.set("pcs", pcsVal.trim())
+          const vcnVal =
+            typeof ts.verifyPeerCertByName === "string"
+              ? ts.verifyPeerCertByName
+              : Array.isArray(ts.verifyPeerCertByName)
+                ? ts.verifyPeerCertByName.join(",")
+                : ""
+          if (vcnVal.trim()) q.set("vcn", vcnVal.trim())
+          if (typeof ts.echConfigList === "string" && ts.echConfigList.trim()) {
+            q.set("ech", ts.echConfigList.trim())
+          }
+          if (ts.enableSessionResumption === false) {
+            q.set("esr", "0")
+          }
         }
         if (netType === "grpc" && stream.grpcSettings && typeof stream.grpcSettings === "object") {
           const gs = stream.grpcSettings as Record<string, unknown>
@@ -1008,7 +1054,49 @@ export class SingboxManager {
       }
     }
 
+    // Wait until sidecar loopback ports are actually listening so immediate health probes never race ECONNREFUSED
+    const readyChecks: Promise<void>[] = []
+    if (xrayNodes.length > 0 && this.xrayProc && this.xrayProc.exitCode === null) {
+      readyChecks.push(this.waitLocalPortReady(xrayNodes[xrayNodes.length - 1].localPort, this.xrayProc, 2500))
+    }
+    if (sbNodes.length > 0 && this.proc && this.proc.exitCode === null) {
+      readyChecks.push(this.waitLocalPortReady(sbNodes[sbNodes.length - 1].localPort, this.proc, 2500))
+    }
+    if (readyChecks.length > 0) {
+      await Promise.all(readyChecks)
+    }
+
     return this.getStatus()
+  }
+
+  private async waitLocalPortReady(
+    port: number,
+    child: ChildProcess,
+    timeoutMs = 2500
+  ): Promise<void> {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null) return
+      const ok = await new Promise<boolean>((res) => {
+        const sock = createConnection({ host: "127.0.0.1", port })
+        let settled = false
+        const finish = (v: boolean) => {
+          if (settled) return
+          settled = true
+          try {
+            sock.destroy()
+          } catch {
+            // ignore
+          }
+          res(v)
+        }
+        sock.once("connect", () => finish(true))
+        sock.once("error", () => finish(false))
+        sock.setTimeout(150, () => finish(false))
+      })
+      if (ok) return
+      await new Promise((r) => setTimeout(r, 60))
+    }
   }
 
   private async waitChildExit(child: ChildProcess | null, timeoutMs = 1500): Promise<void> {

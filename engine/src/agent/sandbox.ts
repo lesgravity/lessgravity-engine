@@ -480,23 +480,51 @@ export class SandboxManager {
   /**
    * Resolves where a temp path physically lives. Paths are addressed from the temp ROOT
    * (`context/x.md`, `<sessionId>/MEMORY.md`, `.followg`); bare names written by the agent belong to
-   * the current session's private folder.
+   * the current session's private folder unless `rootRelative` is requested (e.g. from Explorer).
    */
-  private tempDirForPath(sessionId: string, filename: string): { dir: string; rel: string } {
+  private tempDirForPath(
+    sessionId: string,
+    filename: string,
+    rootRelative = false
+  ): { dir: string; rel: string; root: string; personal: string } {
     const clean = (filename || "").replace(/^[/\\]+/, "").replace(/\\/g, "/")
     const root = this.getServerSessionTempDir(sessionId)
+    const personal = this.getSessionPersonalTempDir(sessionId)
     const prefix = this.personalTempPrefix(sessionId)
     const rootScoped =
+      rootRelative ||
       (prefix && clean.startsWith(prefix)) ||
       (prefix && clean === prefix.replace(/\/$/, "")) ||
+      /^sess_[a-zA-Z0-9_-]+(\/|$)/.test(clean) ||
       this.isSharedTempName(clean) ||
       /^(context|pc-files|stray|sync|trash)(\/|$)/.test(clean)
-    if (rootScoped) return { dir: root, rel: clean }
-    return { dir: this.getSessionPersonalTempDir(sessionId), rel: clean }
+    if (rootScoped) return { dir: root, rel: clean, root, personal }
+    return { dir: personal, rel: clean, root, personal }
   }
 
-  readSessionTempFile(sessionId: string, filename: string): { path: string; fullPath: string; content: string; size: number } {
-    const { dir, rel } = this.tempDirForPath(sessionId, filename)
+  readSessionTempFile(
+    sessionId: string,
+    filename: string,
+    opts?: { rootRelative?: boolean }
+  ): { path: string; fullPath: string; content: string; size: number } {
+    const { dir, rel, root, personal } = this.tempDirForPath(
+      sessionId,
+      filename,
+      Boolean(opts?.rootRelative)
+    )
+    const altDir = dir === root ? personal : root
+    const primaryFull = existsSync(dir) ? this.resolveSafePath(dir, rel) : ""
+    if (primaryFull && existsSync(primaryFull)) {
+      const res = this.readFile(dir, rel)
+      return { ...res, fullPath: primaryFull }
+    }
+    if (altDir !== dir && existsSync(altDir)) {
+      const altFull = this.resolveSafePath(altDir, rel)
+      if (existsSync(altFull)) {
+        const res = this.readFile(altDir, rel)
+        return { ...res, fullPath: altFull }
+      }
+    }
     if (!existsSync(dir)) {
       throw new Error(`Session temp file not found: ${filename}`)
     }
@@ -507,9 +535,27 @@ export class SandboxManager {
   readSessionTempRawFile(
     sessionId: string,
     filename: string,
-    maxBytes = 25 * 1024 * 1024
+    maxBytes = 25 * 1024 * 1024,
+    opts?: { rootRelative?: boolean }
   ): { path: string; fullPath: string; data: Buffer; size: number } {
-    const { dir, rel } = this.tempDirForPath(sessionId, filename)
+    const { dir, rel, root, personal } = this.tempDirForPath(
+      sessionId,
+      filename,
+      Boolean(opts?.rootRelative)
+    )
+    const altDir = dir === root ? personal : root
+    const primaryFull = existsSync(dir) ? this.resolveSafePath(dir, rel) : ""
+    if (primaryFull && existsSync(primaryFull)) {
+      const res = this.readRawFile(dir, rel, maxBytes)
+      return { ...res, fullPath: primaryFull }
+    }
+    if (altDir !== dir && existsSync(altDir)) {
+      const altFull = this.resolveSafePath(altDir, rel)
+      if (existsSync(altFull)) {
+        const res = this.readRawFile(altDir, rel, maxBytes)
+        return { ...res, fullPath: altFull }
+      }
+    }
     if (!existsSync(dir)) {
       throw new Error(`Session temp file not found: ${filename}`)
     }
@@ -550,16 +596,22 @@ export class SandboxManager {
   writeSessionTempFile(
     sessionId: string,
     filename: string,
-    content: string
+    content: string,
+    opts?: { rootRelative?: boolean }
   ): { path: string; fullPath: string; bytes: number; created: boolean; addedLines: number; removedLines: number } {
-    const { dir, rel } = this.tempDirForPath(sessionId, filename)
+    const { dir, rel } = this.tempDirForPath(sessionId, filename, Boolean(opts?.rootRelative))
     mkdirSync(dir, { recursive: true })
     const res = this.writeFile(dir, rel, content)
     return { ...res, fullPath: this.resolveSafePath(dir, rel) }
   }
 
-  writeSessionTempBinary(sessionId: string, filename: string, data: Buffer): { path: string; fullPath: string; bytes: number } {
-    const { dir, rel } = this.tempDirForPath(sessionId, filename)
+  writeSessionTempBinary(
+    sessionId: string,
+    filename: string,
+    data: Buffer,
+    opts?: { rootRelative?: boolean }
+  ): { path: string; fullPath: string; bytes: number } {
+    const { dir, rel } = this.tempDirForPath(sessionId, filename, Boolean(opts?.rootRelative))
     mkdirSync(dir, { recursive: true })
     const root = this.canonicalRoot(dir)
     const full = this.resolveSafePath(root, rel)
@@ -568,14 +620,26 @@ export class SandboxManager {
     return { path: relative(root, full), fullPath: full, bytes: data.byteLength }
   }
 
-  deleteSessionTempFile(sessionId: string, filename: string): { deleted: boolean; path: string } {
-    const { dir, rel } = this.tempDirForPath(sessionId, filename)
-    if (!existsSync(dir)) return { deleted: false, path: filename }
-    const root = this.canonicalRoot(dir)
-    const full = this.resolveSafePath(root, rel)
-    if (!existsSync(full)) return { deleted: false, path: filename }
-    rmSync(full, { recursive: true, force: true })
-    return { deleted: true, path: relative(root, full) }
+  deleteSessionTempFile(
+    sessionId: string,
+    filename: string,
+    opts?: { rootRelative?: boolean }
+  ): { deleted: boolean; path: string } {
+    const { dir, rel, root, personal } = this.tempDirForPath(
+      sessionId,
+      filename,
+      Boolean(opts?.rootRelative)
+    )
+    for (const candDir of dir === root ? [root, personal] : [personal, root]) {
+      if (!existsSync(candDir)) continue
+      const canon = this.canonicalRoot(candDir)
+      const full = this.resolveSafePath(canon, rel)
+      if (existsSync(full)) {
+        rmSync(full, { recursive: true, force: true })
+        return { deleted: true, path: relative(canon, full) }
+      }
+    }
+    return { deleted: false, path: filename }
   }
 
   cleanupSessionTemp(sessionId: string): void {

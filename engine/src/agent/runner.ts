@@ -1175,13 +1175,19 @@ export class AgentSessionRunner {
    * PC bridge mirrors the project-wide temp folder. Personal agent files are addressed inside it as
    * `<sessionId>/<file>`, which keeps temp/<sessionId>/ layout identical on PC and on the server.
    */
-  private pcTempArgs(session: SessionRecord, filename: string): { sessionId: string; filename: string } {
+  private pcTempArgs(
+    session: SessionRecord,
+    filename: string,
+    opts?: { rootRelative?: boolean }
+  ): { sessionId: string; filename: string } {
     const scope = this.sandbox.getSessionScopeKey(session.id)
     const clean = (filename || "").replace(/^[/\\]+/, "").replace(/\\/g, "/")
     const prefix = this.sandbox.personalTempPrefix(session.id)
+    if (opts?.rootRelative) return { sessionId: scope, filename: clean }
     if (this.sandbox.isSharedTempName(clean)) return { sessionId: scope, filename: clean }
-    // Already addressed from the temp root (e.g. "<sessionId>/MEMORY.md", "context/x.md").
+    // Already addressed from the temp root (e.g. "<sessionId>/MEMORY.md", "sess_.../x", "context/x.md").
     if (prefix && clean.startsWith(prefix)) return { sessionId: scope, filename: clean }
+    if (/^sess_[a-zA-Z0-9_-]+(\/|$)/.test(clean)) return { sessionId: scope, filename: clean }
     if (/^(context|pc-files|stray|sync|trash)(\/|$)/.test(clean)) return { sessionId: scope, filename: clean }
     return { sessionId: scope, filename: `${prefix}${clean}` }
   }
@@ -1190,7 +1196,7 @@ export class AgentSessionRunner {
     session: SessionRecord,
     filename: string,
     content: string,
-    opts?: { skipAutoSync?: boolean; initiatedBy?: "user" | "agent"; signal?: AbortSignal }
+    opts?: { skipAutoSync?: boolean; initiatedBy?: "user" | "agent"; signal?: AbortSignal; rootRelative?: boolean }
   ): Promise<{
     ok: true
     path: string
@@ -1203,14 +1209,16 @@ export class AgentSessionRunner {
   }> {
     const cleanName = filename.replace(/^[/\\]+/, "").replace(/\\/g, "/")
     // Always persist to server session-temp so .followg & scratch files stay available even when PC is offline
-    const serverRes = this.sandbox.writeSessionTempFile(session.id, cleanName, content)
+    const serverRes = this.sandbox.writeSessionTempFile(session.id, cleanName, content, {
+      rootRelative: opts?.rootRelative,
+    })
     let location: "pc_appdata" | "server_appdata" = "server_appdata"
 
     if (this.canUsePcCapability(session, "session_temp_write")) {
       const pcRes = await this.callPcSyncTool(
         session,
         "session_temp_write",
-        { ...this.pcTempArgs(session, cleanName), content },
+        { ...this.pcTempArgs(session, cleanName, { rootRelative: opts?.rootRelative }), content },
         `Mirror temp/${cleanName}`,
         "tmpw",
         { signal: opts?.signal }
@@ -1229,8 +1237,10 @@ export class AgentSessionRunner {
     // Report the path as it is shown in the explorer (temp/<sessionId>/… for personal files).
     const personalPrefix = this.sandbox.personalTempPrefix(session.id)
     const shownPath =
+      !opts?.rootRelative &&
       personalPrefix &&
       !cleanName.startsWith(personalPrefix) &&
+      !/^sess_[a-zA-Z0-9_-]+(\/|$)/.test(cleanName) &&
       !this.sandbox.isSharedTempName(cleanName) &&
       !/^(context|pc-files|stray|sync|trash)(\/|$)/.test(cleanName)
         ? `${personalPrefix}${serverRes.path}`
@@ -1250,36 +1260,46 @@ export class AgentSessionRunner {
 
   async readTempFileUnified(
     session: SessionRecord,
-    filename: string
+    filename: string,
+    opts?: { rootRelative?: boolean }
   ): Promise<{ path: string; content: string; size: number; location: "pc_appdata" | "server_appdata" }> {
     const cleanName = filename.replace(/^[/\\]+/, "").replace(/\\/g, "/")
     if (this.canUsePcCapability(session, "session_temp_read")) {
-      const pcRes = await this.callPcSyncTool(
-        session,
-        "session_temp_read",
-        { ...this.pcTempArgs(session, cleanName) },
-        `Read temp/${cleanName}`,
-        "tmpr"
-      )
-      if (pcRes.ok && pcRes.data && typeof pcRes.data === "object") {
-        const d = pcRes.data as { path?: string; content?: string; size?: number }
-        if (typeof d.content === "string") {
-          // Keep server copy mirrored cleanly
-          try {
-            this.sandbox.writeSessionTempFile(session.id, cleanName, d.content)
-          } catch {
-            // non-fatal
-          }
-          return {
-            path: d.path || cleanName,
-            content: d.content,
-            size: typeof d.size === "number" ? d.size : Buffer.byteLength(d.content, "utf8"),
-            location: "pc_appdata",
+      const primaryArgs = this.pcTempArgs(session, cleanName, opts)
+      const altArgs = this.pcTempArgs(session, cleanName, { rootRelative: !opts?.rootRelative })
+      const tryList =
+        altArgs.filename !== primaryArgs.filename ? [primaryArgs, altArgs] : [primaryArgs]
+
+      for (const args of tryList) {
+        const pcRes = await this.callPcSyncTool(
+          session,
+          "session_temp_read",
+          args,
+          `Read temp/${args.filename}`,
+          "tmpr"
+        )
+        if (pcRes.ok && pcRes.data && typeof pcRes.data === "object") {
+          const d = pcRes.data as { path?: string; content?: string; size?: number }
+          if (typeof d.content === "string") {
+            const matchedRootRel = args.filename === cleanName
+            try {
+              this.sandbox.writeSessionTempFile(session.id, args.filename, d.content, {
+                rootRelative: true,
+              })
+            } catch {
+              // non-fatal
+            }
+            return {
+              path: matchedRootRel ? cleanName : d.path || cleanName,
+              content: d.content,
+              size: typeof d.size === "number" ? d.size : Buffer.byteLength(d.content, "utf8"),
+              location: "pc_appdata",
+            }
           }
         }
       }
     }
-    const srv = this.sandbox.readSessionTempFile(session.id, cleanName)
+    const srv = this.sandbox.readSessionTempFile(session.id, cleanName, opts)
     return { path: srv.path, content: srv.content, size: srv.size, location: "server_appdata" }
   }
 
@@ -1330,16 +1350,17 @@ export class AgentSessionRunner {
 
   async deleteTempFileEverywhere(
     session: SessionRecord,
-    filename: string
+    filename: string,
+    opts?: { rootRelative?: boolean }
   ): Promise<{ ok: true; deleted: boolean; path: string }> {
     const cleanName = filename.replace(/^[/\\]+/, "").replace(/\\/g, "/")
-    const srv = this.sandbox.deleteSessionTempFile(session.id, cleanName)
+    const srv = this.sandbox.deleteSessionTempFile(session.id, cleanName, opts)
     let deleted = srv.deleted
     if (this.canUsePcCapability(session, "session_temp_delete")) {
       const pcRes = await this.callPcSyncTool(
         session,
         "session_temp_delete",
-        { ...this.pcTempArgs(session, cleanName) },
+        { ...this.pcTempArgs(session, cleanName, opts) },
         `Delete temp/${cleanName} everywhere`,
         "tmpd"
       )
@@ -2326,7 +2347,7 @@ export class AgentSessionRunner {
     // `temp/pc-files/...` & `temp/stray/...` are backed by real sandbox paths.
     const clean = this.physicalSandboxPath(requested) || requested
     if (clean.startsWith("temp/")) {
-      const res = await this.deleteTempFileEverywhere(session, clean.slice(5))
+      const res = await this.deleteTempFileEverywhere(session, clean.slice(5), { rootRelative: true })
       this.bus.publish({
         type: "session.updated",
         userId: session.userId,
@@ -2508,7 +2529,7 @@ export class AgentSessionRunner {
       return { path: clean, content: sb.content, size: sb.size, source: "sandbox" }
     }
     if (clean.startsWith("temp/")) {
-      const res = await this.readTempFileUnified(session, clean.slice(5))
+      const res = await this.readTempFileUnified(session, clean.slice(5), { rootRelative: true })
       return { path: `temp/${res.path}`, content: res.content, size: res.size, source: "temp" }
     }
     const res = this.sandbox.readFile(session.sandboxPath, clean)
@@ -2529,11 +2550,11 @@ export class AgentSessionRunner {
     if (clean.startsWith("temp/")) {
       const rel = clean.slice(5)
       try {
-        const res = this.sandbox.readSessionTempRawFile(session.id, rel, maxBytes)
+        const res = this.sandbox.readSessionTempRawFile(session.id, rel, maxBytes, { rootRelative: true })
         return { path: `temp/${res.path}`, data: res.data, size: res.size, source: "temp" }
       } catch {
         // Fallback to unified temp read (e.g. PC-mirrored text file)
-        const txt = await this.readTempFileUnified(session, rel)
+        const txt = await this.readTempFileUnified(session, rel, { rootRelative: true })
         const buf = Buffer.from(txt.content, "utf8")
         return { path: `temp/${txt.path}`, data: buf, size: buf.byteLength, source: "temp" }
       }
@@ -2576,7 +2597,7 @@ export class AgentSessionRunner {
       return { ok: true, path: clean, bytes: res.bytes }
     }
     if (clean.startsWith("temp/")) {
-      const res = await this.writeTempFileMirrored(session, clean.slice(5), content)
+      const res = await this.writeTempFileMirrored(session, clean.slice(5), content, { rootRelative: true })
       return { ok: true, path: `temp/${res.path}`, bytes: res.bytes, ...(res.sync ? { sync: res.sync } : {}) }
     }
     const res = this.sandbox.writeFile(session.sandboxPath, clean, content)
@@ -2598,20 +2619,54 @@ export class AgentSessionRunner {
   }
 
   /**
+   * Lightweight index of every user prompt in a session (id, seq, preview, createdAt)
+   * powering the right-side message navigator / hover scrubber even when older turns are paginated.
+   */
+  async listSessionTurnIndex(sessionId: string): Promise<
+    Array<{ id: string; seq: number; index: number; preview: string; createdAt: string }>
+  > {
+    const rows = await this.database.query<{
+      id: string
+      seq: number
+      content: string | null
+      created_at: string
+    }>(
+      `SELECT id, seq, LEFT(COALESCE(content, ''), 160) AS content, created_at
+       FROM session_messages
+       WHERE session_id = ? AND role = 'user'
+       ORDER BY seq ASC`,
+      [sessionId]
+    )
+    return rows.map((r, idx) => ({
+      id: String(r.id),
+      seq: Number(r.seq),
+      index: idx + 1,
+      preview: String(r.content || "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 120),
+      createdAt: String(r.created_at || ""),
+    }))
+  }
+
+  /**
    * Loads a bounded window of messages for fast rendering of large chats (thousands of turns).
-   * Automatically snaps the start of the window backwards (up to 30 rows) onto a `user` message
-   * boundary so an AgentTurn is never sliced mid-turn.
+   * Supports:
+   * - `turns`: loads the latest `N` user requests (plus all their assistant/tool messages) so opening
+   *   or scrolling up in heavy tool-call sessions always loads multiple user exchanges, not just 1!
+   * - `downToSeq`: loads all messages from `downToSeq` up to `beforeSeq` (for direct jumps from the
+   *   right-side message navigator).
+   * - `limit`: raw row count mode (backwards-compatible), snapping start backwards onto a `user` boundary.
    */
   async listMessagesPage(
     sessionId: string,
-    opts: { limit?: number; beforeSeq?: number } = {}
+    opts: { limit?: number; turns?: number; beforeSeq?: number; downToSeq?: number } = {}
   ): Promise<{
     messages: SessionMessageRecord[]
     totalMessages: number
     hasMoreMessages: boolean
     oldestSeq: number | null
   }> {
-    const limit = Math.max(10, Math.min(1000, Math.round(Number(opts.limit) || 160)))
     const countRow = await this.database.queryOne<{ cnt: number }>(
       "SELECT COUNT(*) AS cnt FROM session_messages WHERE session_id = ?",
       [sessionId]
@@ -2625,29 +2680,149 @@ export class AgentSessionRunner {
       typeof opts.beforeSeq === "number" && Number.isFinite(opts.beforeSeq) && opts.beforeSeq > 0
         ? Math.floor(opts.beforeSeq)
         : null
+    const downToSeq =
+      typeof opts.downToSeq === "number" && Number.isFinite(opts.downToSeq) && opts.downToSeq > 0
+        ? Math.floor(opts.downToSeq)
+        : null
+    const requestedTurns =
+      typeof opts.turns === "number" && Number.isFinite(opts.turns) && opts.turns > 0
+        ? Math.max(1, Math.min(40, Math.floor(opts.turns)))
+        : null
 
-    const rows = beforeSeq
-      ? await this.database.query<Record<string, unknown>>(
-          `SELECT * FROM (
-             SELECT * FROM session_messages
-             WHERE session_id = ? AND seq < ?
+    let rows: Array<Record<string, unknown>>
+    if (downToSeq !== null) {
+      rows = beforeSeq
+        ? await this.database.query<Record<string, unknown>>(
+            `SELECT * FROM session_messages
+             WHERE session_id = ? AND seq >= ? AND seq < ?
+             ORDER BY seq ASC
+             LIMIT 2000`,
+            [sessionId, downToSeq, beforeSeq]
+          )
+        : await this.database.query<Record<string, unknown>>(
+            `SELECT * FROM session_messages
+             WHERE session_id = ? AND seq >= ?
+             ORDER BY seq ASC
+             LIMIT 2000`,
+            [sessionId, downToSeq]
+          )
+    } else if (requestedTurns !== null) {
+      // Find the seq of the Nth most recent user prompt below `beforeSeq`
+      const userSeqRows = beforeSeq
+        ? await this.database.query<{ seq: number }>(
+            `SELECT seq FROM session_messages
+             WHERE session_id = ? AND seq < ? AND role = 'user'
              ORDER BY seq DESC
-             LIMIT ?
-           ) sub ORDER BY seq ASC`,
-          [sessionId, beforeSeq, limit]
-        )
-      : await this.database.query<Record<string, unknown>>(
-          `SELECT * FROM (
-             SELECT * FROM session_messages
-             WHERE session_id = ?
+             LIMIT ?`,
+            [sessionId, beforeSeq, requestedTurns]
+          )
+        : await this.database.query<{ seq: number }>(
+            `SELECT seq FROM session_messages
+             WHERE session_id = ? AND role = 'user'
              ORDER BY seq DESC
-             LIMIT ?
-           ) sub ORDER BY seq ASC`,
-          [sessionId, limit]
-        )
+             LIMIT ?`,
+            [sessionId, requestedTurns]
+          )
+
+      if (userSeqRows.length > 0) {
+        // Pick the earliest user turn in this batch that keeps total rows within a fast cap (~900 rows),
+        // ALWAYS guaranteeing at least 2 turns when available (or 1 if a single turn exceeds 1800 rows).
+        const MAX_TURN_BATCH_ROWS = 900
+        let chosenStartSeq = Number(userSeqRows[userSeqRows.length - 1].seq)
+        const cntCheck = beforeSeq
+          ? await this.database.queryOne<{ cnt: number }>(
+              "SELECT COUNT(*) AS cnt FROM session_messages WHERE session_id = ? AND seq >= ? AND seq < ?",
+              [sessionId, chosenStartSeq, beforeSeq]
+            )
+          : await this.database.queryOne<{ cnt: number }>(
+              "SELECT COUNT(*) AS cnt FROM session_messages WHERE session_id = ? AND seq >= ?",
+              [sessionId, chosenStartSeq]
+            )
+        if (Number(cntCheck?.cnt || 0) > MAX_TURN_BATCH_ROWS && userSeqRows.length > 2) {
+          // Binary/step shrink from oldest back toward newer turns while keeping >= 2 user turns
+          for (let idx = userSeqRows.length - 2; idx >= 1; idx--) {
+            const candSeq = Number(userSeqRows[idx].seq)
+            const cRow = beforeSeq
+              ? await this.database.queryOne<{ cnt: number }>(
+                  "SELECT COUNT(*) AS cnt FROM session_messages WHERE session_id = ? AND seq >= ? AND seq < ?",
+                  [sessionId, candSeq, beforeSeq]
+                )
+              : await this.database.queryOne<{ cnt: number }>(
+                  "SELECT COUNT(*) AS cnt FROM session_messages WHERE session_id = ? AND seq >= ?",
+                  [sessionId, candSeq]
+                )
+            chosenStartSeq = candSeq
+            if (Number(cRow?.cnt || 0) <= MAX_TURN_BATCH_ROWS) break
+          }
+        }
+        rows = beforeSeq
+          ? await this.database.query<Record<string, unknown>>(
+              `SELECT * FROM session_messages
+               WHERE session_id = ? AND seq >= ? AND seq < ?
+               ORDER BY seq ASC
+               LIMIT 2500`,
+              [sessionId, chosenStartSeq, beforeSeq]
+            )
+          : await this.database.query<Record<string, unknown>>(
+              `SELECT * FROM session_messages
+               WHERE session_id = ? AND seq >= ?
+               ORDER BY seq ASC
+               LIMIT 2500`,
+              [sessionId, chosenStartSeq]
+            )
+      } else {
+        // Session has no earlier `user` rows (e.g. leading system/assistant rows) — fetch up to 160 rows
+        rows = beforeSeq
+          ? await this.database.query<Record<string, unknown>>(
+              `SELECT * FROM (
+                 SELECT * FROM session_messages
+                 WHERE session_id = ? AND seq < ?
+                 ORDER BY seq DESC
+                 LIMIT 160
+               ) sub ORDER BY seq ASC`,
+              [sessionId, beforeSeq]
+            )
+          : await this.database.query<Record<string, unknown>>(
+              `SELECT * FROM (
+                 SELECT * FROM session_messages
+                 WHERE session_id = ?
+                 ORDER BY seq DESC
+                 LIMIT 160
+               ) sub ORDER BY seq ASC`,
+              [sessionId]
+            )
+      }
+    } else {
+      const limit = Math.max(10, Math.min(1000, Math.round(Number(opts.limit) || 160)))
+      rows = beforeSeq
+        ? await this.database.query<Record<string, unknown>>(
+            `SELECT * FROM (
+               SELECT * FROM session_messages
+               WHERE session_id = ? AND seq < ?
+               ORDER BY seq DESC
+               LIMIT ?
+             ) sub ORDER BY seq ASC`,
+            [sessionId, beforeSeq, limit]
+          )
+        : await this.database.query<Record<string, unknown>>(
+            `SELECT * FROM (
+               SELECT * FROM session_messages
+               WHERE session_id = ?
+               ORDER BY seq DESC
+               LIMIT ?
+             ) sub ORDER BY seq ASC`,
+            [sessionId, limit]
+          )
+    }
 
     let messages = rows.map((r) => this.mapMessageRow(r))
-    if (messages.length > 0 && messages[0].role !== "user" && messages[0].seq > 1) {
+    if (
+      requestedTurns === null &&
+      downToSeq === null &&
+      messages.length > 0 &&
+      messages[0].role !== "user" &&
+      messages[0].seq > 1
+    ) {
       // Snap cleanly back to the nearest preceding user message (within 30 rows) so the first rendered turn is whole
       const boundary = await this.database.queryOne<{ seq: number }>(
         `SELECT seq FROM session_messages
@@ -9220,7 +9395,8 @@ export class AgentSessionRunner {
 
     if (Array.isArray(opts.importedTempFiles) && opts.importedTempFiles.length > 0) {
       for (const f of opts.importedTempFiles) {
-        const cleanRel = this.normalizeSafeRelativeImportPath(f?.path || "")
+        const rawPath = String(f?.path || "").replace(/\\/g, "/").replace(/^\/+/, "").replace(/^temp\//i, "")
+        const cleanRel = this.normalizeSafeRelativeImportPath(rawPath)
         if (!cleanRel || cleanRel === "subagents/hub.json" || typeof f.data !== "string") continue
         try {
           const buf =

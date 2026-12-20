@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { after, describe, it } from "node:test"
 import { buildHarnessCommandSpec, parseHarnessJsonLine } from "../src/harnesses/adapter.js"
+import { parseProxyUri, parseSubscriptionPayload } from "../src/network/singbox.js"
 import { sanitizeSystemInstructionForCloudCode } from "../src/providers/adapters.js"
 import { createEngineServer } from "../src/index.js"
 
@@ -158,6 +159,45 @@ describe("v2.45: Harnesses, PC Bridge MCP, Auto Resolved Model, Pagination & Imp
     assert.ok(!ccSanitized.includes("<pasted_content>"))
     assert.ok(ccSanitized.includes("# Memory"))
     assert.ok(ccSanitized.includes("/workspace/memory.md"))
+
+    // Xray 26 TLS certificate pinning (pcs/vcn/ech) survives JSON subscription -> VLESS URI -> Xray outbound without deprecated allowInsecure
+    const subJson = JSON.stringify([
+      {
+        remarks: "🇨🇿 Алиса VPN | Чехия",
+        outbounds: [
+          {
+            tag: "proxy",
+            protocol: "vless",
+            settings: {
+              vnext: [{ address: "67.159.18.97", port: 443, users: [{ id: "11111111-1111-1111-1111-111111111111", encryption: "none", flow: "xtls-rprx-vision" }] }],
+            },
+            streamSettings: {
+              network: "raw",
+              security: "tls",
+              tlsSettings: {
+                serverName: "metadata-cz2-069b4f3f1862.internal",
+                allowInsecure: true,
+                fingerprint: "qq",
+                alpn: ["http/1.1"],
+                pinnedPeerCertSha256: "38D357BAF669DFCBB33FDE3490223106A343C897D3B9925BEB0B9B0AC12C6894",
+                verifyPeerCertByName: "www.lighttpd.net",
+                enableSessionResumption: false,
+              },
+            },
+          },
+        ],
+      },
+    ])
+    const parsedSub = parseSubscriptionPayload(subJson)
+    assert.equal(parsedSub.length, 1)
+    assert.ok(parsedSub[0].rawUri.includes("pcs=38D357BAF669DFCBB33FDE3490223106A343C897D3B9925BEB0B9B0AC12C6894"))
+    assert.ok(parsedSub[0].rawUri.includes("vcn=www.lighttpd.net"))
+    const reparsed = parseProxyUri(parsedSub[0].rawUri, parsedSub[0].name)
+    const tsOut = (reparsed.xrayOutbound?.streamSettings as any)?.tlsSettings
+    assert.equal(tsOut?.pinnedPeerCertSha256, "38D357BAF669DFCBB33FDE3490223106A343C897D3B9925BEB0B9B0AC12C6894")
+    assert.equal(tsOut?.verifyPeerCertByName, "www.lighttpd.net")
+    assert.equal(tsOut?.enableSessionResumption, false)
+    assert.equal(tsOut?.allowInsecure, undefined, "Xray 26 rejects allowInsecure in tlsSettings")
   })
 
   it("paginates large sessions, normalizes imported model+effort, normalizes Gemini uppercase schemas, and exposes PC tools to sandbox MCP", async () => {
@@ -336,7 +376,7 @@ describe("v2.45: Harnesses, PC Bridge MCP, Auto Resolved Model, Pagination & Imp
       const sid = impData.sessionIds[0]
       assert.ok(sid)
 
-      // Fetch paginated latest 10 messages
+      // Fetch paginated latest 10 messages (legacy limit mode)
       const page1Res = await fetch(`${baseUrl}/api/sessions/${sid}?limit=10`, { headers })
       assert.equal(page1Res.status, 200)
       const page1 = (await page1Res.json()) as {
@@ -345,6 +385,7 @@ describe("v2.45: Harnesses, PC Bridge MCP, Auto Resolved Model, Pagination & Imp
         totalMessages: number
         hasMoreMessages: boolean
         oldestSeq: number
+        turnIndex?: Array<{ seq: number; index: number; preview: string }>
         usageSummary?: { tokens: number; costUsd: number }
       }
       assert.equal(page1.session.model, "gemini-4-neon", "Session model must strip -xhigh suffix")
@@ -353,9 +394,65 @@ describe("v2.45: Harnesses, PC Bridge MCP, Auto Resolved Model, Pagination & Imp
       assert.equal(page1.hasMoreMessages, true)
       assert.equal(page1.messages.length, 10)
       assert.equal(page1.messages[0].role, "user", "Page start should snap to user boundary")
+      assert.equal(page1.turnIndex?.length, 20, "turnIndex must expose all 20 user turns for the hover-scrub rail")
+      assert.equal(page1.turnIndex?.[0].preview, "Question #1")
       assert.equal(page1.messages[page1.messages.length - 1].model, "gemini-4-neon")
       assert.equal(page1.messages[page1.messages.length - 1].usage?.reasoningEffort, "xhigh")
       assert.equal(page1.usageSummary?.tokens, 20 * 150)
+
+      // Fetch turn-based window (`?turns=6`) — guarantees 6 user turns regardless of tool volume
+      const turnsPageRes = await fetch(`${baseUrl}/api/sessions/${sid}?turns=6`, { headers })
+      assert.equal(turnsPageRes.status, 200)
+      const turnsPage = (await turnsPageRes.json()) as {
+        messages: Array<{ seq: number; role: string }>
+        hasMoreMessages: boolean
+        oldestSeq: number
+      }
+      assert.equal(turnsPage.messages.filter((m) => m.role === "user").length, 6)
+      assert.equal(turnsPage.hasMoreMessages, true)
+
+      // Fetch downToSeq direct jump (right-side navigator click on older unloaded turn #5)
+      const targetSeq = page1.turnIndex![4].seq
+      const jumpRes = await fetch(
+        `${baseUrl}/api/sessions/${sid}/messages?beforeSeq=${turnsPage.oldestSeq}&downToSeq=${targetSeq}`,
+        { headers }
+      )
+      assert.equal(jumpRes.status, 200)
+      const jumpPage = (await jumpRes.json()) as { messages: Array<{ seq: number }> }
+      assert.equal(jumpPage.messages[0].seq, targetSeq)
+
+      // Verify root-relative Explorer temp file reading (fixes project-root temp/MEMORY.md ENOENT)
+      const projCreate = (await (
+        await fetch(`${baseUrl}/api/projects`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ name: "Temp Root Test Project", rootPath: "" }),
+        })
+      ).json()) as { project: { id: string } }
+      const projSess = (await (
+        await fetch(`${baseUrl}/api/sessions`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ title: "Proj Temp Session", projectId: projCreate.project.id, model: "auto" }),
+        })
+      ).json()) as { session: { id: string } }
+      // Write a legacy project-root MEMORY.md directly on disk in the project temp root (not inside sess_<id>/)
+      const legacyProjTempDir = join(dataDir, "session-temp", `proj_${projCreate.project.id}`)
+      mkdirSync(legacyProjTempDir, { recursive: true })
+      writeFileSync(join(legacyProjTempDir, "MEMORY.md"), "# Project Root Memory", "utf8")
+      const readRootMem = await fetch(
+        `${baseUrl}/api/sessions/${projSess.session.id}/files?path=${encodeURIComponent("temp/MEMORY.md")}`,
+        { headers }
+      )
+      assert.equal(readRootMem.status, 200, "Explorer must read root-level temp/MEMORY.md without ENOENT")
+      const readRootMemBody = (await readRootMem.json()) as { content: string }
+      assert.equal(readRootMemBody.content, "# Project Root Memory")
+      const readRootRaw = await fetch(
+        `${baseUrl}/api/sessions/${projSess.session.id}/files/raw?path=${encodeURIComponent("temp/MEMORY.md")}`,
+        { headers }
+      )
+      assert.equal(readRootRaw.status, 200, "Explorer raw endpoint must read root-level temp/MEMORY.md without ENOENT")
+      assert.equal(await readRootRaw.text(), "# Project Root Memory")
 
       // Fetch older page via /messages?beforeSeq=...
       const page2Res = await fetch(`${baseUrl}/api/sessions/${sid}/messages?beforeSeq=${page1.oldestSeq}&limit=10`, { headers })

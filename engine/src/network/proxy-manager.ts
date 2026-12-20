@@ -1174,6 +1174,7 @@ export class ProxyManager {
   async warmProxyPoolHealth(options?: {
     onlyUnchecked?: boolean
     includeDegraded?: boolean
+    force?: boolean
     maxNodes?: number
   }): Promise<void> {
     if (this.poolWarmInflight) return this.poolWarmInflight
@@ -1185,6 +1186,7 @@ export class ProxyManager {
           .filter((p) => {
             if (!p.enabled || !this.getEffectiveProxyUrl(p)) return false
             if (isSingboxProtocol(p.protocol) && !this.singbox.getStatus().running) return false
+            if (options?.force) return true
             if (options?.onlyUnchecked) {
               if (p.healthStatus === "unchecked" || !this.getKnownExitIp(p)) return true
               if (options.includeDegraded && p.healthStatus === "degraded") return true
@@ -1194,11 +1196,11 @@ export class ProxyManager {
             return p.healthStatus === "unchecked" || stale
           })
           .sort((a, b) => Number(isAutoRouterProxy(a)) - Number(isAutoRouterProxy(b)))
-          .slice(0, options?.maxNodes ?? 60)
+          .slice(0, options?.maxNodes ?? 500)
 
         if (targets.length === 0) return
 
-        const concurrency = 10
+        const concurrency = 16
         let cursor = 0
         let aliveCount = 0
         let deadCount = 0
@@ -1215,7 +1217,7 @@ export class ProxyManager {
               dohEnabled: false,
               matchedRule: null,
             }
-            const trace = await this.probeExitTrace(route, 3200)
+            const trace = await this.probeExitTrace(route, 4500)
             if (trace.ok && trace.loc) {
               aliveCount++
               await this.persistProxyTraceHealthy(p, trace.ip, trace.loc, trace.latencyMs).catch(() => {})
@@ -4125,17 +4127,29 @@ export class ProxyManager {
   }
 
   async runCanarySweep(): Promise<Array<{ proxyId: string; domain: string; result: DomainVerification }>> {
-    const proxies = (await this.listProxies()).filter((p) => p.enabled)
+    // First probe liveness across ALL enabled proxies (not just 12!) so every working node is discovered.
+    await this.warmProxyPoolHealth({ force: true, maxNodes: 500 }).catch(() => {})
+
+    const proxies = (await this.listProxies())
+      .filter((p) => p.enabled && p.healthStatus === "healthy")
+      .sort((a, b) => (a.latencyMs ?? 9999) - (b.latencyMs ?? 9999))
     const rules = (await this.listBypassRules()).filter((r) => r.enabled && r.canaryUrl)
     const results: Array<{ proxyId: string; domain: string; result: DomainVerification }> = []
 
-    for (const proxy of proxies.slice(0, 12)) {
-      if (isSingboxProtocol(proxy.protocol) && !this.singbox.getStatus().running) continue
-      for (const rule of rules.slice(0, 6)) {
-        const result = await this.probeProxyCanary(proxy.id, rule.canaryUrl)
-        results.push({ proxyId: proxy.id, domain: rule.domainPattern, result })
+    const concurrency = 8
+    const targets = proxies.slice(0, 48)
+    let idx = 0
+    const worker = async () => {
+      while (idx < targets.length) {
+        const proxy = targets[idx++]
+        if (isSingboxProtocol(proxy.protocol) && !this.singbox.getStatus().running) continue
+        for (const rule of rules.slice(0, 6)) {
+          const result = await this.probeProxyCanary(proxy.id, rule.canaryUrl)
+          results.push({ proxyId: proxy.id, domain: rule.domainPattern, result })
+        }
       }
     }
+    await Promise.all(Array.from({ length: Math.min(concurrency, targets.length) }, () => worker()))
     return results
   }
 }
