@@ -695,33 +695,31 @@ function parseClaudeCodeLine(obj: Record<string, unknown>): HarnessParsedEvent[]
       events.push({
         type: "stage",
         phase: "waiting_api",
-        label: "Claude Code подключён — ожидание ответа...",
+        label: "Ожидание ответа от API...",
       })
       return events
     }
     if (subtype === "status") {
       const statusVal = asNonEmptyString(obj.status).toLowerCase()
-      // Claude Code emits `{"type":"system","subtype":"status","status":null}` as a clear/idle pulse —
-      // ignore empty status updates so they never overwrite active progress with "Claude Code: status".
+      // Ignore empty status pulses so they never overwrite active progress
       if (!statusVal) return events
       if (statusVal.includes("compact")) {
         events.push({
           type: "stage",
           phase: "compacting",
-          label: "Сжатие контекста Claude Code...",
+          label: "Сжатие контекста...",
         })
-      } else if (statusVal === "requesting") {
+      } else if (statusVal === "requesting" || statusVal.includes("request") || statusVal.includes("wait")) {
         events.push({
           type: "stage",
           phase: "waiting_api",
-          label: "Ожидание ответа модели через API шлюз...",
+          label: "Ожидание ответа от API...",
         })
       } else {
         events.push({
           type: "stage",
           phase: "thinking",
-          label: "Claude Code обрабатывает запрос...",
-          detail: statusVal.slice(0, 80),
+          label: "Модель размышляет...",
         })
       }
       return events
@@ -739,7 +737,7 @@ function parseClaudeCodeLine(obj: Record<string, unknown>): HarnessParsedEvent[]
       events.push({
         type: "stage",
         phase: "tool",
-        label: "Выполнение хука Claude Code...",
+        label: hookName ? `Выполняет: ${hookName}` : "Выполнение хука...",
         ...(hookName ? { detail: hookName } : {}),
       })
       return events
@@ -749,7 +747,7 @@ function parseClaudeCodeLine(obj: Record<string, unknown>): HarnessParsedEvent[]
       events.push({
         type: "stage",
         phase: "thinking",
-        label: "Claude Code выполняет подзадачу...",
+        label: "Выполнение подзадачи...",
         ...(desc ? { detail: desc.slice(0, 90) } : {}),
       })
       return events
@@ -767,7 +765,7 @@ function parseClaudeCodeLine(obj: Record<string, unknown>): HarnessParsedEvent[]
     events.push({
       type: "stage",
       phase: "thinking",
-      label: "Claude Code работает...",
+      label: "Модель размышляет...",
     })
     return events
   }
@@ -916,12 +914,12 @@ function parseCodexLine(obj: Record<string, unknown>): HarnessParsedEvent[] {
   if (type === "thread.started") {
     const threadId = asNonEmptyString(obj.thread_id)
     if (threadId) events.push({ type: "session_id", sessionId: threadId })
-    events.push({ type: "stage", phase: "init", label: "OpenAI Codex сессия запущена" })
+    events.push({ type: "stage", phase: "preparing", label: "Подготовка контекста..." })
     return events
   }
 
   if (type === "turn.started") {
-    events.push({ type: "stage", phase: "thinking", label: "Codex анализирует задачу" })
+    events.push({ type: "stage", phase: "waiting_api", label: "Ожидание ответа от API..." })
     return events
   }
 
@@ -1123,8 +1121,8 @@ function parseOpenCodeLine(obj: Record<string, unknown>): HarnessParsedEvent[] {
   if (type === "session" || type === "step_start") {
     events.push({
       type: "stage",
-      phase: type === "session" ? "init" : "thinking",
-      label: type === "session" ? "OpenCode сессия подключена" : "OpenCode выполняет шаг",
+      phase: type === "session" ? "preparing" : "waiting_api",
+      label: type === "session" ? "Подготовка контекста..." : "Ожидание ответа от API...",
     })
     return events
   }
@@ -1212,7 +1210,7 @@ function parseGeminiCliLine(obj: Record<string, unknown>): HarnessParsedEvent[] 
     events.push({
       type: "stage",
       phase: "waiting_api",
-      label: "Gemini CLI подключён — ожидание ответа...",
+      label: "Ожидание ответа от API...",
     })
     return events
   }
@@ -1294,7 +1292,7 @@ function parseGeminiCliLine(obj: Record<string, unknown>): HarnessParsedEvent[] 
       events.push({
         type: "stage",
         phase: "working",
-        label: "Gemini CLI предупреждение",
+        label: "Ожидание ответа от API...",
         detail: msg.slice(0, 120),
       })
       return events
@@ -1562,11 +1560,7 @@ export async function executeHarnessTurn(params: HarnessRunParams): Promise<Harn
     extraEnv: harnessSettings.extraEnv,
   })
 
-  params.onStage(
-    "harness_start",
-    `Запуск ${entry.name}`,
-    params.target === "pc" ? "PC Bridge" : "Песочница"
-  )
+  params.onStage("preparing", "Подготовка контекста...")
 
   let text = ""
   let thinking = ""

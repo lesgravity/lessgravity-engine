@@ -212,10 +212,6 @@ export class GatewayRouter {
     private readonly bus: EventBus
   ) {}
 
-  private isEphemeralClaudeCodeAuth(auth: AuthContext): boolean {
-    return Boolean(auth.apiKeyId && auth.apiKeyId.startsWith("ephemeral:claude-code:"))
-  }
-
   setPluginRuntime(host: import("../plugins/runtime-host.js").PluginRuntimeHost): void {
     this.pluginRuntime = host
   }
@@ -1145,18 +1141,6 @@ export class GatewayRouter {
       }
     }
 
-    // Claude Code CLI sends its built-in system prompt + billing header, which Google Antigravity rejects
-    // server-side with HTTP 429. Prefer working non-Antigravity accounts first when available (e.g. `auto`).
-    if (
-      this.isEphemeralClaudeCodeAuth(auth) &&
-      result.some((c) => c.account.provider !== "antigravity") &&
-      result.some((c) => c.account.provider === "antigravity")
-    ) {
-      const nonAntigravity = result.filter((c) => c.account.provider !== "antigravity")
-      const antigravity = result.filter((c) => c.account.provider === "antigravity")
-      return [...nonAntigravity, ...antigravity]
-    }
-
     return result
   }
 
@@ -1505,13 +1489,9 @@ export class GatewayRouter {
     }> = []
     let lastError: Error = new Error("All candidate accounts failed")
     let retries = 0
-    let skipRemainingAntigravity = false
 
     for (let i = 0; i < candidates.length; i++) {
       let { account, resolvedModel } = candidates[i]
-      if (skipRemainingAntigravity && account.provider === "antigravity") {
-        continue
-      }
       const excludeProxyIds: string[] = []
       let stopAll = false
 
@@ -1677,22 +1657,6 @@ export class GatewayRouter {
         } catch (err) {
           lastError = err instanceof Error ? err : new Error(String(err))
           if (signal?.aborted) throw lastError
-          // Fast-fail Claude Code CLI on Antigravity 429: do NOT sleep, retry, or put healthy accounts on cooldown
-          if (
-            this.isEphemeralClaudeCodeAuth(auth) &&
-            account.provider === "antigravity" &&
-            err instanceof UpstreamHttpError &&
-            err.statusCode === 429
-          ) {
-            failedAttempts.push({
-              accountLabel: account.label,
-              provider: account.provider,
-              resolvedModel,
-              parsed: parseUpstreamError(err),
-            })
-            skipRemainingAntigravity = true
-            break
-          }
           retries++
           const hasMoreCandidates = i < candidates.length - 1
           const hasDifferentModelRemaining = candidates
@@ -1778,13 +1742,9 @@ export class GatewayRouter {
     }> = []
     let lastError: Error = new Error("All candidate accounts failed")
     let retries = 0
-    let skipRemainingAntigravity = false
 
     for (let i = 0; i < candidates.length; i++) {
       let { account, resolvedModel } = candidates[i]
-      if (skipRemainingAntigravity && account.provider === "antigravity") {
-        continue
-      }
       const excludeProxyIds: string[] = []
       let emittedAny = false
       let stopAll = false
@@ -2019,22 +1979,6 @@ export class GatewayRouter {
           lastError = err instanceof Error ? err : new Error(String(err))
           if (signal?.aborted) throw lastError
           if (emittedAny) throw lastError
-          // Fast-fail Claude Code CLI on Antigravity 429: do NOT sleep, retry, or put healthy accounts on cooldown
-          if (
-            this.isEphemeralClaudeCodeAuth(auth) &&
-            account.provider === "antigravity" &&
-            err instanceof UpstreamHttpError &&
-            err.statusCode === 429
-          ) {
-            failedAttempts.push({
-              accountLabel: account.label,
-              provider: account.provider,
-              resolvedModel,
-              parsed: parseUpstreamError(err),
-            })
-            skipRemainingAntigravity = true
-            break
-          }
           retries++
           // Transient mid-stream network/proxy disconnect before any content was emitted -> retry!
           const msgLower = lastError.message.toLowerCase()

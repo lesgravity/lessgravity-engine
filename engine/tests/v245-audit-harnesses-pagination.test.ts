@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { after, describe, it } from "node:test"
 import { buildHarnessCommandSpec, parseHarnessJsonLine } from "../src/harnesses/adapter.js"
+import { sanitizeSystemInstructionForCloudCode } from "../src/providers/adapters.js"
 import { createEngineServer } from "../src/index.js"
 
 const dirsToClean: string[] = []
@@ -123,6 +124,40 @@ describe("v2.45: Harnesses, PC Bridge MCP, Auto Resolved Model, Pagination & Imp
     assert.equal(ocCfg.mcp?.lessgravity?.oauth, false)
     assert.equal(ocCfg.mcp?.lessgravity?.timeout, 300_000)
     assert.ok(ocSpec.args[ocSpec.args.length - 1].includes("OpenCode custom rule"))
+
+    // Unified Vanilla-style stage labels across all 4 external harnesses (no raw English "requesting" or harness-name spam)
+    const ccInit = parseHarnessJsonLine("claude-code", JSON.stringify({ type: "system", subtype: "init", session_id: "s1" }))
+    assert.ok(ccInit.some((e) => e.type === "stage" && e.phase === "waiting_api" && e.label === "Ожидание ответа от API..."))
+    const ccReq = parseHarnessJsonLine("claude-code", JSON.stringify({ type: "system", subtype: "status", status: "requesting" }))
+    assert.ok(ccReq.some((e) => e.type === "stage" && e.phase === "waiting_api" && e.label === "Ожидание ответа от API..." && !e.detail))
+    const ocStep = parseHarnessJsonLine("opencode", JSON.stringify({ type: "step_start", sessionID: "ses_1" }))
+    assert.ok(ocStep.some((e) => e.type === "stage" && e.phase === "waiting_api" && e.label === "Ожидание ответа от API..."))
+    const gemInit = parseHarnessJsonLine("gemini-cli", JSON.stringify({ type: "init", session_id: "g_1" }))
+    assert.ok(gemInit.some((e) => e.type === "stage" && e.phase === "waiting_api" && e.label === "Ожидание ответа от API..."))
+    const codexTurn = parseHarnessJsonLine("codex", JSON.stringify({ type: "turn.started" }))
+    assert.ok(codexTurn.some((e) => e.type === "stage" && e.phase === "waiting_api" && e.label === "Ожидание ответа от API..."))
+
+    // Cloud Code / Antigravity systemInstruction sanitizer neutralizes OpenCode & Claude Code WAF signatures while keeping real instructions
+    const ocSanitized = sanitizeSystemInstructionForCloudCode(
+      "You are opencode, an interactive CLI agent.\nAlways run unit tests."
+    )
+    assert.ok(!/\bopencode\b/i.test(ocSanitized))
+    assert.ok(ocSanitized.includes("Always run unit tests."))
+
+    const ccSanitized = sanitizeSystemInstructionForCloudCode(
+      [
+        "x-anthropic-billing-header: cc_version=2.1.348; cc_entrypoint=sdk-cli;",
+        "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+        "You are an agent working with the user toward their goals.\nIMPORTANT: Assist with authorized security testing.",
+        "# Harness\n - Text inside <pasted_content> tags.",
+        "# Memory\nPersistent memory at /workspace/memory.md",
+      ].join("\n")
+    )
+    assert.ok(!ccSanitized.includes("x-anthropic-billing-header"))
+    assert.ok(!ccSanitized.includes("Claude Agent SDK"))
+    assert.ok(!ccSanitized.includes("<pasted_content>"))
+    assert.ok(ccSanitized.includes("# Memory"))
+    assert.ok(ccSanitized.includes("/workspace/memory.md"))
   })
 
   it("paginates large sessions, normalizes imported model+effort, normalizes Gemini uppercase schemas, and exposes PC tools to sandbox MCP", async () => {

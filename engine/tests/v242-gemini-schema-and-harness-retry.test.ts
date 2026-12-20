@@ -241,7 +241,7 @@ describe("v2.42 Gemini Schema Sanitization & Claude Code 429 Retry Prevention", 
         enforceSessionModel: true,
       })
 
-      // Case 2: Ephemeral Claude Code on Antigravity 429 -> 403 permission_error + x-should-retry: false
+      // Case 2: Ephemeral Claude Code on Antigravity 429 -> returns 429 + x-should-retry: false (prevents SDK retry loop)
       const resAg = await bundle.app.inject({
         method: "POST",
         url: "/v1/messages",
@@ -257,12 +257,11 @@ describe("v2.42 Gemini Schema Sanitization & Claude Code 429 Retry Prevention", 
           messages: [{ role: "user", content: "Say OK" }],
         },
       })
-      assert.equal(resAg.statusCode, 403, resAg.body)
+      assert.equal(resAg.statusCode, 429, resAg.body)
       assert.equal(resAg.headers["x-should-retry"], "false")
       const agBody = resAg.json() as { error: { type: string; message: string } }
-      assert.equal(agBody.error.type, "permission_error")
-      assert.match(agBody.error.message, /Vanilla/i)
-      assert.match(agBody.error.message, /Antigravity/i)
+      assert.equal(agBody.error.type, "rate_limit_error")
+      assert.match(agBody.error.message, /antigravity/i)
 
       // Case 3: Ephemeral Claude Code on non-Antigravity 429 -> stays 429 + x-should-retry: false
       const resOaiHarness = await bundle.app.inject({

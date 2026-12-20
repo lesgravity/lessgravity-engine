@@ -40,6 +40,7 @@ export interface MintEphemeralGatewayTokenParams {
   enforceSessionModel?: boolean
   onRouteResolved?: (info: EphemeralRouteResolvedInfo) => void
   onRequestCompleted?: (info: EphemeralRequestCompletedInfo) => void
+  onStage?: (stage: { phase: string; label: string; detail?: string }) => void
 }
 
 export interface MintedEphemeralGatewayToken {
@@ -61,6 +62,7 @@ interface EphemeralGatewayTokenEntry {
   enforceSessionModel?: boolean
   onRouteResolved?: (info: EphemeralRouteResolvedInfo) => void
   onRequestCompleted?: (info: EphemeralRequestCompletedInfo) => void
+  onStage?: (stage: { phase: string; label: string; detail?: string }) => void
 }
 
 export interface AuthContext {
@@ -80,6 +82,7 @@ export interface AuthContext {
   ephemeralEnforceModel?: boolean
   onRouteResolved?: (info: EphemeralRouteResolvedInfo) => void
   onRequestCompleted?: (info: EphemeralRequestCompletedInfo) => void
+  onStage?: (stage: { phase: string; label: string; detail?: string }) => void
 }
 
 function modelMatchesPattern(pattern: string, candidate: string): boolean {
@@ -174,6 +177,7 @@ export class AuthService {
       enforceSessionModel: Boolean(params.enforceSessionModel),
       onRouteResolved: params.onRouteResolved,
       onRequestCompleted: params.onRequestCompleted,
+      onStage: params.onStage,
     })
 
     return {
@@ -277,6 +281,7 @@ export class AuthService {
         ...(entry.enforceSessionModel ? { ephemeralEnforceModel: true } : {}),
         ...(entry.onRouteResolved ? { onRouteResolved: entry.onRouteResolved } : {}),
         ...(entry.onRequestCompleted ? { onRequestCompleted: entry.onRequestCompleted } : {}),
+        ...(entry.onStage ? { onStage: entry.onStage } : {}),
       }
     }
 

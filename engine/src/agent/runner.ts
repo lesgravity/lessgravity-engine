@@ -4334,7 +4334,8 @@ export class AgentSessionRunner {
     runId: string,
     phase: string,
     label: string,
-    detail?: string
+    detail?: string,
+    resolvedModel?: string
   ): void {
     this.bus.publish({
       type: "session.stage",
@@ -4345,6 +4346,7 @@ export class AgentSessionRunner {
         phase,
         label,
         ...(detail ? { detail } : {}),
+        ...(resolvedModel ? { resolvedModel } : {}),
       },
     })
   }
@@ -4936,7 +4938,7 @@ export class AgentSessionRunner {
     const sessionId = session.id
     const runStartedAt = Date.now()
     await this.setSessionStatus(sessionId, session.userId, "running", runId)
-    this.publishStage(session.userId, sessionId, runId, "preparing", `Запуск оболочки ${harnessId}...`)
+    this.publishStage(session.userId, sessionId, runId, "preparing", "Подготовка контекста...")
 
     if (!this.harnessDeps) {
       throw new Error("Подсистема харнессов не инициализирована на сервере Engine.")
@@ -5051,6 +5053,12 @@ export class AgentSessionRunner {
     let gatewayOutTok = 0
     let gatewayCachedTok = 0
 
+    let currentStreamPhase = ""
+    let hasSeenToolResult = false
+    const getActiveResolvedModel = () =>
+      (routeState.main || routeState.last)?.resolvedModel ||
+      (session.model && session.model !== "auto" ? session.model : undefined)
+
     const minted = authService.mintEphemeralGatewayToken({
       userId: session.userId,
       sessionId,
@@ -5060,18 +5068,40 @@ export class AgentSessionRunner {
       sessionModel: session.model || "auto",
       sessionReasoningEffort: sessionEffort,
       enforceSessionModel: true,
+      onStage: (stage) => {
+        if (stage.phase === "waiting_api" || stage.phase === "retrying") {
+          currentStreamPhase = stage.phase
+        }
+        const resolvedLabel =
+          stage.phase === "waiting_api" && hasSeenToolResult
+            ? "Анализ результатов, ожидание ответа от API..."
+            : stage.label
+        this.publishStage(
+          session.userId,
+          sessionId,
+          runId,
+          stage.phase,
+          resolvedLabel,
+          stage.detail,
+          getActiveResolvedModel()
+        )
+      },
       onRouteResolved: (info) => {
         routeState.last = info
         if (!info.isTinyProbe) {
           routeState.main = info
           const detailParts = [info.resolvedModel, info.accountLabel].filter(Boolean)
+          currentStreamPhase = "waiting_api"
           this.publishStage(
             session.userId,
             sessionId,
             runId,
             "waiting_api",
-            `Модель: ${info.resolvedModel}`,
-            detailParts.join(" · ")
+            hasSeenToolResult
+              ? "Анализ результатов, ожидание ответа от API..."
+              : "Ожидание ответа от API...",
+            detailParts.join(" · "),
+            info.resolvedModel
           )
         }
       },
@@ -5122,6 +5152,19 @@ export class AgentSessionRunner {
         : pcHintLines.join("\n")
     }
 
+    // Guard PC workingDir so Linux sandbox virtual paths (`/workspace`, `/data/workspaces/...`)
+    // are never forwarded to the user's local PC harness process.
+    const rawMetaWorkingDir =
+      typeof session.metadata?.workingDir === "string" ? session.metadata.workingDir.trim() : ""
+    const safePcWorkingDir =
+      [pcRootPath, rawMetaWorkingDir].find(
+        (candidate) =>
+          Boolean(candidate) &&
+          candidate !== "/workspace" &&
+          !candidate.startsWith("/workspace/") &&
+          !candidate.startsWith("/data/workspaces/")
+      ) || null
+
     let finishedNaturally = false
     try {
       const result = await executeHarnessTurn({
@@ -5136,7 +5179,7 @@ export class AgentSessionRunner {
         prompt: promptText,
         systemPrompt: effectiveSystemPrompt || undefined,
         sandboxPath: session.sandboxPath,
-        pcWorkingDir: pcRootPath || (typeof session.metadata?.workingDir === "string" ? session.metadata.workingDir : null),
+        pcWorkingDir: safePcWorkingDir,
         permissionMode: permMode,
         harnessSessionId: previousHarnessSessionId,
         gatewayBaseUrl,
@@ -5146,9 +5189,42 @@ export class AgentSessionRunner {
         spawnSandbox: (spec) => runJailedHarnessProcess(spec, { dataDir }),
         runOnPc: (spec) => this.pcBridge.runHarnessOnPc(session.userId, runId, spec, signal),
         onStage: (phase, label, detail) => {
-          this.publishStage(session.userId, sessionId, runId, phase, label, detail)
+          const activeModel = getActiveResolvedModel()
+          // Keep richer gateway route detail ("model · account") when harness emits bare waiting_api
+          const routeDetail =
+            phase === "waiting_api" && !detail && (routeState.main || routeState.last)
+              ? [(routeState.main || routeState.last)?.resolvedModel, (routeState.main || routeState.last)?.accountLabel]
+                  .filter(Boolean)
+                  .join(" · ")
+              : detail || (phase === "thinking" || phase === "writing" ? activeModel : undefined)
+          const normalizedLabel =
+            phase === "waiting_api" && hasSeenToolResult
+              ? "Анализ результатов, ожидание ответа от API..."
+              : label
+          this.publishStage(
+            session.userId,
+            sessionId,
+            runId,
+            phase,
+            normalizedLabel,
+            routeDetail,
+            activeModel
+          )
         },
         onThinkingDelta: (delta) => {
+          if (currentStreamPhase !== "thinking") {
+            currentStreamPhase = "thinking"
+            const activeModel = getActiveResolvedModel()
+            this.publishStage(
+              session.userId,
+              sessionId,
+              runId,
+              "thinking",
+              "Модель размышляет...",
+              activeModel,
+              activeModel
+            )
+          }
           this.bus.publish({
             type: "session.thinking",
             userId: session.userId,
@@ -5157,6 +5233,19 @@ export class AgentSessionRunner {
           })
         },
         onTextDelta: (delta) => {
+          if (currentStreamPhase !== "writing") {
+            currentStreamPhase = "writing"
+            const activeModel = getActiveResolvedModel()
+            this.publishStage(
+              session.userId,
+              sessionId,
+              runId,
+              "writing",
+              "Формирование ответа...",
+              activeModel,
+              activeModel
+            )
+          }
           this.bus.publish({
             type: "session.delta",
             userId: session.userId,
@@ -5165,6 +5254,17 @@ export class AgentSessionRunner {
           })
         },
         onToolCall: (call) => {
+          currentStreamPhase = "tool"
+          const activeModel = getActiveResolvedModel()
+          this.publishStage(
+            session.userId,
+            sessionId,
+            runId,
+            "tool",
+            `Выполняет: ${call.name}`,
+            activeModel,
+            activeModel
+          )
           this.bus.publish({
             type: "session.tool_call",
             userId: session.userId,
@@ -5173,6 +5273,18 @@ export class AgentSessionRunner {
           })
         },
         onToolResult: (res) => {
+          hasSeenToolResult = true
+          currentStreamPhase = "processing_tool"
+          const activeModel = getActiveResolvedModel()
+          this.publishStage(
+            session.userId,
+            sessionId,
+            runId,
+            "processing_tool",
+            "Анализ результатов, ожидание ответа от API...",
+            activeModel,
+            activeModel
+          )
           this.bus.publish({
             type: "session.tool_result",
             userId: session.userId,
@@ -5760,6 +5872,17 @@ export class AgentSessionRunner {
               accountId = chunk.accountId
               accountLabel = chunk.accountLabel
               proxyName = chunk.proxyName
+              this.publishStage(
+                currentSession.userId,
+                sessionId,
+                runId,
+                step > 0 ? "processing_tool" : "waiting_api",
+                step > 0
+                  ? `${rolePrefix}Анализ результатов, ожидание ответа от API...`
+                  : `${rolePrefix}Ожидание ответа от API...`,
+                [resolvedModel, accountLabel].filter(Boolean).join(" · ") || undefined,
+                resolvedModel || undefined
+              )
             } else if (chunk.type === "thinking") {
               if (currentStreamPhase !== "thinking") {
                 currentStreamPhase = "thinking"
@@ -5769,6 +5892,7 @@ export class AgentSessionRunner {
                   runId,
                   "thinking",
                   `${rolePrefix}Модель размышляет...`,
+                  resolvedModel || undefined,
                   resolvedModel || undefined
                 )
               }
@@ -5792,6 +5916,7 @@ export class AgentSessionRunner {
                   runId,
                   "writing",
                   `${rolePrefix}Формирование ответа...`,
+                  resolvedModel || undefined,
                   resolvedModel || undefined
                 )
               }

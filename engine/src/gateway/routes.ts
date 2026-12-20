@@ -216,28 +216,26 @@ function buildAnthropicGatewayErrorResponse(
   message: string
   noRetryHeader: boolean
 } {
-  const keyId = String(auth?.apiKeyId || "")
-  const isEphemeralHarness = keyId.startsWith("ephemeral:")
-  const isEphemeralClaudeCode = keyId.startsWith("ephemeral:claude-code:")
-  const isAntigravity429 =
-    isEphemeralClaudeCode && info.statusCode === 429 && /\bantigravity\b/i.test(info.message)
-
-  if (isAntigravity429) {
-    return {
-      statusCode: 403,
-      anthropicType: "permission_error",
-      noRetryHeader: true,
-      message:
-        `Google Antigravity отклонил запрос от Claude Code (HTTP 429 RESOURCE_EXHAUSTED). Серверы Antigravity блокируют системный промпт стороннего CLI Claude Code — для моделей Antigravity используйте оболочку Vanilla, либо выберите для Claude Code модель другого провайдера (Anthropic, Copilot, OpenRouter, ZCode, DeepSeek, локальный API или ключ Google AI Studio).\n\n${info.message}`,
-    }
-  }
-
+  const isEphemeralHarness = String(auth?.apiKeyId || "").startsWith("ephemeral:")
   return {
     statusCode: info.statusCode,
     anthropicType: info.anthropicType,
     noRetryHeader: isEphemeralHarness,
     message: info.message,
   }
+}
+
+function isOpenCodeInternalTitleGenRequest(
+  auth: AuthContext | undefined,
+  canonical: CanonicalChatRequest
+): boolean {
+  if (!String(auth?.apiKeyId || "").startsWith("ephemeral:opencode:")) return false
+  if (canonical.tools && canonical.tools.length > 0) return false
+  const firstSys = canonical.messages.find((m) => m.role === "system")
+  if (!firstSys || typeof firstSys.content !== "string") return false
+  return /^you are a title generator\.\s*you output only a thread title\./i.test(
+    firstSys.content.trim()
+  )
 }
 
 function parseOpenAIToolChoice(raw: unknown): CanonicalChatRequest["toolChoice"] {
@@ -1384,6 +1382,56 @@ export function registerGatewayRoutes(
       signal: ac.signal,
     }
 
+    // Fast-path OpenCode's throwaway internal title-generator call: Lessgravity manages session titles
+    // natively, so short-circuiting this avoids concurrent rate-limit collisions and saves quota.
+    if (isOpenCodeInternalTitleGenRequest(req.auth, canonical)) {
+      cleanupAbort()
+      const created = Math.floor(Date.now() / 1000)
+      const synthId = generateId("chatcmpl")
+      if (canonical.stream) {
+        beginRawStream(reply, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        })
+        reply.raw.write(
+          `data: ${JSON.stringify({
+            id: synthId,
+            object: "chat.completion.chunk",
+            created,
+            model,
+            choices: [{ index: 0, delta: { role: "assistant", content: "Session" }, finish_reason: null }],
+          })}\n\n`
+        )
+        reply.raw.write(
+          `data: ${JSON.stringify({
+            id: synthId,
+            object: "chat.completion.chunk",
+            created,
+            model,
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          })}\n\n`
+        )
+        reply.raw.write("data: [DONE]\n\n")
+        reply.raw.end()
+        return
+      }
+      return {
+        id: synthId,
+        object: "chat.completion",
+        created,
+        model,
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content: "Session" },
+            finish_reason: "stop",
+          },
+        ],
+        usage: { prompt_tokens: 0, completion_tokens: 1, total_tokens: 1 },
+      }
+    }
+
     if (canonical.stream) {
       const created = Math.floor(Date.now() / 1000)
       let id = generateId("chatcmpl")
@@ -1420,7 +1468,7 @@ export function registerGatewayRoutes(
       }
 
       try {
-        for await (const chunk of router.dispatchChatStream(req.auth!, canonical, "openai", ac.signal)) {
+        for await (const chunk of router.dispatchChatStream(req.auth!, canonical, "openai", ac.signal, req.auth?.onStage)) {
           if (chunk.type === "meta") {
             id = chunk.id
             resolvedModel = chunk.resolvedModel
@@ -1541,6 +1589,9 @@ export function registerGatewayRoutes(
         }
         const info = inferHttpError(err)
         if (!streamStarted) {
+          if (String(req.auth?.apiKeyId || "").startsWith("ephemeral:")) {
+            reply.header("x-should-retry", "false")
+          }
           return reply.code(info.statusCode).send({
             error: { message: info.message, type: info.openaiType },
           })
@@ -1607,6 +1658,9 @@ export function registerGatewayRoutes(
         return
       }
       const info = inferHttpError(err)
+      if (String(req.auth?.apiKeyId || "").startsWith("ephemeral:")) {
+        reply.header("x-should-retry", "false")
+      }
       return reply.code(info.statusCode).send({
         error: { message: info.message, type: info.openaiType },
       })
@@ -1658,6 +1712,56 @@ export function registerGatewayRoutes(
       ),
       stream: Boolean(body.stream),
       signal: ac.signal,
+    }
+
+    // Fast-path OpenCode's throwaway internal title-generator call: Lessgravity manages session titles
+    // natively, so short-circuiting this avoids concurrent rate-limit collisions and saves quota.
+    if (isOpenCodeInternalTitleGenRequest(req.auth, canonical)) {
+      cleanupAbort()
+      const created = Math.floor(Date.now() / 1000)
+      const synthId = generateId("chatcmpl")
+      if (canonical.stream) {
+        beginRawStream(reply, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        })
+        reply.raw.write(
+          `data: ${JSON.stringify({
+            id: synthId,
+            object: "chat.completion.chunk",
+            created,
+            model,
+            choices: [{ index: 0, delta: { role: "assistant", content: "Session" }, finish_reason: null }],
+          })}\n\n`
+        )
+        reply.raw.write(
+          `data: ${JSON.stringify({
+            id: synthId,
+            object: "chat.completion.chunk",
+            created,
+            model,
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          })}\n\n`
+        )
+        reply.raw.write("data: [DONE]\n\n")
+        reply.raw.end()
+        return
+      }
+      return {
+        id: synthId,
+        object: "chat.completion",
+        created,
+        model,
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content: "Session" },
+            finish_reason: "stop",
+          },
+        ],
+        usage: { prompt_tokens: 0, completion_tokens: 1, total_tokens: 1 },
+      }
     }
 
     if (canonical.stream) {
@@ -1832,7 +1936,7 @@ export function registerGatewayRoutes(
       }
 
       try {
-        for await (const chunk of router.dispatchChatStream(req.auth!, canonical, "openai_responses", ac.signal)) {
+        for await (const chunk of router.dispatchChatStream(req.auth!, canonical, "openai_responses", ac.signal, req.auth?.onStage)) {
           if (chunk.type === "meta") {
             if (chunk.id.startsWith("resp_")) responseId = chunk.id
             resolvedModel = chunk.resolvedModel
@@ -1989,6 +2093,9 @@ export function registerGatewayRoutes(
         }
         const info = inferHttpError(err)
         if (!streamStarted) {
+          if (String(req.auth?.apiKeyId || "").startsWith("ephemeral:")) {
+            reply.header("x-should-retry", "false")
+          }
           return reply.code(info.statusCode).send({
             error: { message: info.message, type: info.openaiType },
           })
@@ -2076,6 +2183,9 @@ export function registerGatewayRoutes(
         return
       }
       const info = inferHttpError(err)
+      if (String(req.auth?.apiKeyId || "").startsWith("ephemeral:")) {
+        reply.header("x-should-retry", "false")
+      }
       return reply.code(info.statusCode).send({
         error: { message: info.message, type: info.openaiType },
       })
@@ -2174,6 +2284,56 @@ export function registerGatewayRoutes(
       signal: ac.signal,
     }
 
+    // Fast-path OpenCode's throwaway internal title-generator call: Lessgravity manages session titles
+    // natively, so short-circuiting this avoids concurrent rate-limit collisions and saves quota.
+    if (isOpenCodeInternalTitleGenRequest(req.auth, canonical)) {
+      cleanupAbort()
+      const created = Math.floor(Date.now() / 1000)
+      const synthId = generateId("chatcmpl")
+      if (canonical.stream) {
+        beginRawStream(reply, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        })
+        reply.raw.write(
+          `data: ${JSON.stringify({
+            id: synthId,
+            object: "chat.completion.chunk",
+            created,
+            model,
+            choices: [{ index: 0, delta: { role: "assistant", content: "Session" }, finish_reason: null }],
+          })}\n\n`
+        )
+        reply.raw.write(
+          `data: ${JSON.stringify({
+            id: synthId,
+            object: "chat.completion.chunk",
+            created,
+            model,
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          })}\n\n`
+        )
+        reply.raw.write("data: [DONE]\n\n")
+        reply.raw.end()
+        return
+      }
+      return {
+        id: synthId,
+        object: "chat.completion",
+        created,
+        model,
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content: "Session" },
+            finish_reason: "stop",
+          },
+        ],
+        usage: { prompt_tokens: 0, completion_tokens: 1, total_tokens: 1 },
+      }
+    }
+
     if (canonical.stream) {
       let msgId = generateId("msg")
       let resolvedModel = model
@@ -2244,7 +2404,7 @@ export function registerGatewayRoutes(
       }
 
       try {
-        for await (const chunk of router.dispatchChatStream(req.auth!, canonical, "anthropic", ac.signal)) {
+        for await (const chunk of router.dispatchChatStream(req.auth!, canonical, "anthropic", ac.signal, req.auth?.onStage)) {
           if (chunk.type === "meta") {
             msgId = chunk.id.startsWith("msg_") ? chunk.id : generateId("msg")
             resolvedModel = chunk.resolvedModel
@@ -2657,7 +2817,7 @@ export function registerGatewayRoutes(
       }
 
       try {
-        for await (const chunk of router.dispatchChatStream(req.auth!, canonical, "gemini", ac.signal)) {
+        for await (const chunk of router.dispatchChatStream(req.auth!, canonical, "gemini", ac.signal, req.auth?.onStage)) {
           if (chunk.type === "meta") {
             resolvedModel = chunk.resolvedModel
             continue
