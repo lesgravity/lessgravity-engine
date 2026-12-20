@@ -14,6 +14,7 @@ import { executePluginHooks } from "../plugins/hooks-runner.js"
 import type { PluginManager } from "../plugins/manager.js"
 import { PluginMcpRuntime } from "../plugins/mcp-client.js"
 import type { InstalledPlugin } from "../plugins/types.js"
+import { canonicalModelKey, parseEffortVariant } from "../providers/antigravity-client.js"
 import { isSubscriptionBilling, parseProviderModelRef } from "../providers/catalog.js"
 import { looksLikeSimpleChat, type OrchestratorStage } from "../providers/orchestrator.js"
 import { pricingRegistry, resolveEffectiveContextWindow } from "../providers/pricing.js"
@@ -36,7 +37,12 @@ import type {
   SessionPlanStepStatus,
   SubagentToolPreset,
 } from "../providers/types.js"
-import type { AuthContext, AuthService } from "../security/auth.js"
+import type {
+  AuthContext,
+  AuthService,
+  EphemeralRequestCompletedInfo,
+  EphemeralRouteResolvedInfo,
+} from "../security/auth.js"
 import { generateId } from "../security/crypto.js"
 import {
   buildSummarizerMessages,
@@ -244,7 +250,7 @@ export interface RichExternalSessionImportItem {
   gitBranch?: string
   reasoningEffort?: string
   permissionMode?: PcPermissionMode
-  plan?: SessionPlan
+  plan?: SessionPlan | null
   customSubagents?: CustomSubagentDef[]
   subagents?: Array<Partial<SubagentRunRecord> & { name?: string }>
   subagentMessages?: Array<Partial<SubagentPeerMessage>>
@@ -2592,6 +2598,108 @@ export class AgentSessionRunner {
   }
 
   /**
+   * Loads a bounded window of messages for fast rendering of large chats (thousands of turns).
+   * Automatically snaps the start of the window backwards (up to 30 rows) onto a `user` message
+   * boundary so an AgentTurn is never sliced mid-turn.
+   */
+  async listMessagesPage(
+    sessionId: string,
+    opts: { limit?: number; beforeSeq?: number } = {}
+  ): Promise<{
+    messages: SessionMessageRecord[]
+    totalMessages: number
+    hasMoreMessages: boolean
+    oldestSeq: number | null
+  }> {
+    const limit = Math.max(10, Math.min(1000, Math.round(Number(opts.limit) || 160)))
+    const countRow = await this.database.queryOne<{ cnt: number }>(
+      "SELECT COUNT(*) AS cnt FROM session_messages WHERE session_id = ?",
+      [sessionId]
+    )
+    const totalMessages = Number(countRow?.cnt || 0)
+    if (totalMessages === 0) {
+      return { messages: [], totalMessages: 0, hasMoreMessages: false, oldestSeq: null }
+    }
+
+    const beforeSeq =
+      typeof opts.beforeSeq === "number" && Number.isFinite(opts.beforeSeq) && opts.beforeSeq > 0
+        ? Math.floor(opts.beforeSeq)
+        : null
+
+    const rows = beforeSeq
+      ? await this.database.query<Record<string, unknown>>(
+          `SELECT * FROM (
+             SELECT * FROM session_messages
+             WHERE session_id = ? AND seq < ?
+             ORDER BY seq DESC
+             LIMIT ?
+           ) sub ORDER BY seq ASC`,
+          [sessionId, beforeSeq, limit]
+        )
+      : await this.database.query<Record<string, unknown>>(
+          `SELECT * FROM (
+             SELECT * FROM session_messages
+             WHERE session_id = ?
+             ORDER BY seq DESC
+             LIMIT ?
+           ) sub ORDER BY seq ASC`,
+          [sessionId, limit]
+        )
+
+    let messages = rows.map((r) => this.mapMessageRow(r))
+    if (messages.length > 0 && messages[0].role !== "user" && messages[0].seq > 1) {
+      // Snap cleanly back to the nearest preceding user message (within 30 rows) so the first rendered turn is whole
+      const boundary = await this.database.queryOne<{ seq: number }>(
+        `SELECT seq FROM session_messages
+         WHERE session_id = ? AND seq < ? AND seq >= ? AND role = 'user'
+         ORDER BY seq DESC LIMIT 1`,
+        [sessionId, messages[0].seq, Math.max(1, messages[0].seq - 30)]
+      )
+      if (boundary && Number(boundary.seq) > 0 && Number(boundary.seq) < messages[0].seq) {
+        const prefixRows = await this.database.query<Record<string, unknown>>(
+          "SELECT * FROM session_messages WHERE session_id = ? AND seq >= ? AND seq < ? ORDER BY seq ASC",
+          [sessionId, Number(boundary.seq), messages[0].seq]
+        )
+        messages = [...prefixRows.map((r) => this.mapMessageRow(r)), ...messages]
+      }
+    }
+
+    const oldestSeq = messages.length > 0 ? messages[0].seq : null
+    let hasMoreMessages = false
+    if (oldestSeq !== null && oldestSeq > 1) {
+      const olderRow = await this.database.queryOne<{ cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM session_messages WHERE session_id = ? AND seq < ?",
+        [sessionId, oldestSeq]
+      )
+      hasMoreMessages = Number(olderRow?.cnt || 0) > 0
+    }
+    return { messages, totalMessages, hasMoreMessages, oldestSeq }
+  }
+
+  /**
+   * Lightweight aggregate of session token & cost totals reading ONLY `usage_json` (skipping large content/attachments).
+   */
+  async getSessionUsageTotals(sessionId: string): Promise<{ tokens: number; costUsd: number }> {
+    const rows = await this.database.query<{ usage_json: string | null }>(
+      "SELECT usage_json FROM session_messages WHERE session_id = ? AND role = 'assistant' AND usage_json IS NOT NULL AND usage_json != '{}'",
+      [sessionId]
+    )
+    let tokens = 0
+    let costUsd = 0
+    for (const r of rows) {
+      if (!r.usage_json) continue
+      try {
+        const u = JSON.parse(r.usage_json) as Record<string, unknown>
+        tokens += Number(u.inputTokens || 0) + Number(u.outputTokens || 0)
+        costUsd += Number(u.costUsd || 0)
+      } catch {
+        // skip malformed usage json
+      }
+    }
+    return { tokens, costUsd }
+  }
+
+  /**
    * Aggregated "spent resources" view for a session: tokens, estimated cost, models/providers,
    * tool activity, latency and timing. Built from the per-message usage stored in session_messages.
    */
@@ -4366,10 +4474,11 @@ export class AgentSessionRunner {
   async getContextStatus(
     auth: AuthContext,
     session: SessionRecord,
-    preloaded?: SessionMessageRecord[]
+    preloaded?: SessionMessageRecord[],
+    totalMessagesOverride?: number
   ): Promise<SessionContextStatus> {
-    const messages = preloaded || (await this.listMessages(session.id))
     const compaction = this.readCompaction(session)
+    const messages = preloaded || (await this.listMessages(session.id))
     const view = this.buildContextView(session, messages)
     const isLocalModel = await this.isLocalOnlyModel(auth, session.model)
     const settings = this.database.getSettings()
@@ -4408,7 +4517,16 @@ export class AgentSessionRunner {
       .reverse()
       .find((m) => m.role === "assistant" && Number(m.usage?.inputTokens || 0) > 0)
     const lastRequestInputTokens = lastRequest ? Number(lastRequest.usage.inputTokens) : null
-    const coveredMessages = messages.filter((m) => compaction && m.seq <= compaction.upToSeq).length
+    const effectiveTotal =
+      typeof totalMessagesOverride === "number" && totalMessagesOverride >= messages.length
+        ? totalMessagesOverride
+        : messages.length
+    const coveredMessages = compaction
+      ? Math.max(
+          messages.filter((m) => m.seq <= compaction.upToSeq).length,
+          Math.max(0, effectiveTotal - view.messages.length)
+        )
+      : 0
     // Check compaction eligibility strictly on UNCOMPACTED messages currently in prompt!
     const canCompact = Boolean(
       selectCompactionBoundary(view.messages, {
@@ -4430,7 +4548,7 @@ export class AgentSessionRunner {
       summaryTokens,
       historyTokens,
       lastRequestInputTokens,
-      messagesTotal: messages.length,
+      messagesTotal: effectiveTotal,
       messagesInPrompt: view.messages.length,
       compactedMessages: coveredMessages,
       autoCompactEnabled: effectiveAgent.autoCompactEnabled,
@@ -4699,6 +4817,9 @@ export class AgentSessionRunner {
       settings.allowPcBridge &&
       auth.quotas.canUsePcBridge
 
+    const effectiveTarget: HarnessExecutionTarget =
+      auth.ephemeralTarget ?? (session.metadata?.harnessTarget === "pc" ? "pc" : "sandbox")
+
     const defs: CanonicalToolDefinition[] = [
       ...SESSION_TEMP_TOOLS,
       ...DELEGATION_TOOLS,
@@ -4709,6 +4830,12 @@ export class AgentSessionRunner {
     }
     if (pcOnline) {
       defs.push(...FOLLOWG_SYNC_TOOLS)
+      // When a harness runs inside Engine's isolated Linux sandbox, expose PC_BRIDGE_TOOLS over MCP
+      // so the harness can read/edit files and run commands on the user's PC through PC Bridge
+      // without needing the harness binary installed on the user's PC at all!
+      if (effectiveTarget === "sandbox") {
+        defs.push(...PC_BRIDGE_TOOLS)
+      }
     }
     const seen = new Set<string>()
     const out: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> = []
@@ -4758,6 +4885,11 @@ export class AgentSessionRunner {
     }
     const runId = this.activeRunIds.get(sessionId) || generateId("mcp")
     const toolCallId = generateId("mcptc")
+    const runSignal = this.activeAbortControllers.get(sessionId)?.signal
+    const combinedSignal =
+      signal && runSignal && signal !== runSignal && typeof AbortSignal.any === "function"
+        ? AbortSignal.any([signal, runSignal])
+        : signal ?? runSignal
     try {
       const result = await this.executeToolCall(
         auth,
@@ -4766,7 +4898,7 @@ export class AgentSessionRunner {
         toolCallId,
         toolName,
         args && typeof args === "object" ? args : {},
-        signal,
+        combinedSignal,
         { parentModel: session.model }
       )
       const isErr = Boolean(
@@ -4906,20 +5038,89 @@ export class AgentSessionRunner {
       typeof session.metadata?.reasoningEffort === "string" && session.metadata.reasoningEffort.trim()
         ? session.metadata.reasoningEffort.trim()
         : undefined
+    const routeState: {
+      last: EphemeralRouteResolvedInfo | null
+      main: EphemeralRouteResolvedInfo | null
+    } = { last: null, main: null }
+    let gatewayCostUsd = 0
+    let gatewayCostNative = 0
+    let gatewayCostCurrency = "USD"
+    let gatewayCostSource: EphemeralRequestCompletedInfo["costSource"] | undefined
+    let gatewayBillingMode: "subscription" | "per_token" | undefined
+    let gatewayInTok = 0
+    let gatewayOutTok = 0
+    let gatewayCachedTok = 0
+
     const minted = authService.mintEphemeralGatewayToken({
       userId: session.userId,
       sessionId,
       harnessId,
+      executionTarget: target,
       ttlMs: 120 * 60 * 1000,
       sessionModel: session.model || "auto",
       sessionReasoningEffort: sessionEffort,
       enforceSessionModel: true,
+      onRouteResolved: (info) => {
+        routeState.last = info
+        if (!info.isTinyProbe) {
+          routeState.main = info
+          const detailParts = [info.resolvedModel, info.accountLabel].filter(Boolean)
+          this.publishStage(
+            session.userId,
+            sessionId,
+            runId,
+            "waiting_api",
+            `Модель: ${info.resolvedModel}`,
+            detailParts.join(" · ")
+          )
+        }
+      },
+      onRequestCompleted: (info) => {
+        routeState.last = info
+        if (!info.isTinyProbe) routeState.main = info
+        gatewayInTok += Number(info.usage?.inputTokens || 0)
+        gatewayOutTok += Number(info.usage?.outputTokens || 0)
+        gatewayCachedTok += Number(info.usage?.cachedTokens || 0)
+        if (info.costUsd > 0) gatewayCostUsd += info.costUsd
+        if (info.costNative > 0) {
+          gatewayCostNative += info.costNative
+          gatewayCostCurrency = info.costCurrency || gatewayCostCurrency
+        }
+        if (info.costSource) gatewayCostSource = info.costSource
+        if (info.billingMode === "per_token" || !gatewayBillingMode) {
+          gatewayBillingMode = info.billingMode
+        }
+      },
     })
     const localGateway = `http://127.0.0.1:${enginePort || 8787}`
     const gatewayBaseUrl =
       target === "pc"
         ? this.pcBridge.getEngineOriginForUser(session.userId) || localGateway
         : localGateway
+
+    // When running in Engine Sandbox while user's PC Bridge is online, inform the external harness
+    // that it can access the user's local PC via Lessgravity's `pc_*` MCP tools!
+    const settings = this.database.getSettings()
+    const canBridgePcFromSandbox =
+      target === "sandbox" &&
+      pcOnline &&
+      settings.allowPcBridge &&
+      auth.quotas.canUsePcBridge
+    let effectiveSystemPrompt = session.systemPrompt?.trim() || ""
+    if (canBridgePcFromSandbox) {
+      const pcClient = this.pcBridge.getClientsForUser(session.userId)[0]
+      const pcHintLines = [
+        "[Lessgravity Sandbox + PC Bridge Context]",
+        "You are executing inside the isolated Linux server sandbox (`/workspace`).",
+        `The user's local PC is ONLINE via Lessgravity PC Bridge${pcClient?.platform ? ` (${pcClient.platform})` : ""}${pcClient?.homeDir ? `, home: ${pcClient.homeDir}` : ""}.`,
+        ...(pcRootPath ? [`Active PC project root: ${pcRootPath}`] : []),
+        `PC permission mode: ${permMode}.`,
+        "To inspect, edit, or execute commands on the user's PC, ALWAYS use the `lessgravity` MCP tools (`pc_list_dir`, `pc_read_file`, `pc_read_files`, `pc_file_outline`, `pc_grep`, `pc_glob`, `pc_write_file`, `pc_edit_file`, `pc_apply_patch`, `pc_delete_file`, `pc_run_command`, `pc_copy_to_sandbox`, `terminal_open` with `target=\"pc\"`) — never search for host PC paths inside `/workspace`.",
+      ]
+      effectiveSystemPrompt = effectiveSystemPrompt
+        ? `${effectiveSystemPrompt}\n\n${pcHintLines.join("\n")}`
+        : pcHintLines.join("\n")
+    }
 
     let finishedNaturally = false
     try {
@@ -4933,7 +5134,7 @@ export class AgentSessionRunner {
         reasoningEffort:
           typeof session.metadata?.reasoningEffort === "string" ? session.metadata.reasoningEffort : null,
         prompt: promptText,
-        systemPrompt: session.systemPrompt || undefined,
+        systemPrompt: effectiveSystemPrompt || undefined,
         sandboxPath: session.sandboxPath,
         pcWorkingDir: pcRootPath || (typeof session.metadata?.workingDir === "string" ? session.metadata.workingDir : null),
         permissionMode: permMode,
@@ -4994,6 +5195,29 @@ export class AgentSessionRunner {
           throw new Error(result.error!)
         }
 
+        const resolvedRoute = routeState.main || routeState.last
+        const resolvedModelName = resolvedRoute?.resolvedModel || session.model
+        const resolvedAccountId = resolvedRoute?.accountId || ""
+        const totalDurationMs = Date.now() - runStartedAt
+        const effectiveUsage = {
+          inputTokens: result.usage.inputTokens > 0 ? result.usage.inputTokens : gatewayInTok,
+          outputTokens: result.usage.outputTokens > 0 ? result.usage.outputTokens : gatewayOutTok,
+          cachedTokens:
+            (result.usage.cachedTokens || 0) > 0 ? result.usage.cachedTokens || 0 : gatewayCachedTok,
+          ...(resolvedRoute?.provider ? { provider: resolvedRoute.provider } : {}),
+          ...(resolvedRoute?.accountLabel ? { accountLabel: resolvedRoute.accountLabel } : {}),
+          ...(resolvedRoute?.proxyName ? { proxyName: resolvedRoute.proxyName } : {}),
+          ...(sessionEffort ? { reasoningEffort: sessionEffort } : {}),
+          ...(gatewayCostUsd > 0 ? { costUsd: gatewayCostUsd } : {}),
+          ...(gatewayCostNative > 0 ? { costNative: gatewayCostNative, costCurrency: gatewayCostCurrency } : {}),
+          ...(gatewayCostSource ? { costSource: gatewayCostSource } : {}),
+          ...(gatewayBillingMode ? { billingMode: gatewayBillingMode } : {}),
+          turnDurationMs: totalDurationMs,
+          durationMs: totalDurationMs,
+          harnessId,
+          harnessTarget: target,
+        }
+
         const mappedToolCalls: CanonicalToolCall[] = result.toolCalls.map((tc) => ({
           id: tc.id,
           name: tc.name,
@@ -5001,6 +5225,7 @@ export class AgentSessionRunner {
         }))
 
         if (mappedToolCalls.length > 0) {
+          // Do NOT duplicate tokens/cost/duration on the intermediate tool-call record (avoids 2x counts in timeline!)
           await this.appendMessage({
             sessionId,
             userId: session.userId,
@@ -5008,10 +5233,12 @@ export class AgentSessionRunner {
             content: "",
             thinking: result.thinking || "",
             toolCalls: mappedToolCalls,
-            model: session.model,
+            model: resolvedModelName,
+            accountId: resolvedAccountId,
             usage: {
-              ...result.usage,
-              durationMs: Date.now() - runStartedAt,
+              ...(resolvedRoute?.provider ? { provider: resolvedRoute.provider } : {}),
+              ...(resolvedRoute?.accountLabel ? { accountLabel: resolvedRoute.accountLabel } : {}),
+              ...(sessionEffort ? { reasoningEffort: sessionEffort } : {}),
               harnessId,
               harnessTarget: target,
             },
@@ -5051,12 +5278,10 @@ export class AgentSessionRunner {
               ? "(Выполнение завершено)"
               : "(Оболочка завершила выполнение без текстового ответа)"),
           thinking: mappedToolCalls.length === 0 ? result.thinking || "" : "",
-          model: session.model,
+          model: resolvedModelName,
+          accountId: resolvedAccountId,
           usage: {
-            ...result.usage,
-            durationMs: Date.now() - runStartedAt,
-            harnessId,
-            harnessTarget: target,
+            ...effectiveUsage,
             ...(isErrorOnlyReply ? { isError: true, error: true } : {}),
           },
         })
@@ -5067,8 +5292,21 @@ export class AgentSessionRunner {
       minted.revoke()
     }
 
+    await this.finalizeRunAndDrainQueue(auth, session, runId, signal, runStartedAt, finishedNaturally)
+  }
+
+  private async finalizeRunAndDrainQueue(
+    auth: AuthContext,
+    session: SessionRecord,
+    runId: string,
+    signal: AbortSignal,
+    runStartedAt: number,
+    finishedNaturally: boolean
+  ): Promise<void> {
+    const sessionId = session.id
     const stillActiveOwner = this.isRunActive(sessionId, runId)
     let nextQueuedItem: QueuedSessionMessage | null = null
+
     if (stillActiveOwner) {
       if (signal.aborted) {
         await this.patchSessionMetadata(sessionId, {
@@ -6086,59 +6324,7 @@ export class AgentSessionRunner {
       }).catch(() => {})
     }
 
-    // Only the run that still owns this session may write the final state: a newer run
-    // (started right after a stop / new message) must never be clobbered by a stale one.
-    const stillActiveOwner = this.isRunActive(sessionId, runId)
-    let nextQueuedItem: QueuedSessionMessage | null = null
-
-    if (stillActiveOwner) {
-      if (signal.aborted) {
-        await this.patchSessionMetadata(sessionId, {
-          interrupted: { reason: "stopped", at: new Date().toISOString() },
-        })
-      } else if (finishedNaturally) {
-        await this.patchSessionMetadata(sessionId, { interrupted: null })
-        const pendingQueue = await this.getQueuedMessages(sessionId)
-        if (pendingQueue.length > 0) {
-          nextQueuedItem = pendingQueue[0]
-          await this.saveQueuedMessages(sessionId, pendingQueue.slice(1))
-        }
-      }
-
-      if (!nextQueuedItem) {
-        const latestSess = (await this.getSession(sessionId)) || session
-        await this.setSessionStatus(sessionId, session.userId, "idle", null, {
-          reason: signal.aborted ? "stopped" : "completed",
-          sessionTitle: latestSess.title,
-          durationMs: Date.now() - runStartedAt,
-        })
-      }
-    }
-    try {
-      const latest = (await this.getSession(sessionId)) || session
-      this.publishContextStatus(session.userId, sessionId, await this.getContextStatus(auth, latest))
-    } catch {
-      // non-fatal
-    }
-    this.releaseRun(sessionId, runId)
-
-    // Seamlessly start the next queued Pull Message turn (re-queuing safely if dispatch throws!)
-    if (nextQueuedItem) {
-      try {
-        const latest = (await this.getSession(sessionId)) || session
-        await this.dispatchPromptImmediately(auth, latest, {
-          content: nextQueuedItem.content,
-          storedAttachments: nextQueuedItem.attachments,
-          model: nextQueuedItem.model,
-          permissionMode: nextQueuedItem.permissionMode,
-          reasoningEffort: nextQueuedItem.reasoningEffort,
-        })
-      } catch {
-        const currentQueue = await this.getQueuedMessages(sessionId).catch(() => [])
-        await this.saveQueuedMessages(sessionId, [nextQueuedItem, ...currentQueue]).catch(() => {})
-        await this.setSessionStatus(sessionId, session.userId, "idle", null).catch(() => {})
-      }
-    }
+    await this.finalizeRunAndDrainQueue(auth, session, runId, signal, runStartedAt, finishedNaturally)
   }
 
   private async executeToolCall(
@@ -7240,7 +7426,18 @@ export class AgentSessionRunner {
       }
 
       const permMode = (session.metadata?.permissionMode as PcPermissionMode | undefined) || "ask_always"
-      if (permMode !== "full_access") {
+      const isSmartReadOnly =
+        permMode === "ask_smart" &&
+        (name === "pc_list_dir" ||
+          name === "pc_read_file" ||
+          name === "pc_read_files" ||
+          name === "pc_file_outline" ||
+          name === "pc_grep" ||
+          name === "pc_glob" ||
+          name === "pc_copy_to_sandbox" ||
+          (name === "pc_http_probe" &&
+            (!effectiveArgs.method || /^(?:GET|HEAD)$/i.test(String(effectiveArgs.method)))))
+      if (permMode !== "full_access" && !isSmartReadOnly) {
         await this.setSessionStatus(session.id, session.userId, "awaiting_pc_approval", runId)
       }
       const rpcTimeoutMs =
@@ -8546,6 +8743,13 @@ export class AgentSessionRunner {
         `${item.sourceApp} (${createdAt.slice(0, 10)})`
       const migratedDir = (item.migratedAppDataDir || "").trim()
       const runtime = item.runtime ? normalizeHarnessId(item.runtime) : "vanilla"
+      const lastMsgModel = Array.isArray(item.messages)
+        ? [...item.messages].reverse().find((m) => typeof m.model === "string" && m.model.trim())?.model
+        : undefined
+      const normSessionModel = this.normalizeImportedModelAndEffort(
+        item.model?.trim() || lastMsgModel || existingSess?.model || "auto",
+        item.reasoningEffort
+      )
       const sanitizedPlan = this.sanitizeImportedPlan(item.plan)
       const sanitizedCustomSubs = this.sanitizeImportedCustomSubagents(item.customSubagents)
       const permMode: PcPermissionMode | undefined =
@@ -8567,12 +8771,14 @@ export class AgentSessionRunner {
         ...(typeof item.harnessSessionId === "string" && item.harnessSessionId.trim()
           ? { harnessSessionId: item.harnessSessionId.trim() }
           : {}),
-        ...(typeof item.reasoningEffort === "string" && item.reasoningEffort.trim()
-          ? { reasoningEffort: item.reasoningEffort.trim() }
-          : {}),
+        ...(normSessionModel.effort ? { reasoningEffort: normSessionModel.effort } : {}),
         ...(permMode ? { permissionMode: permMode } : {}),
         ...(sanitizedPlan ? { plan: sanitizedPlan } : {}),
         ...(sanitizedCustomSubs ? { customSubagents: sanitizedCustomSubs } : {}),
+      }
+      // On re-import overwrite, clear any stale unfinished plan when explicitly cleared (`plan: null`)
+      if (isOverwrite && "plan" in item && item.plan === null && "plan" in metadata) {
+        delete metadata.plan
       }
 
       if (existingSess) {
@@ -8585,7 +8791,7 @@ export class AgentSessionRunner {
           [
             projectId,
             title,
-            item.model?.trim() || existingSess.model || "auto",
+            normSessionModel.model || existingSess.model || "auto",
             runtime,
             typeof item.systemPrompt === "string" ? item.systemPrompt : existingSess.systemPrompt || "",
             sandboxPath,
@@ -8607,7 +8813,7 @@ export class AgentSessionRunner {
             auth.userId,
             projectId,
             title,
-            item.model?.trim() || "auto",
+            normSessionModel.model || "auto",
             runtime,
             typeof item.systemPrompt === "string" ? item.systemPrompt : "",
             sandboxPath,
@@ -8645,7 +8851,7 @@ export class AgentSessionRunner {
 
       const written = await this.writeImportedFilesAndMessages(id, sandboxPath, {
         defaultCreatedAt: createdAt,
-        defaultModel: item.model?.trim() || existingSess?.model || "auto",
+        defaultModel: normSessionModel.model || existingSess?.model || "auto",
         sourceApp: item.sourceApp,
         importedFiles: item.importedFiles,
         importedTempFiles: item.importedTempFiles,
@@ -8683,6 +8889,40 @@ export class AgentSessionRunner {
       importedFiles: importedFilesCount,
       sessionIds,
     }
+  }
+
+  /**
+   * Normalizes imported external model IDs into Lessgravity's canonical base model + reasoningEffort pair
+   * (e.g. `gemini-4-neon-xhigh` → `{ model: "gemini-4-neon", effort: "xhigh" }`,
+   * `claude-sonnet-5-5-high` → `{ model: "claude-sonnet-5.5", effort: "high" }`).
+   */
+  private normalizeImportedModelAndEffort(
+    rawModel: string | null | undefined,
+    explicitEffort?: string | null
+  ): { model: string; effort?: string } {
+    const cleaned = String(rawModel || "").trim()
+    const cleanExplicitEffort =
+      typeof explicitEffort === "string" && explicitEffort.trim()
+        ? explicitEffort.trim().toLowerCase()
+        : undefined
+    if (!cleaned || cleaned.toLowerCase() === "auto") {
+      return {
+        model: cleaned || "auto",
+        ...(cleanExplicitEffort ? { effort: cleanExplicitEffort } : {}),
+      }
+    }
+    const ref = parseProviderModelRef(cleaned)
+    const unprefixed = ref.provider
+      ? ref.model
+      : cleaned.replace(/^(?:copilot|github-copilot|antigravity|google|vertex|anthropic|openai)\//i, "")
+    let { baseId, effort } = parseEffortVariant(unprefixed)
+    if (!effort && /-thinking$/i.test(baseId)) {
+      baseId = baseId.replace(/-thinking$/i, "")
+      effort = "high"
+    }
+    const canonical = canonicalModelKey(baseId) || baseId
+    const finalEffort = cleanExplicitEffort || effort || undefined
+    return { model: canonical, ...(finalEffort ? { effort: finalEffort } : {}) }
   }
 
   private inferProviderName(model: string, sourceApp = ""): string {
@@ -8926,8 +9166,21 @@ export class AgentSessionRunner {
       seq++
       const msgId = generateId("msg")
       const role = m.role === "assistant" || m.role === "system" || m.role === "tool" ? m.role : "user"
+      const normMsgModel = m.model ? this.normalizeImportedModelAndEffort(m.model) : null
+      const msgForUsage = normMsgModel
+        ? {
+            ...m,
+            model: normMsgModel.model,
+            usage: {
+              ...(m.usage && typeof m.usage === "object" ? m.usage : {}),
+              ...(normMsgModel.effort && !(m.usage as Record<string, unknown> | undefined)?.reasoningEffort
+                ? { reasoningEffort: normMsgModel.effort }
+                : {}),
+            },
+          }
+        : m
       const enriched = this.normalizeImportedUsage(
-        m,
+        msgForUsage,
         role,
         opts.sourceApp,
         opts.defaultModel,
@@ -8947,7 +9200,7 @@ export class AgentSessionRunner {
         validToolCalls.length > 0 ? JSON.stringify(validToolCalls) : null,
         m.toolCallId || null,
         m.toolName || null,
-        m.model || "",
+        normMsgModel ? normMsgModel.model : m.model || "",
         JSON.stringify(enriched.usageObj),
         JSON.stringify(storedAttachments),
         m.createdAt || opts.defaultCreatedAt,

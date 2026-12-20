@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
+import { createRequestAbortController } from "./http-utils.js"
 import { UpstreamHttpError } from "../providers/adapters.js"
 import type { GatewayRouter } from "../providers/router.js"
 import type {
@@ -64,36 +65,6 @@ function resolveGatewayEffectiveEffort(
 function sanitizeAnthropicToolId(raw: string | undefined): string {
   const cleaned = String(raw || "").replace(/[^a-zA-Z0-9_-]/g, "_")
   return cleaned || generateId("toolu")
-}
-
-/**
- * Creates a request-scoped AbortController wired to client disconnect.
- * Note: In Node.js 16+, `req.raw` emits `close` as soon as the POST body finishes reading,
- * so client disconnect must be detected via `reply.raw` `close` (while `!reply.raw.writableEnded`)
- * and `req.raw` `aborted`.
- */
-function createRequestAbortController(
-  req: FastifyRequest,
-  reply: FastifyReply
-): { controller: AbortController; cleanup: () => void } {
-  const controller = new AbortController()
-  const onClose = () => {
-    if (!reply.raw.writableEnded) {
-      controller.abort()
-    }
-  }
-  const onAborted = () => {
-    controller.abort()
-  }
-  reply.raw.on("close", onClose)
-  req.raw.on("aborted", onAborted)
-  return {
-    controller,
-    cleanup: () => {
-      reply.raw.off("close", onClose)
-      req.raw.off("aborted", onAborted)
-    },
-  }
 }
 
 function beginRawStream(
@@ -1199,6 +1170,54 @@ function parseGeminiRequest(
     }
   }
 
+function normalizeGeminiSchemaToJsonSchema(schema: unknown, depth = 0): Record<string, unknown> {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema) || depth > 12) {
+    return { type: "object", properties: {} }
+  }
+  const src = schema as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(src)) {
+    if (v === undefined) continue
+    if (k === "type" && typeof v === "string") {
+      const lower = v.toLowerCase()
+      out.type = lower === "type_unspecified" ? "string" : lower
+      continue
+    }
+    if (k === "nullable") {
+      // Standard JSON Schema 2020-12 / OpenAI / Anthropic reject OpenAPI 3.0 `nullable: true`;
+      // handled cleanly below by omitting `nullable` (required fields stay intact).
+      continue
+    }
+    if (k === "properties" && v && typeof v === "object" && !Array.isArray(v)) {
+      const cleanProps: Record<string, unknown> = {}
+      for (const [pk, pv] of Object.entries(v as Record<string, unknown>)) {
+        cleanProps[pk] = normalizeGeminiSchemaToJsonSchema(pv, depth + 1)
+      }
+      out.properties = cleanProps
+      continue
+    }
+    if (k === "items" && v && typeof v === "object") {
+      out.items = Array.isArray(v)
+        ? v.map((it) => normalizeGeminiSchemaToJsonSchema(it, depth + 1))
+        : normalizeGeminiSchemaToJsonSchema(v, depth + 1)
+      continue
+    }
+    if ((k === "anyOf" || k === "oneOf" || k === "allOf") && Array.isArray(v)) {
+      out[k] = v.map((branch) => normalizeGeminiSchemaToJsonSchema(branch, depth + 1))
+      continue
+    }
+    if (k === "additionalProperties" && v && typeof v === "object") {
+      out.additionalProperties = normalizeGeminiSchemaToJsonSchema(v, depth + 1)
+      continue
+    }
+    out[k] = v
+  }
+  if (out.type === "object" && !out.properties) {
+    out.properties = {}
+  }
+  return out
+}
+
   let tools: CanonicalToolDefinition[] | undefined
   if (Array.isArray(body.tools)) {
     const defs: CanonicalToolDefinition[] = []
@@ -1210,13 +1229,13 @@ function parseGeminiRequest(
       if (!Array.isArray(decls)) continue
       for (const fd of decls) {
         if (!fd || typeof fd !== "object" || typeof fd.name !== "string" || !fd.name) continue
+        const rawParams = fd.parametersJsonSchema || fd.parameters
         defs.push({
           name: fd.name,
           description: typeof fd.description === "string" ? fd.description : undefined,
-          parameters: ((fd.parameters || fd.parametersJsonSchema) as Record<string, unknown>) || {
-            type: "object",
-            properties: {},
-          },
+          parameters: rawParams
+            ? normalizeGeminiSchemaToJsonSchema(rawParams)
+            : { type: "object", properties: {} },
         })
       }
     }
@@ -1266,6 +1285,27 @@ function parseGeminiRequest(
       : typeof genCfg?.top_p === "number"
         ? genCfg.top_p
         : undefined
+  const responseMimeType = String(
+    genCfg?.responseMimeType ?? genCfg?.response_mime_type ?? ""
+  ).trim().toLowerCase()
+  const rawResponseSchema =
+    genCfg?.responseJsonSchema ?? genCfg?.response_json_schema ?? genCfg?.responseSchema ?? genCfg?.response_schema
+  if (responseMimeType === "application/json") {
+    const schemaNote =
+      rawResponseSchema && typeof rawResponseSchema === "object"
+        ? `\nJSON Schema:\n${JSON.stringify(normalizeGeminiSchemaToJsonSchema(rawResponseSchema))}`
+        : ""
+    const jsonInstruction = `Respond ONLY with valid raw JSON (no markdown fences, no commentary).${schemaNote}`
+    const existingSysIdx = messages.findIndex((m) => m.role === "system")
+    if (existingSysIdx >= 0 && typeof messages[existingSysIdx].content === "string") {
+      messages[existingSysIdx] = {
+        ...messages[existingSysIdx],
+        content: `${messages[existingSysIdx].content}\n\n${jsonInstruction}`,
+      }
+    } else {
+      messages.unshift({ role: "system", content: jsonInstruction })
+    }
+  }
 
   return {
     model,
@@ -1336,7 +1376,11 @@ export function registerGatewayRoutes(
             ? body.stop.map(String)
             : undefined,
       stream: Boolean(body.stream),
-      reasoningEffort: resolveGatewayEffectiveEffort(req.auth!, normalizeEffortLevel(body.reasoning_effort)),
+      reasoningEffort: resolveGatewayEffectiveEffort(
+        req.auth!,
+        normalizeEffortLevel(body.reasoning_effort),
+        model
+      ),
       signal: ac.signal,
     }
 
@@ -1345,9 +1389,10 @@ export function registerGatewayRoutes(
       let id = generateId("chatcmpl")
       let resolvedModel = model
       let streamStarted = false
+      let roleEmitted = false
       let latestUsage: CanonicalUsage | null = null
       const toolIndexRemap = new Map<number, number>()
-      const seenToolIndices = new Set<number>()
+      const toolDeltaState = new Map<number, { emittedType: boolean; emittedId: boolean; emittedName: boolean }>()
       let nextToolIdx = 0
 
       const ensureStreamStarted = () => {
@@ -1358,6 +1403,20 @@ export function registerGatewayRoutes(
           "Cache-Control": "no-cache",
           Connection: "keep-alive",
         })
+      }
+
+      const emitRoleIfNeeded = () => {
+        if (roleEmitted) return
+        roleEmitted = true
+        reply.raw.write(
+          `data: ${JSON.stringify({
+            id,
+            object: "chat.completion.chunk",
+            created,
+            model: resolvedModel,
+            choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }],
+          })}\n\n`
+        )
       }
 
       try {
@@ -1374,6 +1433,7 @@ export function registerGatewayRoutes(
           if (chunk.type === "thinking") {
             if (!chunk.delta) continue
             ensureStreamStarted()
+            emitRoleIfNeeded()
             reply.raw.write(
               `data: ${JSON.stringify({
                 id,
@@ -1385,6 +1445,7 @@ export function registerGatewayRoutes(
             )
           } else if (chunk.type === "text") {
             ensureStreamStarted()
+            emitRoleIfNeeded()
             reply.raw.write(
               `data: ${JSON.stringify({
                 id,
@@ -1396,25 +1457,34 @@ export function registerGatewayRoutes(
             )
           } else if (chunk.type === "tool_call_delta") {
             ensureStreamStarted()
+            emitRoleIfNeeded()
             let mappedIndex = toolIndexRemap.get(chunk.index)
             if (mappedIndex === undefined) {
               mappedIndex = nextToolIdx++
               toolIndexRemap.set(chunk.index, mappedIndex)
             }
-            const isFirst = !seenToolIndices.has(mappedIndex)
-            seenToolIndices.add(mappedIndex)
+            let st = toolDeltaState.get(mappedIndex)
+            if (!st) {
+              st = { emittedType: false, emittedId: false, emittedName: false }
+              toolDeltaState.set(mappedIndex, st)
+            }
 
             const fnDelta: Record<string, unknown> = {}
-            if (isFirst && chunk.name) fnDelta.name = chunk.name
+            if (!st.emittedName && chunk.name) {
+              fnDelta.name = chunk.name
+              st.emittedName = true
+            }
             if (chunk.argumentsDelta !== undefined) fnDelta.arguments = chunk.argumentsDelta
-            else if (isFirst) fnDelta.arguments = ""
+            else if (!st.emittedType) fnDelta.arguments = ""
 
             const tcDelta: Record<string, unknown> = {
               index: mappedIndex,
-              ...(isFirst && chunk.id ? { id: chunk.id } : {}),
-              ...(isFirst ? { type: "function" } : {}),
+              ...(!st.emittedId && chunk.id ? { id: chunk.id } : {}),
+              ...(!st.emittedType ? { type: "function" } : {}),
               function: fnDelta,
             }
+            if (!st.emittedId && chunk.id) st.emittedId = true
+            st.emittedType = true
 
             reply.raw.write(
               `data: ${JSON.stringify({
@@ -1581,7 +1651,11 @@ export function registerGatewayRoutes(
       temperature: typeof body.temperature === "number" ? body.temperature : undefined,
       topP: typeof body.top_p === "number" ? body.top_p : undefined,
       maxTokens: typeof body.max_output_tokens === "number" ? body.max_output_tokens : undefined,
-      reasoningEffort: resolveGatewayEffectiveEffort(req.auth!, normalizeEffortLevel(reasoningObj?.effort)),
+      reasoningEffort: resolveGatewayEffectiveEffort(
+        req.auth!,
+        normalizeEffortLevel(reasoningObj?.effort),
+        model
+      ),
       stream: Boolean(body.stream),
       signal: ac.signal,
     }
@@ -1598,7 +1672,16 @@ export function registerGatewayRoutes(
       let textItem: { id: string; outputIndex: number; text: string } | null = null
       const toolItems = new Map<
         number,
-        { id: string; callId: string; name: string; arguments: string; outputIndex: number; closed: boolean; isCustom: boolean }
+        {
+          id: string
+          callId: string
+          name: string
+          nameResolved: boolean
+          arguments: string
+          outputIndex: number
+          closed: boolean
+          isCustom: boolean
+        }
       >()
       let latestUsage: CanonicalUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 }
       let finishReason: "stop" | "tool_calls" | "length" = "stop"
@@ -1818,10 +1901,11 @@ export function registerGatewayRoutes(
             if (!ti) {
               const outputIndex = nextOutputIndex++
               const callId = chunk.id || generateId("call")
-              const name = chunk.name || "tool"
+              const nameResolved = Boolean(chunk.name && chunk.name.trim())
+              const name = nameResolved ? chunk.name!.trim() : "tool"
               const isCustom = customToolNames.has(name)
               const id = generateId(isCustom ? "ctc" : "fc")
-              ti = { id, callId, name, arguments: "", outputIndex, closed: false, isCustom }
+              ti = { id, callId, name, nameResolved, arguments: "", outputIndex, closed: false, isCustom }
               toolItems.set(chunk.index, ti)
               writeEvent("response.output_item.added", {
                 output_index: outputIndex,
@@ -1844,7 +1928,11 @@ export function registerGatewayRoutes(
                     },
               })
             } else {
-              if (chunk.name && !ti.name) ti.name = chunk.name
+              if (chunk.name && chunk.name.trim() && !ti.nameResolved) {
+                ti.name = chunk.name.trim()
+                ti.nameResolved = true
+                ti.isCustom = customToolNames.has(ti.name)
+              }
               if (chunk.id && !ti.callId) ti.callId = chunk.id
             }
             if (chunk.argumentsDelta) {
@@ -1907,6 +1995,8 @@ export function registerGatewayRoutes(
         }
         if (!reply.raw.writableEnded) {
           writeEvent("error", {
+            message: info.message,
+            code: info.openaiType,
             error: { message: info.message, type: info.openaiType },
           })
         }
@@ -2520,7 +2610,7 @@ export function registerGatewayRoutes(
       thinkingBudget: disableThinking ? undefined : parsedGemini.thinkingBudget,
       reasoningEffort: disableThinking
         ? undefined
-        : resolveGatewayEffectiveEffort(req.auth!, parsedGemini.reasoningEffort),
+        : resolveGatewayEffectiveEffort(req.auth!, parsedGemini.reasoningEffort, model),
       stream: isStreamAction,
       signal: ac.signal,
     }

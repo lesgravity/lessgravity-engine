@@ -1,6 +1,7 @@
 import { existsSync, renameSync } from "node:fs"
 import { resolve } from "node:path"
 import type { EngineEnv } from "../config/env.js"
+import { HARNESS_TABLES_DDL } from "../harnesses/manager.js"
 import type { HarnessUserSettings } from "../harnesses/types.js"
 import { estimateCostUsd, isSubscriptionBilling } from "../providers/catalog.js"
 import type { ProviderId } from "../providers/types.js"
@@ -584,40 +585,7 @@ export class EngineDatabase {
         PRIMARY KEY (plugin_id, scope_user_id, key)
       );
 
-      CREATE TABLE IF NOT EXISTS installed_harnesses (
-        id TEXT PRIMARY KEY,
-        install_status TEXT NOT NULL DEFAULT 'not_installed',
-        install_error TEXT DEFAULT '',
-        installed_version TEXT DEFAULT '',
-        latest_version TEXT DEFAULT '',
-        update_available INTEGER NOT NULL DEFAULT 0,
-        binary_path TEXT DEFAULT '',
-        install_progress INTEGER,
-        installed_at TEXT,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS harness_plugins (
-        id TEXT PRIMARY KEY,
-        harness_id TEXT NOT NULL,
-        slug TEXT NOT NULL,
-        name TEXT NOT NULL,
-        version TEXT NOT NULL DEFAULT '1.0',
-        description TEXT NOT NULL DEFAULT '',
-        author TEXT NOT NULL DEFAULT '',
-        icon_url TEXT DEFAULT '',
-        source_url TEXT NOT NULL DEFAULT '',
-        enabled INTEGER NOT NULL DEFAULT 1,
-        install_path TEXT NOT NULL DEFAULT '',
-        installed_commit_sha TEXT DEFAULT '',
-        latest_version TEXT DEFAULT '',
-        update_available INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        UNIQUE (harness_id, slug)
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_harness_plugins_harness ON harness_plugins(harness_id, enabled);
+      ${HARNESS_TABLES_DDL}
     `)
 
     // Idempotent forward migrations for existing PostgreSQL deployments

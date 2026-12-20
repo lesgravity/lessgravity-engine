@@ -66,13 +66,6 @@ const CONTROL_NAMES = [
   "ai.google.dev",
 ]
 
-export const SMART_DNS_CORE_HOSTS = [
-  "daily-cloudcode-pa.googleapis.com",
-  "cloudcode-pa.googleapis.com",
-  "aicode.googleapis.com",
-  "generativelanguage.googleapis.com",
-] as const
-
 const BENCH_FIRST_MS = 30_000
 const BENCH_MAX_MS = 15 * 60 * 1000
 const ENDPOINT_FRESH_MS = 25 * 60 * 1000

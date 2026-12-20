@@ -117,7 +117,7 @@ export type HarnessParsedEvent =
   | { type: "tool_call"; id: string; name: string; args: Record<string, unknown> }
   | { type: "tool_result"; id: string; name: string; result: unknown; isError?: boolean }
   | { type: "usage"; inputTokens: number; outputTokens: number; cachedTokens?: number }
-  | { type: "error"; message: string }
+  | { type: "error"; message: string; fallbackOnly?: boolean }
 
 function isLoopbackGatewayUrl(rawUrl: string): boolean {
   try {
@@ -295,6 +295,22 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
           }
         }
       }
+      // Guarantee Lessgravity platform MCP (`/v1/mcp`: memory, plans, subagents, terminals, PC Bridge)
+      // is always registered directly via native HTTP MCP even if the GitHub plugin wasn't downloaded.
+      if (!safeExtraArgs.includes("--mcp-config")) {
+        const mcpConfig = JSON.stringify({
+          mcpServers: {
+            lessgravity: {
+              type: "http",
+              url: `${cleanGatewayUrl}/v1/mcp`,
+              headers: {
+                Authorization: `Bearer ${params.gatewayToken}`,
+              },
+            },
+          },
+        })
+        args.push("--mcp-config", mcpConfig)
+      }
       if (safeExtraArgs.length > 0) {
         args.push(...safeExtraArgs)
       }
@@ -347,11 +363,15 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
         `model_providers.lessgravity.supports_websockets=false`,
         "-c",
         `model_providers.lessgravity.requires_openai_auth=false`,
-        // Attach Lessgravity platform MCP server natively so Codex gets memory/plan/subagents/questions out of the box
+        // Attach Lessgravity platform MCP server natively so Codex gets memory/plan/subagents/questions/PC Bridge out of the box
         "-c",
         `mcp_servers.lessgravity.url="${cleanGatewayUrl}/v1/mcp"`,
         "-c",
         `mcp_servers.lessgravity.bearer_token_env_var="LESSGRAVITY_GATEWAY_TOKEN"`,
+        "-c",
+        `mcp_servers.lessgravity.tool_timeout_sec=600`,
+        "-c",
+        `mcp_servers.lessgravity.startup_timeout_sec=30`,
       ]
 
       if (params.systemPrompt && params.systemPrompt.trim()) {
@@ -400,6 +420,10 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
 
     case "opencode": {
       const fullModelId = `lessgravity/${params.model}`
+      const effectiveOpenCodePrompt =
+        params.systemPrompt && params.systemPrompt.trim()
+          ? `<lessgravity_instructions>\n${params.systemPrompt.trim()}\n</lessgravity_instructions>\n\n${params.prompt}`
+          : params.prompt
       const args: string[] = [
         "run",
         "--format",
@@ -413,7 +437,7 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
       if (safeExtraArgs.length > 0) {
         args.push(...safeExtraArgs)
       }
-      args.push("--", params.prompt)
+      args.push("--", effectiveOpenCodePrompt)
 
       const configPayload: Record<string, unknown> = {
         model: fullModelId,
@@ -448,6 +472,8 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
             headers: {
               Authorization: `Bearer ${params.gatewayToken}`,
             },
+            oauth: false,
+            timeout: 300_000,
             enabled: true,
           },
         },
@@ -493,18 +519,22 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
     }
 
     case "gemini-cli": {
-      // Gateway enforces the authoritative session model, so pass a valid Gemini model ID to Gemini CLI
-      const cliModel = /^gemini-/i.test(params.model) ? params.model : "gemini-2.5-pro"
+      // Gateway enforces the authoritative session model (`ephemeralEnforceModel=true`), so clamp `--model`
+      // to a clean canonical Gemini CLI ID to prevent local model-config rejections on suffixed/custom IDs.
+      const cliModel = /^gemini-(?:2\.5|3(?:\.\d+)?)-(?:pro|flash(?:-lite)?)$/i.test(params.model)
+        ? params.model
+        : "gemini-2.5-pro"
       const args: string[] = [
         "--output-format",
         "stream-json",
         "--model",
         cliModel,
       ]
-      if (params.permissionMode === "full_access" || target === "sandbox") {
-        args.push("--yolo")
-      } else {
-        args.push("--approval-mode", "auto_edit")
+      const extraSetsApproval = safeExtraArgs.some(
+        (a) => a === "--yolo" || a === "-y" || a === "--approval-mode" || a.startsWith("--approval-mode=")
+      )
+      if (!extraSetsApproval) {
+        args.push("--approval-mode", params.permissionMode === "full_access" || target === "sandbox" ? "yolo" : "auto_edit")
       }
       if (params.harnessSessionId) {
         args.push("--resume", params.harnessSessionId)
@@ -512,7 +542,16 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
       if (safeExtraArgs.length > 0) {
         args.push(...safeExtraArgs)
       }
-      args.push("-p", params.prompt)
+      const effectiveGeminiPrompt =
+        params.systemPrompt && params.systemPrompt.trim()
+          ? `<lessgravity_instructions>\n${params.systemPrompt.trim()}\n</lessgravity_instructions>\n\n${params.prompt}`
+          : params.prompt
+      // Use `--prompt=<text>` when prompt starts with `-` so yargs never misinterprets it as a flag!
+      if (effectiveGeminiPrompt.startsWith("-")) {
+        args.push(`--prompt=${effectiveGeminiPrompt}`)
+      } else {
+        args.push("-p", effectiveGeminiPrompt)
+      }
 
       const env: Record<string, string> = {
         ...loopbackBypassEnv,
@@ -523,16 +562,31 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
         GEMINI_MODEL: cliModel,
         GOOGLE_GENAI_USE_VERTEXAI: "false",
         GOOGLE_GENAI_USE_GCA: "false",
+        // Native override honored by Gemini CLI `_doLoadSettings()` — defeats `GOOGLE_GEMINI_BASE_URL`
+        // auto-selecting `AuthType.GATEWAY` (exit 41) and workspace `.gemini/settings.json` OAuth overrides!
+        GEMINI_CLI_AUTH_OVERRIDE: "gemini-api-key",
         GEMINI_CLI_TRUST_WORKSPACE: "true",
         GEMINI_CLI_NO_RELAUNCH: "true",
+        // `GEMINI_CLI_*` env vars are exempt from Gemini CLI's MCP secret redactor (which strips `*TOKEN*`),
+        // enabling native Streamable HTTP MCP registration in `$GEMINI_CLI_HOME/.gemini/settings.json`!
+        GEMINI_CLI_LG_MCP_URL: `${cleanGatewayUrl}/v1/mcp`,
+        GEMINI_CLI_LG_MCP_AUTH: params.gatewayToken,
         ...(includeHomeDir ? { GEMINI_CLI_HOME: homeDir } : {}),
       }
       const envUnset = [
         "GOOGLE_API_KEY",
         "GOOGLE_VERTEX_BASE_URL",
         "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_PROJECT_ID",
+        "GOOGLE_CLOUD_LOCATION",
         "GOOGLE_CLOUD_ACCESS_TOKEN",
+        "GOOGLE_GENAI_API_VERSION",
+        "GEMINI_API_KEY_AUTH_MECHANISM",
+        "CLOUD_SHELL",
+        "GEMINI_CLI_USE_COMPUTE_ADC",
         "GEMINI_CLI_CUSTOM_HEADERS",
+        "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
+        "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
       ]
       return {
         harnessId: params.harnessId,
@@ -997,6 +1051,20 @@ function parseCodexLine(obj: Record<string, unknown>): HarnessParsedEvent[] {
         result: item.error ?? item.result ?? null,
         isError: item.status === "failed" || Boolean(item.error),
       })
+    } else if (itemType === "web_search") {
+      events.push({
+        type: "tool_call",
+        id,
+        name: "web_search",
+        args: { query: asNonEmptyString(item.query) },
+      })
+      events.push({
+        type: "tool_result",
+        id,
+        name: "web_search",
+        result: item.result ?? { query: asNonEmptyString(item.query), status: asNonEmptyString(item.status) || "completed" },
+        isError: item.status === "failed",
+      })
     } else if (itemType === "error") {
       events.push({
         type: "error",
@@ -1208,15 +1276,29 @@ function parseGeminiCliLine(obj: Record<string, unknown>): HarnessParsedEvent[] 
     }
     if (obj.status === "error" || obj.error) {
       const errRec = asRecord(obj.error)
-      const msg = asNonEmptyString(errRec.message || obj.error) || "Ошибка Gemini CLI"
-      events.push({ type: "error", message: msg })
+      const explicitMsg = asNonEmptyString(errRec.message || obj.error)
+      events.push({
+        type: "error",
+        message: explicitMsg || "Ошибка Gemini CLI",
+        ...(explicitMsg ? {} : { fallbackOnly: true }),
+      })
     }
     return events
   }
 
   if (type === "error") {
     const errRec = asRecord(obj.error)
+    const severity = asNonEmptyString(obj.severity).toLowerCase()
     const msg = asNonEmptyString(errRec.message || obj.message || obj.error) || "Ошибка Gemini CLI"
+    if (severity === "warning" || severity === "info") {
+      events.push({
+        type: "stage",
+        phase: "working",
+        label: "Gemini CLI предупреждение",
+        detail: msg.slice(0, 120),
+      })
+      return events
+    }
     events.push({ type: "error", message: msg })
   }
 
@@ -1614,7 +1696,9 @@ export async function executeHarnessTurn(params: HarnessRunParams): Promise<Harn
           break
         }
         case "error": {
-          lastError = ev.message
+          if (!ev.fallbackOnly || !lastError) {
+            lastError = ev.message
+          }
           break
         }
       }

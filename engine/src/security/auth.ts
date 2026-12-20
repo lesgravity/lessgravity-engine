@@ -2,14 +2,34 @@ import { randomBytes } from "node:crypto"
 import type { FastifyReply, FastifyRequest } from "fastify"
 import type { EngineEnv } from "../config/env.js"
 import { DEFAULT_USER_QUOTAS, type EngineDatabase, type UserQuotas } from "../db/database.js"
+import type { CanonicalUsage, CostSource, ProviderId } from "../providers/types.js"
 import { constantTimeEquals, sha256Hex } from "./crypto.js"
 
 const DEFAULT_EPHEMERAL_GATEWAY_TTL_MS = 30 * 60 * 1000
+
+export interface EphemeralRouteResolvedInfo {
+  resolvedModel: string
+  provider: ProviderId
+  accountId: string
+  accountLabel: string
+  proxyName: string
+  isTinyProbe?: boolean
+}
+
+export interface EphemeralRequestCompletedInfo extends EphemeralRouteResolvedInfo {
+  usage: CanonicalUsage
+  costUsd: number
+  costNative: number
+  costCurrency: string
+  costSource: CostSource
+  billingMode: "subscription" | "per_token"
+}
 
 export interface MintEphemeralGatewayTokenParams {
   userId: string
   sessionId: string
   harnessId: string
+  executionTarget?: "sandbox" | "pc"
   ttlMs?: number
   allowedModels?: string[]
   /** Session-selected model enforced by Engine's unified gateway router so harnesses cannot override/invent models. */
@@ -18,6 +38,8 @@ export interface MintEphemeralGatewayTokenParams {
   sessionReasoningEffort?: string
   /** When true (default for managed harness sessions), Engine ALWAYS routes requests to `sessionModel`. */
   enforceSessionModel?: boolean
+  onRouteResolved?: (info: EphemeralRouteResolvedInfo) => void
+  onRequestCompleted?: (info: EphemeralRequestCompletedInfo) => void
 }
 
 export interface MintedEphemeralGatewayToken {
@@ -31,11 +53,14 @@ interface EphemeralGatewayTokenEntry {
   userId: string
   sessionId: string
   harnessId: string
+  executionTarget?: "sandbox" | "pc"
   expiresAt: number
   allowedModels?: string[]
   sessionModel?: string
   sessionReasoningEffort?: string
   enforceSessionModel?: boolean
+  onRouteResolved?: (info: EphemeralRouteResolvedInfo) => void
+  onRequestCompleted?: (info: EphemeralRequestCompletedInfo) => void
 }
 
 export interface AuthContext {
@@ -49,9 +74,12 @@ export interface AuthContext {
   quotas: UserQuotas
   gatewayOnly?: boolean
   ephemeralSessionId?: string
+  ephemeralTarget?: "sandbox" | "pc"
   ephemeralModel?: string
   ephemeralReasoningEffort?: string
   ephemeralEnforceModel?: boolean
+  onRouteResolved?: (info: EphemeralRouteResolvedInfo) => void
+  onRequestCompleted?: (info: EphemeralRequestCompletedInfo) => void
 }
 
 function modelMatchesPattern(pattern: string, candidate: string): boolean {
@@ -138,11 +166,14 @@ export class AuthService {
       userId: params.userId,
       sessionId: params.sessionId,
       harnessId: params.harnessId,
+      executionTarget: params.executionTarget,
       expiresAt,
       allowedModels: params.allowedModels ? [...params.allowedModels] : undefined,
       sessionModel: params.sessionModel?.trim() || undefined,
       sessionReasoningEffort: params.sessionReasoningEffort?.trim() || undefined,
       enforceSessionModel: Boolean(params.enforceSessionModel),
+      onRouteResolved: params.onRouteResolved,
+      onRequestCompleted: params.onRequestCompleted,
     })
 
     return {
@@ -240,9 +271,12 @@ export class AuthService {
         gatewayOnly: true,
         quotas,
         ephemeralSessionId: entry.sessionId,
+        ...(entry.executionTarget ? { ephemeralTarget: entry.executionTarget } : {}),
         ...(entry.sessionModel ? { ephemeralModel: entry.sessionModel } : {}),
         ...(entry.sessionReasoningEffort ? { ephemeralReasoningEffort: entry.sessionReasoningEffort } : {}),
         ...(entry.enforceSessionModel ? { ephemeralEnforceModel: true } : {}),
+        ...(entry.onRouteResolved ? { onRouteResolved: entry.onRouteResolved } : {}),
+        ...(entry.onRequestCompleted ? { onRequestCompleted: entry.onRequestCompleted } : {}),
       }
     }
 

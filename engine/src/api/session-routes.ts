@@ -185,8 +185,33 @@ export function registerSessionAndBridgeRoutes(
     const { id } = req.params as { id: string }
     const session = await requireOwnedSession(req, reply, id)
     if (!session) return
-    const q = req.query as { afterSeq?: string }
-    const messages = await sessions.listMessages(id, Number(q.afterSeq || 0))
+    const q = req.query as { afterSeq?: string; limit?: string }
+    const parsedLimit = q.limit !== undefined ? Number(q.limit) : 0
+    const usePagination = Number.isFinite(parsedLimit) && parsedLimit > 0 && !q.afterSeq
+
+    let messages: Awaited<ReturnType<typeof sessions.listMessages>>
+    let totalMessages: number
+    let hasMoreMessages: boolean
+    let oldestSeq: number | null
+    let usageSummary: { tokens: number; costUsd: number } | undefined
+
+    if (usePagination) {
+      const [page, totals] = await Promise.all([
+        sessions.listMessagesPage(id, { limit: parsedLimit }),
+        sessions.getSessionUsageTotals(id),
+      ])
+      messages = page.messages
+      totalMessages = page.totalMessages
+      hasMoreMessages = page.hasMoreMessages
+      oldestSeq = page.oldestSeq
+      usageSummary = totals
+    } else {
+      messages = await sessions.listMessages(id, Number(q.afterSeq || 0))
+      totalMessages = messages.length
+      hasMoreMessages = false
+      oldestSeq = messages.length > 0 ? messages[0].seq : null
+    }
+
     const pendingApprovals = (
       await pcBridge.listApprovals(req.auth!.userId, req.auth!.role === "admin", "pending")
     ).filter((a) => a.sessionId === id)
@@ -197,8 +222,12 @@ export function registerSessionAndBridgeRoutes(
       project,
       workingDir: rootPath,
       tempDir,
-      context: await sessions.getContextStatus(req.auth!, session),
+      context: await sessions.getContextStatus(req.auth!, session, messages, totalMessages),
       messages,
+      totalMessages,
+      hasMoreMessages,
+      oldestSeq,
+      ...(usageSummary ? { usageSummary } : {}),
       pendingApprovals,
       pendingQuestion: sessions.getPendingQuestion(id),
       queue: await sessions.getQueuedMessages(id),
@@ -206,6 +235,16 @@ export function registerSessionAndBridgeRoutes(
       subagents: sessions.listSessionSubagents(session),
       pcOnline: pcBridge.isPcOnlineForUser(session.userId),
     }
+  })
+
+  app.get("/api/sessions/:id/messages", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
+    const q = req.query as { beforeSeq?: string; limit?: string }
+    const beforeSeq = q.beforeSeq !== undefined ? Number(q.beforeSeq) : undefined
+    const limit = q.limit !== undefined ? Number(q.limit) : 150
+    return await sessions.listMessagesPage(id, { limit, beforeSeq })
   })
 
   app.get("/api/sessions/:id/subagents", { preHandler: authService.requireAuth }, async (req, reply) => {

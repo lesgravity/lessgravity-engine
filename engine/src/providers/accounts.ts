@@ -145,6 +145,27 @@ export interface AccountTokenLifecycleResult {
   error?: string
 }
 
+export type AccountUpdatePatch = Partial<{
+  label: string
+  email: string
+  tier: AccountTier
+  isShared: boolean
+  ownerUserId: string | null
+  credentials: Partial<AccountCredentials>
+  proxyMode: AccountRecord["proxyMode"]
+  proxyId: string | null
+  resetStickyProxy: boolean
+  monthlyBudgetUsd: number | null
+  models: string[]
+  quota: Partial<AccountQuotaState>
+  healthStatus: AccountHealthStatus
+  cooldownUntil: string | null
+  priority: number
+  weight: number
+  enabled: boolean
+  lastError: string
+}>
+
 export class AccountManager {
   private tokenRefresher: ((account: AccountRecord) => Promise<AccountRecord | null>) | null = null
   private tokenLifecycle:
@@ -821,29 +842,7 @@ export class AccountManager {
     })
   }
 
-  async updateAccount(
-    id: string,
-    patch: Partial<{
-      label: string
-      email: string
-      tier: AccountTier
-      isShared: boolean
-      ownerUserId: string | null
-      credentials: Partial<AccountCredentials>
-      proxyMode: AccountRecord["proxyMode"]
-      proxyId: string | null
-      resetStickyProxy: boolean
-      monthlyBudgetUsd: number | null
-      models: string[]
-      quota: Partial<AccountQuotaState>
-      healthStatus: AccountHealthStatus
-      cooldownUntil: string | null
-      priority: number
-      weight: number
-      enabled: boolean
-      lastError: string
-    }>
-  ): Promise<AccountRecord | null> {
+  async updateAccount(id: string, patch: AccountUpdatePatch): Promise<AccountRecord | null> {
     const initial = await this.getById(id)
     if (!initial) return null
     return this.withProviderPinLock(initial.provider, () => this.updateAccountCore(id, patch))
@@ -851,26 +850,7 @@ export class AccountManager {
 
   private async updateAccountCore(
     id: string,
-    patch: Partial<{
-      label: string
-      email: string
-      tier: AccountTier
-      isShared: boolean
-      ownerUserId: string | null
-      credentials: Partial<AccountCredentials>
-      proxyMode: AccountRecord["proxyMode"]
-      proxyId: string | null
-      resetStickyProxy: boolean
-      monthlyBudgetUsd: number | null
-      models: string[]
-      quota: Partial<AccountQuotaState>
-      healthStatus: AccountHealthStatus
-      cooldownUntil: string | null
-      priority: number
-      weight: number
-      enabled: boolean
-      lastError: string
-    }>
+    patch: AccountUpdatePatch
   ): Promise<AccountRecord | null> {
     const existing = await this.getById(id)
     if (!existing) return null
@@ -1697,15 +1677,6 @@ export class AccountManager {
       blockedExitIps: Array.from(blockedExitIps),
       directUsed,
     }
-  }
-
-  /**
-   * Returns proxy IDs currently pinned/bound to OTHER enabled accounts of the EXACT SAME provider.
-   * Different services/providers are intentionally allowed to share the same proxy!
-   */
-  async getSameServiceUsedProxyIds(provider: ProviderId, excludeAccountId: string): Promise<string[]> {
-    const { usedProxyIds } = await this.getSameServiceIpConstraints(provider, excludeAccountId)
-    return usedProxyIds
   }
 
   /**

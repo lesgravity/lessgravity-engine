@@ -21,9 +21,6 @@ import type {
   PluginUiConfig,
 } from "./types.js"
 
-export { extractReadmeSummary, isGenericDescription }
-export const isGenericPluginDescription = isGenericDescription
-
 const VALID_RUNTIMES = new Set<PluginRuntimeTarget>(["sandbox", "server", "desktop", "cross-platform"])
 const VALID_SCOPES = new Set<PluginInstallScope>(["user", "global"])
 const VALID_CAPABILITIES = new Set<PluginCapability>([

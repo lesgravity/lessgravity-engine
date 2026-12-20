@@ -466,10 +466,6 @@ export class ProxyManager {
     return null
   }
 
-  getProxyKnownExitIp(proxy: ProxyRecord): string | null {
-    return this.getKnownExitIp(proxy)
-  }
-
   async getProxyKnownExitIpById(proxyId: string): Promise<string | null> {
     if (!proxyId) return null
     const mem = this.proxyExitIps.get(proxyId)
@@ -513,18 +509,6 @@ export class ProxyManager {
       return avoidIds.has(p.id)
     }
     return { blockedIps, avoidIds, isBlocked }
-  }
-
-  private async getSiblingProxyIdsByExitIp(proxyId: string, exitIp?: string | null): Promise<string[]> {
-    const ip = exitIp || this.proxyExitIps.get(proxyId)
-    if (!ip) return []
-    const all = await this.listProxies(undefined, true)
-    const siblings: string[] = []
-    for (const p of all) {
-      if (p.id === proxyId || !p.enabled) continue
-      if (this.getKnownExitIp(p) === ip) siblings.push(p.id)
-    }
-    return siblings
   }
 
   constructor(

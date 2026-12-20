@@ -1,6 +1,6 @@
 {
   "name": "lessgravity-engine-core",
-  "version": "2.44.0",
+  "version": "2.45.0",
   "description": "Lessgravity Engine Core — Unified Multi-Protocol AI Gateway, Vanilla & External CLI Harnesses, bwrap Sandbox, 1-IP Proxy/sing-box Router & Local PC Bridge",
   "type": "module",
   "main": "dist/index.js",
@@ -23,14 +23,14 @@
     "fastify": "^5.2.1",
     "https-proxy-agent": "^7.0.6",
     "pg": "^8.23.1",
-    "socks-proxy-agent": "^8.0.5",
-    "ws": "^8.18.1"
+    "socks-proxy-agent": "^8.0.5"
   },
   "devDependencies": {
     "@types/node": "^22.13.4",
     "@types/pg": "^8.23.1",
     "@types/ws": "^8.5.14",
     "tsx": "^4.19.3",
-    "typescript": "^5.8.2"
+    "typescript": "^5.8.2",
+    "ws": "^8.18.1"
   }
 }

@@ -22,14 +22,12 @@ import {
   pickDefaultEffort,
   sortEfforts,
 } from "./antigravity-client.js"
-import { findModelDef, parseProviderModelRef, TIER_RANK } from "./catalog.js"
+import { findModelDef, isSubscriptionBilling, parseProviderModelRef, TIER_RANK } from "./catalog.js"
 import type { OAuthManager } from "./oauth.js"
 import { pricingRegistry, resolveEffectiveContextWindow } from "./pricing.js"
 import {
-  activeRoles,
   collectOrchestratorModels,
   normalizeOrchestrator,
-  ORCHESTRATOR_ROLE_LABELS,
   pickOrchestratorStage,
   type OrchestratorStage,
   type OrchestratorStageContext,
@@ -1631,6 +1629,25 @@ export class GatewayRouter {
             accountCurrency: account.quota.billing?.balanceCurrency,
             baseUrl: account.credentials.baseUrl,
           })
+          const isTinyProbe = req.maxTokens !== undefined && req.maxTokens <= 128
+          const routeTelemetry = {
+            resolvedModel,
+            provider: account.provider,
+            accountId: account.id,
+            accountLabel: account.label,
+            proxyName: response.proxyName || "direct",
+            isTinyProbe,
+          }
+          auth.onRouteResolved?.(routeTelemetry)
+          auth.onRequestCompleted?.({
+            ...routeTelemetry,
+            usage: response.usage,
+            costUsd: reqCost.costUsd,
+            costNative: reqCost.costNative,
+            costCurrency: reqCost.costCurrency,
+            costSource: reqCost.costSource,
+            billingMode: isSubscriptionBilling(account.provider, { authType: account.authType }) ? "subscription" : "per_token",
+          })
           await this.accounts.recordUsage(
             account.id,
             totalTokens,
@@ -1910,6 +1927,7 @@ export class GatewayRouter {
           let rateLimit: import("./types.js").AccountRateLimitSnapshot | undefined
           let firstTokenLatencyMs: number | null = null
 
+          const isTinyProbe = req.maxTokens !== undefined && req.maxTokens <= 128
           while (true) {
             const next = await gen.next()
             if (next.done) {
@@ -1925,6 +1943,14 @@ export class GatewayRouter {
             if (next.value.type === "meta") {
               proxyId = next.value.proxyId
               proxyName = next.value.proxyName
+              auth.onRouteResolved?.({
+                resolvedModel: next.value.resolvedModel || resolvedModel,
+                provider: account.provider,
+                accountId: account.id,
+                accountLabel: account.label,
+                proxyName: proxyName || "direct",
+                isTinyProbe,
+              })
             } else if (
               next.value.type === "text" ||
               next.value.type === "thinking" ||
@@ -1946,6 +1972,20 @@ export class GatewayRouter {
             usage,
             accountCurrency: account.quota.billing?.balanceCurrency,
             baseUrl: account.credentials.baseUrl,
+          })
+          auth.onRequestCompleted?.({
+            resolvedModel,
+            provider: account.provider,
+            accountId: account.id,
+            accountLabel: account.label,
+            proxyName: proxyName || "direct",
+            isTinyProbe,
+            usage,
+            costUsd: streamCost.costUsd,
+            costNative: streamCost.costNative,
+            costCurrency: streamCost.costCurrency,
+            costSource: streamCost.costSource,
+            billingMode: isSubscriptionBilling(account.provider, { authType: account.authType }) ? "subscription" : "per_token",
           })
           await this.accounts.recordUsage(
             account.id,

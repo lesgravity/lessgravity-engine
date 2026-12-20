@@ -21,7 +21,7 @@ COPY engine/package.json engine/package-lock.json* ./
 RUN npm ci --no-audit --no-fund || npm install --no-audit --no-fund
 COPY engine/tsconfig.json ./
 COPY engine/src ./src
-RUN npm run build
+RUN npm run build && find /build/engine/dist -name '*.map' -delete
 
 FROM node:22-bookworm-slim AS web-builder
 ARG AUTO_FETCH_WEB_UI=true
@@ -33,7 +33,7 @@ RUN set -eux; \
     if [ ! -f /web-dist/index.html ] && [ "${AUTO_FETCH_WEB_UI}" = "true" ]; then \
       apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*; \
       git clone --depth 1 --branch "${WEB_REPO_REF}" "${WEB_REPO_URL}" /build/web-src; \
-      cd /build/web-src && npm ci && npm run build:web; \
+      cd /build/web-src && ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci && npm run build:web; \
       rm -rf /web-dist && mkdir -p /web-dist && cp -R /build/web-src/dist/. /web-dist/; \
       rm -rf /build/web-src; \
     fi

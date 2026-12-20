@@ -96,20 +96,6 @@ export function buildCompactUnifiedDiff(
   return out.join("\n")
 }
 
-/**
- * Applies a single surgical replacement to `source` via `applyFlexibleTextEdit`.
- */
-export function applySingleTextEdit(
-  source: string,
-  oldText: string,
-  newText: string,
-  relPath: string,
-  opts?: { replaceAll?: boolean }
-): { updated: string; replaced: number } {
-  const res = applyFlexibleTextEdit(source, relPath, { oldText, newText, replaceAll: opts?.replaceAll })
-  return { updated: res.updated, replaced: res.replaced }
-}
-
 function globPatternToRegex(pattern: string): RegExp {
   const norm = String(pattern || "*").replace(/\\/g, "/").replace(/^\.?\//, "")
   let out = "^"

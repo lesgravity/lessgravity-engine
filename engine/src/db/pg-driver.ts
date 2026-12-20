@@ -7,11 +7,6 @@ import { PGlite } from "@electric-sql/pglite"
 pg.types.setTypeParser(20, (val: string) => Number(val))
 pg.types.setTypeParser(1700, (val: string) => Number(val))
 
-export interface PgQueryResult<T = Record<string, unknown>> {
-  rows: T[]
-  rowCount: number
-}
-
 export interface PgDriver {
   readonly backend: "postgres" | "pglite"
   readonly targetLabel: string

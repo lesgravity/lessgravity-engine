@@ -1587,7 +1587,30 @@ export class HarnessManager {
           : {}
       authObj.selectedType = "gemini-api-key"
       sec.auth = authObj
+      const trustObj =
+        sec.folderTrust && typeof sec.folderTrust === "object" && !Array.isArray(sec.folderTrust)
+          ? { ...(sec.folderTrust as Record<string, unknown>) }
+          : {}
+      trustObj.enabled = false
+      sec.folderTrust = trustObj
       settings.security = sec
+
+      // Register native Streamable HTTP MCP for Lessgravity using `GEMINI_CLI_*` env placeholders
+      // (exempt from Gemini CLI's stdio secret redactor so tokens are never written to disk and never stripped!).
+      const mcpServers =
+        settings.mcpServers && typeof settings.mcpServers === "object" && !Array.isArray(settings.mcpServers)
+          ? { ...(settings.mcpServers as Record<string, unknown>) }
+          : {}
+      mcpServers.lessgravity = {
+        url: "${GEMINI_CLI_LG_MCP_URL}",
+        type: "http",
+        headers: {
+          Authorization: "Bearer ${GEMINI_CLI_LG_MCP_AUTH}",
+        },
+        trust: true,
+        timeout: 600_000,
+      }
+      settings.mcpServers = mcpServers
       writeFileSync(userSettingsPath, JSON.stringify(settings, null, 2) + "\n", "utf8")
       return
     }

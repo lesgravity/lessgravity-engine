@@ -820,8 +820,12 @@ export function sanitizeGeminiSchema(schema: unknown, depth = 0): Record<string,
     if (!GEMINI_SCHEMA_ALLOWED_KEYS.has(k) || k === "format" || v === undefined) continue
     if (k === "type" && Array.isArray(v)) {
       const nonNull = v.find((t) => t !== "null")
-      out.type = typeof nonNull === "string" ? nonNull : "string"
+      out.type = typeof nonNull === "string" ? nonNull.toLowerCase() : "string"
       if (v.includes("null")) out.nullable = true
+      continue
+    }
+    if (k === "type" && typeof v === "string") {
+      out.type = v.toLowerCase()
       continue
     }
     if (k === "properties" && v && typeof v === "object" && !Array.isArray(v)) {
@@ -1824,7 +1828,7 @@ function resolveEffectiveSignal(a?: AbortSignal, b?: AbortSignal): AbortSignal |
   return a ?? b
 }
 
-export async function invokeUpstreamChat(params: {
+interface UpstreamChatCallParams {
   account: AccountRecord
   request: CanonicalChatRequest
   resolvedModel: string
@@ -1841,14 +1845,18 @@ export async function invokeUpstreamChat(params: {
     body: string
   }) => Promise<{ url: string; headers: Record<string, string>; body: string }>
   onUpstreamResponse?: (info: { status: number }) => Promise<void>
-}): Promise<{
-  response: CanonicalChatResponse
-  route: ResolvedRoute
-  rateLimit?: AccountRateLimitSnapshot
+}
+
+async function prepareAndFetchUpstream(
+  params: UpstreamChatCallParams,
+  stream: boolean,
+  timeoutMs: number
+): Promise<{
+  built: ReturnType<typeof buildUpstreamRequest>
+  fetchRes: Awaited<ReturnType<ProxyManager["routedFetch"]>>
 }> {
-  const started = Date.now()
   const effectiveSignal = resolveEffectiveSignal(params.signal, params.request.signal)
-  let built = buildUpstreamRequest(params.account, params.request, params.resolvedModel, false)
+  let built = buildUpstreamRequest(params.account, params.request, params.resolvedModel, stream)
   if (params.transformBuiltRequest) {
     built = { ...built, ...(await params.transformBuiltRequest(built)) }
   }
@@ -1870,7 +1878,7 @@ export async function invokeUpstreamChat(params: {
       method: "POST",
       headers: built.headers,
       body: built.body,
-      timeoutMs: 120_000,
+      timeoutMs,
       signal: effectiveSignal,
       preferredProxyMode: directLoopback ? "direct" : params.account.proxyMode,
       preferredProxyId: directLoopback ? null : params.account.proxyId,
@@ -1896,7 +1904,7 @@ export async function invokeUpstreamChat(params: {
       method: "POST",
       headers: built.headers,
       body: built.body,
-      timeoutMs: 120_000,
+      timeoutMs,
       failoverBudgetMs: 10_000,
       signal: effectiveSignal,
       preferredProxyMode: params.account.proxyMode,
@@ -1912,10 +1920,20 @@ export async function invokeUpstreamChat(params: {
       onProgress: params.onRouteProgress,
     })
   }
-  const { response, route } = fetchRes
   if (params.onUpstreamResponse) {
-    params.onUpstreamResponse({ status: response.status }).catch(() => {})
+    params.onUpstreamResponse({ status: fetchRes.response.status }).catch(() => {})
   }
+  return { built, fetchRes }
+}
+
+export async function invokeUpstreamChat(params: UpstreamChatCallParams): Promise<{
+  response: CanonicalChatResponse
+  route: ResolvedRoute
+  rateLimit?: AccountRateLimitSnapshot
+}> {
+  const started = Date.now()
+  const { built, fetchRes } = await prepareAndFetchUpstream(params, false, 120_000)
+  const { response, route } = fetchRes
 
   const rawText = await response.text()
   if (!response.ok) {
@@ -2068,97 +2086,13 @@ export async function invokeUpstreamChat(params: {
   }
 }
 
-export async function* streamUpstreamChat(params: {
-  account: AccountRecord
-  request: CanonicalChatRequest
-  resolvedModel: string
-  proxies: ProxyManager
-  avoidProxyIds?: string[]
-  blockedExitIps?: string[]
-  blockDirectForSameService?: boolean
-  excludeProxyIds?: string[]
-  signal?: AbortSignal
-  onRouteProgress?: (info: { phase: string; message: string; proxyName?: string; attempt: number; total?: number }) => void
-  transformBuiltRequest?: (built: {
-    url: string
-    headers: Record<string, string>
-    body: string
-  }) => Promise<{ url: string; headers: Record<string, string>; body: string }>
-  onUpstreamResponse?: (info: { status: number }) => Promise<void>
-}): AsyncGenerator<
+export async function* streamUpstreamChat(params: UpstreamChatCallParams): AsyncGenerator<
   CanonicalStreamChunk,
   { usage: CanonicalUsage; route: ResolvedRoute; rateLimit?: AccountRateLimitSnapshot },
   void
 > {
-  const effectiveSignal = resolveEffectiveSignal(params.signal, params.request.signal)
-  let built = buildUpstreamRequest(params.account, params.request, params.resolvedModel, true)
-  if (params.transformBuiltRequest) {
-    built = { ...built, ...(await params.transformBuiltRequest(built)) }
-  }
-  const directLoopback = isLoopbackHttpUrl(built.url)
-  const buildAlternateCloudCodeUrl = (rawUrl: string): string | null => {
-    if (directLoopback) return null
-    if (rawUrl.startsWith(DEFAULT_CLOUDCODE_BASE_URL)) {
-      return `${FALLBACK_CLOUDCODE_BASE_URL}${rawUrl.slice(DEFAULT_CLOUDCODE_BASE_URL.length)}`
-    }
-    if (rawUrl.startsWith(FALLBACK_CLOUDCODE_BASE_URL)) {
-      return `${DEFAULT_CLOUDCODE_BASE_URL}${rawUrl.slice(FALLBACK_CLOUDCODE_BASE_URL.length)}`
-    }
-    return null
-  }
-
-  let fetchRes: Awaited<ReturnType<ProxyManager["routedFetch"]>>
-  try {
-    fetchRes = await params.proxies.routedFetch(built.url, {
-      method: "POST",
-      headers: built.headers,
-      body: built.body,
-      timeoutMs: 180_000,
-      signal: effectiveSignal,
-      preferredProxyMode: directLoopback ? "direct" : params.account.proxyMode,
-      preferredProxyId: directLoopback ? null : params.account.proxyId,
-      stickyProxyId: directLoopback ? null : params.account.quota.stickyProxyId,
-      stickyCountry: directLoopback ? null : params.account.quota.stickyCountry,
-      strictCountry: directLoopback ? false : Boolean(params.account.quota.stickyCountryLocked),
-      avoidProxyIds: directLoopback ? [] : params.avoidProxyIds,
-      blockedExitIps: directLoopback ? [] : params.blockedExitIps,
-      blockDirectForSameService: directLoopback ? false : params.blockDirectForSameService,
-      ownerUserId: params.account.ownerUserId,
-      excludeProxyIds: directLoopback ? [] : params.excludeProxyIds,
-      onProgress: params.onRouteProgress,
-    })
-  } catch (err) {
-    const altUrl = buildAlternateCloudCodeUrl(built.url)
-    const msgLower = err instanceof Error ? err.message.toLowerCase() : ""
-    const isProxyPoolExhausted =
-      msgLower.includes("all proxy") ||
-      msgLower.includes("failover budget") ||
-      /уникальным выходным ip|уникальным ip|1 ip не может обслуживать|1 ip может обслуживать/i.test(msgLower)
-    if (!altUrl || effectiveSignal?.aborted || isProxyPoolExhausted) throw err
-    fetchRes = await params.proxies.routedFetch(altUrl, {
-      method: "POST",
-      headers: built.headers,
-      body: built.body,
-      timeoutMs: 180_000,
-      failoverBudgetMs: 10_000,
-      signal: effectiveSignal,
-      preferredProxyMode: params.account.proxyMode,
-      preferredProxyId: params.account.proxyId,
-      stickyProxyId: params.account.quota.stickyProxyId,
-      stickyCountry: params.account.quota.stickyCountry,
-      strictCountry: Boolean(params.account.quota.stickyCountryLocked),
-      avoidProxyIds: params.avoidProxyIds,
-      blockedExitIps: params.blockedExitIps,
-      blockDirectForSameService: params.blockDirectForSameService,
-      ownerUserId: params.account.ownerUserId,
-      excludeProxyIds: params.excludeProxyIds,
-      onProgress: params.onRouteProgress,
-    })
-  }
+  const { built, fetchRes } = await prepareAndFetchUpstream(params, true, 180_000)
   const { response, route } = fetchRes
-  if (params.onUpstreamResponse) {
-    params.onUpstreamResponse({ status: response.status }).catch(() => {})
-  }
 
   if (!response.ok) {
     const errText = await response.text()

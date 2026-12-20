@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
+import { createRequestAbortController } from "./http-utils.js"
 import { ENGINE_VERSION } from "../config/version.js"
 import type { AuthContext, AuthService } from "../security/auth.js"
 
@@ -67,30 +68,6 @@ function resolveStrictMcpSessionId(auth: AuthContext, req: FastifyRequest): stri
     return String(rawHeader[0] || "").trim()
   }
   return String(rawHeader || "").trim()
-}
-
-function createRequestAbortController(
-  req: FastifyRequest,
-  reply: FastifyReply
-): { controller: AbortController; cleanup: () => void } {
-  const controller = new AbortController()
-  const onClose = () => {
-    if (!reply.raw.writableEnded) {
-      controller.abort()
-    }
-  }
-  const onAborted = () => {
-    controller.abort()
-  }
-  reply.raw.on("close", onClose)
-  req.raw.on("aborted", onAborted)
-  return {
-    controller,
-    cleanup: () => {
-      reply.raw.off("close", onClose)
-      req.raw.off("aborted", onAborted)
-    },
-  }
 }
 
 /**
