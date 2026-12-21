@@ -518,11 +518,21 @@ export const SESSION_TEMP_TOOLS: CanonicalToolDefinition[] = [
   },
   {
     name: "session_temp_read",
-    description: "Read a file stored in this session's temp/ directory (e.g. MEMORY.md, PLAN.md, .followg, .ignoreg).",
+    description:
+      "Read or search a file stored in this session's temp/ directory (e.g. attachments/*, MEMORY.md, PLAN.md, .followg). Supports line ranges and pattern search for large log files.",
     parameters: {
       type: "object",
       properties: {
-        filename: { type: "string", description: "Relative file name inside temp/" },
+        filename: { type: "string", description: "Relative file name inside temp/ (with or without leading 'temp/')" },
+        start_line: { type: "number", description: "1-based starting line number" },
+        end_line: { type: "number", description: "1-based ending line number (inclusive)" },
+        head_lines: { type: "number", description: "Read first N lines" },
+        tail_lines: { type: "number", description: "Read last N lines" },
+        pattern: { type: "string", description: "Regex or substring pattern to search inside the file" },
+        case_insensitive: { type: "boolean", description: "Case-insensitive pattern match" },
+        fixed_strings: { type: "boolean", description: "Treat pattern as literal text instead of regex" },
+        context_lines: { type: "number", description: "Lines of context around each pattern match" },
+        max_matches: { type: "number", description: "Max matching lines to return" },
       },
       required: ["filename"],
     },

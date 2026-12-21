@@ -402,8 +402,8 @@ describe("Colon Model IDs, canonicalModelKey & Local API Discovery", () => {
       )
       assert.equal(logs.length, 2)
       for (const row of logs) {
-        assert.equal(Number(row.estimated_cost_usd), 0)
-        assert.equal(Number(row.cost_native), 0)
+        assert.ok(Number(row.estimated_cost_usd) > 0, "Expected API-equivalent cost to be logged for all models")
+        assert.ok(Number(row.cost_native) > 0)
       }
     } finally {
       proxies.shutdown()

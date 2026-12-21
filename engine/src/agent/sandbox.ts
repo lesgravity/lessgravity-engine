@@ -487,7 +487,9 @@ export class SandboxManager {
     filename: string,
     rootRelative = false
   ): { dir: string; rel: string; root: string; personal: string } {
-    const clean = (filename || "").replace(/^[/\\]+/, "").replace(/\\/g, "/")
+    let clean = (filename || "").replace(/\\/g, "/").replace(/^(?:\.\/|\/workspace\/|\/)+/, "")
+    if (clean === "temp") clean = "."
+    else if (clean.startsWith("temp/")) clean = clean.slice(5)
     const root = this.getServerSessionTempDir(sessionId)
     const personal = this.getSessionPersonalTempDir(sessionId)
     const prefix = this.personalTempPrefix(sessionId)
@@ -505,8 +507,21 @@ export class SandboxManager {
   readSessionTempFile(
     sessionId: string,
     filename: string,
-    opts?: { rootRelative?: boolean }
-  ): { path: string; fullPath: string; content: string; size: number } {
+    opts?: { rootRelative?: boolean } & SmartReadOptions
+  ): {
+    path: string
+    fullPath: string
+    content: string
+    size: number
+    totalLines?: number
+    startLine?: number
+    endLine?: number
+    matchCount?: number
+    truncated?: boolean
+    hasMore?: boolean
+    isBinary?: boolean
+    minifiedHint?: string
+  } {
     const { dir, rel, root, personal } = this.tempDirForPath(
       sessionId,
       filename,
@@ -515,21 +530,55 @@ export class SandboxManager {
     const altDir = dir === root ? personal : root
     const primaryFull = existsSync(dir) ? this.resolveSafePath(dir, rel) : ""
     if (primaryFull && existsSync(primaryFull)) {
-      const res = this.readFile(dir, rel)
+      const res = this.readFile(dir, rel, opts)
       return { ...res, fullPath: primaryFull }
     }
     if (altDir !== dir && existsSync(altDir)) {
       const altFull = this.resolveSafePath(altDir, rel)
       if (existsSync(altFull)) {
-        const res = this.readFile(altDir, rel)
+        const res = this.readFile(altDir, rel, opts)
         return { ...res, fullPath: altFull }
       }
     }
     if (!existsSync(dir)) {
       throw new Error(`Session temp file not found: ${filename}`)
     }
-    const res = this.readFile(dir, rel)
+    const res = this.readFile(dir, rel, opts)
     return { ...res, fullPath: this.resolveSafePath(dir, rel) }
+  }
+
+  grepSessionTempFiles(
+    sessionId: string,
+    opts: {
+      pattern: string
+      path?: string
+      glob?: string
+      excludeGlob?: string
+      caseInsensitive?: boolean
+      fixedStrings?: boolean
+      contextLines?: number
+      outputMode?: "content" | "files" | "count"
+      maxResults?: number
+      maxLineChars?: number
+    }
+  ) {
+    const targetSub = (opts.path || ".").replace(/\\/g, "/").replace(/^(?:\.\/|\/workspace\/|\/)+/, "")
+    const stripped = targetSub === "temp" ? "." : targetSub.startsWith("temp/") ? targetSub.slice(5) : targetSub
+    const { dir, rel, root, personal } = this.tempDirForPath(sessionId, stripped || ".", stripped === "." || stripped === "")
+    const altDir = dir === root ? personal : root
+    if (existsSync(dir)) {
+      const candidate = this.resolveSafePath(dir, rel || ".")
+      if (existsSync(candidate)) {
+        return this.grepFiles(dir, { ...opts, path: rel || "." })
+      }
+    }
+    if (altDir !== dir && existsSync(altDir)) {
+      const altCandidate = this.resolveSafePath(altDir, rel || ".")
+      if (existsSync(altCandidate)) {
+        return this.grepFiles(altDir, { ...opts, path: rel || "." })
+      }
+    }
+    return this.grepFiles(root, { ...opts, path: stripped || "." })
   }
 
   readSessionTempRawFile(
@@ -757,7 +806,9 @@ export class SandboxManager {
     if (!useSmart) {
       const maxBytes = 512 * 1024
       if (st.size > maxBytes) {
-        throw new Error(`File too large (${st.size} bytes, limit ${Math.round(maxBytes / 1024)}KB)`)
+        // Gracefully return a clean numbered windowed preview for large text/log files (e.g. 1MB+ attachments)
+        // instead of throwing a hard 512KB error!
+        return smartReadFileOnDisk(full, rel, { headLines: 300, maxChars: 64_000, numbered: true })
       }
       const raw = readFileSync(full, "utf8")
       return { path: rel, content: raw, size: st.size }

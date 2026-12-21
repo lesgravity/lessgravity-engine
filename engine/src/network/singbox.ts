@@ -837,8 +837,8 @@ export function buildXrayConfig(xrayNodes: SingboxNodeBinding[]): Record<string,
       pingConfig: {
         destination: "https://www.gstatic.com/generate_204",
         connectivity: "https://www.gstatic.com/generate_204",
-        interval: "90s",
-        sampling: 2,
+        interval: "300s",
+        sampling: 1,
         timeout: "4s",
       },
     }
@@ -963,6 +963,11 @@ export class SingboxManager {
       try {
         const child = spawn(this.env.xrayBin, ["run", "-c", this.xrayConfigPath], {
           stdio: ["ignore", "pipe", "pipe"],
+          env: {
+            ...process.env,
+            GOMEMLIMIT: process.env.XRAY_GOMEMLIMIT || "40MiB",
+            GOGC: process.env.XRAY_GOGC || "50",
+          },
         })
         this.xrayProc = child
         child.stdout?.on("data", (chunk: Buffer) => {
@@ -1031,6 +1036,11 @@ export class SingboxManager {
       try {
         const child = spawn(this.env.singboxBin, ["run", "-c", this.configPath], {
           stdio: ["ignore", "pipe", "pipe"],
+          env: {
+            ...process.env,
+            GOMEMLIMIT: process.env.SINGBOX_GOMEMLIMIT || "32MiB",
+            GOGC: process.env.SINGBOX_GOGC || "50",
+          },
         })
         this.proc = child
         child.stdout?.on("data", (chunk: Buffer) => {

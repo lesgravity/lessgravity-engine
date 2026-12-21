@@ -114,16 +114,22 @@ describe("GitHub Copilot quota parser (0/200 inversion regression suite)", () =>
 })
 
 describe("API-first multi-currency pricing engine", () => {
-  it("charges $0 for subscription accounts regardless of token count", () => {
+  it("calculates API-equivalent cost for subscription accounts and all models regardless of source", () => {
     const res = pricingRegistry.resolveRequestCost({
       modelId: "claude-sonnet-5-5",
       provider: "claude",
       authType: "oauth",
       usage: { inputTokens: 1_000_000, outputTokens: 200_000, cachedTokens: 0 },
     })
-    assert.equal(res.costUsd, 0)
-    assert.equal(res.costNative, 0)
-    assert.equal(res.costSource, "subscription")
+    assert.ok(res.costUsd > 0, `Expected positive API-equivalent cost for subscription model, got ${res.costUsd}`)
+    assert.ok(res.costNative > 0)
+    const agRes = pricingRegistry.resolveRequestCost({
+      modelId: "gemini-4-neon-xhigh",
+      provider: "antigravity",
+      authType: "oauth",
+      usage: { inputTokens: 100_000, outputTokens: 10_000, cachedTokens: 50_000 },
+    })
+    assert.ok(agRes.costUsd > 0, `Expected positive cost for Antigravity subscription model, got ${agRes.costUsd}`)
   })
 
   it("uses exact upstream API reportedCostUsd when present (Tier 1)", () => {

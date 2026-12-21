@@ -606,17 +606,29 @@ export function registerSessionAndBridgeRoutes(
       const { id, msgId } = req.params as { id: string; msgId: string }
       const body = (req.body || {}) as {
         content?: string
+        attachments?: Array<{
+          id: string
+          name: string
+          mimeType: string
+          size: number
+          kind: "image" | "text" | "binary"
+          dataUrl?: string
+          textContent?: string
+          savedPath?: string
+        }>
         model?: string
         permissionMode?: "ask_always" | "ask_smart" | "full_access"
         reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
         revertFiles?: boolean
       }
-      if (!body.content?.trim()) {
-        return reply.code(400).send({ error: { message: "Edited content is required" } })
+      const hasAttachments = Array.isArray(body.attachments) && body.attachments.length > 0
+      if (!body.content?.trim() && !hasAttachments) {
+        return reply.code(400).send({ error: { message: "Edited content or attachments required" } })
       }
       try {
         return await sessions.editMessageAndRerun(req.auth!, id, msgId, {
-          content: body.content.trim(),
+          content: (body.content || "").trim(),
+          ...(body.attachments !== undefined ? { attachments: body.attachments } : {}),
           model: body.model,
           permissionMode: body.permissionMode,
           reasoningEffort: body.reasoningEffort,

@@ -143,8 +143,8 @@ export async function createPgDriver(opts: {
   if (url && /^postgres(ql)?:\/\//i.test(url)) {
     const pool = new pg.Pool({
       connectionString: url,
-      max: 16,
-      idleTimeoutMillis: 30_000,
+      max: Number(process.env.PG_POOL_MAX || 8),
+      idleTimeoutMillis: 15_000,
       connectionTimeoutMillis: 10_000,
     })
 

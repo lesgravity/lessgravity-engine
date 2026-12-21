@@ -1067,8 +1067,23 @@ export class PcBridgeHub {
       )
     })
 
+    // Store compact audit summary (<= 2KB) instead of multi-MB tool stdout/files — full outputs already live in session_messages!
+    const compactAuditResult = (() => {
+      try {
+        const raw = JSON.stringify(rpcResult)
+        if (raw.length <= 2_048) return raw
+        return JSON.stringify({
+          ok: rpcResult.ok,
+          error: rpcResult.error ? String(rpcResult.error).slice(0, 500) : undefined,
+          truncated: true,
+          originalBytes: raw.length,
+        })
+      } catch {
+        return JSON.stringify({ ok: rpcResult.ok, truncated: true })
+      }
+    })()
     await this.database.execute("UPDATE pc_approval_requests SET result_json = ? WHERE id = ?", [
-      JSON.stringify(rpcResult),
+      compactAuditResult,
       approvalId,
     ])
 

@@ -285,8 +285,9 @@ export function findModelDef(modelId: string, provider?: ProviderId): ModelDefin
  */
 const CONTEXT_WINDOW_PATTERNS: Array<{ re: RegExp; limit: number }> = [
   { re: /gemini/i, limit: 1_048_576 },
+  { re: /gpt-4\.1/i, limit: 1_047_576 },
   { re: /claude/i, limit: 200_000 },
-  { re: /(gpt-5|gpt-4\.1|o3|o4)/i, limit: 400_000 },
+  { re: /(gpt-6|gpt-5|o3|o4)/i, limit: 400_000 },
   { re: /(gpt-4|gpt-oss|o1)/i, limit: 128_000 },
   { re: /(deepseek|glm|kimi|qwen|grok)/i, limit: 131_072 },
   { re: /(llama|mistral|mixtral)/i, limit: 131_072 },
@@ -297,9 +298,12 @@ export const DEFAULT_CONTEXT_WINDOW = 200_000
 export function resolveContextWindow(modelId?: string | null, provider?: ProviderId): number {
   const raw = (modelId || "").trim()
   if (!raw || raw === "auto") return DEFAULT_CONTEXT_WINDOW
-  const def = findModelDef(raw, provider)
+  const parsedRef = parseProviderModelRef(raw)
+  const effectiveModel = parsedRef.model || raw
+  const effectiveProvider = parsedRef.provider || provider
+  const def = findModelDef(effectiveModel, effectiveProvider)
   if (def?.contextWindow && def.contextWindow > 0) return def.contextWindow
-  const base = parseEffortVariant(raw).baseId.toLowerCase()
+  const base = parseEffortVariant(effectiveModel).baseId.toLowerCase()
   for (const { re, limit } of CONTEXT_WINDOW_PATTERNS) {
     if (re.test(base)) return limit
   }
@@ -320,10 +324,11 @@ interface ModelRatePer1M {
 export function resolveModelPricingPer1M(modelId: string, provider?: ProviderId): ModelRatePer1M {
   const base = parseEffortVariant(modelId || "").baseId.toLowerCase().replace(/-thinking$/, "")
 
-  // Gemini 4 family
+  // Gemini 4 family (including Helium / Hydrogen / Neon / Carbon / Argon)
   if (base.includes("gemini-4-argon") || base.includes("gemini-4-ultra")) return { input: 5.0, output: 25.0 }
   if (base.includes("gemini-4-carbon")) return { input: 3.0, output: 18.0 }
   if (base.includes("gemini-4-neon")) return { input: 2.0, output: 12.0 }
+  if (base.includes("gemini-helium") || base.includes("gemini-4-helium")) return { input: 1.25, output: 10.0 }
   if (base.includes("gemini-4-hydrogen") || base.includes("gemini-4-flash")) return { input: 0.5, output: 3.0 }
 
   // Gemini 3 / 2.5 / 2.0 family
@@ -343,6 +348,8 @@ export function resolveModelPricingPer1M(modelId: string, provider?: ProviderId)
 
   // OpenAI / Codex / GPT family
   if (base.includes("gpt-oss")) return { input: 0.15, output: 0.6 }
+  if (base.includes("gpt-6") && base.includes("pro")) return { input: 15.0, output: 60.0 }
+  if (base.includes("gpt-6")) return { input: 2.0, output: 12.0 }
   if (base.includes("gpt-5") && base.includes("pro")) return { input: 15.0, output: 60.0 }
   if (base.includes("gpt-5") && (base.includes("mini") || base.includes("nano"))) return { input: 0.25, output: 2.0 }
   if (base.includes("gpt-5") || base.includes("codex")) return { input: 1.25, output: 10.0 }
@@ -371,6 +378,12 @@ export function resolveModelPricingPer1M(modelId: string, provider?: ProviderId)
   // xAI Grok
   if (base.includes("grok") && (base.includes("mini") || base.includes("fast"))) return { input: 0.3, output: 0.5 }
   if (base.includes("grok")) return { input: 3.0, output: 15.0 }
+
+  // Qwen / Alibaba family
+  if (base.includes("qwen") && (base.includes("coder") || base.includes("max") || base.includes("plus"))) {
+    return { input: 0.8, output: 2.4 }
+  }
+  if (base.includes("qwen")) return { input: 0.3, output: 1.2 }
 
   // Kimi / Moonshot
   if (base.includes("kimi") || base.includes("moonshot")) return { input: 0.6, output: 2.5 }
@@ -408,10 +421,9 @@ export function estimateCostUsd(
   inputTokens: number,
   outputTokens: number,
   cachedTokens = 0,
-  billing: "per_token" | "subscription" = "per_token"
+  _billing: "per_token" | "subscription" = "per_token"
 ): number {
-  // Subscription plans are not charged per token — report a truthful $0 of marginal cost.
-  if (billing === "subscription") return 0
+  void _billing
   const safeIn = Math.max(0, Number(inputTokens) || 0)
   const safeOut = Math.max(0, Number(outputTokens) || 0)
   const safeCached = Math.max(0, Math.min(safeIn, Number(cachedTokens) || 0))

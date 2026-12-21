@@ -108,6 +108,8 @@ export interface RoutedFetchOptions {
   stickyCountry?: string | null
   strictCountry?: boolean
   avoidProxyIds?: string[]
+  /** Softly deprioritized proxy ID (e.g. just reset by the user so a fresh router is picked first). */
+  softAvoidProxyId?: string | null
   /** Hard-excluded external exit IPs already owned by another active account of the SAME provider. */
   blockedExitIps?: string[]
   /** True when another active account of the SAME provider already uses direct (server IP) routing. */
@@ -328,6 +330,7 @@ export class ProxyManager {
   private machineExitCache: { country: string; ip: string; checkedAt: number } | null = null
   private machineExitInflight: Promise<{ country: string; ip: string } | null> | null = null
   private readonly agentCache = new Map<string, http.Agent>()
+  private directHttpsAgent: https.Agent | null = null
   private readonly freeSocketTimers = new WeakMap<net.Socket, ReturnType<typeof setTimeout>>()
   private readonly freeSocketCloseHooked = new WeakSet<net.Socket>()
   private readonly tunnelRouteCache = new Map<string, { route: ResolvedRoute; expiresAt: number }>()
@@ -636,8 +639,41 @@ export class ProxyManager {
       agent.destroy()
     }
     this.agentCache.clear()
+    if (this.directHttpsAgent) {
+      this.directHttpsAgent.destroy()
+      this.directHttpsAgent = null
+    }
     this.tunnelRouteCache.clear()
     this.singbox.stop()
+  }
+
+  /**
+   * Clears cached `__google_proven__` / Smart-DNS boost on a proxy after an account explicitly resets
+   * its sticky binding, so the reset proxy doesn't retain an unfair +2000 tie-breaker advantage.
+   */
+  async clearProxyProvenBoost(proxyId: string): Promise<void> {
+    if (!proxyId) return
+    const p = await this.getProxyById(proxyId)
+    if (!p) return
+    if (!p.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]) return
+    const verified = { ...p.verifiedDomains }
+    delete verified[GOOGLE_PROVEN_CACHE_KEY]
+    await this.database.execute(
+      "UPDATE proxies SET verified_domains_json = ?, updated_at = ? WHERE id = ?",
+      [JSON.stringify(verified), new Date().toISOString(), proxyId]
+    )
+  }
+
+  private getOrCreateDirectHttpsAgent(): https.Agent {
+    if (!this.directHttpsAgent) {
+      this.directHttpsAgent = new https.Agent({
+        keepAlive: true,
+        keepAliveMsecs: 15_000,
+        maxSockets: 16,
+        maxFreeSockets: 4,
+      })
+    }
+    return this.directHttpsAgent
   }
 
   private mapProxyRow(row: Record<string, unknown>): ProxyRecord {
@@ -1424,6 +1460,7 @@ export class ProxyManager {
       stickyCountry?: string | null
       strictCountry?: boolean
       avoidProxyIds?: string[]
+      softAvoidProxyId?: string | null
       blockedExitIps?: string[]
       blockDirectForSameService?: boolean
       allowCrossCountryFallback?: boolean
@@ -1790,6 +1827,10 @@ export class ProxyManager {
             // 1. Sticky per-account affinity: NEVER change proxy while the pinned proxy is healthy!
             if (options?.stickyProxyId && p.id === options.stickyProxyId) {
               s += 100_000
+            }
+            // 1a. Softly avoid a proxy the user just explicitly reset (unless it's the sole option left)
+            if (options?.softAvoidProxyId && p.id === options.softAvoidProxyId) {
+              s -= 50_000
             }
             // 1b. Model-proven tie-breaker (60m TTL): helpful signal, never a single-proxy monopoly.
             if (isGoogleAiTarget) {
@@ -3719,6 +3760,7 @@ export class ProxyManager {
           stickyCountry: options.stickyCountry,
           strictCountry: options.strictCountry,
           avoidProxyIds: options.avoidProxyIds,
+          softAvoidProxyId: options.softAvoidProxyId,
           blockedExitIps: Array.from(fetchIpGuard.blockedIps),
           blockDirectForSameService: options.blockDirectForSameService,
           allowCrossCountryFallback: allowCrossCountry,
@@ -4070,6 +4112,8 @@ export class ProxyManager {
     let agent: http.Agent | undefined
     if (route.mode === "proxy" && route.effectiveProxyUrl) {
       agent = this.getOrCreateProxyAgent(route.effectiveProxyUrl)
+    } else if (route.mode === "direct" && isHttps) {
+      agent = this.getOrCreateDirectHttpsAgent()
     }
 
     const customLookup =

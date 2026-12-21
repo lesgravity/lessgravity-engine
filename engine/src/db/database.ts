@@ -121,7 +121,7 @@ export const DEFAULT_SERVER_SETTINGS: ServerSettings = {
   smartDnsBypassEnabled: true,
   subagentsEnabled: true,
   maxSubagentsPerTurn: 5,
-  maxSubagentSteps: 15,
+  maxSubagentSteps: 0,
   allowUserHarnesses: false,
   harnessSettings: {},
 }
@@ -766,8 +766,8 @@ export class EngineDatabase {
       })
     }
 
-    // Backfill historical PAYG request_logs rows that had estimated_cost_usd = 0 despite real token usage.
-    // Excludes subscription/local providers and bounds batch size so boot never scans millions of $0 rows.
+    // Backfill historical request_logs rows that had estimated_cost_usd = 0 despite real token usage
+    // (including subscription & local/custom models so API-equivalent spend is tracked across all models!).
     const zeroCostRows = await this.query<{
       id: string
       resolved_model: string
@@ -779,24 +779,45 @@ export class EngineDatabase {
       `SELECT id, resolved_model, provider, input_tokens, output_tokens, cached_tokens
        FROM request_logs
        WHERE estimated_cost_usd = 0
-         AND cost_source != 'subscription'
-         AND provider NOT IN ('antigravity', 'claude', 'codex', 'copilot', 'gemini', 'zcode', 'custom_openai')
          AND (input_tokens > 0 OR output_tokens > 0)
-       LIMIT 500`
+       LIMIT 2000`
     )
     for (const r of zeroCostRows) {
-      const cost = isSubscriptionBilling(r.provider as ProviderId)
-        ? 0
-        : estimateCostUsd(
-            r.resolved_model,
-            r.provider as ProviderId,
-            Number(r.input_tokens),
-            Number(r.output_tokens),
-            Number(r.cached_tokens)
-          )
+      const cost = estimateCostUsd(
+        r.resolved_model,
+        r.provider as ProviderId,
+        Number(r.input_tokens),
+        Number(r.output_tokens),
+        Number(r.cached_tokens)
+      )
       if (cost > 0) {
-        await this.execute("UPDATE request_logs SET estimated_cost_usd = ? WHERE id = ?", [cost, r.id])
+        await this.execute("UPDATE request_logs SET estimated_cost_usd = ?, cost_source = 'estimated' WHERE id = ?", [
+          cost,
+          r.id,
+        ])
       }
+    }
+
+    // Compact & prune historical pc_approval_requests bloat (which previously stored unbounded MB tool outputs)
+    // so Raspberry Pi / low-RAM deployments stay fast and lean!
+    try {
+      await this.execute(
+        `DELETE FROM pc_approval_requests
+         WHERE status != 'pending'
+           AND id NOT IN (
+             SELECT id FROM pc_approval_requests
+             WHERE status != 'pending'
+             ORDER BY created_at DESC
+             LIMIT 300
+           )`
+      )
+      await this.execute(
+        `UPDATE pc_approval_requests
+         SET result_json = '{"ok":true,"truncated":true}'
+         WHERE result_json IS NOT NULL AND length(result_json) > 4096`
+      )
+    } catch {
+      // non-fatal on minimal schemas
     }
   }
 
@@ -987,9 +1008,16 @@ export class EngineDatabase {
   }
 
   async updateSettings(patch: Partial<ServerSettings>): Promise<ServerSettings> {
+    const sanitizedPatch: Partial<ServerSettings> = { ...patch }
+    if (typeof sanitizedPatch.autoCompactAtPct === "number" && Number.isFinite(sanitizedPatch.autoCompactAtPct)) {
+      sanitizedPatch.autoCompactAtPct = Math.max(0.5, Math.min(0.95, sanitizedPatch.autoCompactAtPct))
+    }
+    if (typeof sanitizedPatch.maxSubagentSteps === "number" && Number.isFinite(sanitizedPatch.maxSubagentSteps)) {
+      sanitizedPatch.maxSubagentSteps = Math.max(0, Math.round(sanitizedPatch.maxSubagentSteps))
+    }
     const merged: ServerSettings = {
       ...this.settingsCache,
-      ...patch,
+      ...sanitizedPatch,
     }
     const now = new Date().toISOString()
     await this.execute(

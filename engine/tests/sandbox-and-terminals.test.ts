@@ -655,7 +655,7 @@ describe("Strict Server Sandbox Isolation & Multi-Terminal Session Manager", () 
         accounts: Array<{ accountId: string; label: string; steps: number }>
       }
     }).usage
-    assert.ok(Math.abs(u.cost.usd - 0.0042) < 1e-6, "Paid cost must be summed accurately")
+    assert.ok(u.cost.usd > 0.0042, `Mixed paid + subscription session must sum paid + calculated subscription costs, got ${u.cost.usd}`)
     assert.equal(u.cost.subscription, false, "Mixed paid+subscription session must NOT report subscription=true ($0)")
     assert.equal(u.cost.mixedSubscription, true)
     assert.equal(u.cost.subscriptionSteps, 3)

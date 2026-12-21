@@ -3,6 +3,22 @@ services:
     image: postgres:17-alpine
     container_name: lessgravity-postgres
     restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - shared_buffers=32MB
+      - -c
+      - work_mem=2MB
+      - -c
+      - maintenance_work_mem=16MB
+      - -c
+      - effective_cache_size=64MB
+      - -c
+      - wal_buffers=1MB
+      - -c
+      - max_connections=40
+      - -c
+      - max_wal_size=128MB
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-lessgravity}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-lessgravity}

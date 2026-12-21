@@ -719,7 +719,8 @@ export class PluginRuntimeHost {
       PLUGIN_ASSETS_DIR: assetsDir,
     }
 
-    const child = spawn(process.execPath, [this.bootstrapPath], {
+    const workerHeapMb = Math.max(48, Number(process.env.PLUGIN_MAX_OLD_SPACE_MB || 96) || 96)
+    const child = spawn(process.execPath, [`--max-old-space-size=${workerHeapMb}`, "--optimize-for-size", this.bootstrapPath], {
       cwd: dataDir,
       env: sanitizedEnv,
       stdio: ["ignore", "pipe", "pipe", "ipc"],

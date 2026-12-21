@@ -870,8 +870,8 @@ describe("Lessgravity Engine — Full E2E Integration Suite", () => {
     assert.ok(carbonRows[0].requests >= 3, `Expected >= 3 requests merged, got ${carbonRows[0].requests}`)
     assert.ok(carbonRows[0].efforts.includes("high"), "Expected 'high' effort merged")
     assert.ok(carbonRows[0].efforts.includes("low"), "Expected 'low' effort merged")
-    // Antigravity OAuth subscription accounts are included in subscription ($0 per-token API spend)
-    assert.equal(carbonRows[0].cost_usd, 0, `Expected $0 API spend for OAuth subscription, got ${carbonRows[0].cost_usd}`)
+    // All models (including OAuth subscriptions) compute API-equivalent USD cost so users can track spend everywhere
+    assert.ok(carbonRows[0].cost_usd > 0, `Expected non-zero API-equivalent cost for OAuth subscription, got ${carbonRows[0].cost_usd}`)
 
     // Verify ONLY used accounts are queued for the 1-minute active quota refresher (idle account MUST NOT be included!)
     const pendingRefresh = engine.accounts.getPendingQuotaRefreshIds()

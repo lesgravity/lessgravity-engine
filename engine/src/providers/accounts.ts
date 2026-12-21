@@ -544,6 +544,9 @@ export class AccountManager {
         stickyExitIp: quota.stickyExitIp ?? null,
         stickyCountry: quota.stickyCountry ?? null,
         stickyCountryLocked: Boolean(quota.stickyCountryLocked),
+        stickyResetAt: quota.stickyResetAt ?? null,
+        avoidProxyIdAfterReset: quota.avoidProxyIdAfterReset ?? null,
+        avoidProxyUntil: quota.avoidProxyUntil ?? null,
         groups: Array.isArray(quota.groups) ? quota.groups : undefined,
         billing: quota.billing,
         perModel: quota.perModel ?? {},
@@ -876,6 +879,25 @@ export class AccountManager {
       ? { ...existing.quota, ...patch.quota }
       : { ...existing.quota }
 
+    // Guard against stale quota-sync snapshots (captured BEFORE an explicit sticky reset)
+    // resurrecting pre-reset `stickyProxyId` / `stickyCountry` fields!
+    if (
+      patch.quota &&
+      !patch.resetStickyProxy &&
+      existing.quota.stickyResetAt &&
+      patch.quota.stickyResetAt !== existing.quota.stickyResetAt &&
+      !patch.quota.stickyCountryLocked
+    ) {
+      mergedQuota.stickyProxyId = existing.quota.stickyProxyId ?? null
+      mergedQuota.stickyProxyName = existing.quota.stickyProxyName ?? null
+      mergedQuota.stickyExitIp = existing.quota.stickyExitIp ?? null
+      mergedQuota.stickyCountry = existing.quota.stickyCountry ?? null
+      mergedQuota.stickyCountryLocked = Boolean(existing.quota.stickyCountryLocked)
+      mergedQuota.stickyResetAt = existing.quota.stickyResetAt
+      mergedQuota.avoidProxyIdAfterReset = existing.quota.avoidProxyIdAfterReset ?? null
+      mergedQuota.avoidProxyUntil = existing.quota.avoidProxyUntil ?? null
+    }
+
     if (patch.monthlyBudgetUsd !== undefined) {
       mergedQuota.billing = {
         ...(mergedQuota.billing || { mode: "payg" }),
@@ -890,14 +912,24 @@ export class AccountManager {
     const nextProxyMode = patch.proxyMode ?? existing.proxyMode
     const nextProxyId = patch.proxyId === undefined ? existing.proxyId : patch.proxyId
     const nextEnabled = patch.enabled === undefined ? existing.enabled : Boolean(patch.enabled)
+    let resetPreviousProxyId: string | null = null
     if (
       patch.resetStickyProxy ||
       nextProxyMode === "direct" ||
       (nextProxyMode === "specific" && nextProxyId && mergedQuota.stickyProxyId && mergedQuota.stickyProxyId !== nextProxyId)
     ) {
+      resetPreviousProxyId = existing.quota.stickyProxyId || null
       mergedQuota.stickyProxyId = null
       mergedQuota.stickyProxyName = null
       mergedQuota.stickyExitIp = null
+      if (patch.resetStickyProxy) {
+        const resetNow = Date.now()
+        mergedQuota.stickyResetAt = new Date(resetNow).toISOString()
+        mergedQuota.avoidProxyIdAfterReset = resetPreviousProxyId
+        mergedQuota.avoidProxyUntil = resetPreviousProxyId
+          ? new Date(resetNow + 30 * 60_000).toISOString()
+          : null
+      }
       // When resetStickyProxy is explicitly requested, ALWAYS clear stickyCountry too unless
       // the caller simultaneously locked a NEW explicit country (`stickyCountryLocked: true`).
       const explicitNewCountryLock = Boolean(patch.quota?.stickyCountryLocked && patch.quota?.stickyCountry)
@@ -905,6 +937,10 @@ export class AccountManager {
         mergedQuota.stickyCountry = null
         mergedQuota.stickyCountryLocked = false
       }
+    }
+    if (patch.resetStickyProxy && resetPreviousProxyId) {
+      this.proxies.cutProxyTunnels(resetPreviousProxyId)
+      this.proxies.clearProxyProvenBoost(resetPreviousProxyId).catch(() => {})
     }
 
     const isLocalEndpoint = isLocalOrLanUrl(mergedCreds.baseUrl)
@@ -1021,64 +1057,68 @@ export class AccountManager {
     costNative?: number,
     costCurrency?: string
   ): Promise<void> {
-    const acc = await this.getById(accountId)
-    if (!acc) return
-    this.dirtyQuotaAccountIds.add(accountId)
-    const now = new Date().toISOString()
+    const initial = await this.getById(accountId)
+    if (!initial) return
+    await this.withProviderPinLock(initial.provider, async () => {
+      const acc = await this.getById(accountId)
+      if (!acc) return
+      this.dirtyQuotaAccountIds.add(accountId)
+      const now = new Date().toISOString()
 
-    const quota: AccountQuotaState = { ...acc.quota }
-    const isPayg = acc.authType === "api_key" || acc.authType === "relay"
+      const quota: AccountQuotaState = { ...acc.quota }
+      const isPayg = acc.authType === "api_key" || acc.authType === "relay"
 
-    if (isPayg) {
-      // API keys are billed per token (PAYG), NOT 5-hour subscription windows!
-      const prevBilling: AccountBillingState = quota.billing || { mode: "payg" }
-      const nativeCur = (prevBilling.balanceCurrency || costCurrency || "USD").toUpperCase()
-      const deltaNative =
-        typeof costNative === "number" && Number.isFinite(costNative) && costCurrency?.toUpperCase() === nativeCur
-          ? Math.max(0, costNative)
-          : pricingRegistry.convertCurrency(Math.max(0, costUsd), "USD", nativeCur)
-      const nextBilling: AccountBillingState = {
-        ...prevBilling,
-        mode: "payg",
-        spentUsd: Number(((prevBilling.spentUsd || 0) + Math.max(0, costUsd)).toFixed(6)),
-        spentNative: Number(((prevBilling.spentNative || 0) + deltaNative).toFixed(6)),
-        ...(rateLimit ? { rateLimit } : {}),
+      if (isPayg) {
+        // API keys are billed per token (PAYG), NOT 5-hour subscription windows!
+        const prevBilling: AccountBillingState = quota.billing || { mode: "payg" }
+        const nativeCur = (prevBilling.balanceCurrency || costCurrency || "USD").toUpperCase()
+        const deltaNative =
+          typeof costNative === "number" && Number.isFinite(costNative) && costCurrency?.toUpperCase() === nativeCur
+            ? Math.max(0, costNative)
+            : pricingRegistry.convertCurrency(Math.max(0, costUsd), "USD", nativeCur)
+        const nextBilling: AccountBillingState = {
+          ...prevBilling,
+          mode: "payg",
+          spentUsd: Number(((prevBilling.spentUsd || 0) + Math.max(0, costUsd)).toFixed(6)),
+          spentNative: Number(((prevBilling.spentNative || 0) + deltaNative).toFixed(6)),
+          ...(rateLimit ? { rateLimit } : {}),
+        }
+        if (deltaNative > 0 && typeof prevBilling.balanceAmount === "number") {
+          nextBilling.balanceAmount = Math.max(0, Number((prevBilling.balanceAmount - deltaNative).toFixed(4)))
+        }
+        quota.billing = nextBilling
+      } else if (quota.source !== "live_api") {
+        // Subscription fallback estimation when live upstream quota isn't polled on every request
+        const drop = Math.max(0.1, Math.min(5, tokensUsed / 40_000))
+        quota.fiveHourRemainingPct = Math.max(0, Number(((quota.fiveHourRemainingPct ?? 100) - drop).toFixed(1)))
+        quota.overallRemainingPct = Math.max(0, Number(((quota.overallRemainingPct ?? 100) - drop * 0.6).toFixed(1)))
+        quota.perModel = {
+          ...(quota.perModel || {}),
+          [modelId]: {
+            remainingPct: Math.max(
+              0,
+              Number((((quota.perModel?.[modelId]?.remainingPct ?? 100) - drop)).toFixed(1))
+            ),
+            usedRequests: (quota.perModel?.[modelId]?.usedRequests || 0) + 1,
+            usedTokens: (quota.perModel?.[modelId]?.usedTokens || 0) + tokensUsed,
+            windowLabel: "5h",
+          },
+        }
       }
-      if (deltaNative > 0 && typeof prevBilling.balanceAmount === "number") {
-        nextBilling.balanceAmount = Math.max(0, Number((prevBilling.balanceAmount - deltaNative).toFixed(4)))
-      }
-      quota.billing = nextBilling
-    } else if (quota.source !== "live_api") {
-      // Subscription fallback estimation when live upstream quota isn't polled on every request
-      const drop = Math.max(0.1, Math.min(5, tokensUsed / 40_000))
-      quota.fiveHourRemainingPct = Math.max(0, Number(((quota.fiveHourRemainingPct ?? 100) - drop).toFixed(1)))
-      quota.overallRemainingPct = Math.max(0, Number(((quota.overallRemainingPct ?? 100) - drop * 0.6).toFixed(1)))
-      quota.perModel = {
-        ...(quota.perModel || {}),
-        [modelId]: {
-          remainingPct: Math.max(
-            0,
-            Number((((quota.perModel?.[modelId]?.remainingPct ?? 100) - drop)).toFixed(1))
-          ),
-          usedRequests: (quota.perModel?.[modelId]?.usedRequests || 0) + 1,
-          usedTokens: (quota.perModel?.[modelId]?.usedTokens || 0) + tokensUsed,
-          windowLabel: "5h",
-        },
-      }
-    }
 
-    await this.database.execute(
-      `UPDATE accounts SET
-        total_requests = total_requests + 1,
-        total_tokens = total_tokens + ?,
-        last_used_at = ?,
-        health_status = 'healthy',
-        last_error = '',
-        quota_json = ?,
-        updated_at = ?
-       WHERE id = ?`,
-      [tokensUsed, now, JSON.stringify(quota), now, accountId]
-    )
+      await this.database.execute(
+        `UPDATE accounts SET
+          total_requests = total_requests + 1,
+          total_tokens = total_tokens + ?,
+          last_used_at = ?,
+          health_status = 'healthy',
+          last_error = '',
+          quota_json = ?,
+          updated_at = ?
+         WHERE id = ?`,
+        [tokensUsed, now, JSON.stringify(quota), now, accountId]
+      )
+    })
   }
 
   /**
@@ -1349,7 +1389,7 @@ export class AccountManager {
   async pinStickyProxy(
     accountId: string,
     proxy: { id: string; name: string; country?: string } | null | undefined,
-    options?: { provenByModel?: boolean }
+    options?: { provenByModel?: boolean; startedAtMs?: number }
   ): Promise<void> {
     if (!proxy?.id) return
     const initial = await this.getById(accountId)
@@ -1359,6 +1399,21 @@ export class AccountManager {
       const acc = await this.getById(accountId)
       if (!acc || !acc.enabled || acc.proxyMode === "direct") return
       if (isLocalOrLanUrl(acc.credentials.baseUrl)) return
+
+      // Guard against stale in-flight requests/quota probes that started BEFORE an explicit sticky reset:
+      // never allow them to silently re-pin the pre-reset router!
+      const resetAtMs = acc.quota.stickyResetAt ? Date.parse(acc.quota.stickyResetAt) : 0
+      if (resetAtMs && options?.startedAtMs && options.startedAtMs < resetAtMs) {
+        return
+      }
+      // If the user explicitly reset away from this exact proxy within the last 30m and the account
+      // already moved to a different proxy, never revert back to the reset proxy while the new one lives!
+      const avoidResetId =
+        acc.quota.avoidProxyIdAfterReset &&
+        acc.quota.avoidProxyUntil &&
+        Date.parse(acc.quota.avoidProxyUntil) > Date.now()
+          ? acc.quota.avoidProxyIdAfterReset
+          : null
 
       const constraints = await this.getSameServiceIpConstraints(acc.provider, acc.id)
       const resolvedExitIp =
@@ -1383,8 +1438,9 @@ export class AccountManager {
         acc.provider === "copilot"
       const restrictedCountries = new Set(["RU", "BY", "CN", "HK", "MO", "IR", "KP", "SY", "CU"])
 
-      // Hard stickiness: never migrate the account to another proxy while the pinned node is genuinely alive AND
-      // not conflicted with another active account of the same provider.
+      // Hard stickiness: NEVER migrate the account away from an alive, non-conflicted pinned proxy
+      // (even when `provenByModel` is true — prevents a newly pinned post-reset router from silently
+      // reverting back to the previous router in the same country after any single transient hiccup!).
       let pinnedConflicted = false
       if (acc.quota.stickyProxyId && acc.quota.stickyProxyId !== proxy.id) {
         const existingStickyExitIp =
@@ -1394,10 +1450,7 @@ export class AccountManager {
           constraints.usedProxyIds.includes(acc.quota.stickyProxyId) ||
           Boolean(existingStickyExitIp && constraints.blockedExitIps.includes(existingStickyExitIp))
 
-        if (options?.provenByModel || pinnedConflicted) {
-          // Allow immediate migration when proven by live model failover OR when the previous sticky proxy
-          // conflicts with another active account of the same provider.
-        } else {
+        if (!pinnedConflicted) {
           const row = await this.database.queryOne<{
             enabled: number
             country: string | null
@@ -1444,6 +1497,10 @@ export class AccountManager {
             !domainTransportFailed &&
             !(row.cooldown_until && Date.parse(row.cooldown_until) > Date.now())
           if (pinnedAlive) {
+            return
+          }
+          // Even if the newly pinned proxy had a brief hiccup, never bounce back to the exact proxy the user just reset!
+          if (avoidResetId && proxy.id === avoidResetId && !restrictedOrigin && row && row.enabled === 1) {
             return
           }
         }
@@ -1513,6 +1570,10 @@ export class AccountManager {
           stickyExitIp: resolvedExitIp,
           stickyCountry: nextCountry,
           stickyCountryLocked: Boolean(acc.quota.stickyCountryLocked),
+          stickyResetAt: acc.quota.stickyResetAt ?? null,
+          ...(avoidResetId && proxy.id !== avoidResetId
+            ? { avoidProxyIdAfterReset: null, avoidProxyUntil: null }
+            : {}),
         },
       })
     })

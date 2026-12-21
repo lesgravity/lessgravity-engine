@@ -271,6 +271,11 @@ export interface AccountQuotaState {
   stickyCountry?: string | null
   /** True when the user explicitly pinned this account to `stickyCountry` (never jump to other countries silently). */
   stickyCountryLocked?: boolean
+  /** Timestamp of the most recent explicit sticky-proxy reset (blocks stale in-flight pins from re-attaching the old router). */
+  stickyResetAt?: string | null
+  /** Previous proxy ID softly avoided for 30m after an explicit reset so the account doesn't bounce right back to it. */
+  avoidProxyIdAfterReset?: string | null
+  avoidProxyUntil?: string | null
   groups?: QuotaGroup[]
   billing?: AccountBillingState
   perModel?: Record<string, ModelQuotaBucket>

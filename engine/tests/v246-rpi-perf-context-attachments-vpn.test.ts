@@ -1,0 +1,278 @@
+import assert from "node:assert/strict"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { after, describe, it } from "node:test"
+import { computeAutoCompactThresholdTokens } from "../src/agent/context.js"
+import { PcBridgeHub } from "../src/agent/pc-bridge.js"
+import { AgentSessionRunner } from "../src/agent/runner.js"
+import { SandboxManager } from "../src/agent/sandbox.js"
+import { TerminalManager } from "../src/agent/terminal-manager.js"
+import type { EngineEnv } from "../src/config/env.js"
+import { EngineDatabase } from "../src/db/database.js"
+import { EventBus } from "../src/events/bus.js"
+import { ProxyManager } from "../src/network/proxy-manager.js"
+import { AccountManager } from "../src/providers/accounts.js"
+import { OAuthManager } from "../src/providers/oauth.js"
+import { pricingRegistry, resolveEffectiveContextWindow } from "../src/providers/pricing.js"
+import { GatewayRouter } from "../src/providers/router.js"
+import { CryptoVault } from "../src/security/crypto.js"
+
+function makeTestEnv(dataDir: string): EngineEnv {
+  return {
+    host: "127.0.0.1",
+    port: 0,
+    publicUrl: "http://127.0.0.1:0",
+    dataDir,
+    sandboxRoot: join(dataDir, "workspaces"),
+    webDistDir: join(dataDir, "no-web-dist"),
+    adminApiKey: "test-v246-admin-key",
+    adminKeySource: "env",
+    encryptionSecret: "test-v246-secret",
+    databaseUrl: "",
+    singboxBin: "nonexistent-sing-box",
+    xrayBin: "nonexistent-xray",
+    singboxBasePort: 25900,
+    defaultDohServers: ["https://1.1.1.1/dns-query"],
+    forceIpv4: true,
+    isLocalDeploy: true,
+    maxBodyMb: 10,
+    logLevel: "silent",
+  }
+}
+
+describe("v2.46: Context 1M threshold, >512KB temp attachments, VPN sticky reset guard, universal costs & KV affinity", () => {
+  const dirsToClean: string[] = []
+
+  after(() => {
+    for (const d of dirsToClean) {
+      rmSync(d, { recursive: true, force: true })
+    }
+  })
+
+  it("1. Honors 80% auto-compaction on 1M models, strips provider prefix in context lookup, and prices subscription models", () => {
+    assert.equal(computeAutoCompactThresholdTokens(1_000_000, 0.8), 800_000)
+    assert.equal(computeAutoCompactThresholdTokens(1_048_576, 0.8), Math.round(1_048_576 * 0.8))
+    assert.equal(resolveEffectiveContextWindow("antigravity:gemini-4-neon-xhigh"), 1_048_576)
+    assert.equal(resolveEffectiveContextWindow("openai:gpt-4.1"), 1_047_576)
+
+    const subCost = pricingRegistry.resolveRequestCost({
+      modelId: "gemini-helium-low",
+      provider: "antigravity",
+      authType: "oauth",
+      usage: { inputTokens: 100_000, outputTokens: 10_000, cachedTokens: 50_000 },
+    })
+    assert.ok(subCost.costUsd > 0, `Subscription model must compute positive API-equivalent cost, got ${subCost.costUsd}`)
+
+    const copilotCost = pricingRegistry.resolveRequestCost({
+      modelId: "claude-opus-4-6",
+      provider: "copilot",
+      authType: "device_oauth",
+      usage: { inputTokens: 50_000, outputTokens: 5_000, cachedTokens: 20_000 },
+    })
+    assert.ok(copilotCost.costUsd > 0, `Copilot subscription model must compute positive cost, got ${copilotCost.costUsd}`)
+  })
+
+  it("2. Resolves >512KB uploaded attachments via temp/ path in sandbox_read_file, sandbox_grep & session_temp_read, and preserves attachments on edit", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "lg-v246-att-"))
+    dirsToClean.push(dataDir)
+    const env = makeTestEnv(dataDir)
+    const db = await EngineDatabase.create(env)
+    const vault = new CryptoVault(env.encryptionSecret)
+    const bus = new EventBus()
+    const proxies = new ProxyManager(env, db, vault, bus)
+    const accounts = new AccountManager(db, vault, proxies, bus)
+    const oauth = new OAuthManager(env, db, accounts, proxies)
+    const router = new GatewayRouter(db, accounts, oauth, proxies, bus)
+    const sandbox = new SandboxManager(env, db)
+    const pcBridge = new PcBridgeHub(db, bus)
+    const terminals = new TerminalManager(sandbox, pcBridge, bus)
+    const runner = new AgentSessionRunner(db, router, sandbox, pcBridge, bus, terminals)
+
+    const adminAuth = {
+      userId: "user_admin",
+      username: "admin",
+      role: "admin" as const,
+      apiKeyId: null,
+      quotas: {
+        maxRequestsPerMinute: 0,
+        maxDailyTokens: 0,
+        maxMonthlyTokens: 0,
+        allowedProviders: ["*"],
+        allowedModels: ["*"],
+        canUseSharedAccounts: true,
+        canAddOwnAccounts: true,
+        canUseSandbox: true,
+        canUsePcBridge: true,
+        canManageOwnProxies: true,
+        maxConcurrentSessions: 5,
+      },
+    }
+
+    try {
+      const proj = await runner.createProject(adminAuth, { name: "GriffelTest" })
+      const sess = await runner.createSession(adminAuth, {
+        title: "Attachment Test",
+        projectId: proj.id,
+        model: "gemini-4-neon-xhigh",
+      })
+
+      // Build a >700KB log file (exceeds legacy 512KB limit!)
+      const hugeLogLines: string[] = []
+      for (let i = 1; i <= 10_000; i++) {
+        hugeLogLines.push(
+          i === 5432
+            ? `[2026-12-21 21:50:43] ERROR NEEDLE_CYRILLIC_BUG glyph=Ж overlap=0.91`
+            : `[2026-12-21 21:50:00] INFO rendering stroke batch #${i} padding=0123456789abcdef0123456789abcdef`
+        )
+      }
+      const hugeLog = hugeLogLines.join("\n")
+      assert.ok(Buffer.byteLength(hugeLog, "utf8") > 700_000)
+
+      // Persist attachment via private method (exact same path as enqueueUserMessage)
+      const persisted = await (
+        runner as unknown as {
+          persistUploadedAttachments: (s: typeof sess, raw: unknown[]) => Promise<Array<{ id: string; savedPath?: string; name: string }>>
+        }
+      ).persistUploadedAttachments(sess, [
+        {
+          id: "att_3qnjl",
+          name: "Griffel-logs-2026-12-21_21-50-43.txt",
+          mimeType: "text/plain",
+          size: Buffer.byteLength(hugeLog, "utf8"),
+          kind: "text",
+          textContent: hugeLog,
+        },
+      ])
+      assert.equal(persisted.length, 1)
+      const savedPath = persisted[0].savedPath!
+      assert.ok(savedPath.startsWith("temp/"), `Expected savedPath starting with temp/, got ${savedPath}`)
+
+      // 1) sandbox_read_file with exact default savedPath AND pattern search works on >700KB log!
+      const execTool = (name: string, args: Record<string, unknown>) =>
+        (
+          runner as unknown as {
+            executeToolCall: (
+              auth: typeof adminAuth,
+              session: typeof sess,
+              runId: string,
+              toolCallId: string,
+              name: string,
+              args: Record<string, unknown>,
+              signal: AbortSignal
+            ) => Promise<Record<string, unknown>>
+          }
+        ).executeToolCall(
+          adminAuth,
+          sess,
+          "run_test",
+          "tc_1",
+          name,
+          args,
+          new AbortController().signal
+        )
+
+      const readHit = await execTool("sandbox_read_file", {
+        path: savedPath,
+        pattern: "NEEDLE_CYRILLIC_BUG",
+      })
+      assert.equal(readHit.ok, true)
+      assert.match(String(readHit.content || ""), /NEEDLE_CYRILLIC_BUG/)
+
+      // 2) sandbox_read_file ALSO works with bare `temp/attachments/...` (without <sessionId>/ prefix)
+      const bareTempPath = `temp/attachments/${savedPath.split("/").pop()}`
+      const readBare = await execTool("sandbox_read_file", {
+        path: bareTempPath,
+        start_line: 5430,
+        end_line: 5435,
+      })
+      assert.equal(readBare.ok, true)
+      assert.match(String(readBare.content || ""), /NEEDLE_CYRILLIC_BUG/)
+
+      // 3) sandbox_grep works on `temp/...`
+      const grepHit = await execTool("sandbox_grep", {
+        path: savedPath,
+        pattern: "NEEDLE_CYRILLIC_BUG",
+      })
+      assert.equal(grepHit.ok, true)
+      assert.ok(Array.isArray(grepHit.matches) && grepHit.matches.length >= 1)
+
+      // 4) session_temp_read works with leading `temp/` prefix AND pattern search on >700KB log!
+      const tempRead = await execTool("session_temp_read", {
+        filename: savedPath,
+        pattern: "NEEDLE_CYRILLIC_BUG",
+      })
+      assert.equal(tempRead.ok, true)
+      assert.match(String(tempRead.content || ""), /NEEDLE_CYRILLIC_BUG/)
+    } finally {
+      proxies.shutdown()
+      await db.close()
+    }
+  })
+
+  it("3. VPN sticky reset avoids the reset proxy, blocks stale in-flight re-pin, and never reverts an alive new router back to the old one", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "lg-v246-vpn-"))
+    dirsToClean.push(dataDir)
+    const env = makeTestEnv(dataDir)
+    const db = await EngineDatabase.create(env)
+    const vault = new CryptoVault(env.encryptionSecret)
+    const bus = new EventBus()
+    const proxies = new ProxyManager(env, db, vault, bus)
+    const accounts = new AccountManager(db, vault, proxies, bus)
+    await db.updateSettings({ autoProxyEnabled: true })
+
+    try {
+      const eeOld = await proxies.addProxy({ name: "🇪🇪 Old VPN | Эстония", uri: "http://127.0.0.1:29971", country: "EE" })
+      const eeNew = await proxies.addProxy({ name: "🇪🇪 New VPN | Эстония", uri: "http://127.0.0.1:29972", country: "EE" })
+      await db.execute("UPDATE proxies SET health_status = 'healthy', latency_ms = 25 WHERE id IN (?, ?)", [eeOld.id, eeNew.id])
+      await proxies.markProxyProven(eeOld.id, "daily-cloudcode-pa.googleapis.com", 40)
+
+      const acc = await accounts.createAccount({
+        ownerUserId: null,
+        isShared: true,
+        provider: "antigravity",
+        authType: "oauth",
+        label: "ResetTestAcc",
+        email: "reset@example.com",
+        credentials: { accessToken: "ya29.test" },
+        quota: {
+          stickyProxyId: eeOld.id,
+          stickyProxyName: eeOld.name,
+          stickyCountry: "EE",
+        },
+      })
+
+      const preResetStartMs = Date.now() - 500
+      // User clicks Reset VPN
+      const afterReset = (await accounts.updateAccount(acc.id, { resetStickyProxy: true }))!
+      assert.equal(afterReset.quota.stickyProxyId, null)
+      assert.equal(afterReset.quota.avoidProxyIdAfterReset, eeOld.id)
+      assert.ok(afterReset.quota.stickyResetAt)
+
+      // 1) Stale in-flight request started BEFORE reset MUST NOT re-pin eeOld!
+      await accounts.pinStickyProxy(acc.id, eeOld, { provenByModel: true, startedAtMs: preResetStartMs })
+      assert.equal((await accounts.getById(acc.id))!.quota.stickyProxyId, null)
+
+      // 2) Next route selection softly avoids eeOld and picks eeNew!
+      const nextRoute = await proxies.resolveRoute(
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+        {
+          preferredProxyMode: "auto",
+          softAvoidProxyId: afterReset.quota.avoidProxyIdAfterReset,
+        }
+      )
+      assert.equal(nextRoute.proxy?.id, eeNew.id)
+
+      // 3) Pin eeNew; then even if a model call later runs on eeOld with provenByModel: true,
+      //    while eeNew is alive it MUST NOT revert stickyProxyId back to eeOld!
+      await accounts.pinStickyProxy(acc.id, eeNew, { provenByModel: true, startedAtMs: Date.now() })
+      assert.equal((await accounts.getById(acc.id))!.quota.stickyProxyId, eeNew.id)
+
+      await accounts.pinStickyProxy(acc.id, eeOld, { provenByModel: true, startedAtMs: Date.now() })
+      assert.equal((await accounts.getById(acc.id))!.quota.stickyProxyId, eeNew.id)
+    } finally {
+      proxies.shutdown()
+      await db.close()
+    }
+  })
+})

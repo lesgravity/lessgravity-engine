@@ -95,18 +95,13 @@ export interface CompactionRecord {
 
 /**
  * Computes the effective auto-compaction trigger threshold (in tokens) for a model window.
- * For standard windows (< 400K), uses `limitTokens * autoCompactAtPct`.
- * For ultra-long windows (e.g. 1M), caps auto-compaction at `autoCompactMaxTokens` (200K)
- * so routine agent loops stay fast and cost-effective.
+ * Strictly honors the user's configured percentage (`limitTokens * autoCompactAtPct`) for ALL
+ * context windows (including 1M+ models — never artificially capped at 200K!).
  */
 export function computeAutoCompactThresholdTokens(limitTokens: number, autoCompactAtPct: number): number {
   const safeLimit = Math.max(1, Number(limitTokens) || 0)
   const safePct = Math.max(0.1, Math.min(0.98, Number(autoCompactAtPct) || CONTEXT_COMPACT_DEFAULTS.autoCompactAtPct))
-  const raw = Math.round(safeLimit * safePct)
-  if (safeLimit >= CONTEXT_COMPACT_DEFAULTS.autoCompactCeilingMinWindow) {
-    return Math.min(raw, CONTEXT_COMPACT_DEFAULTS.autoCompactMaxTokens)
-  }
-  return raw
+  return Math.round(safeLimit * safePct)
 }
 
 /**
@@ -207,12 +202,12 @@ function trimToolResultWithCap(
  */
 export function estimateMessageTokens(
   msg: CompactableMessage,
-  opts?: { applyPromptCaps?: boolean; toolRecencyIndex?: number }
+  opts?: { applyPromptCaps?: boolean; toolRecencyIndex?: number; cacheStableToolResultChars?: number }
 ): number {
   let content = msg.content || ""
   if (opts?.applyPromptCaps) {
     if (msg.role === "tool") {
-      content = trimToolResultCacheStable(content)
+      content = trimToolResultCacheStable(content, opts.cacheStableToolResultChars)
     } else if (content.length > CONTEXT_COMPACT_DEFAULTS.maxMessageChars) {
       content = trimForPrompt(content, CONTEXT_COMPACT_DEFAULTS.maxMessageChars)
     }
@@ -236,14 +231,23 @@ export function estimateMessageTokens(
 
 export function estimateMessagesTokens(
   msgs: CompactableMessage[],
-  opts?: { applyPromptCaps?: boolean }
+  opts?: { applyPromptCaps?: boolean; cacheStableToolResultChars?: number }
 ): number {
   let total = 0
   let toolSeenFromEnd = 0
   for (let i = msgs.length - 1; i >= 0; i--) {
     const m = msgs[i]
     if (m.role === "tool") {
-      total += estimateMessageTokens(m, opts?.applyPromptCaps ? { applyPromptCaps: true, toolRecencyIndex: toolSeenFromEnd } : undefined)
+      total += estimateMessageTokens(
+        m,
+        opts?.applyPromptCaps
+          ? {
+              applyPromptCaps: true,
+              toolRecencyIndex: toolSeenFromEnd,
+              cacheStableToolResultChars: opts.cacheStableToolResultChars,
+            }
+          : undefined
+      )
       toolSeenFromEnd++
     } else {
       total += estimateMessageTokens(m, opts)

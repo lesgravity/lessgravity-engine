@@ -1,7 +1,6 @@
 import type { EngineDatabase } from "../db/database.js"
 import { parseEffortVariant } from "./antigravity-client.js"
-import { isSubscriptionBilling, resolveContextWindow, resolveModelPricingPer1M } from "./catalog.js"
-import { isLocalOrLanUrl } from "./local-api-discovery.js"
+import { parseProviderModelRef, resolveContextWindow, resolveModelPricingPer1M } from "./catalog.js"
 import type { CanonicalUsage, CostSource, ProviderId } from "./types.js"
 
 /**
@@ -65,7 +64,8 @@ const PRICING_SETTINGS_KEY = "pricing_catalog_v1"
 const FX_SETTINGS_KEY = "fx_rates_v1"
 
 function normalizePricingKey(raw: string): string {
-  const base = parseEffortVariant((raw || "").trim()).baseId.toLowerCase()
+  const parsedRef = parseProviderModelRef((raw || "").trim())
+  const base = parseEffortVariant(parsedRef.model || (raw || "").trim()).baseId.toLowerCase()
   return base
     .replace(/:free$|:extended$|:thinking$/i, "")
     .replace(/-thinking$/i, "")
@@ -447,13 +447,13 @@ class PricingRegistry {
   }
 
   /**
-   * Computes exact request cost in BOTH USD and the account's native billing currency.
+   * Computes API-equivalent request cost in BOTH USD and the account's native billing currency
+   * for ALL models regardless of whether the account is a subscription, PAYG API, or local/custom endpoint.
    *
    * Priority:
-   *  1. Subscription plans -> 0
-   *  2. Direct upstream reported cost (`usage.reportedCostUsd` / `usage.reportedCostNative`)
-   *  3. Live API catalog (`account_api` / `openrouter_catalog`) with exact cache-read & cache-write rates
-   *  4. Fallback per-model table with accurate cache-read discounts
+   *  1. Direct upstream reported cost (`usage.reportedCostUsd` / `usage.reportedCostNative`)
+   *  2. Live API catalog (`account_api` / `openrouter_catalog`) with exact cache-read & cache-write rates
+   *  3. Fallback per-model table with accurate cache-read discounts
    */
   resolveRequestCost(params: {
     modelId: string
@@ -466,13 +466,6 @@ class PricingRegistry {
     const currency = ((params.accountCurrency || "USD").toUpperCase() === "RMB"
       ? "CNY"
       : (params.accountCurrency || "USD").toUpperCase())
-
-    if (
-      isSubscriptionBilling(params.provider, { authType: params.authType }) ||
-      (params.provider === "custom_openai" && isLocalOrLanUrl(params.baseUrl))
-    ) {
-      return { costUsd: 0, costNative: 0, costCurrency: currency, costSource: "subscription" }
-    }
 
     const u = params.usage
     // 1. Direct exact cost reported by upstream API response (OpenRouter, xAI, compatible relays)
@@ -578,8 +571,12 @@ export const pricingRegistry = new PricingRegistry()
 export function resolveEffectiveContextWindow(modelId?: string | null, provider?: ProviderId): number {
   const raw = (modelId || "").trim()
   if (raw && raw !== "auto") {
-    const live = pricingRegistry.lookupLiveContextWindow(raw, provider)
+    const parsedRef = parseProviderModelRef(raw)
+    const effectiveModel = parsedRef.model || raw
+    const effectiveProvider = parsedRef.provider || provider
+    const live = pricingRegistry.lookupLiveContextWindow(effectiveModel, effectiveProvider)
     if (live) return live
+    return resolveContextWindow(effectiveModel, effectiveProvider)
   }
   return resolveContextWindow(modelId, provider)
 }

@@ -81,6 +81,7 @@ import {
   IGNOREG_FILENAME,
   IgnoregMatcher,
 } from "./ignoreg.js"
+import type { SmartReadOptions } from "./file-tools-core.js"
 import type { PcBridgeHub, PcPermissionMode } from "./pc-bridge.js"
 import { getVisibleSandboxWorkspace, runJailedHarnessProcess } from "./sandbox-jail.js"
 import type { SandboxFileEntry, SandboxManager } from "./sandbox.js"
@@ -1269,10 +1270,38 @@ export class AgentSessionRunner {
   async readTempFileUnified(
     session: SessionRecord,
     filename: string,
-    opts?: { rootRelative?: boolean }
-  ): Promise<{ path: string; content: string; size: number; location: "pc_appdata" | "server_appdata" }> {
-    const cleanName = filename.replace(/^[/\\]+/, "").replace(/\\/g, "/")
-    if (this.canUsePcCapability(session, "session_temp_read")) {
+    opts?: { rootRelative?: boolean } & SmartReadOptions
+  ): Promise<{
+    path: string
+    content: string
+    size: number
+    location: "pc_appdata" | "server_appdata"
+    totalLines?: number
+    startLine?: number
+    endLine?: number
+    matchCount?: number
+    truncated?: boolean
+    hasMore?: boolean
+    isBinary?: boolean
+    minifiedHint?: string
+  }> {
+    let cleanName = filename.replace(/\\/g, "/").replace(/^(?:\.\/|\/workspace\/|\/)+/, "")
+    if (cleanName.startsWith("temp/")) cleanName = cleanName.slice(5)
+    const hasSmartOpts = Boolean(
+      opts &&
+        (opts.startLine !== undefined ||
+          opts.endLine !== undefined ||
+          opts.headLines !== undefined ||
+          opts.tailLines !== undefined ||
+          (Array.isArray(opts.ranges) && opts.ranges.length > 0) ||
+          Boolean(opts.pattern) ||
+          opts.colStart !== undefined ||
+          opts.colEnd !== undefined ||
+          opts.maxLineChars !== undefined ||
+          opts.maxChars !== undefined ||
+          opts.numbered === true)
+    )
+    if (!hasSmartOpts && this.canUsePcCapability(session, "session_temp_read")) {
       const primaryArgs = this.pcTempArgs(session, cleanName, opts)
       const altArgs = this.pcTempArgs(session, cleanName, { rootRelative: !opts?.rootRelative })
       const tryList =
@@ -1308,7 +1337,20 @@ export class AgentSessionRunner {
       }
     }
     const srv = this.sandbox.readSessionTempFile(session.id, cleanName, opts)
-    return { path: srv.path, content: srv.content, size: srv.size, location: "server_appdata" }
+    return {
+      path: srv.path,
+      content: srv.content,
+      size: srv.size,
+      location: "server_appdata",
+      ...(srv.totalLines !== undefined ? { totalLines: srv.totalLines } : {}),
+      ...(srv.startLine !== undefined ? { startLine: srv.startLine } : {}),
+      ...(srv.endLine !== undefined ? { endLine: srv.endLine } : {}),
+      ...(srv.matchCount !== undefined ? { matchCount: srv.matchCount } : {}),
+      ...(srv.truncated !== undefined ? { truncated: srv.truncated } : {}),
+      ...(srv.hasMore !== undefined ? { hasMore: srv.hasMore } : {}),
+      ...(srv.isBinary !== undefined ? { isBinary: srv.isBinary } : {}),
+      ...(srv.minifiedHint ? { minifiedHint: srv.minifiedHint } : {}),
+    }
   }
 
   async listTempFilesUnified(session: SessionRecord): Promise<{
@@ -2627,6 +2669,48 @@ export class AgentSessionRunner {
   }
 
   /**
+   * Low-memory/low-latency loader for active uncompacted messages (`seq > compaction.upToSeq`).
+   * Avoids deserializing 15,000+ historical messages (~18MB JSON) on every single tool step!
+   */
+  private async listActiveContextMessages(session: SessionRecord): Promise<{
+    messages: SessionMessageRecord[]
+    totalMessages: number
+    coveredMessages: number
+    maxSeq: number
+    compactionValid: boolean
+  }> {
+    const meta = await this.database.queryOne<{ total: number; max_seq: number }>(
+      "SELECT COUNT(*) AS total, COALESCE(MAX(seq), 0) AS max_seq FROM session_messages WHERE session_id = ?",
+      [session.id]
+    )
+    const totalMessages = Number(meta?.total || 0)
+    const maxSeq = Number(meta?.max_seq || 0)
+    const compaction = this.readCompaction(session)
+    if (compaction && compaction.upToSeq > 0 && compaction.upToSeq <= maxSeq) {
+      const coveredRow = await this.database.queryOne<{ cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM session_messages WHERE session_id = ? AND seq <= ?",
+        [session.id, compaction.upToSeq]
+      )
+      const active = await this.listMessages(session.id, compaction.upToSeq)
+      return {
+        messages: active,
+        totalMessages,
+        coveredMessages: Number(coveredRow?.cnt || 0),
+        maxSeq,
+        compactionValid: true,
+      }
+    }
+    const all = await this.listMessages(session.id, 0)
+    return {
+      messages: all,
+      totalMessages: all.length,
+      coveredMessages: 0,
+      maxSeq,
+      compactionValid: false,
+    }
+  }
+
+  /**
    * Lightweight index of every user prompt in a session (id, seq, preview, createdAt)
    * powering the right-side message navigator / hover scrubber even when older turns are paginated.
    */
@@ -2863,8 +2947,8 @@ export class AgentSessionRunner {
    * Lightweight aggregate of session token & cost totals reading ONLY `usage_json` (skipping large content/attachments).
    */
   async getSessionUsageTotals(sessionId: string): Promise<{ tokens: number; costUsd: number }> {
-    const rows = await this.database.query<{ usage_json: string | null }>(
-      "SELECT usage_json FROM session_messages WHERE session_id = ? AND role = 'assistant' AND usage_json IS NOT NULL AND usage_json != '{}'",
+    const rows = await this.database.query<{ model: string | null; usage_json: string | null }>(
+      "SELECT model, usage_json FROM session_messages WHERE session_id = ? AND role = 'assistant' AND usage_json IS NOT NULL AND usage_json != '{}'",
       [sessionId]
     )
     let tokens = 0
@@ -2873,8 +2957,21 @@ export class AgentSessionRunner {
       if (!r.usage_json) continue
       try {
         const u = JSON.parse(r.usage_json) as Record<string, unknown>
-        tokens += Number(u.inputTokens || 0) + Number(u.outputTokens || 0)
-        costUsd += Number(u.costUsd || 0)
+        const inTok = Math.max(Number(u.inputTokens || 0), Number(u.cachedTokens || 0))
+        const outTok = Number(u.outputTokens || 0)
+        const cachedTok = Math.min(Number(u.cachedTokens || 0), inTok)
+        tokens += inTok + outTok
+        let c = Number(u.costUsd || 0)
+        if (c <= 0 && (inTok > 0 || outTok > 0)) {
+          const modelId = String(r.model || u.model || "")
+          const prov = (typeof u.provider === "string" && u.provider ? u.provider : this.inferProviderName(modelId, "")) || "openai"
+          c = pricingRegistry.resolveRequestCost({
+            modelId,
+            provider: prov as ProviderId,
+            usage: { inputTokens: inTok, outputTokens: outTok, cachedTokens: cachedTok },
+          }).costUsd
+        }
+        costUsd += c
       } catch {
         // skip malformed usage json
       }
@@ -3029,12 +3126,27 @@ export class AgentSessionRunner {
       const rawCachedTok = num("cachedTokens")
       const inTok = Math.max(rawInTok, rawCachedTok)
       const cachedTok = Math.min(rawCachedTok, inTok)
-      const stepCost = num("costUsd")
+      const modelKey = String(row.model || usage.model || session.model || "unknown")
+      const providerKey =
+        (typeof usage.provider === "string" && usage.provider.trim() && usage.provider !== "unknown"
+          ? usage.provider.trim()
+          : this.inferProviderName(modelKey, importedMeta?.sourceApp || "")) || "unknown"
+      let stepCost = num("costUsd")
+      if (stepCost <= 0 && (inTok > 0 || outTok > 0)) {
+        stepCost = pricingRegistry.resolveRequestCost({
+          modelId: modelKey,
+          provider: (providerKey !== "unknown" ? providerKey : "openai") as ProviderId,
+          usage: { inputTokens: inTok, outputTokens: outTok, cachedTokens: cachedTok },
+        }).costUsd
+      }
       const latency = num("latencyMs") || num("turnDurationMs") || num("durationMs")
-      if (stepCost > 0) {
-        paidSteps++
-      } else if (usage.billingMode === "subscription" || importedMeta?.sourceApp) {
+      const isSubStep =
+        usage.billingMode === "subscription" ||
+        (usage.billingMode !== "per_token" && Boolean(importedMeta?.sourceApp))
+      if (isSubStep) {
         subscriptionSteps++
+      } else if (stepCost > 0) {
+        paidSteps++
       }
       if (inTok > 0 || outTok > 0 || String(row.model || "")) steps++
       inputTokens += inTok
@@ -3047,7 +3159,6 @@ export class AgentSessionRunner {
         maxLatency = Math.max(maxLatency, latency)
         lastLatency = latency
       }
-      const modelKey = String(row.model || usage.model || session.model || "unknown")
       const m = modelAgg.get(modelKey) || { steps: 0, inputTokens: 0, outputTokens: 0, costUsd: 0 }
       m.steps++
       m.inputTokens += inTok
@@ -3055,10 +3166,6 @@ export class AgentSessionRunner {
       m.costUsd += stepCost
       modelAgg.set(modelKey, m)
 
-      const providerKey =
-        (typeof usage.provider === "string" && usage.provider.trim() && usage.provider !== "unknown"
-          ? usage.provider.trim()
-          : this.inferProviderName(modelKey, importedMeta?.sourceApp || "")) || "unknown"
       const p = providerAgg.get(providerKey) || { steps: 0, costUsd: 0 }
       p.steps++
       p.costUsd += stepCost
@@ -3431,8 +3538,14 @@ export class AgentSessionRunner {
     return this.activeRunIds.get(sessionId) === runId
   }
 
-  private persistUploadedAttachments(sessionId: string, raw?: ChatAttachment[]): ChatAttachment[] {
+  private async persistUploadedAttachments(
+    sessionOrId: SessionRecord | string,
+    raw?: ChatAttachment[]
+  ): Promise<ChatAttachment[]> {
     if (!Array.isArray(raw) || raw.length === 0) return []
+    const session = typeof sessionOrId === "string" ? await this.getSession(sessionOrId) : sessionOrId
+    const sessionId = typeof sessionOrId === "string" ? sessionOrId : sessionOrId.id
+    const personalPrefix = this.sandbox.personalTempPrefix(sessionId)
     const stored: ChatAttachment[] = []
     for (const item of raw.slice(0, 10)) {
       if (!item || typeof item.name !== "string") continue
@@ -3451,19 +3564,34 @@ export class AgentSessionRunner {
             ? "text"
             : "binary"
       const relTempPath = `attachments/${attId.slice(-6)}_${safeBase}`
-      let savedPath: string | undefined
+      let savedPath: string | undefined =
+        typeof item.savedPath === "string" && item.savedPath.trim() ? item.savedPath.trim() : undefined
 
       try {
         if (typeof item.textContent === "string") {
           const w = this.sandbox.writeSessionTempFile(sessionId, relTempPath, item.textContent)
-          savedPath = `temp/${w.path}`
+          const shownRel =
+            personalPrefix && !w.path.startsWith(personalPrefix) ? `${personalPrefix}${w.path}` : w.path
+          savedPath = `temp/${shownRel}`
+          // Also mirror text attachments to PC AppData so PC tools & "Show in Finder" find them seamlessly!
+          if (session && this.canUsePcCapability(session, "session_temp_write")) {
+            this.callPcSyncTool(
+              session,
+              "session_temp_write",
+              { ...this.pcTempArgs(session, relTempPath), content: item.textContent },
+              `Mirror attachment temp/${shownRel}`,
+              "attw"
+            ).catch(() => {})
+          }
         } else if (typeof item.dataUrl === "string" && item.dataUrl.startsWith("data:")) {
           const b64Idx = item.dataUrl.indexOf("base64,")
           if (b64Idx >= 0) {
             const buf = Buffer.from(item.dataUrl.slice(b64Idx + 7), "base64")
             if (buf.byteLength <= 20 * 1024 * 1024) {
               const w = this.sandbox.writeSessionTempBinary(sessionId, relTempPath, buf)
-              savedPath = `temp/${w.path}`
+              const shownRel =
+                personalPrefix && !w.path.startsWith(personalPrefix) ? `${personalPrefix}${w.path}` : w.path
+              savedPath = `temp/${shownRel}`
             }
           }
         }
@@ -3506,6 +3634,9 @@ export class AgentSessionRunner {
 
     const mediaParts: Array<{ type: "image_url"; url: string; mimeType?: string; name?: string }> = []
     for (const att of m.attachments) {
+      const pathHint = att.savedPath
+        ? `${att.savedPath} (читай/ищи через sandbox_read_file, sandbox_grep или session_temp_read по пути "${att.savedPath}")`
+        : "temp"
       if ((att.kind === "image" || att.mimeType === "application/pdf") && att.dataUrl) {
         mediaParts.push({
           type: "image_url",
@@ -3514,18 +3645,18 @@ export class AgentSessionRunner {
           name: att.name,
         })
         if (att.savedPath) {
-          textBlocks.push(`[Прикреплённый файл: ${att.name} (${att.mimeType}), сохранён в ${att.savedPath}]`)
+          textBlocks.push(`[Прикреплённый файл: ${att.name} (${att.mimeType}), сохранён в ${pathHint}]`)
         }
       } else if (typeof att.textContent === "string") {
-        const header = `--- Прикреплённый файл: ${att.name}${att.savedPath ? ` (сохранён в ${att.savedPath})` : ""} ---`
+        const header = `--- Прикреплённый файл: ${att.name}${att.savedPath ? ` (сохранён в ${pathHint})` : ""} ---`
         const body =
           att.textContent.length > 64_000
-            ? `${att.textContent.slice(0, 64_000)}\n... [обрезано, полный файл в ${att.savedPath || "temp"}]`
+            ? `${att.textContent.slice(0, 64_000)}\n... [обрезано, полный файл в ${pathHint}]`
             : att.textContent
         textBlocks.push(`${header}\n${body}\n--- Конец файла: ${att.name} ---`)
       } else {
         textBlocks.push(
-          `[Прикреплённый бинарный файл: ${att.name} (${att.mimeType}, ${att.size} байт)${att.savedPath ? `, сохранён в ${att.savedPath}` : ""}]`
+          `[Прикреплённый бинарный файл: ${att.name} (${att.mimeType}, ${att.size} байт)${att.savedPath ? `, сохранён в ${pathHint}` : ""}]`
         )
       }
     }
@@ -3641,7 +3772,7 @@ export class AgentSessionRunner {
       throw new Error("Forbidden: session belongs to another user")
     }
 
-    const storedAttachments = this.persistUploadedAttachments(sessionId, params.attachments)
+    const storedAttachments = await this.persistUploadedAttachments(session, params.attachments)
     const isBusy = this.activeRunIds.has(sessionId)
 
     if (isBusy || params.queue === true) {
@@ -4011,6 +4142,7 @@ export class AgentSessionRunner {
     messageId: string,
     params: {
       content: string
+      attachments?: ChatAttachment[]
       model?: string
       permissionMode?: PcPermissionMode
       reasoningEffort?: EffortLevel
@@ -4038,8 +4170,33 @@ export class AgentSessionRunner {
       restoredFiles = this.sandbox.restoreCheckpoint(session.sandboxPath, target.id).fileCount
     }
 
-    // Update user message content & remove all messages strictly after it
-    await this.database.execute("UPDATE session_messages SET content = ? WHERE id = ?", [params.content, target.id])
+    // Preserve existing attachments by default, or merge/persist updated attachments cleanly
+    let nextAttachments: ChatAttachment[] = target.attachments || []
+    if (params.attachments !== undefined) {
+      const existingById = new Map((target.attachments || []).map((a) => [a.id, a]))
+      const keptExisting: ChatAttachment[] = []
+      const newlyUploaded: ChatAttachment[] = []
+      for (const att of params.attachments.slice(0, 10)) {
+        const prev = existingById.get(att.id)
+        if (prev && !att.textContent && !att.dataUrl) {
+          keptExisting.push(prev)
+        } else if (prev && att.savedPath && prev.savedPath === att.savedPath) {
+          keptExisting.push(prev)
+        } else {
+          newlyUploaded.push(att)
+        }
+      }
+      const persistedNew =
+        newlyUploaded.length > 0 ? await this.persistUploadedAttachments(session, newlyUploaded) : []
+      nextAttachments = [...keptExisting, ...persistedNew]
+    }
+
+    // Update user message content & attachments, and remove all messages strictly after it
+    await this.database.execute("UPDATE session_messages SET content = ?, attachments_json = ? WHERE id = ?", [
+      params.content,
+      JSON.stringify(nextAttachments),
+      target.id,
+    ])
     await this.database.execute("DELETE FROM session_messages WHERE session_id = ? AND seq > ?", [
       sessionId,
       target.seq,
@@ -4704,13 +4861,15 @@ export class AgentSessionRunner {
       isSimpleChat: false,
       hasPlan: false,
     })
+    const providerHint: ProviderId | undefined = (orch?.stage.provider as ProviderId | undefined) || undefined
     if (orch?.stage.model) {
       modelId = orch.stage.model
     } else if (!modelId || modelId === "auto") {
       const lastAsst = [...messages].reverse().find((m) => m.role === "assistant" && m.model)
       if (lastAsst?.model) modelId = lastAsst.model
     }
-    return resolveEffectiveContextWindow(modelId)
+    const parsedRef = parseProviderModelRef(modelId)
+    return resolveEffectiveContextWindow(parsedRef.model || modelId, parsedRef.provider || providerHint)
   }
 
   /**
@@ -4719,13 +4878,17 @@ export class AgentSessionRunner {
    */
   private buildContextView(
     session: SessionRecord,
-    messages: SessionMessageRecord[]
+    messages: SessionMessageRecord[],
+    opts?: { maxSeq?: number }
   ): { messages: SessionMessageRecord[]; summaryText: string | null; compaction: CompactionRecord | null } {
     const compaction = this.readCompaction(session)
-    if (!compaction || messages.length === 0) {
+    const maxMsgSeq = Math.max(
+      opts?.maxSeq ?? 0,
+      messages.reduce((mx, m) => Math.max(mx, m.seq), 0)
+    )
+    if (!compaction || maxMsgSeq <= 0) {
       return { messages: sanitizeKeptMessages(messages), summaryText: null, compaction: null }
     }
-    const maxMsgSeq = messages.reduce((mx, m) => Math.max(mx, m.seq), 0)
     // Defensive guard: never apply a compaction whose boundary lies past the surviving message history
     // (e.g., sessions reverted before this guard existed).
     if (compaction.upToSeq > maxMsgSeq) {
@@ -4796,10 +4959,31 @@ export class AgentSessionRunner {
     preloaded?: SessionMessageRecord[],
     totalMessagesOverride?: number
   ): Promise<SessionContextStatus> {
-    const messages = preloaded || (await this.listMessages(session.id))
-    const view = this.buildContextView(session, messages)
+    let messages: SessionMessageRecord[]
+    let loadedTotal = 0
+    let loadedCovered = 0
+    let loadedMaxSeq = 0
+    if (preloaded) {
+      messages = preloaded
+      loadedTotal = preloaded.length
+      loadedMaxSeq = preloaded.reduce((mx, m) => Math.max(mx, m.seq), 0)
+    } else {
+      const active = await this.listActiveContextMessages(session)
+      messages = active.messages
+      loadedTotal = active.totalMessages
+      loadedCovered = active.coveredMessages
+      loadedMaxSeq = active.maxSeq
+    }
+    const view = this.buildContextView(session, messages, { maxSeq: loadedMaxSeq })
     const compaction = view.compaction
-    const isLocalModel = await this.isLocalOnlyModel(auth, session.model)
+    const orchForLocal = await this.router.resolveOrchestratorStage(auth, session.model, {
+      step: 1,
+      toolStepsInRun: 1,
+      isSimpleChat: false,
+      hasPlan: false,
+    })
+    const effectiveModelForLocal = orchForLocal?.stage.model || session.model
+    const isLocalModel = await this.isLocalOnlyModel(auth, effectiveModelForLocal)
     const settings = this.database.getSettings()
     const pcOnline =
       this.pcBridge.isPcOnlineForUser(session.userId) &&
@@ -4828,11 +5012,15 @@ export class AgentSessionRunner {
     const systemTokens =
       estimateTokens(await this.buildEnvironmentSystemPrompt(auth, session, null, { isLocalModel })) +
       toolSchemaTokens
-    const historyTokens = estimateMessagesTokens(view.messages, { applyPromptCaps: true })
+    const toolCapChars = isLocalModel ? 8_000 : CONTEXT_COMPACT_DEFAULTS.cacheStableToolResultChars
+    const historyTokens = estimateMessagesTokens(view.messages, {
+      applyPromptCaps: true,
+      cacheStableToolResultChars: toolCapChars,
+    })
     const summaryTokens = view.summaryText ? estimateTokens(view.summaryText) : 0
     const limitTokens = await this.resolveSessionContextWindow(auth, session, messages)
-    const usedTokens = systemTokens + historyTokens + summaryTokens
-    const lastRequest = [...messages]
+    const estimatedUsedTokens = systemTokens + historyTokens + summaryTokens
+    const lastRequest = [...view.messages]
       .reverse()
       .find(
         (m) =>
@@ -4847,12 +5035,30 @@ export class AgentSessionRunner {
             0
         ) || null
       : null
+    // Calibrate usedTokens using real upstream API prompt token count when available on the active
+    // uncompacted history (adding any subsequent tool/user delta after that assistant step).
+    let usedTokens = estimatedUsedTokens
+    if (lastRequest && lastRequestInputTokens && lastRequestInputTokens > 0) {
+      const afterLast = view.messages.filter((m) => m.seq > lastRequest.seq)
+      const deltaTokens =
+        afterLast.length > 0
+          ? estimateMessagesTokens(afterLast, {
+              applyPromptCaps: true,
+              cacheStableToolResultChars: toolCapChars,
+            })
+          : 0
+      const calibrated = lastRequestInputTokens + deltaTokens
+      if (calibrated > 0) {
+        usedTokens = calibrated
+      }
+    }
     const effectiveTotal =
-      typeof totalMessagesOverride === "number" && totalMessagesOverride >= messages.length
+      typeof totalMessagesOverride === "number" && totalMessagesOverride >= loadedTotal
         ? totalMessagesOverride
-        : messages.length
+        : Math.max(loadedTotal, messages.length)
     const coveredMessages = compaction
       ? Math.max(
+          loadedCovered,
           messages.filter((m) => m.seq <= compaction.upToSeq).length,
           Math.max(0, effectiveTotal - view.messages.length)
         )
@@ -4942,7 +5148,7 @@ export class AgentSessionRunner {
           model: session.model,
           messages: buildSummarizerMessages(transcript, maxChars, previousSummary),
           stream: false,
-          maxTokens: Math.max(512, Math.min(2_048, Math.round(maxChars / 3))),
+          maxTokens: Math.max(2_048, Math.min(8_192, Math.round(maxChars / 2))),
         },
         "context_compact",
         composite
@@ -4971,33 +5177,29 @@ export class AgentSessionRunner {
   ): Promise<{ ok: boolean; status: SessionContextStatus; error?: string; compaction?: CompactionRecord }> {
     const session = await this.getSession(sessionId)
     if (!session) throw new Error("Session not found")
-    const allMessages = await this.listMessages(sessionId)
+    const activeLoaded = await this.listActiveContextMessages(session)
+    const allMessages = activeLoaded.messages
     const prevCompaction = this.readCompaction(session)
-    const viewBefore = this.buildContextView(session, allMessages)
+    const viewBefore = this.buildContextView(session, allMessages, { maxSeq: activeLoaded.maxSeq })
     const activeMessages = viewBefore.messages
     const limitTokens = await this.resolveSessionContextWindow(auth, session, allMessages)
-    const statusBefore = await this.getContextStatus(auth, session, allMessages)
+    const statusBefore = await this.getContextStatus(auth, session, allMessages, activeLoaded.totalMessages)
     const beforeTotal = statusBefore.usedTokens
 
     // Pick a boundary over UNCOMPACTED messages that guarantees a real reduction in prompt size.
+    // Respects the REAL model window (never artificially caps 1M windows at 200K!).
     const minGain = opts?.force
       ? Math.max(400, Math.round(beforeTotal * 0.05))
       : Math.max(1_000, Math.round(beforeTotal * 0.1))
     const shares = opts?.force
       ? [0.12, 0.05, 0.02, 0.01]
       : [CONTEXT_COMPACT_DEFAULTS.keepRecentShare, 0.12, 0.05, 0.02]
-    const effectiveCompactWindow =
-      limitTokens >= CONTEXT_COMPACT_DEFAULTS.autoCompactCeilingMinWindow
-        ? Math.min(limitTokens, CONTEXT_COMPACT_DEFAULTS.autoCompactMaxTokens)
-        : limitTokens
+    const maxKeepCap = Math.max(CONTEXT_COMPACT_DEFAULTS.keepRecentMaxTokens, Math.round(limitTokens * 0.25))
     let boundary: ReturnType<typeof selectCompactionBoundary> = null
     for (const share of shares) {
       const candidate = selectCompactionBoundary(activeMessages, {
         limitTokens,
-        keepRecentTokens: Math.max(
-          1_500,
-          Math.min(CONTEXT_COMPACT_DEFAULTS.keepRecentMaxTokens, Math.round(effectiveCompactWindow * share))
-        ),
+        keepRecentTokens: Math.max(1_500, Math.min(maxKeepCap, Math.round(limitTokens * share))),
         minKeepMessages: opts?.force ? 1 : share <= 0.05 ? 2 : CONTEXT_COMPACT_DEFAULTS.minKeepMessages,
         minCoveredMessages: 2,
         applyPromptCaps: true,
@@ -5067,7 +5269,11 @@ export class AgentSessionRunner {
     const summaryPath = `context/${stamp}-summary.md`
     const transcriptPath = `context/${stamp}-transcript.md`
     const upToSeq = newlyCovered[newlyCovered.length - 1]?.seq ?? prevCompaction?.upToSeq ?? 0
-    const totalCoveredCount = allMessages.filter((m) => m.seq <= upToSeq).length
+    const coveredCountRow = await this.database.queryOne<{ cnt: number }>(
+      "SELECT COUNT(*) AS cnt FROM session_messages WHERE session_id = ? AND seq <= ?",
+      [sessionId, upToSeq]
+    )
+    const totalCoveredCount = Number(coveredCountRow?.cnt || allMessages.filter((m) => m.seq <= upToSeq).length)
     const record: CompactionRecord = {
       upToSeq,
       coveredMessages: totalCoveredCount,
@@ -5108,7 +5314,7 @@ export class AgentSessionRunner {
     })
 
     const fresh = (await this.getSession(sessionId)) || session
-    const status = await this.getContextStatus(auth, fresh, await this.listMessages(sessionId))
+    const status = await this.getContextStatus(auth, fresh)
     this.publishContextStatus(fresh.userId, sessionId, status)
     this.bus.publish({
       type: "session.updated",
@@ -5370,7 +5576,10 @@ export class AgentSessionRunner {
     promptSegments.push(basePromptText)
     if (latestUserMsg?.attachments && latestUserMsg.attachments.length > 0) {
       const attNotes = latestUserMsg.attachments.map(
-        (a) => `- ${a.name || "attachment"} (${a.mimeType || "file"}${a.size ? `, ${a.size}B` : ""})`
+        (a) =>
+          `- ${a.name || "attachment"} (${a.mimeType || "file"}${a.size ? `, ${a.size}B` : ""}${
+            a.savedPath ? `, файл: ${a.savedPath}` : ""
+          })`
       )
       promptSegments.push(`[Прикреплённые вложения к сообщению:\n${attNotes.join("\n")}]`)
     }
@@ -6046,7 +6255,8 @@ export class AgentSessionRunner {
           }))
         : { definitions: [], lookup: new Map() }
 
-    const initialMsgs = await this.listMessages(sessionId)
+    const initialActive = await this.listActiveContextMessages(session)
+    const initialMsgs = initialActive.messages
     const latestUserMsg = [...initialMsgs].reverse().find((m) => m.role === "user")
     const isSimpleChat = looksLikeSimpleChat(
       latestUserMsg?.content || "",
@@ -6077,8 +6287,8 @@ export class AgentSessionRunner {
       hookPromptFeedback.push(...promptOutcome.feedback)
     }
 
-    // Native Server-Side Autonomous Tool-Calling Loop with safety guards (step cap, doom-loop, truncation & empty recovery)
-    const MAX_STEPS_PER_RUN = 60
+    // Native Server-Side Autonomous Tool-Calling Loop (NO artificial step cap — runs until the task completes
+    // naturally, user clicks Stop, or an unrecoverable error occurs; keeps doom-loop, truncation & empty recovery).
     const runStartedAt = Date.now()
     let finishedNaturally = false
     let toolStepsInRun = 0
@@ -6110,7 +6320,7 @@ export class AgentSessionRunner {
       )
     }
 
-    let autoCompactAttempts = 0
+    let consecutiveCompactFailures = 0
     // Prefix-cache stability: pin `messages[0]` per (orchestratorRole, pcOnline) within a run so
     // intermediate `session_update_plan` / `terminal_open` / `session_temp_write` mutations never
     // invalidate DeepSeek / Anthropic / OpenAI KV prompt caches across tool-calling steps.
@@ -6121,35 +6331,15 @@ export class AgentSessionRunner {
       let currentSession = await this.getSession(sessionId)
       if (!currentSession) break
 
-      if (step >= MAX_STEPS_PER_RUN) {
-        const limitMsg = `Достигнут лимит шагов за один запуск (${MAX_STEPS_PER_RUN}). Напишите «Продолжай», чтобы продолжить с текущего состояния.`
-        await this.appendMessage({
-          sessionId,
-          userId: currentSession.userId,
-          role: "assistant",
-          content: limitMsg,
-          model: currentSession.model,
-        })
-        this.bus.publish({
-          type: "session.delta",
-          userId: currentSession.userId,
-          sessionId,
-          payload: { runId, delta: limitMsg },
-        })
-        finishedNaturally = true
-        break
-      }
-
       // Auto-compaction: respect user's personal agent & context preferences (falling back to server defaults).
       const effectiveAgent = await this.database.getEffectiveAgentSettings(currentSession.userId)
-      if (effectiveAgent.autoCompactEnabled && autoCompactAttempts < 3) {
+      if (effectiveAgent.autoCompactEnabled && consecutiveCompactFailures < 2) {
         const preStatus = await this.getContextStatus(auth, currentSession)
         const autoThresholdTokens = computeAutoCompactThresholdTokens(
           preStatus.limitTokens,
           effectiveAgent.autoCompactAtPct
         )
         if (preStatus.usedTokens >= autoThresholdTokens && preStatus.canCompact) {
-          autoCompactAttempts++
           this.publishStage(
             currentSession.userId,
             sessionId,
@@ -6160,10 +6350,11 @@ export class AgentSessionRunner {
           )
           const compacted = await this.compactContext(auth, sessionId, { mode: "auto", signal }).catch(() => null)
           if (compacted?.ok) {
+            consecutiveCompactFailures = 0
             currentSession = (await this.getSession(sessionId)) || currentSession
             pinnedSystemPrompts.clear()
           } else {
-            autoCompactAttempts = 3 // no gain / nothing to compact — don't hammer it every step
+            consecutiveCompactFailures++
           }
         }
       }
@@ -6254,7 +6445,8 @@ export class AgentSessionRunner {
       const isFastChatTurn = activeStage?.role === "fast" || isTrivialDirectChat
       const targetModelForStep = orchResolved ? orchResolved.stage.model : currentSession.model
       const isLocalModel = await this.isLocalOnlyModel(auth, targetModelForStep)
-      const history = await this.listMessages(sessionId)
+      const activeHistory = await this.listActiveContextMessages(currentSession)
+      const history = activeHistory.messages
       const wantsPcTools = shouldAttachPcToolsForSession({
         pcOnline,
         isLocalModel,
@@ -6277,7 +6469,7 @@ export class AgentSessionRunner {
         ? 8_000
         : CONTEXT_COMPACT_DEFAULTS.cacheStableToolResultChars
 
-      const contextView = this.buildContextView(currentSession, history)
+      const contextView = this.buildContextView(currentSession, history, { maxSeq: activeHistory.maxSeq })
       const promptCacheKey = `${activeStage?.nodeId || activeStage?.role || "default"}:${pcOnline ? 1 : 0}:${isTrivialDirectChat ? "fast" : isLocalModel ? "local" : "full"}`
       let systemPromptContent = pinnedSystemPrompts.get(promptCacheKey)
       if (!systemPromptContent) {
@@ -6324,6 +6516,7 @@ export class AgentSessionRunner {
       const dispatchStrategy = orchResolved ? orchResolved.strategy : undefined
 
       const maxStreamRetries = 2
+      let emergencyCompactRetries = 0
       for (let streamAttempt = 0; streamAttempt <= maxStreamRetries; streamAttempt++) {
         if (streamAttempt > 0) {
           // Clear any partial live text from the failed stream attempt so UI never duplicates text
@@ -6494,8 +6687,8 @@ export class AgentSessionRunner {
             /context_length|context length|maximum context|too many tokens|prompt is too long|exceeds.*context|превыш.*контекст/i.test(
               errMsg
             )
-          if (isCtxOverflow && autoCompactAttempts < 4) {
-            autoCompactAttempts++
+          if (isCtxOverflow && emergencyCompactRetries < 2) {
+            emergencyCompactRetries++
             this.publishStage(
               currentSession.userId,
               sessionId,
@@ -6509,9 +6702,13 @@ export class AgentSessionRunner {
               signal,
             }).catch(() => null)
             if (emergency?.ok) {
+              consecutiveCompactFailures = 0
               pinnedSystemPrompts.clear()
               const refreshedSess = (await this.getSession(sessionId)) || currentSession
-              const refreshedView = this.buildContextView(refreshedSess, await this.listMessages(sessionId))
+              const refreshedActive = await this.listActiveContextMessages(refreshedSess)
+              const refreshedView = this.buildContextView(refreshedSess, refreshedActive.messages, {
+                maxSeq: refreshedActive.maxSeq,
+              })
               const refreshedSysPrompt = await this.buildEnvironmentSystemPrompt(auth, refreshedSess, activeStage, {
                 isLocalModel,
               })
@@ -6528,6 +6725,10 @@ export class AgentSessionRunner {
                   : []),
                 ...this.toCanonicalHistory(refreshedView.messages, { cacheStableToolResultChars: toolResultCharCap })
               )
+              // Ensure we get a fresh stream retry even if overflow happened on the final attempt!
+              if (streamAttempt >= maxStreamRetries) {
+                streamAttempt = maxStreamRetries - 1
+              }
               continue
             }
           }
@@ -7287,15 +7488,9 @@ export class AgentSessionRunner {
           ? { allowedTools: args.allowed_tools.map(String).map((s) => s.trim()).filter(Boolean).slice(0, 40) }
           : {}),
         maxSteps:
-          typeof args.max_steps === "number" && Number.isFinite(args.max_steps)
-            ? Math.max(
-                1,
-                Math.min(
-                  Math.max(1, Math.min(25, Math.round(settings.maxSubagentSteps || 15))),
-                  Math.round(args.max_steps)
-                )
-              )
-            : 10,
+          typeof args.max_steps === "number" && Number.isFinite(args.max_steps) && args.max_steps > 0
+            ? Math.round(args.max_steps)
+            : 0,
         createdAt: new Date().toISOString(),
       }
       const latestSess = (await this.getSession(session.id)) || session
@@ -7485,7 +7680,7 @@ export class AgentSessionRunner {
         allowedTools: Array.isArray(args.allowed_tools) ? args.allowed_tools.map(String) : undefined,
         readonly: toolPreset ? toolPreset === "read_only" || toolPreset === "research" : args.readonly !== false,
         contextFiles: Array.isArray(args.context_files) ? args.context_files.map(String) : undefined,
-        maxSteps: typeof args.max_steps === "number" ? args.max_steps : 10,
+        maxSteps: typeof args.max_steps === "number" && args.max_steps > 0 ? args.max_steps : undefined,
         activePlugins: runCtx?.activePlugins || [],
         signal,
       })
@@ -7544,7 +7739,7 @@ export class AgentSessionRunner {
               ? p.toolPreset === "read_only" || p.toolPreset === "research"
               : p.item.readonly !== false,
             contextFiles: Array.isArray(p.item.context_files) ? p.item.context_files.map(String) : undefined,
-            maxSteps: typeof p.item.max_steps === "number" ? p.item.max_steps : 10,
+            maxSteps: typeof p.item.max_steps === "number" && p.item.max_steps > 0 ? p.item.max_steps : undefined,
             activePlugins: runCtx?.activePlugins || [],
             peerRoster,
             signal,
@@ -7800,7 +7995,26 @@ export class AgentSessionRunner {
         case "session_temp_list":
           return { ok: true, ...(await this.listTempFilesUnified(session)) }
         case "session_temp_read":
-          return { ok: true, ...(await this.readTempFileUnified(session, String(args.filename || ""))) }
+          return {
+            ok: true,
+            ...(await this.readTempFileUnified(session, String(args.filename || ""), {
+              startLine: typeof args.start_line === "number" ? args.start_line : undefined,
+              endLine: typeof args.end_line === "number" ? args.end_line : undefined,
+              headLines: typeof args.head_lines === "number" ? args.head_lines : undefined,
+              tailLines: typeof args.tail_lines === "number" ? args.tail_lines : undefined,
+              pattern: typeof args.pattern === "string" ? args.pattern : undefined,
+              caseInsensitive: Boolean(args.case_insensitive),
+              fixedStrings: Boolean(args.fixed_strings),
+              contextLines: typeof args.context_lines === "number" ? args.context_lines : undefined,
+              maxMatches: typeof args.max_matches === "number" ? args.max_matches : undefined,
+              numbered:
+                typeof args.start_line === "number" ||
+                typeof args.end_line === "number" ||
+                typeof args.head_lines === "number" ||
+                typeof args.tail_lines === "number" ||
+                Boolean(args.pattern),
+            })),
+          }
         case "session_temp_write":
           return await this.writeTempFileMirrored(session, String(args.filename || ""), String(args.content || ""), {
             initiatedBy: "agent",
@@ -7819,17 +8033,22 @@ export class AgentSessionRunner {
         return { ok: false, error: "Sandbox execution is disabled for your user API key." }
       }
       const { rootPath } = await this.getResolvedProjectRoot(session)
+      const isTempVirtualPath = (p: string): boolean => {
+        const c = (p || "").replace(/\\/g, "/").replace(/^(?:\.\/|\/workspace\/|\/)+/, "")
+        return c === "temp" || c.startsWith("temp/")
+      }
       switch (name) {
-        case "sandbox_list_files":
-          return { ok: true, files: this.sandbox.listFiles(session.sandboxPath, String(args.path || ".")) }
+        case "sandbox_list_files": {
+          const rawDir = String(args.path || ".")
+          if (isTempVirtualPath(rawDir)) {
+            const sub = rawDir.replace(/\\/g, "/").replace(/^(?:\.\/|\/workspace\/|\/)+/, "").slice(4).replace(/^\/+/, "") || "."
+            const rootDir = this.sandbox.getServerSessionTempDir(session.id)
+            return { ok: true, files: existsSync(rootDir) ? this.sandbox.listFiles(rootDir, sub) : [] }
+          }
+          return { ok: true, files: this.sandbox.listFiles(session.sandboxPath, rawDir) }
+        }
         case "sandbox_read_file": {
           const targetPath = String(args.path || "")
-          // Freshness check: if this file is tracked in .followg and PC is online, pull any newer PC edit first!
-          const normPath = targetPath.replace(/\\/g, "/").replace(/^\/+/, "")
-          const trackedState = this.getFollowgState(session)[normPath]
-          if (trackedState?.pcPath && this.canUsePcCapability(session, "followg_stat_read")) {
-            await this.refreshTrackedFileFromPcIfNewer(session, normPath, trackedState.pcPath, signal).catch(() => {})
-          }
           const rawRanges = Array.isArray(args.ranges)
             ? (args.ranges as Array<Record<string, unknown>>)
                 .filter((r) => r && typeof r === "object")
@@ -7838,7 +8057,7 @@ export class AgentSessionRunner {
                   endLine: Number(r.end_line ?? r.endLine ?? 1),
                 }))
             : undefined
-          const readRes = this.sandbox.readFile(session.sandboxPath, targetPath, {
+          const readOpts: SmartReadOptions = {
             startLine: typeof args.start_line === "number" ? args.start_line : undefined,
             endLine: typeof args.end_line === "number" ? args.end_line : undefined,
             headLines: typeof args.head_lines === "number" ? args.head_lines : undefined,
@@ -7853,7 +8072,19 @@ export class AgentSessionRunner {
             colEnd: typeof args.col_end === "number" ? args.col_end : undefined,
             maxLineChars: typeof args.max_line_chars === "number" ? args.max_line_chars : undefined,
             numbered: true,
-          })
+          }
+          // Transparently resolve `temp/...` paths (uploaded attachments, PLAN.md, MEMORY.md) against session-temp!
+          if (isTempVirtualPath(targetPath)) {
+            const tempRes = await this.readTempFileUnified(session, targetPath, readOpts)
+            return { ok: true, ...tempRes }
+          }
+          // Freshness check: if this file is tracked in .followg and PC is online, pull any newer PC edit first!
+          const normPath = targetPath.replace(/\\/g, "/").replace(/^\/+/, "")
+          const trackedState = this.getFollowgState(session)[normPath]
+          if (trackedState?.pcPath && this.canUsePcCapability(session, "followg_stat_read")) {
+            await this.refreshTrackedFileFromPcIfNewer(session, normPath, trackedState.pcPath, signal).catch(() => {})
+          }
+          const readRes = this.sandbox.readFile(session.sandboxPath, targetPath, readOpts)
           const globRules = collectGlobRules(readRes.path)
           return { ok: true, ...readRes, ...(globRules.length > 0 ? { appliedPluginRules: globRules } : {}) }
         }
@@ -7949,23 +8180,30 @@ export class AgentSessionRunner {
           const globRules = collectGlobRules(patched.path)
           return { ok: true, ...patched, ...(globRules.length > 0 ? { appliedPluginRules: globRules } : {}) }
         }
-        case "sandbox_grep":
+        case "sandbox_grep": {
+          const grepPath = typeof args.path === "string" ? args.path : undefined
+          const grepOpts = {
+            pattern: String(args.pattern || ""),
+            path: grepPath,
+            glob: typeof args.glob === "string" ? args.glob : undefined,
+            excludeGlob: typeof args.exclude_glob === "string" ? args.exclude_glob : undefined,
+            caseInsensitive: Boolean(args.case_insensitive),
+            fixedStrings: Boolean(args.fixed_strings),
+            contextLines: typeof args.context_lines === "number" ? args.context_lines : undefined,
+            outputMode: (
+              args.output_mode === "files" || args.output_mode === "count" ? args.output_mode : "content"
+            ) as "content" | "files" | "count",
+            maxResults: typeof args.max_results === "number" ? args.max_results : undefined,
+            maxLineChars: typeof args.max_line_chars === "number" ? args.max_line_chars : undefined,
+          }
+          if (grepPath && isTempVirtualPath(grepPath)) {
+            return { ok: true, ...this.sandbox.grepSessionTempFiles(session.id, grepOpts) }
+          }
           return {
             ok: true,
-            ...this.sandbox.grepFiles(session.sandboxPath, {
-              pattern: String(args.pattern || ""),
-              path: typeof args.path === "string" ? args.path : undefined,
-              glob: typeof args.glob === "string" ? args.glob : undefined,
-              excludeGlob: typeof args.exclude_glob === "string" ? args.exclude_glob : undefined,
-              caseInsensitive: Boolean(args.case_insensitive),
-              fixedStrings: Boolean(args.fixed_strings),
-              contextLines: typeof args.context_lines === "number" ? args.context_lines : undefined,
-              outputMode:
-                args.output_mode === "files" || args.output_mode === "count" ? args.output_mode : "content",
-              maxResults: typeof args.max_results === "number" ? args.max_results : undefined,
-              maxLineChars: typeof args.max_line_chars === "number" ? args.max_line_chars : undefined,
-            }),
+            ...this.sandbox.grepFiles(session.sandboxPath, grepOpts),
           }
+        }
         case "sandbox_glob":
           return {
             ok: true,
@@ -8342,7 +8580,7 @@ export class AgentSessionRunner {
       allowedTools?: string[]
       readonly: boolean
       contextFiles?: string[]
-      maxSteps: number
+      maxSteps?: number
       activePlugins: InstalledPlugin[]
       peerRoster?: Array<{ subagentId: string; name: string; role: string; taskPreview: string }>
       signal?: AbortSignal
@@ -8421,8 +8659,23 @@ export class AgentSessionRunner {
         error: "Сабагенты отключены администратором в настройках сервера.",
       }
     }
-    const maxAllowedSteps = Math.max(1, Math.min(25, Math.round(srvSettings.maxSubagentSteps || 15)))
-    const maxSteps = Math.max(1, Math.min(maxAllowedSteps, Math.round(opts.maxSteps || customHit?.maxSteps || 10)))
+    // 0 = unlimited steps (subagents run until task finishes or cancelled) unless an explicit positive cap is configured
+    const serverStepCap =
+      typeof srvSettings.maxSubagentSteps === "number" && srvSettings.maxSubagentSteps > 0
+        ? Math.round(srvSettings.maxSubagentSteps)
+        : 0
+    const requestedStepCap =
+      typeof opts.maxSteps === "number" && opts.maxSteps > 0
+        ? Math.round(opts.maxSteps)
+        : typeof customHit?.maxSteps === "number" && customHit.maxSteps > 0
+          ? Math.round(customHit.maxSteps)
+          : 0
+    const maxSteps =
+      serverStepCap > 0 && requestedStepCap > 0
+        ? Math.min(serverStepCap, requestedStepCap)
+        : requestedStepCap > 0
+          ? requestedStepCap
+          : serverStepCap
     const explicitAllowed =
       opts.allowedTools && opts.allowedTools.length > 0
         ? new Set(opts.allowedTools.map((t) => t.toLowerCase()))
@@ -8595,7 +8848,7 @@ export class AgentSessionRunner {
     }
 
     try {
-      for (let s = 0; s < maxSteps; s++) {
+      for (let s = 0; maxSteps === 0 || s < maxSteps; s++) {
         if (subAbort.signal.aborted) {
           this.subagentHub.updateRunProgress(session.id, subagentId, {
             status: "error",
@@ -9661,7 +9914,7 @@ export class AgentSessionRunner {
         : undefined
     let billingMode = typeof baseUsage.billingMode === "string" ? baseUsage.billingMode : ""
 
-    if (costUsd === undefined) {
+    if (costUsd === undefined || (costUsd <= 0 && (inTok > 0 || outTok > 0))) {
       const srcLower = String(sourceApp || "").toLowerCase()
       const isSubApp =
         srcLower.includes("antigravity") ||
@@ -9671,19 +9924,14 @@ export class AgentSessionRunner {
         srcLower.includes("claude") ||
         srcLower.includes("opencode") ||
         srcLower.includes("gemini")
-      if (isSubApp) {
-        billingMode = billingMode || "subscription"
-        costUsd = 0
-      } else {
-        const resolved = pricingRegistry.resolveRequestCost({
-          modelId: msgModel,
-          provider: (provider || "openai") as ProviderId,
-          authType: "api_key",
-          usage: { inputTokens: inTok, outputTokens: outTok, cachedTokens: cachedTok },
-        })
-        billingMode = resolved.costSource === "subscription" || resolved.costUsd <= 0 ? "subscription" : "per_token"
-        costUsd = resolved.costUsd
-      }
+      const resolved = pricingRegistry.resolveRequestCost({
+        modelId: msgModel,
+        provider: (provider || "openai") as ProviderId,
+        authType: isSubApp ? "oauth" : "api_key",
+        usage: { inputTokens: inTok, outputTokens: outTok, cachedTokens: cachedTok },
+      })
+      billingMode = billingMode || (isSubApp ? "subscription" : "per_token")
+      costUsd = resolved.costUsd
     } else if (!billingMode) {
       billingMode = costUsd > 0 ? "per_token" : "subscription"
     }
@@ -9798,7 +10046,7 @@ export class AgentSessionRunner {
           })
         : []
       const storedAttachments =
-        rawAttachments.length > 0 ? this.persistUploadedAttachments(sessionId, rawAttachments) : []
+        rawAttachments.length > 0 ? await this.persistUploadedAttachments(sessionId, rawAttachments) : []
 
       if (
         !text.trim() &&

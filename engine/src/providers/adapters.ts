@@ -2006,6 +2006,13 @@ async function prepareAndFetchUpstream(
       stickyCountry: directLoopback ? null : params.account.quota.stickyCountry,
       strictCountry: directLoopback ? false : Boolean(params.account.quota.stickyCountryLocked),
       avoidProxyIds: directLoopback ? [] : params.avoidProxyIds,
+      softAvoidProxyId:
+        !directLoopback &&
+        params.account.quota.avoidProxyIdAfterReset &&
+        params.account.quota.avoidProxyUntil &&
+        Date.parse(params.account.quota.avoidProxyUntil) > Date.now()
+          ? params.account.quota.avoidProxyIdAfterReset
+          : null,
       blockedExitIps: directLoopback ? [] : params.blockedExitIps,
       blockDirectForSameService: directLoopback ? false : params.blockDirectForSameService,
       ownerUserId: params.account.ownerUserId,
@@ -2033,6 +2040,12 @@ async function prepareAndFetchUpstream(
       stickyCountry: params.account.quota.stickyCountry,
       strictCountry: Boolean(params.account.quota.stickyCountryLocked),
       avoidProxyIds: params.avoidProxyIds,
+      softAvoidProxyId:
+        params.account.quota.avoidProxyIdAfterReset &&
+        params.account.quota.avoidProxyUntil &&
+        Date.parse(params.account.quota.avoidProxyUntil) > Date.now()
+          ? params.account.quota.avoidProxyIdAfterReset
+          : null,
       blockedExitIps: params.blockedExitIps,
       blockDirectForSameService: params.blockDirectForSameService,
       ownerUserId: params.account.ownerUserId,

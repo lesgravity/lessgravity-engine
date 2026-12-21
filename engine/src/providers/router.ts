@@ -204,6 +204,31 @@ export interface ModelRouteRule {
 export class GatewayRouter {
   private rrCounter = 0
   private pluginRuntime: import("../plugins/runtime-host.js").PluginRuntimeHost | null = null
+  /** Session-level KV prompt cache affinity: keeps multi-step sessions on the same healthy account to maintain 95%+ KV cache hits! */
+  private readonly sessionAccountAffinity = new Map<string, { accountId: string; ts: number }>()
+
+  private rememberSessionAccountAffinity(sessionId: string | undefined, modelId: string, accountId: string): void {
+    if (!sessionId || !accountId) return
+    const key = `${sessionId}::${canonicalModelKey(parseEffortVariant(modelId).baseId)}`
+    this.sessionAccountAffinity.delete(key)
+    this.sessionAccountAffinity.set(key, { accountId, ts: Date.now() })
+    if (this.sessionAccountAffinity.size > 200) {
+      const oldest = this.sessionAccountAffinity.keys().next().value
+      if (oldest) this.sessionAccountAffinity.delete(oldest)
+    }
+  }
+
+  private getSessionAccountAffinity(sessionId: string | undefined, modelId: string): string | null {
+    if (!sessionId) return null
+    const key = `${sessionId}::${canonicalModelKey(parseEffortVariant(modelId).baseId)}`
+    const hit = this.sessionAccountAffinity.get(key)
+    if (!hit) return null
+    if (Date.now() - hit.ts > 45 * 60_000) {
+      this.sessionAccountAffinity.delete(key)
+      return null
+    }
+    return hit.accountId
+  }
 
   constructor(
     private readonly database: EngineDatabase,
@@ -1104,6 +1129,25 @@ export class GatewayRouter {
         if (hasHealthyCandidate && isModelCooledDown(c.account, c.resolvedModel)) continue
         result.push({ account: c.account, resolvedModel: c.resolvedModel })
       }
+
+      // KV prompt-cache affinity: if this chat session just succeeded on a healthy account for the same
+      // primary model (modelIdx === 0) and that account still has >0% quota & no cooldown, keep using it
+      // so Gemini/Claude/DeepSeek prompt caches stay 95%+ hot instead of ping-ponging across accounts!
+      const stickySessionAccId = this.getSessionAccountAffinity(req.sessionId, primaryModel)
+      if (stickySessionAccId && result.length > 1) {
+        const idx = result.findIndex(
+          (r) =>
+            r.account.id === stickySessionAccId &&
+            !isModelCooledDown(r.account, r.resolvedModel) &&
+            getModelQuotaPct(r.account, r.resolvedModel) > 0 &&
+            canonicalModelKey(parseEffortVariant(r.resolvedModel).baseId) ===
+              canonicalModelKey(parseEffortVariant(result[0].resolvedModel).baseId)
+        )
+        if (idx > 0) {
+          const [preferred] = result.splice(idx, 1)
+          result.unshift(preferred)
+        }
+      }
     }
 
     // Last-resort fallback: if "auto" was requested and none matched explicit routes, use best subscription first, then API keys
@@ -1614,8 +1658,12 @@ export class GatewayRouter {
             throw new EmptyUpstreamResponseError(response.finishReason, response.usage.inputTokens, route)
           }
           if (route.proxy) {
-            await this.accounts.pinStickyProxy(account.id, route.proxy, { provenByModel: true })
+            await this.accounts.pinStickyProxy(account.id, route.proxy, {
+              provenByModel: true,
+              startedAtMs: started,
+            })
           }
+          this.rememberSessionAccountAffinity(req.sessionId, resolvedModel, account.id)
           response.retries = retries
           const totalTokens = response.usage.inputTokens + response.usage.outputTokens
           const reqCost = pricingRegistry.resolveRequestCost({
@@ -2053,8 +2101,12 @@ export class GatewayRouter {
             pendingDone = null
           }
           if (routeRef?.proxy) {
-            await this.accounts.pinStickyProxy(account.id, routeRef.proxy, { provenByModel: true })
+            await this.accounts.pinStickyProxy(account.id, routeRef.proxy, {
+              provenByModel: true,
+              startedAtMs: attemptStarted,
+            })
           }
+          this.rememberSessionAccountAffinity(req.sessionId, resolvedModel, account.id)
 
           const streamCost = pricingRegistry.resolveRequestCost({
             modelId: resolvedModel,
