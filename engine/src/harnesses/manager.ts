@@ -203,6 +203,13 @@ export class HarnessManager {
   private readonly activeOps = new Map<HarnessId, Promise<HarnessRecord>>()
   private readonly defaultPluginOps = new Map<ExternalHarnessId, Promise<void>>()
   private readonly defaultPluginFailedAt = new Map<ExternalHarnessId, number>()
+  private readonly pluginInspectCache = new Map<
+    string,
+    {
+      expiresAt: number
+      data: ReturnType<HarnessManager["inspectInstalledPluginDirUncached"]>
+    }
+  >()
 
   constructor(
     private readonly database: EngineDatabase,
@@ -213,6 +220,7 @@ export class HarnessManager {
   }
 
   private emitUpdated(payload: Record<string, unknown>, userId?: string | null): void {
+    this.pluginInspectCache.clear()
     this.bus.publish({
       type: "harnesses.updated" as EngineEvent["type"],
       ...(userId !== undefined ? { userId } : {}),
@@ -472,7 +480,20 @@ export class HarnessManager {
     }
   }
 
-  private inspectInstalledPluginDir(installPath: string): {
+  private inspectInstalledPluginDir(installPath: string, opts?: { bypassCache?: boolean }) {
+    if (!installPath) return this.inspectInstalledPluginDirUncached(installPath)
+    if (!opts?.bypassCache) {
+      const hit = this.pluginInspectCache.get(installPath)
+      if (hit && hit.expiresAt > Date.now()) {
+        return hit.data
+      }
+    }
+    const data = this.inspectInstalledPluginDirUncached(installPath)
+    this.pluginInspectCache.set(installPath, { data, expiresAt: Date.now() + 60_000 })
+    return data
+  }
+
+  private inspectInstalledPluginDirUncached(installPath: string): {
     tags: string[]
     components: {
       skills: string[]
@@ -704,7 +725,7 @@ export class HarnessManager {
       throw new Error("Плагин оболочки не найден")
     }
     const plugin = this.mapPluginRow(row)
-    const inspected = this.inspectInstalledPluginDir(plugin.installPath)
+    const inspected = this.inspectInstalledPluginDir(plugin.installPath, { bypassCache: true })
     return {
       plugin,
       tags: inspected.tags,

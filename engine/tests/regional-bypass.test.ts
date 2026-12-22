@@ -941,7 +941,7 @@ describe("Regional bypass (Smart-DNS, Cloudflare exit-trace, proven routes & fai
       const smartCall = observedTimeouts.find((c) => c.smartIp === "45.131.64.204")
       assert.ok(smartCall, "Expected tryInPlaceGeoBypass to route via 45.131.64.204")
       assert.equal(smartCall!.timeoutMs, 180_000, "Must preserve full 180s headers timeout for reasoning models!")
-      assert.equal(smartCall!.connectTimeoutMs, 3_500, "Must keep fast 3.5s connect/TLS timeout!")
+      assert.equal(smartCall!.connectTimeoutMs, 5_000, "Must keep fast 5s connect/TLS timeout for 2-hop VLESS+Smart-DNS!")
     } finally {
       proxies.shutdown()
       await db.close()

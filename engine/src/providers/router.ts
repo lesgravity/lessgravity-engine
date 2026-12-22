@@ -1,6 +1,6 @@
 import type { EngineDatabase } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
-import type { ProxyManager } from "../network/proxy-manager.js"
+import { RoutedTransportError, type ProxyManager } from "../network/proxy-manager.js"
 import type { AuthContext } from "../security/auth.js"
 import { generateId } from "../security/crypto.js"
 import type { AccountManager } from "./accounts.js"
@@ -2201,7 +2201,8 @@ export class GatewayRouter {
             })
             break
           }
-          // Transient mid-stream network/proxy disconnect before any content was emitted -> retry!
+          // Transient mid-stream network/proxy disconnect or stall before any content was emitted ->
+          // immediately exclude the stalled proxy & bench the stalled Smart-DNS IP, then retry fast!
           const msgLower = lastError.message.toLowerCase()
           const isTransientDrop =
             msgLower === "aborted" ||
@@ -2209,10 +2210,36 @@ export class GatewayRouter {
             msgLower.includes("econnreset") ||
             msgLower.includes("socket hang up") ||
             msgLower.includes("other side closed") ||
-            msgLower.includes("timeout")
+            msgLower.includes("timeout") ||
+            msgLower.includes("stalled") ||
+            msgLower.includes("tunnel dead") ||
+            msgLower.includes("ping failed")
           if (isTransientDrop && nonCapacityRetries < 2) {
             nonCapacityRetries++
-            await this.sleepAbortable(700 * nonCapacityRetries, signal)
+            if (err instanceof RoutedTransportError) {
+              if (err.route.smartDnsIp) {
+                const fbHost =
+                  account.provider === "antigravity" || account.provider === "gemini"
+                    ? "daily-cloudcode-pa.googleapis.com"
+                    : ""
+                if (fbHost) {
+                  const fbKey = err.route.carrierSni ? `${fbHost}@carrier:${err.route.carrierSni}` : fbHost
+                  this.proxies.smartDns.feedback(fbKey, err.route.smartDnsIp, false, "transport_error")
+                }
+              }
+              if (err.route.proxy) {
+                this.proxies.cutProxyTunnels(err.route.proxy)
+                if (!excludeProxyIds.includes(err.route.proxy.id)) {
+                  excludeProxyIds.push(err.route.proxy.id)
+                }
+              }
+            }
+            onStage?.({
+              phase: "retrying",
+              label: `Переподключение по быстрому маршруту (${nonCapacityRetries}/2)...`,
+              detail: `${resolvedModel} · ${account.label}`,
+            })
+            await this.sleepAbortable(350 * nonCapacityRetries, signal)
             continue
           }
           const hasDifferentModelRemaining = candidates

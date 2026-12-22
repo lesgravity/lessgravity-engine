@@ -319,6 +319,24 @@ export interface RoutedFetchResult {
   geoBlockedUniqueIps?: number
 }
 
+/**
+ * Transport-layer error carrying the exact `ResolvedRoute` (proxy + Smart-DNS IP) that failed or
+ * stalled so higher layers (`GatewayRouter`) can immediately bench/exclude that route on retry.
+ */
+export class RoutedTransportError extends Error {
+  constructor(
+    message: string,
+    public readonly route: ResolvedRoute,
+    cause?: unknown
+  ) {
+    super(message)
+    this.name = "RoutedTransportError"
+    if (cause !== undefined) {
+      ;(this as { cause?: unknown }).cause = cause
+    }
+  }
+}
+
 const GEO_BLOCK_SIGNATURES = [
   "unsupported_country",
   "unsupported_location",
@@ -407,8 +425,73 @@ export class ProxyManager {
   private lastAutoSubRefreshAt = 0
   private hwidInitInflight: Promise<string> | null = null
   private startupWarmTimer: ReturnType<typeof setTimeout> | null = null
+  private smartDnsStartupTimer: ReturnType<typeof setTimeout> | null = null
+  private directSmartDnsBlockedUntil = 0
   private activeGenerationRequests = 0
   private readonly idleTrafficWaiters = new Set<() => void>()
+
+  private isDirectSmartDnsBlocked(): boolean {
+    return Date.now() < this.directSmartDnsBlockedUntil
+  }
+
+  private noteDirectSmartDnsBlocked(ttlMs = 10 * 60 * 1000): void {
+    this.directSmartDnsBlockedUntil = Math.max(this.directSmartDnsBlockedUntil, Date.now() + ttlMs)
+  }
+
+  /**
+   * Proactively warms verified Smart-DNS routes for Google Cloud Code (`daily-cloudcode-pa`).
+   * If direct host-ISP DoH/TLS probes yield 0 endpoints (e.g. RU ISP/TSPU blocks direct Smart-DNS),
+   * falls back to warming via 1 healthy non-restricted foreign proxy so Attempt #1 on user chats has
+   * a 0ms warm Smart-DNS table instead of a 3-5s cold discovery penalty!
+   */
+  private async warmSmartDnsPool(): Promise<void> {
+    if (this.database.getSettings().smartDnsBypassEnabled === false) return
+    if (this.activeGenerationRequests > 0) return
+    await this.smartDns.warmGateHosts().catch(() => {})
+    if (this.getWarmSmartDnsAddresses(GOOGLE_CLOUDCODE_HOST, true).length > 0) return
+    if (this.activeGenerationRequests > 0) return
+
+    const machineBlocked = await this.isMachineExitBlocked().catch(() => false)
+    if (machineBlocked) {
+      this.noteDirectSmartDnsBlocked()
+    }
+    const allProxies = (await this.listProxies(undefined, true)).filter((p) => {
+      if (!p.enabled || !this.getEffectiveProxyUrl(p)) return false
+      if (p.healthStatus === "degraded" || p.healthStatus === "blocked") return false
+      if (isSingboxProtocol(p.protocol) && !this.singbox.getStatus().running) return false
+      const c = (p.country || detectCountryFromName(p.name)).trim().toUpperCase()
+      if (c && RESTRICTED_ORIGIN_COUNTRIES.has(c)) return false
+      return true
+    })
+    if (allProxies.length === 0) return
+    allProxies.sort((a, b) => {
+      const aHealthy = a.healthStatus === "healthy" ? 0 : 1
+      const bHealthy = b.healthStatus === "healthy" ? 0 : 1
+      return aHealthy - bHealthy || (a.latencyMs ?? 500) - (b.latencyMs ?? 500)
+    })
+    for (const candidate of allProxies.slice(0, 2)) {
+      if (this.activeGenerationRequests > 0) return
+      const effUrl = this.getEffectiveProxyUrl(candidate)
+      if (!effUrl) continue
+      const probeRoute: ResolvedRoute = {
+        mode: "proxy",
+        proxy: candidate,
+        effectiveProxyUrl: effUrl,
+        forceIpv4: false,
+        dohEnabled: false,
+        matchedRule: null,
+      }
+      const ips = await this.querySmartDnsViaProxy(probeRoute, GOOGLE_CLOUDCODE_HOST, 4_500).catch(() => [] as string[])
+      const cands = Array.from(
+        new Set([...ips, ...this.smartDns.getDiscoveredCandidateAddresses(GOOGLE_CLOUDCODE_HOST)])
+      )
+      if (cands.length === 0) continue
+      const verified = await this.probeSmartDnsCandidatesViaProxy(probeRoute, GOOGLE_CLOUDCODE_HOST, cands, 2_800).catch(
+        () => [] as string[]
+      )
+      if (verified.length > 0) return
+    }
+  }
 
   private beginGenerationTraffic(): void {
     this.activeGenerationRequests++
@@ -726,10 +809,16 @@ export class ProxyManager {
     // with zero 400 geo-block roundtrips in both direct/no-VPN and proxy modes!).
     if (this.env.logLevel !== "silent") {
       if (settings.smartDnsBypassEnabled !== false) {
-        this.smartDns.warmGateHosts().catch(() => {})
+        // Defer Smart-DNS warmup by 2s so xray/sing-box finishes binding local ports and proxy-assisted
+        // Smart-DNS warmup succeeds immediately on RU ISPs with 0ms cold-start on the first user chat!
+        this.smartDnsStartupTimer = setTimeout(() => {
+          this.smartDnsStartupTimer = null
+          this.warmSmartDnsPool().catch(() => {})
+        }, 2_000)
+        this.smartDnsStartupTimer.unref()
         this.smartDnsWarmTimer = setInterval(() => {
           if (this.database.getSettings().smartDnsBypassEnabled !== false) {
-            this.smartDns.warmGateHosts().catch(() => {})
+            this.warmSmartDnsPool().catch(() => {})
           }
         }, 12 * 60 * 1000)
         this.smartDnsWarmTimer.unref()
@@ -764,6 +853,10 @@ export class ProxyManager {
     if (this.startupWarmTimer) {
       clearTimeout(this.startupWarmTimer)
       this.startupWarmTimer = null
+    }
+    if (this.smartDnsStartupTimer) {
+      clearTimeout(this.smartDnsStartupTimer)
+      this.smartDnsStartupTimer = null
     }
     if (this.canaryTimer) {
       clearInterval(this.canaryTimer)
@@ -3379,6 +3472,12 @@ export class ProxyManager {
       if (learnedMode) this.proxyRequiresSmartDns.set(route.proxy.id, learnedMode)
     }
 
+    // Never route stale persisted `direct_smart` / `direct_carrier` through a blocked local host ISP!
+    if (this.isDirectSmartDnsBlocked()) {
+      if (learnedMode === "direct_smart") learnedMode = "proxy_smart"
+      else if (learnedMode === "direct_carrier") learnedMode = "proxy_carrier"
+    }
+
     if (!learnedMode) {
       // Proactive Attempt #1 Smart-DNS for Google Cloud Code when warm Smart-DNS route is already in RAM
       // and this proxy has NOT been proven direct-clean on Google Cloud Code.
@@ -3711,7 +3810,7 @@ export class ProxyManager {
           const res = await this.executeSingleRoutedFetch(url, proxyCarrierRoute, {
             ...options,
             skipRecordOutcome: true,
-            connectTimeoutMs: 3_500,
+            connectTimeoutMs: 5_000,
             timeoutMs: smartHeadersTimeoutMs,
           })
           const verdict = await evalSmartResponse(res, ip, carrierFbKey, "proxy_carrier")
@@ -3721,8 +3820,8 @@ export class ProxyManager {
         }
       }
 
-      // 2. Fallback: direct carrier-SNI to Smart-DNS IP (preserving `originProxy` metadata so sticky proxy never detaches!)
-      if (!options.signal?.aborted) {
+      // 2. Fallback: direct carrier-SNI to Smart-DNS IP (ONLY when direct host-ISP Smart-DNS is not blocked!)
+      if (!options.signal?.aborted && !(route.mode === "proxy" && this.isDirectSmartDnsBlocked())) {
         try {
           const cr: ResolvedRoute = {
             mode: "direct",
@@ -3743,7 +3842,9 @@ export class ProxyManager {
           const verdict = await evalSmartResponse(res, ip, carrierFbKey, "direct_carrier")
           if (verdict.accepted) return verdict.result
         } catch {
-          // non-fatal
+          if (route.mode === "proxy" && (await this.isMachineExitBlocked().catch(() => false))) {
+            this.noteDirectSmartDnsBlocked()
+          }
         }
       }
       return null
@@ -3765,12 +3866,16 @@ export class ProxyManager {
     const hasWarmCarrier = isGoogleCloudCodeHost && this.getWarmCarrierAddresses(hostname, isGoogleCloudCodeHost).length > 0
     for (let pass = 0; pass < 2; pass++) {
       if (options.signal?.aborted || !hasBypassBudget()) return null
-      let smartIps = await Promise.race([
-        this.smartDns
-          .resolveSubstitutedAddresses(hostname, triedSmart, { forceRefresh: pass === 1 })
-          .catch(() => [] as string[]),
-        new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 5_000)),
-      ])
+      const skipDirectDiscovery = Boolean(route.mode === "proxy" && route.proxy && this.isDirectSmartDnsBlocked())
+      let smartIps: string[] = []
+      if (!skipDirectDiscovery) {
+        smartIps = await Promise.race([
+          this.smartDns
+            .resolveSubstitutedAddresses(hostname, triedSmart, { forceRefresh: pass === 1 })
+            .catch(() => [] as string[]),
+          new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 4_000)),
+        ])
+      }
       if (smartIps.length === 0 && isGoogleCloudCodeHost) {
         smartIps = this.getWarmSmartDnsAddresses(hostname, true).filter((ip) => !triedSmart.has(ip))
       }
@@ -3785,7 +3890,7 @@ export class ProxyManager {
         }
       }
       if (smartIps.length === 0) {
-        if (pass === 0 && !hasWarmCarrier) continue
+        if (pass === 0 && !hasWarmCarrier && !skipDirectDiscovery) continue
         break
       }
 
@@ -3811,7 +3916,7 @@ export class ProxyManager {
             const res = await this.executeSingleRoutedFetch(url, proxySmartRoute, {
               ...options,
               skipRecordOutcome: true,
-              connectTimeoutMs: 3_500,
+              connectTimeoutMs: 5_000,
               timeoutMs: smartHeadersTimeoutMs,
             })
             const verdict = await evalSmartResponse(res, ip, hostLower, "proxy_smart")
@@ -3822,12 +3927,15 @@ export class ProxyManager {
             }
           } catch {
             proxyTransportFailed = true
+            this.smartDns.feedback(hostLower, ip, false, "transport_error")
           }
         }
 
-        // 2. Direct Smart-DNS (when in direct mode, OR proxy couldn't reach <smartDnsIp>:443,
-        //    OR proxy tunneled attempt hit geo-400 — preserving `originProxy` metadata!)
-        if (route.mode === "direct" || proxyTransportFailed || refusedOnDefaultSni) {
+        // 2. Direct Smart-DNS (skip when host ISP is known to block direct Smart-DNS while a proxy is active!)
+        if (
+          (route.mode === "direct" || proxyTransportFailed || refusedOnDefaultSni) &&
+          !(route.mode === "proxy" && this.isDirectSmartDnsBlocked())
+        ) {
           try {
             const directSmartRoute: ResolvedRoute = {
               mode: "direct",
@@ -3852,7 +3960,9 @@ export class ProxyManager {
               refusedOnDefaultSni = true
             }
           } catch {
-            // try carrier-SNI / next Smart-DNS IP
+            if (route.mode === "proxy" && (await this.isMachineExitBlocked().catch(() => false))) {
+              this.noteDirectSmartDnsBlocked()
+            }
           }
         }
 
@@ -3997,17 +4107,41 @@ export class ProxyManager {
           url,
           firstRoute,
           preAppliedSmart?.mode === "proxy_smart" || preAppliedSmart?.mode === "proxy_carrier"
-            ? { ...options, connectTimeoutMs: 3_500, skipRecordOutcome: true }
+            ? { ...options, connectTimeoutMs: 5_000, skipRecordOutcome: true }
             : options
         )
       } catch (err) {
         if (!preAppliedSmart || options.signal?.aborted) throw err
-        // CRITICAL: If a proxy tunnel failed talking to Smart-DNS (e.g. EU VPN TLS bad-record-mac to 191.217.212.117),
-        // DO NOT poison the healthy Smart-DNS IP! Immediately retry direct Smart-DNS on that SAME IP while
-        // keeping `proxy: route.proxy` metadata intact so the user's sticky proxy never detaches!
+        // Immediately bench the stalled/failed Smart-DNS IP for 45s so we rotate to a fast sibling IP!
+        this.smartDns.feedback(preAppliedSmart.fbKey, preAppliedSmart.smartIp, false, "transport_error")
         const isProxyTunnelSmart = preAppliedSmart.mode === "proxy_smart" || preAppliedSmart.mode === "proxy_carrier"
-        let directWin: RoutedFetchResult | null = null
+        let recoveredRes: RoutedFetchResult | null = null
+
+        // 1. Fast sibling Smart-DNS IP failover through the EXACT SAME user proxy (0ms DNS wait!)
         if (isProxyTunnelSmart && !this.isLocalProxyRefusedError(err)) {
+          const altIp =
+            this.getWarmSmartDnsAddresses(hostname, isGoogleCloudCodeHost).find((ip) => ip !== preAppliedSmart.smartIp) ||
+            this.smartDns.getDiscoveredCandidateAddresses(hostname, [preAppliedSmart.smartIp])[0]
+          if (altIp) {
+            try {
+              const altRoute: ResolvedRoute = {
+                ...route,
+                smartDnsIp: altIp,
+                carrierSni: preAppliedSmart.mode === "proxy_carrier" ? GOOGLE_CARRIER_SNI_HOST : null,
+              }
+              recoveredRes = await this.executeSingleRoutedFetch(url, altRoute, {
+                ...options,
+                connectTimeoutMs: 5_000,
+                skipRecordOutcome: true,
+              })
+            } catch {
+              this.smartDns.feedback(preAppliedSmart.fbKey, altIp, false, "transport_error")
+            }
+          }
+        }
+
+        // 2. Direct Smart-DNS fallback ONLY when host ISP is not blocked (never waste 4.5s on RU TSPU!)
+        if (!recoveredRes && isProxyTunnelSmart && !this.isLocalProxyRefusedError(err) && !this.isDirectSmartDnsBlocked()) {
           const directFallbackRoute: ResolvedRoute = {
             mode: "direct",
             proxy: route.proxy,
@@ -4019,25 +4153,33 @@ export class ProxyManager {
             carrierSni: preAppliedSmart.mode === "proxy_carrier" ? GOOGLE_CARRIER_SNI_HOST : null,
           }
           try {
-            directWin = await this.executeSingleRoutedFetch(url, directFallbackRoute, {
+            recoveredRes = await this.executeSingleRoutedFetch(url, directFallbackRoute, {
               ...options,
               connectTimeoutMs: 4_500,
               skipRecordOutcome: true,
             })
           } catch {
-            // Direct Smart-DNS also failed transport on this IP -> 20s soft bench (NEVER 25m geo-poison!)
-            if (!options.signal?.aborted) {
-              this.smartDns.feedback(preAppliedSmart.fbKey, preAppliedSmart.smartIp, false, "transport_error")
+            if (await this.isMachineExitBlocked().catch(() => false)) {
+              this.noteDirectSmartDnsBlocked()
             }
           }
-        } else if (!isProxyTunnelSmart && !options.signal?.aborted) {
-          this.smartDns.feedback(preAppliedSmart.fbKey, preAppliedSmart.smartIp, false, "transport_error")
         }
-        if (directWin) {
-          firstRes = directWin
-        } else {
+
+        if (recoveredRes) {
+          firstRes = recoveredRes
+        } else if (preAppliedSmart.proactive) {
           if (route.proxy) this.proxyRequiresSmartDns.delete(route.proxy.id)
           firstRes = await this.executeSingleRoutedFetch(url, route, options)
+        } else {
+          if (route.proxy && !options.skipRecordOutcome) {
+            await this.recordProxyOutcome(route.proxy.id, hostname, {
+              ok: false,
+              statusCode: 0,
+              latencyMs: 0,
+              error: err instanceof Error ? err.message : String(err),
+            }).catch(() => {})
+          }
+          throw err instanceof RoutedTransportError ? err : new RoutedTransportError(err instanceof Error ? err.message : String(err), firstRoute, err)
         }
       }
       const st = firstRes.response.status
@@ -4491,7 +4633,7 @@ export class ProxyManager {
           : route
       const activeAttemptOpts: RoutedFetchOptions =
         preAppliedSmart?.mode === "proxy_smart" || preAppliedSmart?.mode === "proxy_carrier"
-          ? { ...attemptOpts, connectTimeoutMs: 3_500, skipRecordOutcome: true }
+          ? { ...attemptOpts, connectTimeoutMs: 5_000, skipRecordOutcome: true }
           : attemptOpts
 
       try {
@@ -4503,13 +4645,41 @@ export class ProxyManager {
       } catch (err) {
         lastError = err
         if (options.signal?.aborted) throw err
-        // CRITICAL: When proxy-tunneled Smart-DNS fails transport (e.g. EU VPN TLS bad-record-mac to 191.217.212.117),
-        // DO NOT poison the healthy Smart-DNS IP and DO NOT rotate away from the user's proxy!
-        // Immediately retry direct Smart-DNS on that SAME IP (preserving `proxy: route.proxy` metadata!)
-        // and persist `direct_smart` for this proxy so all future turns succeed in ~1.5s!
+        // Fast Smart-DNS failover without RU-ISP dead waits or doomed raw geo-400 retries:
+        // 1. Bench the stalled Smart-DNS IP (45s) and immediately try a sibling Smart-DNS IP via the SAME proxy.
+        // 2. Only try direct Smart-DNS fallback when host ISP is NOT blocked.
+        // 3. If the proxy itself fails across 2 Smart-DNS IPs, record the real transient proxy failure,
+        //    cut its tunnels, exclude it, and move straight to the next healthy proxy in the SAME country!
         if (preAppliedSmart && route.proxy) {
+          this.smartDns.feedback(preAppliedSmart.fbKey, preAppliedSmart.smartIp, false, "transport_error")
           const isProxyTunnelSmart = preAppliedSmart.mode === "proxy_smart" || preAppliedSmart.mode === "proxy_carrier"
+
           if (isProxyTunnelSmart && !this.isLocalProxyRefusedError(err)) {
+            const altIp =
+              this.getWarmSmartDnsAddresses(hostname, isGoogleCloudCodeHost).find((ip) => ip !== preAppliedSmart.smartIp) ||
+              this.smartDns.getDiscoveredCandidateAddresses(hostname, [preAppliedSmart.smartIp])[0]
+            if (altIp) {
+              try {
+                const altRoute: ResolvedRoute = {
+                  ...route,
+                  smartDnsIp: altIp,
+                  carrierSni: preAppliedSmart.mode === "proxy_carrier" ? GOOGLE_CARRIER_SNI_HOST : null,
+                }
+                const altOutcome = await runRouteAttempt(
+                  altRoute,
+                  { ...attemptOpts, connectTimeoutMs: 5_000, skipRecordOutcome: true },
+                  route
+                )
+                if (altOutcome.ok) return altOutcome.result
+              } catch (altErr) {
+                lastError = altErr
+                if (options.signal?.aborted) throw altErr
+                this.smartDns.feedback(preAppliedSmart.fbKey, altIp, false, "transport_error")
+              }
+            }
+          }
+
+          if (isProxyTunnelSmart && !this.isLocalProxyRefusedError(err) && !this.isDirectSmartDnsBlocked()) {
             const directFallbackRoute: ResolvedRoute = {
               mode: "direct",
               proxy: route.proxy,
@@ -4528,22 +4698,31 @@ export class ProxyManager {
               )
               if (directOutcome.ok) return directOutcome.result
             } catch {
-              // Direct Smart-DNS also failed transport on this IP -> 20s soft bench (NEVER 25m geo-poison!)
-              if (!options.signal?.aborted) {
-                this.smartDns.feedback(preAppliedSmart.fbKey, preAppliedSmart.smartIp, false, "transport_error")
+              if (await this.isMachineExitBlocked().catch(() => false)) {
+                this.noteDirectSmartDnsBlocked()
               }
             }
-          } else if (!isProxyTunnelSmart && !options.signal?.aborted) {
-            this.smartDns.feedback(preAppliedSmart.fbKey, preAppliedSmart.smartIp, false, "transport_error")
           }
 
-          this.proxyRequiresSmartDns.delete(route.proxy.id)
-          try {
-            const retryOutcome = await runRouteAttempt(route, attemptOpts, route)
-            if (retryOutcome.ok) return retryOutcome.result
-          } catch (retryErr) {
-            lastError = retryErr
-            if (options.signal?.aborted) throw retryErr
+          if (preAppliedSmart.proactive) {
+            // We hadn't proven this proxy actually needs Smart-DNS yet — try direct through this proxy once.
+            this.proxyRequiresSmartDns.delete(route.proxy.id)
+            try {
+              const retryOutcome = await runRouteAttempt(route, attemptOpts, route)
+              if (retryOutcome.ok) return retryOutcome.result
+            } catch (retryErr) {
+              lastError = retryErr
+              if (options.signal?.aborted) throw retryErr
+            }
+          } else if (!options.skipRecordOutcome) {
+            // Proxy already requires Smart-DNS and failed on multiple Smart-DNS IPs -> record real transient blip
+            // so Phase 1 immediately rotates to the next healthy proxy in the SAME country instead of raw geo-400!
+            await this.recordProxyOutcome(route.proxy.id, hostname, {
+              ok: false,
+              statusCode: 0,
+              latencyMs: 0,
+              error: err instanceof Error ? err.message : String(err),
+            }).catch(() => {})
           }
         }
         if (route.proxy) {
@@ -5007,11 +5186,26 @@ export class ProxyManager {
 
           const selfPool = this.h2Pool
           const idleBeforeReqMs = reused ? idleMs : 0
+          const hostLower = parsedUrl.hostname.toLowerCase()
+          const benchSmartDnsOnStall = () => {
+            if (!route.smartDnsIp) return
+            const fbKey = route.carrierSni ? `${hostLower}@carrier:${route.carrierSni}` : hostLower
+            this.smartDns.feedback(fbKey, route.smartDnsIp, false, "transport_error")
+          }
           let activeDecomp: (NodeJS.ReadWriteStream & { destroyed?: boolean; destroy?: (err?: Error) => void }) | null = null
           const stream = session.request(h2Headers)
           let watchdogTimer: ReturnType<typeof setTimeout> | null = null
           let pingAckTimer: ReturnType<typeof setTimeout> | null = null
+          let uploadFlushTimer: ReturnType<typeof setTimeout> | null = null
+          let stopPostHeadersWatchdog: (() => void) | null = null
+          const clearUploadFlushTimer = () => {
+            if (uploadFlushTimer) {
+              clearTimeout(uploadFlushTimer)
+              uploadFlushTimer = null
+            }
+          }
           const clearWatchdogs = () => {
+            clearUploadFlushTimer()
             if (watchdogTimer) {
               clearTimeout(watchdogTimer)
               watchdogTimer = null
@@ -5023,9 +5217,9 @@ export class ProxyManager {
           }
 
           // Active HTTP/2 transport liveness watchdog while waiting for response headers:
-          // - On a healthy tunnel where a reasoning model thinks for 30-60s, Google GFE ACKs H2 PING in ~200ms.
-          // - On a silently blackholed/stalled xray/VPN/Smart-DNS tunnel, PING times out in 4.5s -> fail fast in
-          //   ~10-16s instead of hanging silently for 180 seconds!
+          // - On a healthy tunnel where a reasoning model thinks for 20-50s, Google GFE ACKs H2 PING in ~200ms.
+          // - On a silently blackholed/stalled xray/VPN/Smart-DNS tunnel, PING times out in 4s -> fail fast in
+          //   ~9-14s instead of hanging silently for 180 seconds!
           const scheduleH2LivenessPing = (delayMs: number) => {
             if (settled) return
             watchdogTimer = setTimeout(() => {
@@ -5043,8 +5237,9 @@ export class ProxyManager {
                 }
                 this.evictH2Entry(poolKey)
                 if (route.proxy) this.cutProxyTunnels(route.proxy)
-                reject(new Error("HTTP/2 tunnel stalled (no PING ACK within 4500ms)"))
-              }, 4_500)
+                benchSmartDnsOnStall()
+                reject(new RoutedTransportError("HTTP/2 tunnel stalled (no PING ACK within 4000ms)", route))
+              }, 4_000)
               try {
                 session.ping((pingErr) => {
                   if (pingAckTimer) {
@@ -5064,12 +5259,13 @@ export class ProxyManager {
                     }
                     this.evictH2Entry(poolKey)
                     if (route.proxy) this.cutProxyTunnels(route.proxy)
-                    reject(new Error(`HTTP/2 tunnel ping failed: ${pingErr.message}`))
+                    benchSmartDnsOnStall()
+                    reject(new RoutedTransportError(`HTTP/2 tunnel ping failed: ${pingErr.message}`, route, pingErr))
                     return
                   }
                   const cur = selfPool.get(poolKey)
                   if (cur) cur.lastUsedAt = Date.now()
-                  scheduleH2LivenessPing(12_000)
+                  scheduleH2LivenessPing(10_000)
                 })
               } catch (err) {
                 if (pingAckTimer) {
@@ -5082,13 +5278,47 @@ export class ProxyManager {
                   clearWatchdogs()
                   cleanupAbort()
                   this.evictH2Entry(poolKey)
-                  reject(err instanceof Error ? err : new Error(String(err)))
+                  benchSmartDnsOnStall()
+                  reject(
+                    new RoutedTransportError(
+                      err instanceof Error ? err.message : String(err),
+                      route,
+                      err
+                    )
+                  )
                 }
               }
             }, delayMs)
           }
-          if (timeoutMs > 10_000) {
-            scheduleH2LivenessPing(reused && idleBeforeReqMs > 10_000 ? 6_000 : 12_000)
+          if (timeoutMs > 8_000) {
+            scheduleH2LivenessPing(reused && idleBeforeReqMs > 8_000 ? 5_000 : 10_000)
+          }
+
+          // Upload-flush deadline: on healthy tunnels 378KB flushes in 200-650ms. If a choked proxy or
+          // Smart-DNS upload pipe cannot even push 20 KB/s (min 15s), abort immediately and fail over!
+          if (wireBody && wireBody.length > 0 && timeoutMs > 12_000) {
+            const uploadFlushBudgetMs = Math.min(timeoutMs, Math.max(15_000, Math.ceil(wireBody.length / 20)))
+            uploadFlushTimer = setTimeout(() => {
+              if (settled) return
+              settled = true
+              clearTimeout(headersTimer)
+              clearWatchdogs()
+              cleanupAbort()
+              try {
+                stream.close(http2.constants.NGHTTP2_CANCEL)
+              } catch {
+                // ignore
+              }
+              this.evictH2Entry(poolKey)
+              if (route.proxy) this.cutProxyTunnels(route.proxy)
+              benchSmartDnsOnStall()
+              reject(
+                new RoutedTransportError(
+                  `HTTP/2 upload stalled after ${uploadFlushBudgetMs}ms (${Math.round(wireBody.length / 1024)}KB)`,
+                  route
+                )
+              )
+            }, uploadFlushBudgetMs)
           }
 
           const headersTimer = setTimeout(() => {
@@ -5101,12 +5331,15 @@ export class ProxyManager {
               settled = true
               clearWatchdogs()
               cleanupAbort()
-              reject(new Error(`Upstream timeout after ${timeoutMs}ms`))
+              this.evictH2Entry(poolKey)
+              benchSmartDnsOnStall()
+              reject(new RoutedTransportError(`Upstream timeout after ${timeoutMs}ms`, route))
             }
           }, timeoutMs)
 
           const onAbort = () => {
             clearWatchdogs()
+            stopPostHeadersWatchdog?.()
             try {
               stream.close(http2.constants.NGHTTP2_CANCEL)
             } catch {
@@ -5127,6 +5360,7 @@ export class ProxyManager {
           }
           const cleanupAbort = () => {
             clearWatchdogs()
+            stopPostHeadersWatchdog?.()
             if (options.signal) options.signal.removeEventListener("abort", onAbort)
           }
 
@@ -5158,6 +5392,110 @@ export class ProxyManager {
             const bodyAllowed = status !== 204 && status !== 304
             let webStream: ReadableStream<Uint8Array> | null = null
 
+            // Post-headers stream liveness watchdog: Google Cloud Code often returns `:status: 200`
+            // headers immediately before streaming SSE frames. Keep monitoring BOTH connection liveness
+            // (H2 PING after 10s of silence) AND stream-level progress (65s max silence on cloud streams)
+            // so a silently wedged stream NEVER hangs for 3 minutes!
+            const postHeadersSilenceMs =
+              timeoutMs >= 150_000 ? timeoutMs : Math.max(45_000, Math.min(timeoutMs, 65_000))
+            const attachPostHeadersWatchdog = (onStall: (err: Error) => void) => {
+              let stopped = false
+              let silenceTimer: ReturnType<typeof setTimeout> | null = null
+              let idlePingTimer: ReturnType<typeof setTimeout> | null = null
+              let idlePingAckTimer: ReturnType<typeof setTimeout> | null = null
+
+              const clearAll = () => {
+                if (silenceTimer) {
+                  clearTimeout(silenceTimer)
+                  silenceTimer = null
+                }
+                if (idlePingTimer) {
+                  clearTimeout(idlePingTimer)
+                  idlePingTimer = null
+                }
+                if (idlePingAckTimer) {
+                  clearTimeout(idlePingAckTimer)
+                  idlePingAckTimer = null
+                }
+              }
+
+              const triggerStall = (msg: string, cutProxy: boolean) => {
+                if (stopped) return
+                stopped = true
+                clearAll()
+                try {
+                  if (!stream.destroyed) stream.close(http2.constants.NGHTTP2_CANCEL)
+                } catch {
+                  // ignore
+                }
+                this.evictH2Entry(poolKey)
+                if (cutProxy && route.proxy) this.cutProxyTunnels(route.proxy)
+                benchSmartDnsOnStall()
+                onStall(new RoutedTransportError(msg, route))
+              }
+
+              const scheduleIdlePing = () => {
+                if (stopped) return
+                if (idlePingTimer) clearTimeout(idlePingTimer)
+                idlePingTimer = setTimeout(() => {
+                  if (stopped || session.destroyed || session.closed) return
+                  idlePingAckTimer = setTimeout(() => {
+                    triggerStall("HTTP/2 stream tunnel dead (no PING ACK within 4000ms)", true)
+                  }, 4_000)
+                  try {
+                    session.ping((pingErr) => {
+                      if (idlePingAckTimer) {
+                        clearTimeout(idlePingAckTimer)
+                        idlePingAckTimer = null
+                      }
+                      if (stopped) return
+                      if (pingErr) {
+                        triggerStall(`HTTP/2 stream ping failed: ${pingErr.message}`, true)
+                        return
+                      }
+                      const cur = selfPool.get(poolKey)
+                      if (cur) cur.lastUsedAt = Date.now()
+                      scheduleIdlePing()
+                    })
+                  } catch (err) {
+                    if (idlePingAckTimer) {
+                      clearTimeout(idlePingAckTimer)
+                      idlePingAckTimer = null
+                    }
+                    triggerStall(
+                      `HTTP/2 stream ping error: ${err instanceof Error ? err.message : String(err)}`,
+                      true
+                    )
+                  }
+                }, 10_000)
+              }
+
+              const bump = () => {
+                if (stopped) return
+                if (silenceTimer) clearTimeout(silenceTimer)
+                silenceTimer = setTimeout(() => {
+                  triggerStall(
+                    `HTTP/2 stream stalled (${Math.round(postHeadersSilenceMs / 1000)}s without data)`,
+                    false
+                  )
+                }, postHeadersSilenceMs)
+                if (idlePingAckTimer) {
+                  clearTimeout(idlePingAckTimer)
+                  idlePingAckTimer = null
+                }
+                scheduleIdlePing()
+              }
+
+              const stop = () => {
+                stopped = true
+                clearAll()
+              }
+
+              stopPostHeadersWatchdog = stop
+              bump()
+              return { bump, stop }
+            }
+
             if (bodyAllowed) {
               if (encoding === "gzip" || encoding === "x-gzip" || encoding === "deflate" || encoding === "br") {
                 const decomp =
@@ -5167,6 +5505,16 @@ export class ProxyManager {
                       ? createInflate({ flush: zlibConstants.Z_SYNC_FLUSH })
                       : createGunzip({ flush: zlibConstants.Z_SYNC_FLUSH })
                 activeDecomp = decomp
+                const monitor =
+                  status >= 200 && status < 300
+                    ? attachPostHeadersWatchdog((stallErr) => {
+                        cleanupAbort()
+                        if (!decomp.destroyed) decomp.destroy(stallErr)
+                      })
+                    : null
+                if (monitor) {
+                  stream.on("data", () => monitor.bump())
+                }
                 stream.pipe(decomp)
                 headers.delete("content-encoding")
                 headers.delete("content-length")
@@ -5194,8 +5542,21 @@ export class ProxyManager {
                         // ignore
                       }
                     }
+                    const failStream = (err: Error) => {
+                      if (closed) return
+                      closed = true
+                      cleanupAbort()
+                      try {
+                        controller.error(err)
+                      } catch {
+                        // ignore
+                      }
+                    }
+                    const monitor =
+                      status >= 200 && status < 300 ? attachPostHeadersWatchdog(failStream) : null
                     stream.on("data", (chunk: Buffer) => {
                       if (closed) return
+                      monitor?.bump()
                       const cur = selfPool.get(poolKey)
                       if (cur) cur.lastUsedAt = Date.now()
                       controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength))
@@ -5205,16 +5566,7 @@ export class ProxyManager {
                     })
                     stream.once("end", finish)
                     stream.once("close", finish)
-                    stream.once("error", (err) => {
-                      if (closed) return
-                      closed = true
-                      cleanupAbort()
-                      try {
-                        controller.error(err)
-                      } catch {
-                        // ignore
-                      }
-                    })
+                    stream.once("error", failStream)
                   },
                   pull() {
                     if (!stream.destroyed) stream.resume()
@@ -5262,7 +5614,7 @@ export class ProxyManager {
               settled = true
               clearTimeout(headersTimer)
               cleanupAbort()
-              reject(err)
+              reject(new RoutedTransportError(err.message, route, err))
               return
             }
             cleanupAbort()
@@ -5271,8 +5623,11 @@ export class ProxyManager {
             }
           })
 
-          if (wireBody && wireBody.length > 0) stream.end(wireBody)
-          else stream.end()
+          if (wireBody && wireBody.length > 0) {
+            stream.end(wireBody, () => clearUploadFlushTimer())
+          } else {
+            stream.end()
+          }
         })
       } catch (err) {
         if (options.signal?.aborted) throw err
@@ -5501,9 +5856,21 @@ export class ProxyManager {
         settled = true
         clearConnectTimer()
         clearHeadersTimer()
-        // Keep streaming connections alive cleanly and clean up abort listener on finish
-        res.once("close", cleanupAll)
-        res.once("end", cleanupAll)
+        const status = res.statusCode || 502
+        const bodyAllowed = status !== 204 && status !== 304
+        let postSilenceTimer: ReturnType<typeof setTimeout> | null = null
+        const clearPostSilence = () => {
+          if (postSilenceTimer) {
+            clearTimeout(postSilenceTimer)
+            postSilenceTimer = null
+          }
+        }
+        const cleanupWithStream = () => {
+          clearPostSilence()
+          cleanupAll()
+        }
+        res.once("close", cleanupWithStream)
+        res.once("end", cleanupWithStream)
         const headers = new Headers()
         for (const [key, val] of Object.entries(res.headers)) {
           if (val === undefined) continue
@@ -5533,9 +5900,40 @@ export class ProxyManager {
           headers.delete("content-length")
         }
 
+        // Post-headers silence guard on HTTP/1.1 streams so carrier-SNI / HTTP/1.1 streams can never hang 3 minutes!
+        if (bodyAllowed && status >= 200 && status < 300) {
+          const postHeadersSilenceMs =
+            timeoutMs >= 150_000 ? timeoutMs : Math.max(45_000, Math.min(timeoutMs, 65_000))
+          const bumpHttp1Silence = () => {
+            clearPostSilence()
+            postSilenceTimer = setTimeout(() => {
+              clearPostSilence()
+              if (route.smartDnsIp) {
+                const fbKey = route.carrierSni ? `${hostLower}@carrier:${route.carrierSni}` : hostLower
+                this.smartDns.feedback(fbKey, route.smartDnsIp, false, "transport_error")
+              }
+              const stallErr = new RoutedTransportError(
+                `HTTP/1.1 stream stalled (${Math.round(postHeadersSilenceMs / 1000)}s without data)`,
+                route
+              )
+              try {
+                bodyStream.destroy(stallErr)
+              } catch {
+                // ignore
+              }
+              try {
+                res.destroy(stallErr)
+              } catch {
+                // ignore
+              }
+            }, postHeadersSilenceMs)
+          }
+          bumpHttp1Silence()
+          res.on("data", bumpHttp1Silence)
+          bodyStream.once("close", clearPostSilence)
+        }
+
         const webStream = Readable.toWeb(bodyStream) as ReadableStream<Uint8Array>
-        const status = res.statusCode || 502
-        const bodyAllowed = status !== 204 && status !== 304
         const response = new Response(bodyAllowed ? webStream : null, {
           status,
           statusText: res.statusMessage || "",
@@ -5567,6 +5965,7 @@ export class ProxyManager {
         cleanupAll()
         // NEVER penalize or degrade a healthy proxy just because the user clicked Stop / aborted the request!
         const isAborted = Boolean(options.signal?.aborted) || err.message === "Request aborted"
+        const wrappedErr = isAborted ? err : new RoutedTransportError(err.message, route, err)
         if (!isAborted && !options.skipRecordOutcome && route.mode === "proxy" && route.proxy) {
           this.recordProxyOutcome(route.proxy.id, parsedUrl.hostname, {
             ok: false,
@@ -5575,10 +5974,10 @@ export class ProxyManager {
             error: err.message,
           })
             .catch(() => {})
-            .finally(() => reject(err))
+            .finally(() => reject(wrappedErr))
           return
         }
-        reject(err)
+        reject(wrappedErr)
       })
 
       if (options.signal) {

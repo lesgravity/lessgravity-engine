@@ -405,11 +405,22 @@ export class PcBridgeHub {
     if (!targetClient) return {}
 
     const cacheKey = `${userId}::${targetClient.clientId}`
-    if (!opts?.force) {
-      const cached = this.harnessCheckCache.get(cacheKey)
-      if (cached && cached.expiresAt > Date.now()) {
+    const cached = this.harnessCheckCache.get(cacheKey)
+    const now = Date.now()
+    if (!opts?.force && cached) {
+      if (cached.expiresAt > now) {
         return cached.harnesses
       }
+      // Stale-while-revalidate (up to 30m): return the last known PC harness snapshot in 0ms
+      // and refresh asynchronously in the background so `GET /api/harnesses` never stalls 700-1000ms!
+      if (now - cached.expiresAt < 25 * 60_000) {
+        if (!this.harnessCheckInflight.has(cacheKey)) {
+          this.checkPcHarnesses(userId, { force: true }).catch(() => {})
+        }
+        return cached.harnesses
+      }
+    }
+    if (!opts?.force) {
       const inflight = this.harnessCheckInflight.get(cacheKey)
       if (inflight) return inflight
     }
@@ -455,7 +466,7 @@ export class PcBridgeHub {
         payload.harnesses && typeof payload.harnesses === "object" ? payload.harnesses : {}
       this.harnessCheckCache.set(cacheKey, {
         harnesses,
-        expiresAt: Date.now() + 30_000,
+        expiresAt: Date.now() + 5 * 60_000,
       })
       return harnesses
     })()

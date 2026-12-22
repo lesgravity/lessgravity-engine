@@ -2017,6 +2017,7 @@ async function prepareAndFetchUpstream(
   }
 
   let fetchRes: Awaited<ReturnType<ProxyManager["routedFetch"]>>
+  const primaryStarted = Date.now()
   try {
     fetchRes = await params.proxies.routedFetch(built.url, {
       method: "POST",
@@ -2046,17 +2047,23 @@ async function prepareAndFetchUpstream(
   } catch (err) {
     const altUrl = buildAlternateCloudCodeUrl(built.url)
     const msgLower = err instanceof Error ? err.message.toLowerCase() : ""
+    const primaryElapsed = Date.now() - primaryStarted
     const isProxyPoolExhausted =
       msgLower.includes("all proxy") ||
       msgLower.includes("failover budget") ||
       /уникальным выходным ip|уникальным ip|1 ip не может обслуживать|1 ip может обслуживать/i.test(msgLower)
-    if (!altUrl || effectiveSignal?.aborted || isProxyPoolExhausted) throw err
+    // Never double a long stall/timeout by retrying `altUrl` over the exact same wedged route —
+    // let GatewayRouter immediately exclude the stalled proxy/Smart-DNS IP and fail over cleanly!
+    const isLongStall =
+      primaryElapsed > 20_000 ||
+      /upload stalled|stream stalled|tunnel stalled|tunnel dead|ping failed/i.test(msgLower)
+    if (!altUrl || effectiveSignal?.aborted || isProxyPoolExhausted || isLongStall) throw err
     fetchRes = await params.proxies.routedFetch(altUrl, {
       method: "POST",
       headers: built.headers,
       body: built.body,
-      timeoutMs,
-      failoverBudgetMs: 10_000,
+      timeoutMs: Math.min(timeoutMs, 35_000),
+      failoverBudgetMs: 8_000,
       signal: effectiveSignal,
       preferredProxyMode: params.account.proxyMode,
       preferredProxyId: params.account.proxyId,
@@ -2254,7 +2261,12 @@ export async function* streamUpstreamChat(params: UpstreamChatCallParams): Async
   { usage: CanonicalUsage; route: ResolvedRoute; rateLimit?: AccountRateLimitSnapshot; rawFinishReason?: string },
   void
 > {
-  const { built, fetchRes } = await prepareAndFetchUpstream(params, true, 180_000)
+  // Remote cloud streaming endpoints deliver HTTP headers in 1-25s (even on 500K+ context);
+  // keep 180s ONLY for local/LAN LLM servers (llama.cpp/Ollama) that prefill slowly on CPU/GPU.
+  const effectiveBaseUrl = params.account.credentials.baseUrl || ""
+  const isLocalEndpoint = Boolean(effectiveBaseUrl && isLoopbackHttpUrl(effectiveBaseUrl))
+  const streamHeadersTimeoutMs = isLocalEndpoint ? 180_000 : 75_000
+  const { built, fetchRes } = await prepareAndFetchUpstream(params, true, streamHeadersTimeoutMs)
   const { response, route } = fetchRes
 
   if (!response.ok) {

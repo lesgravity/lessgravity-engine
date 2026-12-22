@@ -70,7 +70,7 @@ const BENCH_FIRST_MS = 30_000
 const BENCH_MAX_MS = 15 * 60 * 1000
 const ENDPOINT_FRESH_MS = 25 * 60 * 1000
 const REFUSED_COOLDOWN_MS = 5 * 60 * 1000
-const TRANSPORT_BENCH_MS = 20 * 1000
+const TRANSPORT_BENCH_MS = 45 * 1000
 const PROXY_SET_TTL_MS = 30 * 60 * 1000
 const NEGATIVE_DISCOVERY_TTL_MS = 5_000
 const PROVIDER_ANSWER_CACHE_MS = 60_000
@@ -906,7 +906,7 @@ export class SmartDnsUnlocker {
         checkedAt: now,
         latencyMs:
           typeof observedLatencyMs === "number" && Number.isFinite(observedLatencyMs) && observedLatencyMs > 0
-            ? Math.min(15_000, Math.round(observedLatencyMs))
+            ? Math.min(30_000, Math.round(observedLatencyMs))
             : 250,
         reachable: true,
         refused: false,
@@ -926,13 +926,14 @@ export class SmartDnsUnlocker {
       entry.transportBenchedUntil = 0
       entry.reachable = true
       if (typeof observedLatencyMs === "number" && Number.isFinite(observedLatencyMs) && observedLatencyMs > 0) {
-        const clamped = Math.min(15_000, Math.round(observedLatencyMs))
+        const clamped = Math.min(30_000, Math.round(observedLatencyMs))
         entry.latencyMs = entry.latencyMs > 0 ? Math.round(entry.latencyMs * 0.6 + clamped * 0.4) : clamped
       }
       entry.checkedAt = now
       this.negativeCheckMemo.delete(hostKey)
     } else if (reason === "transport_error") {
       entry.proven = false
+      entry.latencyMs = Math.max(entry.latencyMs || 0, 12_000)
       entry.transportBenchedUntil = now + TRANSPORT_BENCH_MS
     } else {
       entry.refused = true
@@ -1046,12 +1047,16 @@ export class SmartDnsUnlocker {
       if (e.transportBenchedUntil && e.transportBenchedUntil > now) return false
       return true
     })
-    usable.sort(
-      (a, b) =>
-        Number(b.proven) - Number(a.proven) ||
+    usable.sort((a, b) => {
+      // A once-proven IP that degraded to sluggish >=18s EWMA must NOT outrank fast verified siblings!
+      const aFastProven = a.proven && a.latencyMs < 18_000
+      const bFastProven = b.proven && b.latencyMs < 18_000
+      return (
+        Number(bFastProven) - Number(aFastProven) ||
         Number(b.directAnswer !== false) - Number(a.directAnswer !== false) ||
         a.latencyMs - b.latencyMs
-    )
+      )
+    })
     return usable.map((e) => e.ip)
   }
 

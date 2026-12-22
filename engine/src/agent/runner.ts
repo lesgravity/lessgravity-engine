@@ -4103,6 +4103,9 @@ export class AgentSessionRunner {
       msg.includes("fetch failed") ||
       msg.includes("terminated") ||
       msg.includes("upstream timeout") ||
+      msg.includes("stalled") ||
+      msg.includes("tunnel dead") ||
+      msg.includes("ping failed") ||
       msg.includes("overloaded") ||
       msg.includes("capacity") ||
       msg.includes("bad gateway") ||
@@ -5317,7 +5320,7 @@ export class AgentSessionRunner {
     if (!opts?.force && this.pendingQuestions.has(sessionId)) return
     const now = Date.now()
     const last = this.contextPublishAt.get(sessionId) || 0
-    if (!opts?.force && now - last < 4_000) return
+    if (!opts?.force && now - last < 10_000) return
     this.contextPublishAt.set(sessionId, now)
     try {
       const session = await this.getSession(sessionId)
@@ -6432,15 +6435,15 @@ export class AgentSessionRunner {
 
     await this.setSessionStatus(sessionId, session.userId, "running", runId)
     this.publishStage(session.userId, sessionId, runId, "preparing", "Подготовка контекста...")
-    await this.maybePublishContextStatus(auth, sessionId, { force: true })
-    // Heartbeat: the context meter keeps moving even during one long model call / tool run.
+    // Non-blocking context snapshot + lightweight 12s heartbeat (never blocks Step 0 API dispatch!).
+    this.maybePublishContextStatus(auth, sessionId, { force: true }).catch(() => {})
     const ctxHeartbeat = setInterval(() => {
       if (!this.isRunActive(sessionId, runId)) {
         clearInterval(ctxHeartbeat)
         return
       }
       this.maybePublishContextStatus(auth, sessionId).catch(() => {})
-    }, 5_000)
+    }, 12_000)
     ;(ctxHeartbeat as unknown as { unref?: () => void }).unref?.()
 
     // If this session is inside a Project and hasn't auto-synced yet, sync clean project context first
@@ -6532,9 +6535,14 @@ export class AgentSessionRunner {
     // intermediate `session_update_plan` / `terminal_open` / `session_temp_write` mutations never
     // invalidate DeepSeek / Anthropic / OpenAI KV prompt caches across tool-calling steps.
     const pinnedSystemPrompts = new Map<string, string>()
-    // Incremental active-history & context-status cache within this run: avoids re-reading and
-    // re-parsing 400+ PostgreSQL rows and running 3 extra SQL scans on every single tool step!
-    let cachedRunHistory: { messages: SessionMessageRecord[]; maxSeq: number; compactionSeq: number } | null = null
+    // Incremental active-history & context-status cache within this run: seeded directly from
+    // `initialActive` so Step 0 never re-reads 500+ PostgreSQL rows a second time!
+    const initialCompactionSeq = this.readCompaction(session)?.upToSeq ?? 0
+    let cachedRunHistory: { messages: SessionMessageRecord[]; maxSeq: number; compactionSeq: number } | null = {
+      messages: [...initialActive.messages],
+      maxSeq: initialActive.maxSeq,
+      compactionSeq: initialActive.compactionValid ? initialCompactionSeq : 0,
+    }
     let lastReportedInputTokens = 0
     let cachedLimitTokens = 0
 
@@ -6790,7 +6798,7 @@ export class AgentSessionRunner {
                 ? `${rolePrefix}Анализ результатов, ожидание ответа от API...`
                 : `${rolePrefix}Ожидание ответа от API...`
         )
-        const STREAM_STALL_MS = 180_000
+        const STREAM_STALL_MS = isLocalModel ? 180_000 : 80_000
         const stallCtrl = new AbortController()
         let stallTimer: ReturnType<typeof setTimeout> = setTimeout(() => stallCtrl.abort(), STREAM_STALL_MS)
         const bumpStall = () => {
@@ -7365,7 +7373,7 @@ export class AgentSessionRunner {
         }
       }
 
-      await this.maybePublishContextStatus(auth, sessionId)
+      this.maybePublishContextStatus(auth, sessionId).catch(() => {})
       this.publishStage(
         currentSession.userId,
         sessionId,

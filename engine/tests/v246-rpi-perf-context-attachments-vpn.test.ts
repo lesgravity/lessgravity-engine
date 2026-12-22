@@ -11,7 +11,7 @@ import { TerminalManager } from "../src/agent/terminal-manager.js"
 import type { EngineEnv } from "../src/config/env.js"
 import { EngineDatabase } from "../src/db/database.js"
 import { EventBus } from "../src/events/bus.js"
-import { ProxyManager } from "../src/network/proxy-manager.js"
+import { ProxyManager, RoutedTransportError } from "../src/network/proxy-manager.js"
 import { SmartDnsUnlocker, isPublicUnicastIpv4 } from "../src/network/smart-dns.js"
 import { AccountManager } from "../src/providers/accounts.js"
 import { buildUpstreamRequest } from "../src/providers/adapters.js"
@@ -743,6 +743,99 @@ describe("v2.46: Context 1M threshold, >512KB temp attachments, VPN sticky reset
     } finally {
       proxies.shutdown()
       await db.close()
+    }
+  })
+
+  it("9. Benches stalled Smart-DNS IPs, prefers fast siblings over sluggish proven IPs, fails over to sibling Smart-DNS IP without RU direct stall, and SWR-caches PC harnesses", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lg-v246-9-"))
+    const env = makeTestEnv(dir)
+    const db = await EngineDatabase.create(env)
+    const vault = new CryptoVault(env.encryptionSecret)
+    const bus = new EventBus()
+    const proxies = new ProxyManager(env, db, vault, bus)
+    const pcBridge = new PcBridgeHub(db, bus)
+
+    try {
+      const host = "daily-cloudcode-pa.googleapis.com"
+      // 1) SmartDnsUnlocker: sluggish proven IP (>=18s) yields to fast sibling, and transport_error benches 45s
+      const dns = new SmartDnsUnlocker()
+      dns.recordProxyVerifiedEndpoint(host, "45.131.64.204", 420)
+      dns.recordProxyVerifiedEndpoint(host, "37.221.93.128", 450)
+      // Mark 45.131.64.204 proven with sluggish 24s EWMA across 4 samples
+      for (let k = 0; k < 4; k++) dns.feedback(host, "45.131.64.204", true, "geo_refused", 24_000)
+      assert.equal(dns.getCachedAddresses(host)[0], "37.221.93.128")
+      // Bench 37.221.93.128 on transport_error -> excluded immediately for 45s
+      dns.feedback(host, "37.221.93.128", false, "transport_error")
+      assert.deepEqual(dns.getCachedAddresses(host), ["45.131.64.204"])
+
+      // 2) ProxyManager sibling Smart-DNS failover skips direct-ISP blackhole when directSmartDnsBlockedUntil is active
+      const proxy = await proxies.addProxy({
+        name: "🇪🇪 Test EE",
+        uri: "http://127.0.0.1:19999",
+        country: "EE",
+      })
+      ;(proxies as any).proxyRequiresSmartDns.set(proxy.id, "proxy_smart")
+      ;(proxies as any).noteDirectSmartDnsBlocked(60_000)
+      proxies.smartDns.recordProxyVerifiedEndpoint(host, "45.131.64.204", 400)
+      proxies.smartDns.recordProxyVerifiedEndpoint(host, "37.221.93.128", 500)
+
+      const attempted: Array<{ mode: string; smartDnsIp: string | null | undefined }> = []
+      ;(proxies as any).executeSingleRoutedFetch = async (_url: string, route: any) => {
+        attempted.push({ mode: route.mode, smartDnsIp: route.smartDnsIp })
+        if (route.smartDnsIp === "45.131.64.204") {
+          throw new RoutedTransportError("HTTP/2 stream stalled (65s without data)", route)
+        }
+        return {
+          response: new Response('{"ok":true}', { status: 200 }),
+          route,
+          latencyMs: 520,
+        }
+      }
+
+      const res = await proxies.routedFetch(`https://${host}/v1internal:streamGenerateContent?alt=sse`, {
+        method: "POST",
+        body: "{}",
+        preferredProxyMode: "specific",
+        preferredProxyId: proxy.id,
+      })
+      assert.equal(res.response.status, 200)
+      assert.deepEqual(attempted, [
+        { mode: "proxy", smartDnsIp: "45.131.64.204" },
+        { mode: "proxy", smartDnsIp: "37.221.93.128" },
+      ])
+
+      // 3) PcBridgeHub.checkPcHarnesses returns stale snapshot in <25ms (SWR) while refreshing asynchronously
+      let sentMessages = 0
+      const fakeClient = {
+        clientId: "pc-swr-test",
+        userId: "user_1",
+        hostname: "mac",
+        platform: "darwin",
+        appDataDir: "/tmp",
+        capabilities: ["harness_exec"],
+        socket: {
+          readyState: 1,
+          send: () => {
+            sentMessages++
+          },
+        },
+        connectedAt: Date.now(),
+      }
+      ;(pcBridge as any).clients.set(fakeClient.clientId, fakeClient)
+      ;(pcBridge as any).harnessCheckCache.set("user_1::pc-swr-test", {
+        harnesses: { "claude-code": { installed: true, version: "2.1.0" } },
+        expiresAt: Date.now() - 1_000, // expired 1s ago (within 25m SWR window)
+      })
+      const t0 = Date.now()
+      const swrRes = await pcBridge.checkPcHarnesses("user_1")
+      const elapsed = Date.now() - t0
+      assert.equal(swrRes["claude-code"]?.installed, true)
+      assert.ok(elapsed < 50, `Expected SWR hit <50ms, got ${elapsed}ms`)
+      assert.equal(sentMessages, 1, "Expected async background refresh RPC to be triggered")
+    } finally {
+      proxies.shutdown()
+      await db.close()
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })
