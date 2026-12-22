@@ -992,6 +992,11 @@ export function registerSessionAndBridgeRoutes(
 
   // --- WebSocket: Live Event Sync (/ws/events) ---
   app.get("/ws/events", { websocket: true }, async (socket, req) => {
+    try {
+      req.socket?.setNoDelay?.(true)
+    } catch {
+      // ignore
+    }
     const token = authService.extractToken(req)
     const auth = await authService.authenticateToken(token)
     if (!auth || (auth.scopes.includes("gateway_only") && !auth.scopes.includes("*"))) {

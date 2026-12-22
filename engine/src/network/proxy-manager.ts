@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto"
 import dns from "node:dns/promises"
 import http from "node:http"
+import http2 from "node:http2"
 import https from "node:https"
 import net from "node:net"
 import { Readable } from "node:stream"
@@ -326,6 +327,51 @@ const GEO_BLOCK_SIGNATURES = [
   "attention required! | cloudflare",
 ]
 
+const HTTP2_UPSTREAM_HOSTS = new Set([
+  "daily-cloudcode-pa.googleapis.com",
+  "cloudcode-pa.googleapis.com",
+  "aicode.googleapis.com",
+  "generativelanguage.googleapis.com",
+  "api.anthropic.com",
+  "api.openai.com",
+  "api.deepseek.com",
+  "openrouter.ai",
+  "api.githubcopilot.com",
+])
+
+const GZIP_REQUEST_HOSTS = new Set([
+  "daily-cloudcode-pa.googleapis.com",
+  "cloudcode-pa.googleapis.com",
+  "aicode.googleapis.com",
+  "generativelanguage.googleapis.com",
+  "api.anthropic.com",
+  "api.openai.com",
+])
+
+const H2_FORBIDDEN_REQ_HEADERS = new Set([
+  "host",
+  "connection",
+  "keep-alive",
+  "proxy-connection",
+  "transfer-encoding",
+  "upgrade",
+])
+
+const H2_POOL_IDLE_TTL_MS = 120_000
+const H2_POOL_PING_INTERVAL_MS = 25_000
+const H2_POOL_MAX_SESSIONS = 24
+const PROXY_LIST_CACHE_TTL_MS = 5_000
+
+interface PooledH2Session {
+  key: string
+  session: http2.ClientHttp2Session
+  proxyId: string | null
+  proxyUrl: string | null
+  createdAt: number
+  lastUsedAt: number
+  pingTimer: ReturnType<typeof setInterval>
+}
+
 export class ProxyManager {
   public readonly doh = new DohResolver()
   public readonly smartDns = new SmartDnsUnlocker()
@@ -337,6 +383,10 @@ export class ProxyManager {
   private machineExitInflight: Promise<{ country: string; ip: string } | null> | null = null
   private readonly agentCache = new Map<string, http.Agent>()
   private directHttpsAgent: https.Agent | null = null
+  private readonly h2Pool = new Map<string, PooledH2Session>()
+  private readonly h2Inflight = new Map<string, Promise<http2.ClientHttp2Session | null>>()
+  private allProxiesCache: { items: ProxyRecord[]; expiresAt: number } | null = null
+  private bypassRulesCache: { items: BypassRuleRecord[]; expiresAt: number } | null = null
   private readonly freeSocketTimers = new WeakMap<net.Socket, ReturnType<typeof setTimeout>>()
   private readonly freeSocketCloseHooked = new WeakSet<net.Socket>()
   private readonly tunnelRouteCache = new Map<string, { route: ResolvedRoute; expiresAt: number }>()
@@ -367,8 +417,43 @@ export class ProxyManager {
     return this.hwidInitInflight
   }
 
+  private invalidateProxyCache(): void {
+    this.allProxiesCache = null
+  }
+
+  private invalidateBypassRulesCache(): void {
+    this.bypassRulesCache = null
+  }
+
+  private evictH2Entry(key: string): void {
+    const entry = this.h2Pool.get(key)
+    if (!entry) return
+    this.h2Pool.delete(key)
+    clearInterval(entry.pingTimer)
+    try {
+      if (!entry.session.destroyed) entry.session.destroy()
+    } catch {
+      // ignore
+    }
+  }
+
+  private closeH2SessionsFor(proxyId: string | null, proxyUrl: string | null): void {
+    for (const [key, entry] of this.h2Pool.entries()) {
+      if ((proxyId && entry.proxyId === proxyId) || (proxyUrl && entry.proxyUrl === proxyUrl)) {
+        this.evictH2Entry(key)
+      }
+    }
+  }
+
+  private closeAllH2Sessions(): void {
+    for (const key of Array.from(this.h2Pool.keys())) {
+      this.evictH2Entry(key)
+    }
+    this.h2Inflight.clear()
+  }
+
   /**
-   * Immediately closes and evicts pooled keep-alive sockets for a proxy that just returned
+   * Immediately closes and evicts pooled keep-alive sockets & HTTP/2 sessions for a proxy that just returned
    * a regional refusal or hard connection failure, preventing sticky reuse of a refused exit.
    */
   cutProxyTunnels(proxyOrUrl: ProxyRecord | string | null | undefined): void {
@@ -386,6 +471,7 @@ export class ProxyManager {
       }
     }
     const proxyId = typeof proxyOrUrl === "string" ? null : proxyOrUrl.id
+    this.closeH2SessionsFor(proxyId, url)
     for (const [key, entry] of this.tunnelRouteCache.entries()) {
       if ((proxyId && entry.route.proxy?.id === proxyId) || (url && entry.route.effectiveProxyUrl === url)) {
         this.tunnelRouteCache.delete(key)
@@ -402,6 +488,7 @@ export class ProxyManager {
       }
     }
     this.agentCache.clear()
+    this.closeAllH2Sessions()
     this.tunnelRouteCache.clear()
   }
 
@@ -649,6 +736,7 @@ export class ProxyManager {
       this.directHttpsAgent.destroy()
       this.directHttpsAgent = null
     }
+    this.closeAllH2Sessions()
     this.tunnelRouteCache.clear()
     this.singbox.stop()
   }
@@ -668,6 +756,7 @@ export class ProxyManager {
       "UPDATE proxies SET verified_domains_json = ?, updated_at = ? WHERE id = ?",
       [JSON.stringify(verified), new Date().toISOString(), proxyId]
     )
+    this.invalidateProxyCache()
   }
 
   private getOrCreateDirectHttpsAgent(): https.Agent {
@@ -744,26 +833,31 @@ export class ProxyManager {
   }
 
   async listProxies(ownerUserId?: string | null, includeGlobal = true): Promise<ProxyRecord[]> {
-    let rows: Record<string, unknown>[]
-    if (!ownerUserId) {
-      rows = await this.database.query<Record<string, unknown>>(
+    const canCache = this.env.logLevel !== "silent"
+    let allItems: ProxyRecord[]
+    if (canCache && this.allProxiesCache && this.allProxiesCache.expiresAt > Date.now()) {
+      allItems = this.allProxiesCache.items
+    } else {
+      const rows = await this.database.query<Record<string, unknown>>(
         "SELECT * FROM proxies ORDER BY created_at DESC"
       )
-    } else if (includeGlobal) {
-      rows = await this.database.query<Record<string, unknown>>(
-        "SELECT * FROM proxies WHERE owner_user_id IS NULL OR owner_user_id = ? ORDER BY created_at DESC",
-        [ownerUserId]
-      )
-    } else {
-      rows = await this.database.query<Record<string, unknown>>(
-        "SELECT * FROM proxies WHERE owner_user_id = ? ORDER BY created_at DESC",
-        [ownerUserId]
-      )
+      allItems = rows.map((r) => this.mapProxyRow(r))
+      if (canCache) {
+        this.allProxiesCache = { items: allItems, expiresAt: Date.now() + PROXY_LIST_CACHE_TTL_MS }
+      }
     }
-    return rows.map((r) => this.mapProxyRow(r))
+    if (!ownerUserId) return allItems
+    if (includeGlobal) {
+      return allItems.filter((p) => p.ownerUserId === null || p.ownerUserId === ownerUserId)
+    }
+    return allItems.filter((p) => p.ownerUserId === ownerUserId)
   }
 
   async getProxyById(id: string): Promise<ProxyRecord | null> {
+    if (this.env.logLevel !== "silent" && this.allProxiesCache && this.allProxiesCache.expiresAt > Date.now()) {
+      const hit = this.allProxiesCache.items.find((p) => p.id === id)
+      if (hit) return hit
+    }
     const row = await this.database.queryOne<Record<string, unknown>>(
       "SELECT * FROM proxies WHERE id = ?",
       [id]
@@ -807,6 +901,7 @@ export class ProxyManager {
       ]
     )
 
+    this.invalidateProxyCache()
     if (isSingboxProtocol(parsed.protocol)) await this.syncSingbox()
     const created = (await this.getProxyById(id))!
     this.bus.publish({
@@ -868,6 +963,7 @@ export class ProxyManager {
       ]
     )
 
+    this.invalidateProxyCache()
     if (isSingboxProtocol(protocol) || isSingboxProtocol(existing.protocol)) {
       await this.syncSingbox()
     }
@@ -884,6 +980,7 @@ export class ProxyManager {
     const existing = await this.getProxyById(id)
     if (!existing) return false
     await this.database.execute("DELETE FROM proxies WHERE id = ?", [id])
+    this.invalidateProxyCache()
     if (isSingboxProtocol(existing.protocol)) await this.syncSingbox()
     this.bus.publish({
       type: "proxy.updated",
@@ -1191,6 +1288,7 @@ export class ProxyManager {
         "UPDATE proxy_subscriptions SET last_synced_at = ?, node_count = ?, last_error = '' WHERE id = ?",
         [now, nodes.length, id]
       )
+      this.invalidateProxyCache()
 
       await this.syncSingbox()
       if (this.env.logLevel !== "silent") {
@@ -1338,9 +1436,11 @@ export class ProxyManager {
        WHERE id = ?`,
       [nextCountry, latencyMs || fresh.latencyMs, JSON.stringify(verified), nowIso, nowIso, proxy.id]
     )
+    this.invalidateProxyCache()
   }
 
   async syncSingbox(): Promise<void> {
+    this.invalidateProxyCache()
     // Deterministic ordering by id keeps local_port assignments stable across subscription syncs
     const all = (await this.listProxies(undefined, true)).sort((a, b) => a.id.localeCompare(b.id))
     const singboxNodes: SingboxNodeBinding[] = []
@@ -1372,6 +1472,7 @@ export class ProxyManager {
     }
 
     // Evict all pooled HTTP/SOCKS keep-alive sockets pointing at the old xray/sing-box instance!
+    this.invalidateProxyCache()
     this.resetAllProxyAgents()
     const settings = this.database.getSettings()
     await this.singbox.reload(singboxNodes, settings.dohServers)
@@ -1388,10 +1489,14 @@ export class ProxyManager {
   }
 
   async listBypassRules(): Promise<BypassRuleRecord[]> {
+    const canCache = this.env.logLevel !== "silent"
+    if (canCache && this.bypassRulesCache && this.bypassRulesCache.expiresAt > Date.now()) {
+      return this.bypassRulesCache.items
+    }
     const rows = await this.database.query<Record<string, unknown>>(
       "SELECT * FROM bypass_rules ORDER BY priority ASC, created_at ASC"
     )
-    return rows.map((r) => ({
+    const items = rows.map((r) => ({
       id: String(r.id),
       domainPattern: String(r.domain_pattern),
       service: String(r.service),
@@ -1404,6 +1509,10 @@ export class ProxyManager {
       priority: Number(r.priority || 50),
       createdAt: String(r.created_at),
     }))
+    if (canCache) {
+      this.bypassRulesCache = { items, expiresAt: Date.now() + PROXY_LIST_CACHE_TTL_MS }
+    }
+    return items
   }
 
   async upsertBypassRule(rule: Partial<BypassRuleRecord> & { domainPattern: string; service: string }): Promise<BypassRuleRecord> {
@@ -1436,12 +1545,14 @@ export class ProxyManager {
         now,
       ]
     )
+    this.invalidateBypassRulesCache()
     const rules = await this.listBypassRules()
     return rules.find((r) => r.id === id)!
   }
 
   async deleteBypassRule(id: string): Promise<boolean> {
     const res = await this.database.execute("DELETE FROM bypass_rules WHERE id = ?", [id])
+    this.invalidateBypassRulesCache()
     return Number(res.changes) > 0
   }
 
@@ -1838,7 +1949,8 @@ export class ProxyManager {
             if (options?.softAvoidProxyId && p.id === options.softAvoidProxyId) {
               s -= 50_000
             }
-            // 1b. Model-proven tie-breaker (60m TTL): helpful signal, never a single-proxy monopoly.
+            // 1b. Model-proven tie-breaker (60m TTL): strongly prioritize 1-hop direct-clean Google nodes
+            //     (+4500, zero Smart-DNS middlebox!) over 2-hop Smart-DNS nodes (+2000).
             if (isGoogleAiTarget) {
               const proven = p.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]
               const provenFresh =
@@ -1846,7 +1958,8 @@ export class ProxyManager {
                 proven.checkedAt &&
                 now - Date.parse(proven.checkedAt) < GOOGLE_PROVEN_TTL_MS
               if (provenFresh) {
-                s += 2_000
+                const isTwoHopSmart = Boolean(proven.blockedReason && proven.blockedReason.startsWith("smart_dns:"))
+                s += isTwoHopSmart ? 2_000 : 4_500
               }
             }
             // 2. Same-country failover: if pinned proxy or locked pool died, prefer same country
@@ -1887,7 +2000,8 @@ export class ProxyManager {
             if (p.healthStatus === "degraded") s -= 400
             if (p.healthStatus === "blocked") s -= 1_500
             s -= p.failCount * 60
-            s -= Math.min(200, (p.latencyMs ?? 150) / 5)
+            // Latency-first preference: a 120ms node decisively beats an 850ms node within the same tier
+            s -= Math.min(1_200, Math.round(p.latencyMs ?? 250))
             return s
           }
           return score(b) - score(a)
@@ -2070,6 +2184,7 @@ export class ProxyManager {
         proxyId,
       ]
     )
+    this.invalidateProxyCache()
   }
 
   /**
@@ -2123,6 +2238,7 @@ export class ProxyManager {
        WHERE id = ?`,
       [latencyMs || proxy.latencyMs, JSON.stringify(verified), nowIso, nowIso, proxyId]
     )
+    this.invalidateProxyCache()
   }
 
   /**
@@ -2279,11 +2395,13 @@ export class ProxyManager {
         }
         this.database
           .execute("UPDATE proxies SET verified_domains_json = ? WHERE id = ?", [JSON.stringify(nextVd), proxy.id])
+          .then(() => this.invalidateProxyCache())
           .catch(() => {})
       }
       if (!proxy.country && !isAutoRouterProxy(proxy) && /^[A-Z]{2}$/.test(exitCountry)) {
         this.database
           .execute("UPDATE proxies SET country = ? WHERE id = ?", [exitCountry, proxy.id])
+          .then(() => this.invalidateProxyCache())
           .catch(() => {})
       }
 
@@ -3145,7 +3263,7 @@ export class ProxyManager {
     ): Promise<{ accepted: true; result: RoutedFetchResult } | { accepted: false; geoRefused: boolean }> => {
       const st = res.response.status
       if (st >= 200 && st < 300) {
-        if (isGenerationCall) this.smartDns.feedback(fbKey, ip, true)
+        if (isGenerationCall) this.smartDns.feedback(fbKey, ip, true, "geo_refused", res.latencyMs)
         if (originProxy) {
           this.proxyRequiresSmartDns.set(originProxy.id, learnedMode)
           if (isGenerationCall && !options.skipRecordOutcome) {
@@ -3556,7 +3674,7 @@ export class ProxyManager {
         if (isGenerationCall && !options.skipRecordOutcome) {
           if (firstRes.route.smartDnsIp) {
             const fbKey = firstRes.route.carrierSni ? `${hostLower}@carrier:${firstRes.route.carrierSni}` : hostLower
-            this.smartDns.feedback(fbKey, firstRes.route.smartDnsIp, true)
+            this.smartDns.feedback(fbKey, firstRes.route.smartDnsIp, true, "geo_refused", firstRes.latencyMs)
           }
           if (route.proxy) {
             const learnedMode = derivedMode || this.proxyRequiresSmartDns.get(route.proxy.id)
@@ -3632,7 +3750,7 @@ export class ProxyManager {
       const st = directRes.response.status
       if (st >= 200 && st < 300 && isGenerationCall && directRes.route.smartDnsIp) {
         const fbKey = directRes.route.carrierSni ? `${hostLower}@carrier:${directRes.route.carrierSni}` : hostLower
-        this.smartDns.feedback(fbKey, directRes.route.smartDnsIp, true)
+        this.smartDns.feedback(fbKey, directRes.route.smartDnsIp, true, "geo_refused", directRes.latencyMs)
       }
       if (
         geoRestrictedTarget &&
@@ -3778,7 +3896,7 @@ export class ProxyManager {
         if (isGenerationCall && !options.skipRecordOutcome) {
           if (route.smartDnsIp) {
             const fbKey = route.carrierSni ? `${hostLower}@carrier:${route.carrierSni}` : hostLower
-            this.smartDns.feedback(fbKey, route.smartDnsIp, true)
+            this.smartDns.feedback(fbKey, route.smartDnsIp, true, "geo_refused", res.latencyMs)
           }
           if (originProxy) {
             const learnedMode = derivedMode || this.proxyRequiresSmartDns.get(originProxy.id)
@@ -4190,6 +4308,487 @@ export class ProxyManager {
     throw ipIsolationError || lastError || new Error("All proxy candidates failed")
   }
 
+  /**
+   * Acquires or opens a persistent multiplexed HTTP/2 session (over direct TLS or HTTP/SOCKS5 proxy tunnel)
+   * with TCP_NODELAY + 25s HTTP/2 PING keepalive so multi-step agent turns reuse a warm TLS + CWND pipe
+   * (0ms handshake, HPACK headers, zero HTTP/1.1 chunk buffering). Returns `null` if ALPN negotiates HTTP/1.1.
+   */
+  private async getOrCreateH2Session(params: {
+    poolKey: string
+    origin: string
+    connectHost: string
+    servername: string
+    route: ResolvedRoute
+    connectTimeoutMs: number
+    customLookup?: (
+      host: string,
+      lookupOptions: unknown,
+      callbackArg?: unknown
+    ) => void
+  }): Promise<{ session: http2.ClientHttp2Session; reused: boolean } | null> {
+    const existing = this.h2Pool.get(params.poolKey)
+    if (existing) {
+      const s = existing.session
+      if (!s.destroyed && !s.closed && Date.now() - existing.lastUsedAt < H2_POOL_IDLE_TTL_MS) {
+        existing.lastUsedAt = Date.now()
+        return { session: s, reused: true }
+      }
+      this.evictH2Entry(params.poolKey)
+    }
+
+    let inflight = this.h2Inflight.get(params.poolKey)
+    if (!inflight) {
+      inflight = (async (): Promise<http2.ClientHttp2Session | null> => {
+        let tlsSock: tls.TLSSocket | null = null
+        try {
+          if (params.route.mode === "proxy" && params.route.effectiveProxyUrl) {
+            const proxyParsed = new URL(params.route.effectiveProxyUrl)
+            const proto = proxyParsed.protocol.toLowerCase()
+            const proxyHost = proxyParsed.hostname
+            const proxyPort =
+              Number(proxyParsed.port) || (proto === "https:" ? 443 : proto.startsWith("socks") ? 1080 : 80)
+            const proxyUser = proxyParsed.username ? decodeURIComponent(proxyParsed.username) : ""
+            const proxyPass = proxyParsed.password ? decodeURIComponent(proxyParsed.password) : ""
+
+            const tunnel =
+              proto === "socks5:" || proto === "socks5h:" || proto === "socks:"
+                ? await this.openSocks5Tunnel({
+                    proxyHost,
+                    proxyPort,
+                    proxyUser,
+                    proxyPass,
+                    targetHost: params.connectHost,
+                    targetPort: 443,
+                    timeoutMs: params.connectTimeoutMs,
+                    route: params.route,
+                  })
+                : await this.openHttpConnectTunnel({
+                    proxyHost,
+                    proxyPort,
+                    useTls: proto === "https:",
+                    proxyUser,
+                    proxyPass,
+                    targetHost: params.connectHost,
+                    targetPort: 443,
+                    timeoutMs: params.connectTimeoutMs,
+                    route: params.route,
+                  })
+            tunnel.socket.setNoDelay(true)
+            tunnel.socket.setKeepAlive(true, 15_000)
+
+            tlsSock = await new Promise<tls.TLSSocket>((resolveTls, rejectTls) => {
+              let done = false
+              const sock = tls.connect({
+                socket: tunnel.socket,
+                servername: params.servername,
+                ALPNProtocols: ["h2", "http/1.1"],
+              })
+              const timer = setTimeout(() => {
+                if (done) return
+                done = true
+                sock.destroy()
+                rejectTls(new Error(`Proxy/TLS H2 handshake timeout after ${params.connectTimeoutMs}ms`))
+              }, params.connectTimeoutMs)
+              sock.once("secureConnect", () => {
+                if (done) return
+                done = true
+                clearTimeout(timer)
+                sock.setNoDelay(true)
+                resolveTls(sock)
+              })
+              sock.once("error", (err) => {
+                if (done) return
+                done = true
+                clearTimeout(timer)
+                sock.destroy()
+                rejectTls(err)
+              })
+            })
+          } else {
+            tlsSock = await new Promise<tls.TLSSocket>((resolveTls, rejectTls) => {
+              let done = false
+              const rawSock = net.connect({
+                host: params.connectHost,
+                port: 443,
+                lookup: params.customLookup as never,
+                family: params.route.forceIpv4 ? 4 : undefined,
+                noDelay: true,
+                keepAlive: true,
+                keepAliveInitialDelay: 15_000,
+              })
+              const sock = tls.connect({
+                socket: rawSock,
+                servername: params.servername,
+                ALPNProtocols: ["h2", "http/1.1"],
+              })
+              const timer = setTimeout(() => {
+                if (done) return
+                done = true
+                sock.destroy()
+                rawSock.destroy()
+                rejectTls(new Error(`Direct TLS H2 handshake timeout after ${params.connectTimeoutMs}ms`))
+              }, params.connectTimeoutMs)
+              sock.once("secureConnect", () => {
+                if (done) return
+                done = true
+                clearTimeout(timer)
+                sock.setNoDelay(true)
+                resolveTls(sock)
+              })
+              const fail = (err: Error) => {
+                if (done) return
+                done = true
+                clearTimeout(timer)
+                sock.destroy()
+                rawSock.destroy()
+                rejectTls(err)
+              }
+              sock.once("error", fail)
+              rawSock.once("error", fail)
+            })
+          }
+
+          if (tlsSock.alpnProtocol !== "h2") {
+            tlsSock.destroy()
+            return null
+          }
+
+          const readyTlsSock = tlsSock
+          const h2Session = http2.connect(params.origin, {
+            createConnection: () => readyTlsSock,
+            settings: {
+              enablePush: false,
+              initialWindowSize: 1_048_576,
+            },
+          })
+          try {
+            h2Session.setLocalWindowSize(2_097_152)
+          } catch {
+            // ignore if session already closing
+          }
+
+          // Bound session pool size (LRU eviction) so memory stays minimal on 4GB RPi4
+          if (this.h2Pool.size >= H2_POOL_MAX_SESSIONS) {
+            let oldestKey: string | null = null
+            let oldestAt = Infinity
+            for (const [k, v] of this.h2Pool.entries()) {
+              if (v.lastUsedAt < oldestAt) {
+                oldestAt = v.lastUsedAt
+                oldestKey = k
+              }
+            }
+            if (oldestKey) this.evictH2Entry(oldestKey)
+          }
+
+          const pingTimer = setInterval(() => {
+            const cur = this.h2Pool.get(params.poolKey)
+            if (!cur || cur.session.destroyed || cur.session.closed) {
+              this.evictH2Entry(params.poolKey)
+              return
+            }
+            if (Date.now() - cur.lastUsedAt >= H2_POOL_IDLE_TTL_MS) {
+              this.evictH2Entry(params.poolKey)
+              return
+            }
+            try {
+              cur.session.ping((err) => {
+                if (err) this.evictH2Entry(params.poolKey)
+              })
+            } catch {
+              this.evictH2Entry(params.poolKey)
+            }
+          }, H2_POOL_PING_INTERVAL_MS)
+          pingTimer.unref?.()
+
+          const cleanup = () => this.evictH2Entry(params.poolKey)
+          h2Session.once("goaway", cleanup)
+          h2Session.once("close", cleanup)
+          h2Session.once("error", cleanup)
+
+          this.h2Pool.set(params.poolKey, {
+            key: params.poolKey,
+            session: h2Session,
+            proxyId: params.route.proxy?.id || null,
+            proxyUrl: params.route.effectiveProxyUrl || null,
+            createdAt: Date.now(),
+            lastUsedAt: Date.now(),
+            pingTimer,
+          })
+          return h2Session
+        } catch (err) {
+          if (tlsSock && !tlsSock.destroyed) tlsSock.destroy()
+          throw err
+        }
+      })().finally(() => {
+        if (this.h2Inflight.get(params.poolKey) === inflight) {
+          this.h2Inflight.delete(params.poolKey)
+        }
+      })
+      this.h2Inflight.set(params.poolKey, inflight)
+    }
+
+    const session = await inflight
+    if (!session || session.destroyed || session.closed) return null
+    return { session, reused: false }
+  }
+
+  private async executeH2RoutedFetch(params: {
+    parsedUrl: URL
+    route: ResolvedRoute
+    options: RoutedFetchOptions
+    requestHeaders: Record<string, string>
+    wireBody: Buffer | undefined
+    connectHost: string
+    effectiveServername: string
+    connectBudgetMs: number
+    timeoutMs: number
+    customLookup?: (
+      host: string,
+      lookupOptions: unknown,
+      callbackArg?: unknown
+    ) => void
+    started: number
+  }): Promise<RoutedFetchResult | null> {
+    const {
+      parsedUrl,
+      route,
+      options,
+      requestHeaders,
+      wireBody,
+      connectHost,
+      effectiveServername,
+      connectBudgetMs,
+      timeoutMs,
+      customLookup,
+      started,
+    } = params
+    const poolKey = `${route.mode}|${route.effectiveProxyUrl || "direct"}|${connectHost}|${effectiveServername}`
+    const origin = `https://${parsedUrl.host}`
+
+    for (let h2Attempt = 0; h2Attempt < 2; h2Attempt++) {
+      const acquired = await this.getOrCreateH2Session({
+        poolKey,
+        origin,
+        connectHost,
+        servername: effectiveServername,
+        route,
+        connectTimeoutMs: connectBudgetMs,
+        customLookup,
+      })
+      if (!acquired) return null
+
+      const { session, reused } = acquired
+      try {
+        return await new Promise<RoutedFetchResult>((resolvePromise, reject) => {
+          let settled = false
+          const h2Headers: http2.OutgoingHttpHeaders = {
+            ":method": options.method || "GET",
+            ":path": `${parsedUrl.pathname}${parsedUrl.search}`,
+            ":scheme": "https",
+            ":authority": parsedUrl.host,
+          }
+          for (const [k, v] of Object.entries(requestHeaders)) {
+            const lower = k.toLowerCase()
+            if (H2_FORBIDDEN_REQ_HEADERS.has(lower)) continue
+            h2Headers[lower] = v
+          }
+
+          const selfPool = this.h2Pool
+          let activeDecomp: (NodeJS.ReadWriteStream & { destroyed?: boolean; destroy?: (err?: Error) => void }) | null = null
+          const stream = session.request(h2Headers)
+          const headersTimer = setTimeout(() => {
+            if (!settled) {
+              try {
+                stream.close(http2.constants.NGHTTP2_CANCEL)
+              } catch {
+                // ignore
+              }
+              settled = true
+              cleanupAbort()
+              reject(new Error(`Upstream timeout after ${timeoutMs}ms`))
+            }
+          }, timeoutMs)
+
+          const onAbort = () => {
+            try {
+              stream.close(http2.constants.NGHTTP2_CANCEL)
+            } catch {
+              // ignore
+            }
+            if (activeDecomp && !activeDecomp.destroyed) {
+              try {
+                activeDecomp.destroy?.(new Error("Request aborted"))
+              } catch {
+                // ignore
+              }
+            }
+            if (!settled) {
+              settled = true
+              clearTimeout(headersTimer)
+              reject(new Error("Request aborted"))
+            }
+          }
+          const cleanupAbort = () => {
+            if (options.signal) options.signal.removeEventListener("abort", onAbort)
+          }
+
+          if (options.signal) {
+            if (options.signal.aborted) {
+              onAbort()
+              return
+            }
+            options.signal.addEventListener("abort", onAbort, { once: true })
+          }
+
+          stream.once("response", (resHeaders) => {
+            if (settled) return
+            settled = true
+            clearTimeout(headersTimer)
+            const entry = selfPool.get(poolKey)
+            if (entry) entry.lastUsedAt = Date.now()
+
+            const status = Number(resHeaders[":status"] || 502)
+            const headers = new Headers()
+            for (const [key, val] of Object.entries(resHeaders)) {
+              if (key.startsWith(":") || val === undefined) continue
+              if (Array.isArray(val)) for (const v of val) headers.append(key, String(v))
+              else headers.set(key, String(val))
+            }
+
+            const encoding = String(resHeaders["content-encoding"] || "").toLowerCase().trim()
+            const bodyAllowed = status !== 204 && status !== 304
+            let webStream: ReadableStream<Uint8Array> | null = null
+
+            if (bodyAllowed) {
+              if (encoding === "gzip" || encoding === "x-gzip" || encoding === "deflate" || encoding === "br") {
+                const decomp =
+                  encoding === "br"
+                    ? createBrotliDecompress({ flush: zlibConstants.BROTLI_OPERATION_FLUSH })
+                    : encoding === "deflate"
+                      ? createInflate({ flush: zlibConstants.Z_SYNC_FLUSH })
+                      : createGunzip({ flush: zlibConstants.Z_SYNC_FLUSH })
+                activeDecomp = decomp
+                stream.pipe(decomp)
+                headers.delete("content-encoding")
+                headers.delete("content-length")
+                stream.once("close", cleanupAbort)
+                decomp.once("close", () => {
+                  cleanupAbort()
+                  const cur = selfPool.get(poolKey)
+                  if (cur) cur.lastUsedAt = Date.now()
+                })
+                webStream = Readable.toWeb(decomp) as ReadableStream<Uint8Array>
+              } else {
+                // Direct zero-buffer push stream: enqueues each HTTP/2 DATA frame into the SSE reader immediately!
+                webStream = new ReadableStream<Uint8Array>({
+                  start(controller) {
+                    let closed = false
+                    const finish = () => {
+                      if (closed) return
+                      closed = true
+                      cleanupAbort()
+                      const cur = selfPool.get(poolKey)
+                      if (cur) cur.lastUsedAt = Date.now()
+                      try {
+                        controller.close()
+                      } catch {
+                        // ignore
+                      }
+                    }
+                    stream.on("data", (chunk: Buffer) => {
+                      if (closed) return
+                      const cur = selfPool.get(poolKey)
+                      if (cur) cur.lastUsedAt = Date.now()
+                      controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength))
+                      if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+                        stream.pause()
+                      }
+                    })
+                    stream.once("end", finish)
+                    stream.once("close", finish)
+                    stream.once("error", (err) => {
+                      if (closed) return
+                      closed = true
+                      cleanupAbort()
+                      try {
+                        controller.error(err)
+                      } catch {
+                        // ignore
+                      }
+                    })
+                  },
+                  pull() {
+                    if (!stream.destroyed) stream.resume()
+                  },
+                  cancel() {
+                    cleanupAbort()
+                    try {
+                      if (!stream.destroyed) stream.close(http2.constants.NGHTTP2_CANCEL)
+                    } catch {
+                      // ignore
+                    }
+                  },
+                })
+              }
+            } else {
+              cleanupAbort()
+            }
+
+            const response = new Response(webStream, {
+              status,
+              statusText: "",
+              headers,
+            })
+            const latencyMs = Date.now() - started
+            if (
+              !options.skipRecordOutcome &&
+              route.mode === "proxy" &&
+              route.proxy &&
+              status < 500 &&
+              status !== 400 &&
+              status !== 403 &&
+              status !== 451
+            ) {
+              this.recordProxyOutcome(route.proxy.id, parsedUrl.hostname, {
+                ok: true,
+                statusCode: status,
+                latencyMs,
+              }).catch(() => {})
+            }
+            resolvePromise({ response, route, latencyMs })
+          })
+
+          stream.on("error", (err) => {
+            if (!settled) {
+              settled = true
+              clearTimeout(headersTimer)
+              cleanupAbort()
+              reject(err)
+              return
+            }
+            cleanupAbort()
+            if (activeDecomp && !activeDecomp.destroyed) {
+              activeDecomp.destroy?.(err)
+            }
+          })
+
+          if (wireBody && wireBody.length > 0) stream.end(wireBody)
+          else stream.end()
+        })
+      } catch (err) {
+        if (options.signal?.aborted) throw err
+        // If a warm reused H2 session went stale mid-idle (GOAWAY / reset), evict and reopen once cleanly!
+        if (reused && h2Attempt === 0) {
+          this.evictH2Entry(poolKey)
+          continue
+        }
+        this.evictH2Entry(poolKey)
+        throw err
+      }
+    }
+    return null
+  }
+
   private async executeSingleRoutedFetch(
     url: string,
     route: ResolvedRoute,
@@ -4198,6 +4797,7 @@ export class ProxyManager {
     const settings = this.database.getSettings()
     const parsedUrl = new URL(url)
     const isHttps = parsedUrl.protocol === "https:"
+    const hostLower = parsedUrl.hostname.toLowerCase()
     const started = Date.now()
 
     let agent: http.Agent | undefined
@@ -4250,7 +4850,7 @@ export class ProxyManager {
     }
 
     // Optimize large upstream POST payloads (e.g. 400K-token chats):
-    // 1. Compress >=8KB request bodies with gzip on verified Google Cloud Code / Gemini APIs
+    // 1. Compress >=8KB request bodies with gzip on verified official AI hosts (Google Cloud Code/Gemini, Anthropic, OpenAI)
     //    (cuts 1–4 MB JSON payloads 4x-6x smaller, preventing multi-minute upload stalls on slow links!).
     // 2. Always send explicit `Content-Length` instead of HTTP/1.1 `Transfer-Encoding: chunked`.
     let wireBody: Buffer | undefined
@@ -4260,7 +4860,7 @@ export class ProxyManager {
       if (
         !hasContentEncoding &&
         wireBody.length >= 8_192 &&
-        GOOGLE_AI_HOSTS.has(parsedUrl.hostname.toLowerCase())
+        GZIP_REQUEST_HOSTS.has(hostLower)
       ) {
         const compressed = gzipSync(wireBody, { level: 6 })
         if (compressed.length < wireBody.length * 0.9) {
@@ -4281,6 +4881,52 @@ export class ProxyManager {
     // - `connectTimer` bounds TCP + Proxy CONNECT + real TLS handshake (4.5s proxy / 7s direct, or explicit override).
     // - `headersTimer` bounds waiting for HTTP response headers to exact `timeoutMs`.
     const connectBudgetMs = Math.min(timeoutMs, options.connectTimeoutMs ?? (route.mode === "proxy" ? 4_500 : 7_000))
+
+    // Persistent multiplexed HTTP/2 fast-path for official HTTPS AI upstreams (0ms reused TLS handshake,
+    // warm TCP CWND for large uploads, HPACK headers, instant unbuffered SSE frame delivery!).
+    if (isHttps && (!parsedUrl.port || parsedUrl.port === "443") && HTTP2_UPSTREAM_HOSTS.has(hostLower)) {
+      const connectHost = route.smartDnsIp
+        ? route.smartDnsIp
+        : useCarrierSni && route.mode === "proxy"
+          ? route.carrierSni!
+          : parsedUrl.hostname
+      const h2Servername = useCarrierSni ? route.carrierSni! : parsedUrl.hostname
+      try {
+        const h2Res = await this.executeH2RoutedFetch({
+          parsedUrl,
+          route,
+          options,
+          requestHeaders,
+          wireBody,
+          connectHost,
+          effectiveServername: h2Servername,
+          connectBudgetMs,
+          timeoutMs,
+          customLookup,
+          started,
+        })
+        if (h2Res) return h2Res
+      } catch (h2Err) {
+        const msg = h2Err instanceof Error ? h2Err.message : String(h2Err)
+        const isAborted = Boolean(options.signal?.aborted) || msg === "Request aborted"
+        if (isAborted) throw h2Err
+        // If HTTP/2 failed strictly due to H2 protocol/ALPN incompatibility, fall through to HTTP/1.1;
+        // if it was an upstream/proxy transport timeout or connect error, propagate directly without doubling wait!
+        const isH2ProtocolFallback =
+          /ERR_HTTP2|PROTOCOL_ERROR|REFUSED_STREAM|ALPN|ENHANCE_YOUR_CALM/i.test(msg)
+        if (!isH2ProtocolFallback) {
+          if (!options.skipRecordOutcome && route.mode === "proxy" && route.proxy) {
+            await this.recordProxyOutcome(route.proxy.id, parsedUrl.hostname, {
+              ok: false,
+              statusCode: 0,
+              latencyMs: Date.now() - started,
+              error: msg,
+            }).catch(() => {})
+          }
+          throw h2Err
+        }
+      }
+    }
 
     return new Promise<RoutedFetchResult>((resolvePromise, reject) => {
       let settled = false
@@ -4445,6 +5091,11 @@ export class ProxyManager {
 
       req.on("socket", (sock) => {
         attachedSocket = sock
+        try {
+          sock.setNoDelay?.(true)
+        } catch {
+          // ignore
+        }
         if (isHttps) {
           // CRITICAL FIX: On HttpsProxyAgent wrapping a local 127.0.0.1 xray socket, `sock.connecting`
           // is ALREADY `false` and `sock.authorized` is ALREADY defined (`false`) BEFORE the remote TLS

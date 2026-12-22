@@ -6532,6 +6532,11 @@ export class AgentSessionRunner {
     // intermediate `session_update_plan` / `terminal_open` / `session_temp_write` mutations never
     // invalidate DeepSeek / Anthropic / OpenAI KV prompt caches across tool-calling steps.
     const pinnedSystemPrompts = new Map<string, string>()
+    // Incremental active-history & context-status cache within this run: avoids re-reading and
+    // re-parsing 400+ PostgreSQL rows and running 3 extra SQL scans on every single tool step!
+    let cachedRunHistory: { messages: SessionMessageRecord[]; maxSeq: number; compactionSeq: number } | null = null
+    let lastReportedInputTokens = 0
+    let cachedLimitTokens = 0
 
     for (let step = 0; !signal.aborted; step++) {
       if (signal.aborted) break
@@ -6541,27 +6546,41 @@ export class AgentSessionRunner {
       // Auto-compaction: respect user's personal agent & context preferences (falling back to server defaults).
       const effectiveAgent = await this.database.getEffectiveAgentSettings(currentSession.userId)
       if (effectiveAgent.autoCompactEnabled && consecutiveCompactFailures < 2) {
-        const preStatus = await this.getContextStatus(auth, currentSession)
-        const autoThresholdTokens = computeAutoCompactThresholdTokens(
-          preStatus.limitTokens,
-          effectiveAgent.autoCompactAtPct
-        )
-        if (preStatus.usedTokens >= autoThresholdTokens && preStatus.canCompact) {
-          this.publishStage(
-            currentSession.userId,
-            sessionId,
-            runId,
-            "compacting",
-            `Контекст достиг ${preStatus.usedTokens.toLocaleString("ru-RU")} токенов — сжимаю историю...`,
-            `${preStatus.usedTokens} / ${preStatus.limitTokens} токенов`
+        const fastThreshold =
+          cachedLimitTokens > 0
+            ? computeAutoCompactThresholdTokens(cachedLimitTokens, effectiveAgent.autoCompactAtPct)
+            : 0
+        const skipRedundantContextScan =
+          step > 0 &&
+          lastReportedInputTokens > 0 &&
+          fastThreshold > 0 &&
+          lastReportedInputTokens < fastThreshold - 32_000
+        if (!skipRedundantContextScan) {
+          const preStatus = await this.getContextStatus(auth, currentSession)
+          cachedLimitTokens = preStatus.limitTokens
+          const autoThresholdTokens = computeAutoCompactThresholdTokens(
+            preStatus.limitTokens,
+            effectiveAgent.autoCompactAtPct
           )
-          const compacted = await this.compactContext(auth, sessionId, { mode: "auto", signal }).catch(() => null)
-          if (compacted?.ok) {
-            consecutiveCompactFailures = 0
-            currentSession = (await this.getSession(sessionId)) || currentSession
-            pinnedSystemPrompts.clear()
-          } else {
-            consecutiveCompactFailures++
+          if (preStatus.usedTokens >= autoThresholdTokens && preStatus.canCompact) {
+            this.publishStage(
+              currentSession.userId,
+              sessionId,
+              runId,
+              "compacting",
+              `Контекст достиг ${preStatus.usedTokens.toLocaleString("ru-RU")} токенов — сжимаю историю...`,
+              `${preStatus.usedTokens} / ${preStatus.limitTokens} токенов`
+            )
+            const compacted = await this.compactContext(auth, sessionId, { mode: "auto", signal }).catch(() => null)
+            if (compacted?.ok) {
+              consecutiveCompactFailures = 0
+              currentSession = (await this.getSession(sessionId)) || currentSession
+              pinnedSystemPrompts.clear()
+              cachedRunHistory = null
+              lastReportedInputTokens = 0
+            } else {
+              consecutiveCompactFailures++
+            }
           }
         }
       }
@@ -6652,7 +6671,25 @@ export class AgentSessionRunner {
       const isFastChatTurn = activeStage?.role === "fast" || isTrivialDirectChat
       const targetModelForStep = orchResolved ? orchResolved.stage.model : currentSession.model
       const isLocalModel = await this.isLocalOnlyModel(auth, targetModelForStep)
-      const activeHistory = await this.listActiveContextMessages(currentSession)
+      const curCompactionSeq = this.readCompaction(currentSession)?.upToSeq ?? 0
+      let activeHistory: { messages: SessionMessageRecord[]; maxSeq: number }
+      if (cachedRunHistory && cachedRunHistory.compactionSeq === curCompactionSeq) {
+        // Incremental DB delta: load only the 1–3 new messages appended since last step (O(1) instead of 400+ rows!)
+        const deltaMsgs = await this.listMessages(sessionId, cachedRunHistory.maxSeq)
+        if (deltaMsgs.length > 0) {
+          cachedRunHistory.messages.push(...deltaMsgs)
+          cachedRunHistory.maxSeq = deltaMsgs[deltaMsgs.length - 1].seq
+        }
+        activeHistory = { messages: cachedRunHistory.messages, maxSeq: cachedRunHistory.maxSeq }
+      } else {
+        const fullActive = await this.listActiveContextMessages(currentSession)
+        cachedRunHistory = {
+          messages: fullActive.messages,
+          maxSeq: fullActive.maxSeq,
+          compactionSeq: fullActive.compactionValid ? curCompactionSeq : 0,
+        }
+        activeHistory = { messages: fullActive.messages, maxSeq: fullActive.maxSeq }
+      }
       const history = activeHistory.messages
       const wantsPcTools = shouldAttachPcToolsForSession({
         pcOnline,
@@ -6919,6 +6956,8 @@ export class AgentSessionRunner {
             if (emergency?.ok) {
               consecutiveCompactFailures = 0
               pinnedSystemPrompts.clear()
+              cachedRunHistory = null
+              lastReportedInputTokens = 0
               const refreshedSess = (await this.getSession(sessionId)) || currentSession
               const refreshedActive = await this.listActiveContextMessages(refreshedSess)
               const refreshedView = this.buildContextView(refreshedSess, refreshedActive.messages, {
@@ -6965,6 +7004,9 @@ export class AgentSessionRunner {
         continue
       }
 
+      if (usage.inputTokens > 0) {
+        lastReportedInputTokens = usage.inputTokens
+      }
       const stepLatencyMs = Date.now() - stepStartedAt
       const accountCostCtx = accountId ? await this.router.getAccountCostContext(accountId) : null
       const accountCurrency = accountCostCtx?.accountCurrency || "USD"

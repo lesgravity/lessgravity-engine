@@ -837,7 +837,8 @@ export class SmartDnsUnlocker {
     hostname: string,
     ip: string,
     answered: boolean,
-    reason: "geo_refused" | "transport_error" = "geo_refused"
+    reason: "geo_refused" | "transport_error" = "geo_refused",
+    observedLatencyMs?: number
   ): void {
     const hostKey = hostname.toLowerCase()
     const map = this.hostEndpoints.get(hostKey)
@@ -850,6 +851,10 @@ export class SmartDnsUnlocker {
       entry.refusedUntil = 0
       entry.transportBenchedUntil = 0
       entry.reachable = true
+      if (typeof observedLatencyMs === "number" && Number.isFinite(observedLatencyMs) && observedLatencyMs > 0) {
+        const clamped = Math.min(15_000, Math.round(observedLatencyMs))
+        entry.latencyMs = entry.latencyMs > 0 ? Math.round(entry.latencyMs * 0.6 + clamped * 0.4) : clamped
+      }
       entry.checkedAt = now
     } else if (reason === "transport_error") {
       entry.proven = false

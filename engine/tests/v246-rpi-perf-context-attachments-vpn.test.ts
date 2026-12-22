@@ -12,7 +12,7 @@ import type { EngineEnv } from "../src/config/env.js"
 import { EngineDatabase } from "../src/db/database.js"
 import { EventBus } from "../src/events/bus.js"
 import { ProxyManager } from "../src/network/proxy-manager.js"
-import { isPublicUnicastIpv4 } from "../src/network/smart-dns.js"
+import { SmartDnsUnlocker, isPublicUnicastIpv4 } from "../src/network/smart-dns.js"
 import { AccountManager } from "../src/providers/accounts.js"
 import { buildUpstreamRequest } from "../src/providers/adapters.js"
 import { OAuthManager } from "../src/providers/oauth.js"
@@ -572,6 +572,82 @@ describe("v2.46: Context 1M threshold, >512KB temp attachments, VPN sticky reset
       // m5 (current turn, 950KB): ALWAYS kept inline in full!
       assert.ok(Array.isArray(canonical[4].content))
       assert.ok(canonical[4].content.some((p: any) => p.type === "image_url"))
+    } finally {
+      proxies.shutdown()
+      await db.close()
+    }
+  })
+
+  it("7. Prioritizes 1-hop direct-clean proxies over 2-hop Smart-DNS proxies & ranks Smart-DNS IPs by EWMA live latency", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "lg-v247-prio-"))
+    dirsToClean.push(dataDir)
+    const env = makeTestEnv(dataDir)
+    const db = await EngineDatabase.create(env)
+    const vault = new CryptoVault(env.encryptionSecret)
+    const bus = new EventBus()
+    const proxies = new ProxyManager(env, db, vault, bus)
+    await db.updateSettings({ autoProxyEnabled: true })
+
+    try {
+      const twoHopFast = await proxies.addProxy({
+        name: "🇪🇪 2-Hop SmartDNS | Эстония",
+        uri: "http://127.0.0.1:29981",
+        country: "EE",
+      })
+      const oneHopSlow = await proxies.addProxy({
+        name: "🇬🇧 1-Hop Direct Slow | Англия",
+        uri: "http://127.0.0.1:29982",
+        country: "GB",
+      })
+      const oneHopFast = await proxies.addProxy({
+        name: "🇬🇧 1-Hop Direct Fast | Англия",
+        uri: "http://127.0.0.1:29983",
+        country: "GB",
+      })
+      await db.execute("UPDATE proxies SET health_status = 'healthy', latency_ms = 40 WHERE id = ?", [twoHopFast.id])
+      await db.execute("UPDATE proxies SET health_status = 'healthy', latency_ms = 480 WHERE id = ?", [oneHopSlow.id])
+      await db.execute("UPDATE proxies SET health_status = 'healthy', latency_ms = 90 WHERE id = ?", [oneHopFast.id])
+
+      // Mark 2-hop Smart-DNS proven vs 1-hop direct-clean proven
+      await proxies.markProxyProven(twoHopFast.id, "daily-cloudcode-pa.googleapis.com", 40, {
+        smartDnsBypass: "proxy_smart",
+      })
+      await proxies.markProxyProven(oneHopSlow.id, "daily-cloudcode-pa.googleapis.com", 480)
+      await proxies.markProxyProven(oneHopFast.id, "daily-cloudcode-pa.googleapis.com", 90)
+
+      // 1) Fast 1-hop direct-clean MUST beat both slow 1-hop and fast 2-hop Smart-DNS!
+      const r1 = await proxies.resolveRoute("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent", {
+        preferredProxyMode: "auto",
+      })
+      assert.equal(r1.proxy?.id, oneHopFast.id)
+
+      // 2) Even slow 1-hop direct-clean (+4500 - 480 = +4020) MUST beat 2-hop Smart-DNS (+2000 - 40 = +1960)!
+      const r2 = await proxies.resolveRoute("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent", {
+        preferredProxyMode: "auto",
+        excludeProxyIds: [oneHopFast.id],
+      })
+      assert.equal(r2.proxy?.id, oneHopSlow.id)
+
+      // 3) SmartDnsUnlocker EWMA live latency feedback reorders proven IPs so fastest real endpoint wins!
+      const dns = new SmartDnsUnlocker()
+      const host = "daily-cloudcode-pa.googleapis.com"
+      const epMap = new Map<string, any>([
+        [
+          "37.221.93.128",
+          { ip: "37.221.93.128", provider: "geohide.ru", checkedAt: Date.now(), latencyMs: 120, reachable: true, refused: false, proven: true, directAnswer: true },
+        ],
+        [
+          "45.131.64.204",
+          { ip: "45.131.64.204", provider: "geohide.ru", checkedAt: Date.now(), latencyMs: 320, reachable: true, refused: false, proven: true, directAnswer: true },
+        ],
+      ])
+      ;(dns as any).hostEndpoints.set(host, epMap)
+      assert.equal(dns.getCachedAddresses(host)[0], "37.221.93.128")
+
+      // Observed live latencies: 37.221.93.128 degrades to 2400ms while 45.131.64.204 responds in 110ms
+      dns.feedback(host, "37.221.93.128", true, "geo_refused", 2400)
+      dns.feedback(host, "45.131.64.204", true, "geo_refused", 110)
+      assert.equal(dns.getCachedAddresses(host)[0], "45.131.64.204")
     } finally {
       proxies.shutdown()
       await db.close()

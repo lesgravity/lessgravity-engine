@@ -77,7 +77,12 @@ function beginRawStream(
     else if (Array.isArray(v)) inherited[k] = v.join(", ")
   }
   reply.hijack()
-  reply.raw.writeHead(200, { ...inherited, ...headers })
+  try {
+    reply.raw.socket?.setNoDelay(true)
+  } catch {
+    // ignore
+  }
+  reply.raw.writeHead(200, { "X-Accel-Buffering": "no", ...inherited, ...headers })
 }
 
 function inferHttpError(err: unknown): {
