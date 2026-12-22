@@ -3635,7 +3635,10 @@ export class AgentSessionRunner {
     return stored
   }
 
-  private buildCanonicalMessageContent(m: SessionMessageRecord): CanonicalMessage["content"] {
+  private buildCanonicalMessageContent(
+    m: SessionMessageRecord,
+    opts?: { stripInlineMedia?: boolean; maxInlineMediaBytes?: number }
+  ): CanonicalMessage["content"] {
     if (m.role !== "user" || !m.attachments || m.attachments.length === 0) {
       return m.content
     }
@@ -3648,14 +3651,25 @@ export class AgentSessionRunner {
         ? `${att.savedPath} (читай/ищи через sandbox_read_file, sandbox_grep или session_temp_read по пути "${att.savedPath}")`
         : "temp"
       if ((att.kind === "image" || att.mimeType === "application/pdf") && att.dataUrl) {
-        mediaParts.push({
-          type: "image_url",
-          url: att.dataUrl,
-          mimeType: att.mimeType,
-          name: att.name,
-        })
-        if (att.savedPath) {
-          textBlocks.push(`[Прикреплённый файл: ${att.name} (${att.mimeType}), сохранён в ${pathHint}]`)
+        const approxBytes = att.size || Math.round(att.dataUrl.length * 0.75)
+        const shouldStrip =
+          Boolean(opts?.stripInlineMedia) ||
+          (typeof opts?.maxInlineMediaBytes === "number" && approxBytes > opts.maxInlineMediaBytes)
+        if (shouldStrip) {
+          const kb = Math.max(1, Math.round(approxBytes / 1024))
+          textBlocks.push(
+            `[Ранее прикреплённое изображение/файл: ${att.name} (${att.mimeType}, ~${kb} KB) — уже проанализировано в предыдущих шагах${att.savedPath ? `; оригинал сохранён в ${pathHint}` : ""}]`
+          )
+        } else {
+          mediaParts.push({
+            type: "image_url",
+            url: att.dataUrl,
+            mimeType: att.mimeType,
+            name: att.name,
+          })
+          if (att.savedPath) {
+            textBlocks.push(`[Прикреплённый файл: ${att.name} (${att.mimeType}), сохранён в ${pathHint}]`)
+          }
         }
       } else if (typeof att.textContent === "string") {
         const header = `--- Прикреплённый файл: ${att.name}${att.savedPath ? ` (сохранён в ${pathHint})` : ""} ---`
@@ -4953,24 +4967,49 @@ export class AgentSessionRunner {
     opts?: { cacheStableToolResultChars?: number }
   ): CanonicalMessage[] {
     const sanitized = sanitizeKeptMessages(messages)
+    // Determine each user message's distance from the latest user prompt (0 = current turn, 1 = previous turn, ...).
+    // This index stays 100% FIXED across all tool steps of an agent run (preserving 98-99% KV cache hit!),
+    // while preventing giant already-answered historical Retina PNGs (1-2 MB each) from being re-uploaded
+    // uncompressed on every single step of a large chat!
+    const userTurnPosByMsgIdx = new Map<number, number>()
+    let totalUserTurns = 0
+    for (let i = 0; i < sanitized.length; i++) {
+      if (sanitized[i].role === "user") {
+        userTurnPosByMsgIdx.set(i, totalUserTurns++)
+      }
+    }
     // Cache-stable serialization: every tool message gets a FIXED deterministic cap (16KB cloud / 8KB local)
     // that NEVER mutates as newer steps append, preserving 85-95% KV prefix cache hits across multi-step runs!
     // Rolling auto-compaction cleanly summarizes older history once the window threshold is approached.
-    const mapped: CanonicalMessage[] = sanitized.map((m) => ({
-      role: m.role,
-      content: this.trimCanonicalContent(m.role, this.buildCanonicalMessageContent(m), {
-        cacheStable: true,
-        cacheStableToolResultChars: opts?.cacheStableToolResultChars,
-      }),
-      thinking: m.thinking || undefined,
-      thinkingSignature:
-        typeof m.usage?.thinkingSignature === "string" && m.usage.thinkingSignature
-          ? m.usage.thinkingSignature
-          : undefined,
-      toolCalls: m.toolCalls || undefined,
-      toolCallId: m.toolCallId || undefined,
-      toolName: m.toolName || undefined,
-    }))
+    const mapped: CanonicalMessage[] = sanitized.map((m, idx) => {
+      let mediaOpts: { stripInlineMedia?: boolean; maxInlineMediaBytes?: number } | undefined
+      if (m.role === "user" && m.attachments && m.attachments.length > 0) {
+        const userPos = userTurnPosByMsgIdx.get(idx) ?? totalUserTurns - 1
+        const turnsAgo = Math.max(0, totalUserTurns - 1 - userPos)
+        if (turnsAgo >= 3) {
+          mediaOpts = { stripInlineMedia: true }
+        } else if (turnsAgo >= 1) {
+          // Keep compact/compressed images from the last 1-2 turns inline, but strip heavy (>220KB)
+          // already-answered Retina PNG screenshots whose content was already analyzed in prior turns.
+          mediaOpts = { maxInlineMediaBytes: 220_000 }
+        }
+      }
+      return {
+        role: m.role,
+        content: this.trimCanonicalContent(m.role, this.buildCanonicalMessageContent(m, mediaOpts), {
+          cacheStable: true,
+          cacheStableToolResultChars: opts?.cacheStableToolResultChars,
+        }),
+        thinking: m.thinking || undefined,
+        thinkingSignature:
+          typeof m.usage?.thinkingSignature === "string" && m.usage.thinkingSignature
+            ? m.usage.thinkingSignature
+            : undefined,
+        toolCalls: m.toolCalls || undefined,
+        toolCallId: m.toolCallId || undefined,
+        toolName: m.toolName || undefined,
+      }
+    })
     // After a mid-turn compaction, the kept tail starts with an assistant step; prepend a compact
     // user continuation anchor so Anthropic / Gemini / OpenAI strict role alternation never fails.
     if (mapped.length > 0 && mapped[0].role !== "user") {

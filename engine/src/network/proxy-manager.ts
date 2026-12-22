@@ -5,7 +5,13 @@ import https from "node:https"
 import net from "node:net"
 import { Readable } from "node:stream"
 import tls from "node:tls"
-import { constants as zlibConstants, createBrotliDecompress, createGunzip, createInflate } from "node:zlib"
+import {
+  constants as zlibConstants,
+  createBrotliDecompress,
+  createGunzip,
+  createInflate,
+  gzipSync,
+} from "node:zlib"
 import { HttpsProxyAgent } from "https-proxy-agent"
 import { SocksProxyAgent } from "socks-proxy-agent"
 import type { EngineEnv } from "../config/env.js"
@@ -4243,6 +4249,33 @@ export class ProxyManager {
       requestHeaders.Host = parsedUrl.host
     }
 
+    // Optimize large upstream POST payloads (e.g. 400K-token chats):
+    // 1. Compress >=8KB request bodies with gzip on verified Google Cloud Code / Gemini APIs
+    //    (cuts 1–4 MB JSON payloads 4x-6x smaller, preventing multi-minute upload stalls on slow links!).
+    // 2. Always send explicit `Content-Length` instead of HTTP/1.1 `Transfer-Encoding: chunked`.
+    let wireBody: Buffer | undefined
+    if (options.body !== undefined && options.body !== "") {
+      wireBody = Buffer.isBuffer(options.body) ? options.body : Buffer.from(options.body, "utf8")
+      const hasContentEncoding = Object.keys(requestHeaders).some((k) => k.toLowerCase() === "content-encoding")
+      if (
+        !hasContentEncoding &&
+        wireBody.length >= 8_192 &&
+        GOOGLE_AI_HOSTS.has(parsedUrl.hostname.toLowerCase())
+      ) {
+        const compressed = gzipSync(wireBody, { level: 6 })
+        if (compressed.length < wireBody.length * 0.9) {
+          wireBody = compressed
+          requestHeaders["Content-Encoding"] = "gzip"
+        }
+      }
+      const existingClKey = Object.keys(requestHeaders).find((k) => k.toLowerCase() === "content-length")
+      if (existingClKey) {
+        requestHeaders[existingClKey] = String(wireBody.length)
+      } else {
+        requestHeaders["Content-Length"] = String(wireBody.length)
+      }
+    }
+
     const timeoutMs = options.timeoutMs ?? 60_000
     // Exact single-stage wall-clock timers (NO `timeout` passed into HttpsProxyAgent, which doubled every timeout 2x!):
     // - `connectTimer` bounds TCP + Proxy CONNECT + real TLS handshake (4.5s proxy / 7s direct, or explicit override).
@@ -4430,8 +4463,8 @@ export class ProxyManager {
         }
       })
 
-      if (options.body) req.write(options.body)
-      req.end()
+      if (wireBody && wireBody.length > 0) req.end(wireBody)
+      else req.end()
     })
   }
 

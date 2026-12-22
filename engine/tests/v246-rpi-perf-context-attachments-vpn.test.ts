@@ -14,6 +14,7 @@ import { EventBus } from "../src/events/bus.js"
 import { ProxyManager } from "../src/network/proxy-manager.js"
 import { isPublicUnicastIpv4 } from "../src/network/smart-dns.js"
 import { AccountManager } from "../src/providers/accounts.js"
+import { buildUpstreamRequest } from "../src/providers/adapters.js"
 import { OAuthManager } from "../src/providers/oauth.js"
 import { pricingRegistry, resolveEffectiveContextWindow } from "../src/providers/pricing.js"
 import { GatewayRouter } from "../src/providers/router.js"
@@ -455,6 +456,125 @@ describe("v2.46: Context 1M threshold, >512KB temp attachments, VPN sticky reset
       proxies.shutdown()
       await db.close()
       srv.close()
+    }
+  })
+
+  it("6. Compacts completed-turn thoughtSignature blobs, deduplicates parallel signatures, and strips heavy historical inline PNGs while preserving current-turn media", async () => {
+    const bigSigOld = "A".repeat(4000)
+    const bigSigActive = "B".repeat(4000)
+    const fakeAcc: any = {
+      id: "acc_ag",
+      provider: "antigravity",
+      authType: "oauth",
+      credentials: { accessToken: "tok", projectId: "proj-1" },
+      models: ["gemini-4-neon-xhigh"],
+      quota: {},
+    }
+    const built = buildUpstreamRequest(
+      fakeAcc,
+      {
+        model: "gemini-4-neon-xhigh",
+        messages: [
+          { role: "user", content: "Old turn" },
+          {
+            role: "assistant",
+            content: "",
+            toolCalls: [
+              { id: "call_old_1", name: "read_file", arguments: '{"path":"a.ts"}', thoughtSignature: bigSigOld },
+              { id: "call_old_2", name: "read_file", arguments: '{"path":"b.ts"}', thoughtSignature: bigSigOld },
+            ],
+          },
+          { role: "tool", toolCallId: "call_old_1", toolName: "read_file", content: '{"ok":true}' },
+          { role: "tool", toolCallId: "call_old_2", toolName: "read_file", content: '{"ok":true}' },
+          { role: "assistant", content: "Done with old turn" },
+          { role: "user", content: "Current turn" },
+          {
+            role: "assistant",
+            content: "",
+            toolCalls: [
+              { id: "call_cur_1", name: "read_file", arguments: '{"path":"c.ts"}', thoughtSignature: bigSigActive },
+              { id: "call_cur_2", name: "read_file", arguments: '{"path":"d.ts"}', thoughtSignature: bigSigActive },
+            ],
+          },
+          { role: "tool", toolCallId: "call_cur_1", toolName: "read_file", content: '{"ok":true}' },
+          { role: "tool", toolCallId: "call_cur_2", toolName: "read_file", content: '{"ok":true}' },
+        ],
+      },
+      "gemini-4-neon-xhigh",
+      true
+    )
+    const gem = JSON.parse(built.body)
+    const oldModelParts = gem.request.contents[1].parts
+    assert.equal(oldModelParts[0].thoughtSignature, "skip_thought_signature_validator")
+    assert.equal(oldModelParts[1].thoughtSignature, undefined, "Parallel old tool call must omit duplicated signature")
+
+    const activeModelParts = gem.request.contents[5].parts
+    assert.equal(activeModelParts[0].thoughtSignature, bigSigActive, "Active turn must keep verbatim signature")
+    assert.equal(activeModelParts[1].thoughtSignature, undefined, "Parallel active tool call must omit duplicated signature")
+
+    // Verify historical inline image retention in AgentSessionRunner.toCanonicalHistory
+    const dataDir = mkdtempSync(join(tmpdir(), "lg-v247-media-prune-"))
+    dirsToClean.push(dataDir)
+    const env = makeTestEnv(dataDir)
+    const db = await EngineDatabase.create(env)
+    const vault = new CryptoVault("v247-media-prune")
+    const bus = new EventBus()
+    const proxies = new ProxyManager(env, db, vault, bus)
+    const accounts = new AccountManager(db, vault, proxies)
+    const oauth = new OAuthManager(db, accounts, proxies)
+    const router = new GatewayRouter(db, accounts, proxies, oauth)
+    const sandbox = new SandboxManager(env.sandboxRoot, env.dataDir)
+    const pcBridge = new PcBridgeHub(db, bus)
+    const terminals = new TerminalManager(sandbox, pcBridge, bus)
+    const runner = new AgentSessionRunner(db, router, sandbox, pcBridge, bus, terminals)
+    try {
+      const tinyPng = "data:image/png;base64," + "x".repeat(1200)
+      const hugePng = "data:image/png;base64," + "y".repeat(400_000)
+      const msgs: any[] = [
+        {
+          id: "m1",
+          seq: 1,
+          role: "user",
+          content: "Old turn with huge PNG",
+          attachments: [
+            { id: "a1", name: "old_retina.png", mimeType: "image/png", kind: "image", size: 650_000, dataUrl: hugePng, savedPath: "temp/attachments/old_retina.png" },
+          ],
+        },
+        { id: "m2", seq: 2, role: "assistant", content: "Analyzed old PNG." },
+        {
+          id: "m3",
+          seq: 3,
+          role: "user",
+          content: "Recent turn with compact PNG",
+          attachments: [
+            { id: "a2", name: "small.png", mimeType: "image/png", kind: "image", size: 80_000, dataUrl: tinyPng, savedPath: "temp/attachments/small.png" },
+          ],
+        },
+        { id: "m4", seq: 4, role: "assistant", content: "Analyzed small PNG." },
+        {
+          id: "m5",
+          seq: 5,
+          role: "user",
+          content: "Current turn with huge PNG",
+          attachments: [
+            { id: "a3", name: "current_retina.png", mimeType: "image/png", kind: "image", size: 950_000, dataUrl: hugePng, savedPath: "temp/attachments/current_retina.png" },
+          ],
+        },
+      ]
+      const canonical = (runner as any).toCanonicalHistory(msgs)
+      // m1 (2 turns ago, 650KB > 220KB): stripped to text placeholder with savedPath
+      assert.equal(typeof canonical[0].content, "string")
+      assert.ok(String(canonical[0].content).includes("old_retina.png"))
+      assert.ok(String(canonical[0].content).includes("temp/attachments/old_retina.png"))
+      // m3 (1 turn ago, 80KB <= 220KB): kept inline!
+      assert.ok(Array.isArray(canonical[2].content))
+      assert.ok(canonical[2].content.some((p: any) => p.type === "image_url"))
+      // m5 (current turn, 950KB): ALWAYS kept inline in full!
+      assert.ok(Array.isArray(canonical[4].content))
+      assert.ok(canonical[4].content.some((p: any) => p.type === "image_url"))
+    } finally {
+      proxies.shutdown()
+      await db.close()
     }
   })
 })

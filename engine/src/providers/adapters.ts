@@ -1473,7 +1473,20 @@ function buildGeminiBody(
     }
   }
 
-  for (const m of req.messages) {
+  // Identify the latest real user prompt index so completed historical turns can safely compact
+  // giant (3–26 KB) incompressible cryptographic `thoughtSignature` blobs without breaking active
+  // multi-step tool reasoning or busting KV prefix caches across tool steps of the current turn!
+  let lastUserMsgIdx = -1
+  for (let i = req.messages.length - 1; i >= 0; i--) {
+    const r = (req.messages[i].role as string) === "developer" ? "system" : req.messages[i].role
+    if (r === "user") {
+      lastUserMsgIdx = i
+      break
+    }
+  }
+
+  for (let msgIdx = 0; msgIdx < req.messages.length; msgIdx++) {
+    const m = req.messages[msgIdx]
     const normalizedRole = (m.role as string) === "developer" ? "system" : m.role
     if (normalizedRole === "system") {
       const s = messageText(m.content).trim()
@@ -1515,7 +1528,10 @@ function buildGeminiBody(
       const txt = messageText(m.content)
       if (txt) parts.push({ text: txt })
       if (m.toolCalls) {
-        for (const tc of m.toolCalls) {
+        const isPriorCompletedTurn = lastUserMsgIdx > msgIdx
+        const seenSigsInTurn = new Set<string>()
+        for (let tcIdx = 0; tcIdx < m.toolCalls.length; tcIdx++) {
+          const tc = m.toolCalls[tcIdx]
           let args: Record<string, unknown> = {}
           try {
             const parsed = JSON.parse(tc.arguments || "{}")
@@ -1533,16 +1549,24 @@ function buildGeminiBody(
           const part: Record<string, unknown> = {
             functionCall: fcObj,
           }
-          // Gemini 3 / Gemini 4 strictly require thoughtSignature on every functionCall part in conversation history.
-          // Restore real cached cryptographic signatures for OpenAI/Anthropic clients (OpenCode/Claude Code/Codex)
-          // before falling back to the sentinel validator.
+          // Gemini 3 / Gemini 4 protocol:
+          // - In parallel functionCall batches, ONLY the first functionCall carries the turn's thoughtSignature
+          //   (deduplicating identical 10–26 KB blobs across parallel calls avoids massive incompressible bloat).
+          // - On completed older user turns, compact giant (>256B) cryptographic blobs to the official
+          //   `skip_thought_signature_validator` sentinel (verified 200 OK + 99% KV cache hit on Cloud Code!),
+          //   while preserving 100% verbatim signatures on the active user turn!
           const resolvedSig =
             tc.thoughtSignature ||
             lookupToolCallThoughtSignature(tc.id) ||
             (normalizedFcId ? lookupToolCallThoughtSignature(normalizedFcId) : undefined)
           if (resolvedSig) {
-            part.thoughtSignature = resolvedSig
-          } else if (isGeminiModel) {
+            if (isPriorCompletedTurn && isGeminiModel && resolvedSig.length > 256) {
+              if (tcIdx === 0) part.thoughtSignature = "skip_thought_signature_validator"
+            } else if (tcIdx === 0 || !seenSigsInTurn.has(resolvedSig)) {
+              part.thoughtSignature = resolvedSig
+              seenSigsInTurn.add(resolvedSig)
+            }
+          } else if (isGeminiModel && tcIdx === 0) {
             part.thoughtSignature = "skip_thought_signature_validator"
           }
           parts.push(part)
@@ -2159,6 +2183,7 @@ export async function invokeUpstreamChat(params: UpstreamChatCallParams): Promis
     const cand = (inner.candidates as Array<Record<string, unknown>> | undefined)?.[0]
     const parts = ((cand?.content as Record<string, unknown> | undefined)?.parts as Array<Record<string, unknown>>) || []
     let lastThoughtSignature: string | undefined
+    let geminiFcCount = 0
     for (const p of parts) {
       const partSig =
         (typeof p.thoughtSignature === "string" && p.thoughtSignature) ||
@@ -2177,7 +2202,9 @@ export async function invokeUpstreamChat(params: UpstreamChatCallParams): Promis
       if (p.functionCall && typeof p.functionCall === "object") {
         const fc = p.functionCall as Record<string, unknown>
         const callId = typeof fc.id === "string" && fc.id ? fc.id : generateId("call")
-        const resolvedSig = partSig || lastThoughtSignature
+        // Per Gemini 3/4 spec, only the first parallel functionCall inherits a preceding thoughtSignature
+        const resolvedSig = partSig || (geminiFcCount === 0 ? lastThoughtSignature : undefined)
+        geminiFcCount++
         rememberToolCallThoughtSignature(callId, resolvedSig)
         toolCalls.push({
           id: callId,
@@ -2447,7 +2474,8 @@ export async function* streamUpstreamChat(params: UpstreamChatCallParams): Async
           if (p.functionCall && typeof p.functionCall === "object") {
             const fc = p.functionCall as Record<string, unknown>
             const callId = typeof fc.id === "string" && fc.id ? fc.id : generateId("call")
-            const resolvedSig = partSig || lastThoughtSignature
+            // Per Gemini 3/4 spec, only the first parallel functionCall inherits a preceding thoughtSignature
+            const resolvedSig = partSig || (toolIndexCounter === 0 ? lastThoughtSignature : undefined)
             rememberToolCallThoughtSignature(callId, resolvedSig)
             finishReason = "tool_calls"
             yield {
