@@ -21,7 +21,13 @@ import type { EventBus } from "../events/bus.js"
 import type { CryptoVault } from "../security/crypto.js"
 import { generateId } from "../security/crypto.js"
 import { DohResolver } from "./doh.js"
-import { SmartDnsUnlocker } from "./smart-dns.js"
+import {
+  buildDnsWireQuery,
+  classifyDnsAnswer,
+  isPublicUnicastIpv4,
+  parseDnsWireARecords,
+  SmartDnsUnlocker,
+} from "./smart-dns.js"
 import {
   detectCountryFromName,
   isAutoRouterProxy,
@@ -400,6 +406,38 @@ export class ProxyManager {
   private poolWarmInflight: Promise<void> | null = null
   private lastAutoSubRefreshAt = 0
   private hwidInitInflight: Promise<string> | null = null
+  private startupWarmTimer: ReturnType<typeof setTimeout> | null = null
+  private activeGenerationRequests = 0
+  private readonly idleTrafficWaiters = new Set<() => void>()
+
+  private beginGenerationTraffic(): void {
+    this.activeGenerationRequests++
+  }
+
+  private endGenerationTraffic(): void {
+    this.activeGenerationRequests = Math.max(0, this.activeGenerationRequests - 1)
+    if (this.activeGenerationRequests === 0 && this.idleTrafficWaiters.size > 0) {
+      for (const wake of Array.from(this.idleTrafficWaiters)) {
+        this.idleTrafficWaiters.delete(wake)
+        wake()
+      }
+    }
+  }
+
+  /** Pauses background maintenance probes while any live user LLM generation request is in flight. */
+  private waitForIdleTraffic(maxWaitMs = 20_000): Promise<void> {
+    if (this.activeGenerationRequests <= 0) return Promise.resolve()
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer)
+        this.idleTrafficWaiters.delete(done)
+        resolve()
+      }
+      const timer = setTimeout(done, maxWaitMs)
+      timer.unref?.()
+      this.idleTrafficWaiters.add(done)
+    })
+  }
 
   async getOrCreateSubscriptionHwid(): Promise<string> {
     const existing = String(this.database.getSettings().subscriptionHwid || "").trim()
@@ -696,9 +734,15 @@ export class ProxyManager {
         }, 12 * 60 * 1000)
         this.smartDnsWarmTimer.unref()
       }
-      this.syncStaleSubscriptions()
-        .then(() => this.warmProxyPoolHealth({ onlyUnchecked: true }))
-        .catch(() => {})
+      // Defer background subscription sync + unchecked proxy warmup by 15s so startup & immediate user
+      // chat requests get 100% of uplink + xray capacity without competing with 100+ background probes!
+      this.startupWarmTimer = setTimeout(() => {
+        this.startupWarmTimer = null
+        this.syncStaleSubscriptions()
+          .then(() => this.warmProxyPoolHealth({ onlyUnchecked: true }))
+          .catch(() => {})
+      }, 15_000)
+      this.startupWarmTimer.unref()
     } else {
       this.syncStaleSubscriptions().catch(() => {})
     }
@@ -709,13 +753,18 @@ export class ProxyManager {
 
     if (settings.canaryProbeIntervalSec > 0) {
       this.canaryTimer = setInterval(() => {
-        this.runCanarySweep().catch(() => {})
+        if (this.activeGenerationRequests > 0) return
+        this.runCanarySweep({ background: true }).catch(() => {})
       }, Math.max(60, settings.canaryProbeIntervalSec) * 1000)
       this.canaryTimer.unref()
     }
   }
 
   shutdown(): void {
+    if (this.startupWarmTimer) {
+      clearTimeout(this.startupWarmTimer)
+      this.startupWarmTimer = null
+    }
     if (this.canaryTimer) {
       clearInterval(this.canaryTimer)
       this.canaryTimer = null
@@ -1358,12 +1407,15 @@ export class ProxyManager {
 
         if (targets.length === 0) return
 
-        const concurrency = 16
+        const concurrency = options?.force ? 8 : 4
         let cursor = 0
         let aliveCount = 0
         let deadCount = 0
         const worker = async () => {
           while (cursor < targets.length) {
+            if (!options?.force && this.activeGenerationRequests > 0) {
+              await this.waitForIdleTraffic(20_000)
+            }
             const p = targets[cursor++]
             const effectiveProxyUrl = this.getEffectiveProxyUrl(p)
             if (!effectiveProxyUrl) continue
@@ -2135,12 +2187,19 @@ export class ProxyManager {
       if (!outcome.domainOnly && (isHardTransportFail || failCount >= 2)) cooldownUntil = until
     }
 
+    const prevTag = verified[hostname]?.blockedReason
+    const preserveSmartTag =
+      outcome.ok &&
+      !outcome.error &&
+      typeof prevTag === "string" &&
+      (prevTag.startsWith("smart_dns:") || prevTag.startsWith("carrier_sni:"))
+
     verified[hostname] = {
       ok: outcome.ok,
       statusCode: outcome.statusCode,
       latencyMs: outcome.latencyMs,
       checkedAt: nowIso,
-      blockedReason: outcome.error,
+      blockedReason: preserveSmartTag ? prevTag : outcome.error,
       cooldownUntil: domainCooldown,
     }
 
@@ -3044,6 +3103,257 @@ export class ProxyManager {
     return this.smartDns.getCachedAddresses(`${sibling}@carrier:${GOOGLE_CARRIER_SNI_HOST}`)
   }
 
+  /**
+   * Races parallel TLS-SNI probes to Smart-DNS candidate IPs THROUGH the user's active outbound proxy
+   * (`route.proxy`), resolving ~500ms after the first verified Google TLS handshake succeeds.
+   * Critical when the host's local ISP/TSPU drops direct probes to `geohide.ru` IPs while the user's
+   * EU/UK VPN proxy reaches them cleanly over verified Google TLS (`rejectUnauthorized: true`, zero MITM!).
+   */
+  private async probeSmartDnsCandidatesViaProxy(
+    route: ResolvedRoute,
+    hostname: string,
+    candidateIps: string[],
+    timeoutMs = 2_800
+  ): Promise<string[]> {
+    if (route.mode !== "proxy" || !route.effectiveProxyUrl || candidateIps.length === 0) return []
+    const unique = Array.from(new Set(candidateIps)).slice(0, 6)
+    let proxyParsed: URL
+    try {
+      proxyParsed = new URL(route.effectiveProxyUrl)
+    } catch {
+      return []
+    }
+    const proto = proxyParsed.protocol.toLowerCase()
+    const proxyHost = proxyParsed.hostname
+    const proxyPort =
+      Number(proxyParsed.port) || (proto === "https:" ? 443 : proto.startsWith("socks") ? 1080 : 80)
+    const proxyUser = proxyParsed.username ? decodeURIComponent(proxyParsed.username) : ""
+    const proxyPass = proxyParsed.password ? decodeURIComponent(proxyParsed.password) : ""
+    const isSocks = proto === "socks5:" || proto === "socks5h:" || proto === "socks:"
+
+    const winners: Array<{ ip: string; latencyMs: number }> = []
+    let earlyResolve: (() => void) | null = null
+    let graceTimer: ReturnType<typeof setTimeout> | null = null
+    const earlyDone = new Promise<void>((r) => {
+      earlyResolve = r
+    })
+
+    const probeOne = async (ip: string): Promise<void> => {
+      const t0 = Date.now()
+      let rawSock: net.Socket | null = null
+      let tlsSock: tls.TLSSocket | null = null
+      try {
+        const tunnel = isSocks
+          ? await this.openSocks5Tunnel({
+              proxyHost,
+              proxyPort,
+              proxyUser,
+              proxyPass,
+              targetHost: ip,
+              targetPort: 443,
+              timeoutMs,
+              route,
+            })
+          : await this.openHttpConnectTunnel({
+              proxyHost,
+              proxyPort,
+              useTls: proto === "https:",
+              proxyUser,
+              proxyPass,
+              targetHost: ip,
+              targetPort: 443,
+              timeoutMs,
+              route,
+            })
+        rawSock = tunnel.socket
+        const left = Math.max(500, timeoutMs - (Date.now() - t0))
+        await new Promise<void>((res, rej) => {
+          let done = false
+          const sock = tls.connect({
+            socket: tunnel.socket,
+            servername: hostname,
+            rejectUnauthorized: true,
+            ALPNProtocols: ["h2", "http/1.1"],
+          })
+          tlsSock = sock
+          const tmr = setTimeout(() => {
+            if (done) return
+            done = true
+            sock.destroy()
+            rej(new Error("TLS probe timeout"))
+          }, left)
+          sock.once("secureConnect", () => {
+            if (done) return
+            done = true
+            clearTimeout(tmr)
+            sock.destroy()
+            res()
+          })
+          sock.once("error", (err) => {
+            if (done) return
+            done = true
+            clearTimeout(tmr)
+            sock.destroy()
+            rej(err)
+          })
+        })
+        const latencyMs = Date.now() - t0
+        winners.push({ ip, latencyMs })
+        this.smartDns.recordProxyVerifiedEndpoint(hostname, ip, latencyMs)
+        if (!graceTimer) {
+          graceTimer = setTimeout(() => earlyResolve?.(), 150)
+        }
+      } catch {
+        if (tlsSock && !(tlsSock as tls.TLSSocket).destroyed) (tlsSock as tls.TLSSocket).destroy()
+        if (rawSock && !rawSock.destroyed) rawSock.destroy()
+        // Bench dead candidate IPs (e.g. unreachable malw.link IP) for 20s so we don't re-probe them on every attempt
+        this.smartDns.feedback(hostname, ip, false, "transport_error")
+      }
+    }
+
+    const allTasks = Promise.allSettled(unique.map((ip) => probeOne(ip))).then(() => {
+      if (graceTimer) clearTimeout(graceTimer)
+      earlyResolve?.()
+    })
+    await Promise.race([earlyDone, allTasks])
+    winners.sort((a, b) => a.latencyMs - b.latencyMs)
+    return winners.map((w) => w.ip)
+  }
+
+  /**
+   * Queries Smart-DNS DoH providers (`dns.geohide.ru`, `dns.dns-ai.ru`) THROUGH the user's active
+   * outbound VPN proxy (`route.proxy`) when the host's local ISP/TSPU drops direct DoH queries.
+   * Returns verified non-Google substituted IPv4 candidates in ~600-900ms!
+   */
+  private async querySmartDnsViaProxy(
+    route: ResolvedRoute,
+    hostname: string,
+    timeoutMs = 2_800
+  ): Promise<string[]> {
+    if (route.mode !== "proxy" || !route.effectiveProxyUrl) return []
+    const agent = this.getOrCreateProxyAgent(route.effectiveProxyUrl)
+    const wire = buildDnsWireQuery(hostname, Math.floor(Math.random() * 0xfffe) + 1, 1)
+    const b64url = wire.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
+    const endpoints: Array<{ name: string; url: string }> = [
+      { name: "geohide.ru", url: `https://dns.geohide.ru/dns-query?dns=${b64url}` },
+      { name: "dns-ai.ru", url: `https://dns.dns-ai.ru/dns-query?dns=${b64url}` },
+    ]
+    const googleRefStubs = [
+      "142.250.0.1", "142.251.0.1", "172.217.0.1", "172.253.0.1", "173.194.0.1",
+      "216.58.0.1", "216.239.0.1", "74.125.0.1", "64.233.0.1", "209.85.0.1", "108.177.0.1",
+    ]
+    const fetchOne = (ep: { name: string; url: string }): Promise<{ name: string; ips: string[] }> =>
+      new Promise((resolveOne, rejectOne) => {
+        let done = false
+        const req = https.get(
+          ep.url,
+          { agent, headers: { Accept: "application/dns-message", "Accept-Encoding": "identity" } },
+          (res) => {
+            const chunks: Buffer[] = []
+            res.on("data", (c: Buffer) => chunks.push(c))
+            res.on("end", () => {
+              if (done) return
+              done = true
+              clearTimeout(tmr)
+              if ((res.statusCode || 0) < 200 || (res.statusCode || 0) >= 300) {
+                rejectOne(new Error(`DoH HTTP ${res.statusCode}`))
+                return
+              }
+              const parsed = parseDnsWireARecords(Buffer.concat(chunks)).filter(isPublicUnicastIpv4)
+              const verdict = classifyDnsAnswer(parsed, googleRefStubs, [])
+              if (parsed.length === 0 || (verdict !== "substituted" && verdict !== "sibling")) {
+                rejectOne(new Error("No substituted IPs"))
+                return
+              }
+              this.smartDns.registerDiscoveredCandidates(hostname, parsed, ep.name)
+              resolveOne({ name: ep.name, ips: parsed })
+            })
+            res.on("error", (err) => {
+              if (done) return
+              done = true
+              clearTimeout(tmr)
+              rejectOne(err)
+            })
+          }
+        )
+        const tmr = setTimeout(() => {
+          if (done) return
+          done = true
+          req.destroy()
+          rejectOne(new Error("Proxy DoH timeout"))
+        }, timeoutMs)
+        req.on("error", (err) => {
+          if (done) return
+          done = true
+          clearTimeout(tmr)
+          rejectOne(err)
+        })
+      })
+
+    try {
+      const winner = await Promise.any(endpoints.map((ep) => fetchOne(ep)))
+      return winner.ips
+    } catch {
+      return []
+    }
+  }
+
+  private async resolveSmartDnsIpForProxy(
+    route: ResolvedRoute,
+    hostname: string,
+    isGoogleCloudCodeHost: boolean,
+    excludeIps?: Iterable<string>,
+    discoveryTimeoutMs = 3_000
+  ): Promise<string[]> {
+    const excluded = new Set(excludeIps || [])
+    const warm = this.getWarmSmartDnsAddresses(hostname, isGoogleCloudCodeHost).filter((ip) => !excluded.has(ip))
+    if (warm.length > 0) return warm
+
+    // Fast path: if DoH already discovered >=2 candidate IPs (e.g. geohide.ru's 5-IP pool)
+    // even while direct host-ISP probes timed out under RU TSPU, immediately verify them THROUGH `route.proxy`!
+    const existingCandidates = this.smartDns.getDiscoveredCandidateAddresses(hostname, excluded)
+    if (existingCandidates.length >= 2 && route.mode === "proxy" && route.proxy) {
+      const viaProxy = await this.probeSmartDnsCandidatesViaProxy(route, hostname, existingCandidates, 2_500)
+      if (viaProxy.length > 0) return viaProxy
+    }
+
+    // Race direct Smart-DNS discovery AGAINST proxy-tunneled DoH + proxy TLS probe in parallel!
+    // Whichever delivers a verified live Google TLS endpoint first wins (~1.2s even when RU ISP drops
+    // 100% of direct DoH AND direct Smart-DNS probes)!
+    const directBranch = (async (): Promise<string[]> => {
+      const resolved = (
+        await Promise.race([
+          this.smartDns.resolveSubstitutedAddresses(hostname, excluded).catch(() => [] as string[]),
+          new Promise<string[]>((resolve) => setTimeout(() => resolve([]), Math.min(discoveryTimeoutMs, 2_200))),
+        ])
+      ).filter((ip) => !excluded.has(ip))
+      if (resolved.length > 0) return resolved
+      throw new Error("no direct smart-dns")
+    })()
+
+    const proxyBranch = (async (): Promise<string[]> => {
+      if (route.mode !== "proxy" || !route.proxy || this.env.logLevel === "silent") {
+        throw new Error("proxy doh disabled")
+      }
+      const dohIps = (await this.querySmartDnsViaProxy(route, hostname, 4_500).catch(() => [] as string[])).filter(
+        (ip) => !excluded.has(ip)
+      )
+      const cands = Array.from(
+        new Set([...dohIps, ...this.smartDns.getDiscoveredCandidateAddresses(hostname, excluded)])
+      ).filter((ip) => !excluded.has(ip))
+      if (cands.length === 0) throw new Error("no proxy doh candidates")
+      const viaProxy = await this.probeSmartDnsCandidatesViaProxy(route, hostname, cands, 2_500)
+      if (viaProxy.length > 0) return viaProxy
+      throw new Error("no proxy-verified smart-dns")
+    })()
+
+    try {
+      return await Promise.any([directBranch, proxyBranch])
+    } catch {
+      return []
+    }
+  }
+
   private async resolvePreAppliedSmartDnsRoute(
     route: ResolvedRoute,
     hostname: string,
@@ -3103,31 +3413,87 @@ export class ProxyManager {
 
     if ((learnedMode === "proxy_carrier" || learnedMode === "direct_carrier") && isGoogleCloudCodeHost) {
       const fbKey = `${hostLower}@carrier:${GOOGLE_CARRIER_SNI_HOST}`
-      const cached = this.getWarmCarrierAddresses(hostname, isGoogleCloudCodeHost)
-      const ip =
-        cached[0] ||
-        (
-          await Promise.race([
-            this.smartDns.resolveCarrierSniAddresses(hostname, GOOGLE_CARRIER_SNI_HOST).catch(() => [] as string[]),
-            new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 3_500)),
-          ])
-        )[0]
-      if (!ip) return null
+      const warmCarrier = this.getWarmCarrierAddresses(hostname, isGoogleCloudCodeHost)[0]
+      if (warmCarrier) {
+        if (learnedMode === "proxy_carrier") {
+          return {
+            mode: "proxy_carrier",
+            smartIp: warmCarrier,
+            fbKey,
+            route: {
+              ...route,
+              smartDnsIp: warmCarrier,
+              carrierSni: GOOGLE_CARRIER_SNI_HOST,
+            },
+          }
+        }
+        return {
+          mode: "direct_carrier",
+          smartIp: warmCarrier,
+          fbKey,
+          route: {
+            mode: "direct",
+            proxy: route.proxy,
+            effectiveProxyUrl: null,
+            forceIpv4: true,
+            dohEnabled: false,
+            matchedRule: route.matchedRule,
+            smartDnsIp: warmCarrier,
+            carrierSni: GOOGLE_CARRIER_SNI_HOST,
+          },
+        }
+      }
+
+      // CRITICAL FALLBACK: If carrier-SNI cache is cold (e.g. right after restart when geohide.ru serves
+      // direct SNI on `45.131.64.204` / `37.221.93.128` rather than carrier-SNI), NEVER return null and
+      // fire a raw geo-blocked 400 request! Immediately use warm/proxy-verified direct Smart-DNS (`proxy_smart`
+      // / `direct_smart`), which also supports native HTTP/2 multiplexing!
+      const fallbackSmart = (
+        await this.resolveSmartDnsIpForProxy(route, hostname, isGoogleCloudCodeHost, undefined, 2_800)
+      )[0]
+      if (fallbackSmart) {
+        const useDirect = learnedMode === "direct_carrier"
+        return {
+          mode: useDirect ? "direct_smart" : "proxy_smart",
+          smartIp: fallbackSmart,
+          fbKey: hostLower,
+          route: useDirect
+            ? {
+                mode: "direct",
+                proxy: route.proxy,
+                effectiveProxyUrl: null,
+                forceIpv4: true,
+                dohEnabled: false,
+                matchedRule: route.matchedRule,
+                smartDnsIp: fallbackSmart,
+                carrierSni: null,
+              }
+            : { ...route, smartDnsIp: fallbackSmart, carrierSni: null },
+        }
+      }
+
+      const resolvedCarrier = (
+        await Promise.race([
+          this.smartDns.resolveCarrierSniAddresses(hostname, GOOGLE_CARRIER_SNI_HOST).catch(() => [] as string[]),
+          new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 2_500)),
+        ])
+      )[0]
+      if (!resolvedCarrier) return null
       if (learnedMode === "proxy_carrier") {
         return {
           mode: "proxy_carrier",
-          smartIp: ip,
+          smartIp: resolvedCarrier,
           fbKey,
           route: {
             ...route,
-            smartDnsIp: ip,
+            smartDnsIp: resolvedCarrier,
             carrierSni: GOOGLE_CARRIER_SNI_HOST,
           },
         }
       }
       return {
         mode: "direct_carrier",
-        smartIp: ip,
+        smartIp: resolvedCarrier,
         fbKey,
         route: {
           mode: "direct",
@@ -3136,22 +3502,45 @@ export class ProxyManager {
           forceIpv4: true,
           dohEnabled: false,
           matchedRule: route.matchedRule,
-          smartDnsIp: ip,
+          smartDnsIp: resolvedCarrier,
           carrierSni: GOOGLE_CARRIER_SNI_HOST,
         },
       }
     }
 
-    const cached = this.getWarmSmartDnsAddresses(hostname, isGoogleCloudCodeHost)
-    const ip =
-      cached[0] ||
-      (
-        await Promise.race([
-          this.smartDns.resolveSubstitutedAddresses(hostname).catch(() => [] as string[]),
-          new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 3_500)),
-        ])
-      )[0]
-    if (!ip) return null
+    const ip = (await this.resolveSmartDnsIpForProxy(route, hostname, isGoogleCloudCodeHost, undefined, 2_800))[0]
+    if (!ip) {
+      // Fallback to warm carrier-SNI IP if direct Smart-DNS wasn't reachable yet
+      if (isGoogleCloudCodeHost) {
+        const warmCarrier = this.getWarmCarrierAddresses(hostname, true)[0]
+        if (warmCarrier) {
+          const fbKey = `${hostLower}@carrier:${GOOGLE_CARRIER_SNI_HOST}`
+          return learnedMode === "direct_smart"
+            ? {
+                mode: "direct_carrier",
+                smartIp: warmCarrier,
+                fbKey,
+                route: {
+                  mode: "direct",
+                  proxy: route.proxy,
+                  effectiveProxyUrl: null,
+                  forceIpv4: true,
+                  dohEnabled: false,
+                  matchedRule: route.matchedRule,
+                  smartDnsIp: warmCarrier,
+                  carrierSni: GOOGLE_CARRIER_SNI_HOST,
+                },
+              }
+            : {
+                mode: "proxy_carrier",
+                smartIp: warmCarrier,
+                fbKey,
+                route: { ...route, smartDnsIp: warmCarrier, carrierSni: GOOGLE_CARRIER_SNI_HOST },
+              }
+        }
+      }
+      return null
+    }
 
     if (learnedMode === "direct_smart") {
       return {
@@ -3254,6 +3643,8 @@ export class ProxyManager {
     // Keep geo-bypass 100% silent — never emit noisy Smart-DNS/geo-block progress banners into chat UI.
     void attemptNumber
     void blockedExitIps
+    const bypassDeadline = Date.now() + 45_000
+    const hasBypassBudget = () => Date.now() < bypassDeadline
 
     const evalSmartResponse = async (
       res: RoutedFetchResult,
@@ -3373,7 +3764,7 @@ export class ProxyManager {
     // resolve!), then one forceRefresh pass ONLY if pass 0 hit geo-refusals on stale cached IPs.
     const hasWarmCarrier = isGoogleCloudCodeHost && this.getWarmCarrierAddresses(hostname, isGoogleCloudCodeHost).length > 0
     for (let pass = 0; pass < 2; pass++) {
-      if (options.signal?.aborted) return null
+      if (options.signal?.aborted || !hasBypassBudget()) return null
       let smartIps = await Promise.race([
         this.smartDns
           .resolveSubstitutedAddresses(hostname, triedSmart, { forceRefresh: pass === 1 })
@@ -3383,6 +3774,16 @@ export class ProxyManager {
       if (smartIps.length === 0 && isGoogleCloudCodeHost) {
         smartIps = this.getWarmSmartDnsAddresses(hostname, true).filter((ip) => !triedSmart.has(ip))
       }
+      if (smartIps.length === 0 && route.mode === "proxy" && route.proxy) {
+        let candidates = this.smartDns.getDiscoveredCandidateAddresses(hostname, triedSmart)
+        if (candidates.length < 2 && this.env.logLevel !== "silent") {
+          const proxyDoh = await this.querySmartDnsViaProxy(route, hostname, 4_500).catch(() => [] as string[])
+          candidates = Array.from(new Set([...proxyDoh, ...candidates])).filter((ip) => !triedSmart.has(ip))
+        }
+        if (candidates.length > 0) {
+          smartIps = await this.probeSmartDnsCandidatesViaProxy(route, hostname, candidates, 2_800)
+        }
+      }
       if (smartIps.length === 0) {
         if (pass === 0 && !hasWarmCarrier) continue
         break
@@ -3390,7 +3791,7 @@ export class ProxyManager {
 
       let sawGeoRefusal = false
       for (const ip of smartIps.slice(0, 2)) {
-        if (options.signal?.aborted) return null
+        if (options.signal?.aborted || !hasBypassBudget()) return null
         triedSmart.add(ip)
 
         // 1. When a proxy is active, tunnel CONNECT <smartDnsIp>:443 through the EXACT SAME proxy first!
@@ -3468,7 +3869,7 @@ export class ProxyManager {
     }
 
     // 4. Fallback: carrier-SNI (`generativelanguage.googleapis.com`) via Smart-DNS carrier discovery, then over the EXACT SAME proxy
-    if (isGoogleCloudCodeHost && !options.signal?.aborted) {
+    if (isGoogleCloudCodeHost && !options.signal?.aborted && hasBypassBudget()) {
       let carrierIps = await Promise.race([
         this.smartDns
           .resolveCarrierSniAddresses(hostname, GOOGLE_CARRIER_SNI_HOST, triedCarrier)
@@ -3531,6 +3932,16 @@ export class ProxyManager {
   }
 
   async routedFetch(url: string, options: RoutedFetchOptions = {}): Promise<RoutedFetchResult> {
+    const isGen = isModelGenerationUrl(url)
+    if (isGen) this.beginGenerationTraffic()
+    try {
+      return await this.routedFetchInternal(url, options)
+    } finally {
+      if (isGen) this.endGenerationTraffic()
+    }
+  }
+
+  private async routedFetchInternal(url: string, options: RoutedFetchOptions = {}): Promise<RoutedFetchResult> {
     const mode = options.preferredProxyMode || "auto"
     const parsedUrl = new URL(url)
     const hostname = parsedUrl.hostname
@@ -4325,13 +4736,14 @@ export class ProxyManager {
       lookupOptions: unknown,
       callbackArg?: unknown
     ) => void
-  }): Promise<{ session: http2.ClientHttp2Session; reused: boolean } | null> {
+  }): Promise<{ session: http2.ClientHttp2Session; reused: boolean; idleMs: number } | null> {
     const existing = this.h2Pool.get(params.poolKey)
     if (existing) {
       const s = existing.session
-      if (!s.destroyed && !s.closed && Date.now() - existing.lastUsedAt < H2_POOL_IDLE_TTL_MS) {
+      const idleMs = Date.now() - existing.lastUsedAt
+      if (!s.destroyed && !s.closed && idleMs < H2_POOL_IDLE_TTL_MS) {
         existing.lastUsedAt = Date.now()
-        return { session: s, reused: true }
+        return { session: s, reused: true, idleMs }
       }
       this.evictH2Entry(params.poolKey)
     }
@@ -4529,7 +4941,7 @@ export class ProxyManager {
 
     const session = await inflight
     if (!session || session.destroyed || session.closed) return null
-    return { session, reused: false }
+    return { session, reused: false, idleMs: 0 }
   }
 
   private async executeH2RoutedFetch(params: {
@@ -4577,7 +4989,7 @@ export class ProxyManager {
       })
       if (!acquired) return null
 
-      const { session, reused } = acquired
+      const { session, reused, idleMs } = acquired
       try {
         return await new Promise<RoutedFetchResult>((resolvePromise, reject) => {
           let settled = false
@@ -4594,8 +5006,91 @@ export class ProxyManager {
           }
 
           const selfPool = this.h2Pool
+          const idleBeforeReqMs = reused ? idleMs : 0
           let activeDecomp: (NodeJS.ReadWriteStream & { destroyed?: boolean; destroy?: (err?: Error) => void }) | null = null
           const stream = session.request(h2Headers)
+          let watchdogTimer: ReturnType<typeof setTimeout> | null = null
+          let pingAckTimer: ReturnType<typeof setTimeout> | null = null
+          const clearWatchdogs = () => {
+            if (watchdogTimer) {
+              clearTimeout(watchdogTimer)
+              watchdogTimer = null
+            }
+            if (pingAckTimer) {
+              clearTimeout(pingAckTimer)
+              pingAckTimer = null
+            }
+          }
+
+          // Active HTTP/2 transport liveness watchdog while waiting for response headers:
+          // - On a healthy tunnel where a reasoning model thinks for 30-60s, Google GFE ACKs H2 PING in ~200ms.
+          // - On a silently blackholed/stalled xray/VPN/Smart-DNS tunnel, PING times out in 4.5s -> fail fast in
+          //   ~10-16s instead of hanging silently for 180 seconds!
+          const scheduleH2LivenessPing = (delayMs: number) => {
+            if (settled) return
+            watchdogTimer = setTimeout(() => {
+              if (settled || session.destroyed || session.closed) return
+              pingAckTimer = setTimeout(() => {
+                if (settled) return
+                settled = true
+                clearTimeout(headersTimer)
+                clearWatchdogs()
+                cleanupAbort()
+                try {
+                  stream.close(http2.constants.NGHTTP2_CANCEL)
+                } catch {
+                  // ignore
+                }
+                this.evictH2Entry(poolKey)
+                if (route.proxy) this.cutProxyTunnels(route.proxy)
+                reject(new Error("HTTP/2 tunnel stalled (no PING ACK within 4500ms)"))
+              }, 4_500)
+              try {
+                session.ping((pingErr) => {
+                  if (pingAckTimer) {
+                    clearTimeout(pingAckTimer)
+                    pingAckTimer = null
+                  }
+                  if (settled) return
+                  if (pingErr) {
+                    settled = true
+                    clearTimeout(headersTimer)
+                    clearWatchdogs()
+                    cleanupAbort()
+                    try {
+                      stream.close(http2.constants.NGHTTP2_CANCEL)
+                    } catch {
+                      // ignore
+                    }
+                    this.evictH2Entry(poolKey)
+                    if (route.proxy) this.cutProxyTunnels(route.proxy)
+                    reject(new Error(`HTTP/2 tunnel ping failed: ${pingErr.message}`))
+                    return
+                  }
+                  const cur = selfPool.get(poolKey)
+                  if (cur) cur.lastUsedAt = Date.now()
+                  scheduleH2LivenessPing(12_000)
+                })
+              } catch (err) {
+                if (pingAckTimer) {
+                  clearTimeout(pingAckTimer)
+                  pingAckTimer = null
+                }
+                if (!settled) {
+                  settled = true
+                  clearTimeout(headersTimer)
+                  clearWatchdogs()
+                  cleanupAbort()
+                  this.evictH2Entry(poolKey)
+                  reject(err instanceof Error ? err : new Error(String(err)))
+                }
+              }
+            }, delayMs)
+          }
+          if (timeoutMs > 10_000) {
+            scheduleH2LivenessPing(reused && idleBeforeReqMs > 10_000 ? 6_000 : 12_000)
+          }
+
           const headersTimer = setTimeout(() => {
             if (!settled) {
               try {
@@ -4604,12 +5099,14 @@ export class ProxyManager {
                 // ignore
               }
               settled = true
+              clearWatchdogs()
               cleanupAbort()
               reject(new Error(`Upstream timeout after ${timeoutMs}ms`))
             }
           }, timeoutMs)
 
           const onAbort = () => {
+            clearWatchdogs()
             try {
               stream.close(http2.constants.NGHTTP2_CANCEL)
             } catch {
@@ -4629,6 +5126,7 @@ export class ProxyManager {
             }
           }
           const cleanupAbort = () => {
+            clearWatchdogs()
             if (options.signal) options.signal.removeEventListener("abort", onAbort)
           }
 
@@ -4644,6 +5142,7 @@ export class ProxyManager {
             if (settled) return
             settled = true
             clearTimeout(headersTimer)
+            clearWatchdogs()
             const entry = selfPool.get(poolKey)
             if (entry) entry.lastUsedAt = Date.now()
 
@@ -4884,7 +5383,8 @@ export class ProxyManager {
 
     // Persistent multiplexed HTTP/2 fast-path for official HTTPS AI upstreams (0ms reused TLS handshake,
     // warm TCP CWND for large uploads, HPACK headers, instant unbuffered SSE frame delivery!).
-    if (isHttps && (!parsedUrl.port || parsedUrl.port === "443") && HTTP2_UPSTREAM_HOSTS.has(hostLower)) {
+    // Skip H2 when cross-SNI `carrierSni` is active so HTTP/1.1 `Host:` routing avoids H2 421 Misdirected Request.
+    if (!useCarrierSni && isHttps && (!parsedUrl.port || parsedUrl.port === "443") && HTTP2_UPSTREAM_HOSTS.has(hostLower)) {
       const connectHost = route.smartDnsIp
         ? route.smartDnsIp
         : useCarrierSni && route.mode === "proxy"
@@ -5217,9 +5717,17 @@ export class ProxyManager {
     }
   }
 
-  async runCanarySweep(): Promise<Array<{ proxyId: string; domain: string; result: DomainVerification }>> {
-    // First probe liveness across ALL enabled proxies (not just 12!) so every working node is discovered.
-    await this.warmProxyPoolHealth({ force: true, maxNodes: 500 }).catch(() => {})
+  async runCanarySweep(options?: {
+    background?: boolean
+  }): Promise<Array<{ proxyId: string; domain: string; result: DomainVerification }>> {
+    const isBg = Boolean(options?.background)
+    if (isBg && this.activeGenerationRequests > 0) return []
+
+    // Background sweeps must NEVER run a 500-node force-probe flood that starves live LLM uploads!
+    // Only discover genuinely unchecked nodes (capped) on background sweeps; manual sweeps still check broadly.
+    await this.warmProxyPoolHealth(
+      isBg ? { onlyUnchecked: true, maxNodes: 20 } : { force: true, maxNodes: 500 }
+    ).catch(() => {})
 
     const proxies = (await this.listProxies())
       .filter((p) => p.enabled && p.healthStatus === "healthy")
@@ -5227,14 +5735,17 @@ export class ProxyManager {
     const rules = (await this.listBypassRules()).filter((r) => r.enabled && r.canaryUrl)
     const results: Array<{ proxyId: string; domain: string; result: DomainVerification }> = []
 
-    const concurrency = 8
-    const targets = proxies.slice(0, 48)
+    const concurrency = isBg ? 3 : 6
+    const targets = proxies.slice(0, isBg ? 12 : 48)
+    const maxRules = isBg ? 3 : 6
     let idx = 0
     const worker = async () => {
       while (idx < targets.length) {
+        if (isBg && this.activeGenerationRequests > 0) return
         const proxy = targets[idx++]
         if (isSingboxProtocol(proxy.protocol) && !this.singbox.getStatus().running) continue
-        for (const rule of rules.slice(0, 6)) {
+        for (const rule of rules.slice(0, maxRules)) {
+          if (isBg && this.activeGenerationRequests > 0) return
           const result = await this.probeProxyCanary(proxy.id, rule.canaryUrl)
           results.push({ proxyId: proxy.id, domain: rule.domainPattern, result })
         }

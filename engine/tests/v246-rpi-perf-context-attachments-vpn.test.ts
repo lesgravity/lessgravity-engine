@@ -653,4 +653,96 @@ describe("v2.46: Context 1M threshold, >512KB temp attachments, VPN sticky reset
       await db.close()
     }
   })
+
+  it("8. Falls back from cold proxy_carrier to warm proxy_smart, preserves smart_dns tags across canary probes, and pauses background canary sweeps during active LLM traffic", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "lg-v247-coldsmart-"))
+    dirsToClean.push(dataDir)
+    const env = makeTestEnv(dataDir)
+    const db = await EngineDatabase.create(env)
+    const vault = new CryptoVault(env.encryptionSecret)
+    const bus = new EventBus()
+    const proxies = new ProxyManager(env, db, vault, bus)
+    await db.updateSettings({ autoProxyEnabled: true, smartDnsBypassEnabled: true })
+
+    try {
+      const eeProxy = await proxies.addProxy({
+        name: "🇪🇪 Dino VPN | Эстония",
+        uri: "http://127.0.0.1:29988",
+        country: "EE",
+      })
+      await db.execute("UPDATE proxies SET health_status = 'healthy', latency_ms = 120 WHERE id = ?", [eeProxy.id])
+      // Persist legacy `smart_dns:proxy_carrier` tag
+      await proxies.markProxyProven(eeProxy.id, "daily-cloudcode-pa.googleapis.com", 250, {
+        smartDnsBypass: "proxy_carrier",
+      })
+
+      // Seed warm direct Smart-DNS IP (like geohide.ru 45.131.64.204) while carrier-SNI cache is EMPTY!
+      const host = "daily-cloudcode-pa.googleapis.com"
+      ;(proxies as any).smartDns.hostEndpoints.set(
+        host,
+        new Map([
+          [
+            "45.131.64.204",
+            {
+              ip: "45.131.64.204",
+              provider: "geohide.ru",
+              checkedAt: Date.now(),
+              latencyMs: 180,
+              reachable: true,
+              refused: false,
+              proven: true,
+              directAnswer: true,
+            },
+          ],
+        ])
+      )
+
+      const freshProxy = (await proxies.getProxyById(eeProxy.id))!
+      const pre = await (proxies as any).resolvePreAppliedSmartDnsRoute(
+        {
+          mode: "proxy",
+          proxy: freshProxy,
+          effectiveProxyUrl: "http://127.0.0.1:29988",
+          forceIpv4: false,
+          dohEnabled: false,
+          matchedRule: null,
+        },
+        host,
+        true
+      )
+      assert.ok(pre, "Must NOT return null and trigger a raw 400 geo-block when warm direct Smart-DNS IP exists!")
+      assert.equal(pre.mode, "proxy_smart")
+      assert.equal(pre.smartIp, "45.131.64.204")
+      assert.equal(pre.route.carrierSni, null)
+
+      // 2) Background probe outcome `ok: true` MUST preserve `smart_dns:*` tag!
+      await proxies.recordProxyOutcome(eeProxy.id, host, {
+        ok: true,
+        statusCode: 200,
+        latencyMs: 90,
+        domainOnly: true,
+      })
+      const afterProbe = (await proxies.getProxyById(eeProxy.id))!
+      assert.equal(afterProbe.verifiedDomains[host]?.blockedReason, "smart_dns:proxy_carrier")
+
+      // 3) Background canary sweep MUST immediately yield when a user LLM request is active!
+      ;(proxies as any).beginGenerationTraffic()
+      const bgSweep = await proxies.runCanarySweep({ background: true })
+      assert.deepEqual(bgSweep, [])
+      ;(proxies as any).endGenerationTraffic()
+
+      // 4) SmartDnsUnlocker preserves discovered candidates even when direct host-ISP probe fails,
+      //    and promotes proxy-verified endpoints immediately into cached routes for both Cloud Code hosts!
+      const dns2 = new SmartDnsUnlocker()
+      ;(dns2 as any).recordDiscoveredCandidates(host, ["45.131.64.204", "37.221.93.128"], "geohide.ru")
+      assert.deepEqual(dns2.getDiscoveredCandidateAddresses(host), ["45.131.64.204", "37.221.93.128"])
+      assert.deepEqual(dns2.getCachedAddresses(host), [])
+      dns2.recordProxyVerifiedEndpoint(host, "37.221.93.128", 497)
+      assert.deepEqual(dns2.getCachedAddresses(host), ["37.221.93.128"])
+      assert.deepEqual(dns2.getCachedAddresses("cloudcode-pa.googleapis.com"), ["37.221.93.128"])
+    } finally {
+      proxies.shutdown()
+      await db.close()
+    }
+  })
 })

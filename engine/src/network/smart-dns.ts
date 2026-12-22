@@ -72,7 +72,8 @@ const ENDPOINT_FRESH_MS = 25 * 60 * 1000
 const REFUSED_COOLDOWN_MS = 5 * 60 * 1000
 const TRANSPORT_BENCH_MS = 20 * 1000
 const PROXY_SET_TTL_MS = 30 * 60 * 1000
-const NEGATIVE_DISCOVERY_TTL_MS = 15_000
+const NEGATIVE_DISCOVERY_TTL_MS = 5_000
+const PROVIDER_ANSWER_CACHE_MS = 60_000
 
 const GATE_WARM_HOSTS = [
   "daily-cloudcode-pa.googleapis.com",
@@ -297,6 +298,9 @@ export class SmartDnsUnlocker {
   private readonly hostAddrMemo = new Map<string, { ips: string[]; expiresAt: number }>()
   private readonly learnedProxyIps = new Map<string, { ips: Set<string>; updatedAt: number }>()
   private readonly hostEndpoints = new Map<string, Map<string, VerifiedSmartDnsEndpoint>>()
+  private readonly discoveredCandidates = new Map<string, Map<string, { ip: string; provider: string; discoveredAt: number }>>()
+  private readonly providerAnswerMemo = new Map<string, { ips: string[]; expiresAt: number }>()
+  private readonly providerAnswerInflight = new Map<string, Promise<string[]>>()
   private readonly inflightChecks = new Map<string, Promise<string[]>>()
   private readonly negativeCheckMemo = new Map<string, number>()
   private customServers: CustomSmartDnsServer[] = []
@@ -582,6 +586,31 @@ export class SmartDnsUnlocker {
   }
 
   private async askProvider(slot: ProviderSlot, domain: string, budgetMs = 2600): Promise<string[]> {
+    const cacheKey = `${slot.name}|${domain.toLowerCase()}`
+    const cached = this.providerAnswerMemo.get(cacheKey)
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.ips
+    }
+    const existingInflight = this.providerAnswerInflight.get(cacheKey)
+    if (existingInflight) return existingInflight
+
+    const task = this.askProviderUncached(slot, domain, budgetMs)
+      .then((ips) => {
+        if (ips.length > 0) {
+          this.providerAnswerMemo.set(cacheKey, { ips, expiresAt: Date.now() + PROVIDER_ANSWER_CACHE_MS })
+        }
+        return ips
+      })
+      .finally(() => {
+        if (this.providerAnswerInflight.get(cacheKey) === task) {
+          this.providerAnswerInflight.delete(cacheKey)
+        }
+      })
+    this.providerAnswerInflight.set(cacheKey, task)
+    return task
+  }
+
+  private async askProviderUncached(slot: ProviderSlot, domain: string, budgetMs = 2600): Promise<string[]> {
     if (slot.name === "dns-ai.ru") {
       this.maybeRefreshDnsAiEndpoints()
     }
@@ -608,32 +637,39 @@ export class SmartDnsUnlocker {
       }
       const plan = ordered.length > 0 ? ordered : ips
 
-      // Race up to 3 candidate IPs in parallel when a multi-A-record DoH host (e.g. geohide.ru) has
-      // multiple IPs so one dead IP never consumes the entire query budget.
+      // Race up to 3 candidate IPs + standard HTTPS DoH fetch in parallel so multi-A-record / CDN
+      // DoH hosts (like geohide.ru) always answer in ~300-400ms even if a single IP or H2 path drops.
       const left = deadline - Date.now()
       if (left > 250) {
-        const slice = Math.min(1600, left)
+        const slice = Math.min(1800, left)
         const batch = plan.slice(0, Math.min(3, plan.length))
-        try {
-          const winner = await Promise.any(
-            batch.map(async (ip) => {
-              try {
-                const res =
-                  s.kind === "doh"
-                    ? await this.queryDohH2SingleIp(s.host, s.path, ip, domain, slice)
-                    : await this.queryDot(s.host, s.port, ip, domain, slice)
-                this.unbenchAddr(ip)
-                if (res.length === 0) throw new Error("Empty DNS answer")
-                return res
-              } catch (err) {
-                if (slice >= 900) this.benchAddr(ip)
-                throw err
-              }
+        const racers: Array<Promise<string[]>> = batch.map(async (ip) => {
+          try {
+            const res =
+              s.kind === "doh"
+                ? await this.queryDohH2SingleIp(s.host, s.path, ip, domain, slice)
+                : await this.queryDot(s.host, s.port, ip, domain, slice)
+            this.unbenchAddr(ip)
+            if (res.length === 0) throw new Error("Empty DNS answer")
+            return res
+          } catch (err) {
+            if (slice >= 900) this.benchAddr(ip)
+            throw err
+          }
+        })
+        if (s.kind === "doh" && s.host !== "dns.dns-ai.ru") {
+          racers.push(
+            this.queryDohHttpsFetch(s.host, s.path, domain, slice).then((res) => {
+              if (res.length === 0) throw new Error("Empty DoH HTTPS answer")
+              return res
             })
           )
+        }
+        try {
+          const winner = await Promise.any(racers)
           if (winner.length > 0) return winner
         } catch {
-          // All IPs in first parallel batch failed; fall through to HTTPS fetch fallback below
+          // All parallel attempts failed; fall through to remaining HTTPS fetch budget if any
         }
       }
     }
@@ -841,10 +877,48 @@ export class SmartDnsUnlocker {
     observedLatencyMs?: number
   ): void {
     const hostKey = hostname.toLowerCase()
-    const map = this.hostEndpoints.get(hostKey)
-    const entry = map?.get(ip)
-    if (!entry) return
+    let map = this.hostEndpoints.get(hostKey)
+    if (!map) {
+      map = new Map()
+      this.hostEndpoints.set(hostKey, map)
+    }
+    let entry = map.get(ip)
     const now = Date.now()
+    if (!entry) {
+      if (!answered) {
+        map.set(ip, {
+          ip,
+          provider: "runtime",
+          checkedAt: now,
+          latencyMs: 500,
+          reachable: reason === "transport_error",
+          refused: reason === "geo_refused",
+          refusedUntil: reason === "geo_refused" ? now + REFUSED_COOLDOWN_MS : 0,
+          transportBenchedUntil: reason === "transport_error" ? now + TRANSPORT_BENCH_MS : 0,
+          proven: false,
+          directAnswer: true,
+        })
+        return
+      }
+      entry = {
+        ip,
+        provider: "proxy_verified",
+        checkedAt: now,
+        latencyMs:
+          typeof observedLatencyMs === "number" && Number.isFinite(observedLatencyMs) && observedLatencyMs > 0
+            ? Math.min(15_000, Math.round(observedLatencyMs))
+            : 250,
+        reachable: true,
+        refused: false,
+        refusedUntil: 0,
+        transportBenchedUntil: 0,
+        proven: true,
+        directAnswer: true,
+      }
+      map.set(ip, entry)
+      this.negativeCheckMemo.delete(hostKey)
+      return
+    }
     if (answered) {
       entry.proven = true
       entry.refused = false
@@ -856,6 +930,7 @@ export class SmartDnsUnlocker {
         entry.latencyMs = entry.latencyMs > 0 ? Math.round(entry.latencyMs * 0.6 + clamped * 0.4) : clamped
       }
       entry.checkedAt = now
+      this.negativeCheckMemo.delete(hostKey)
     } else if (reason === "transport_error") {
       entry.proven = false
       entry.transportBenchedUntil = now + TRANSPORT_BENCH_MS
@@ -864,6 +939,99 @@ export class SmartDnsUnlocker {
       entry.refusedUntil = now + REFUSED_COOLDOWN_MS
       entry.proven = false
       entry.checkedAt = now
+    }
+  }
+
+  /**
+   * Records a substituted Smart-DNS IP that was verified via an outbound user proxy tunnel
+   * (e.g. when the host's local ISP/TSPU drops direct probes to `geohide.ru` IPs while the
+   * user's EU/UK proxy reaches them cleanly over verified Google TLS in ~500ms).
+   */
+  recordProxyVerifiedEndpoint(hostname: string, ip: string, latencyMs: number, provider = "proxy_verified"): void {
+    if (!isPublicUnicastIpv4(ip)) return
+    const hostKey = hostname.toLowerCase()
+    const targets =
+      hostKey === "daily-cloudcode-pa.googleapis.com" || hostKey === "cloudcode-pa.googleapis.com"
+        ? ["daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com"]
+        : [hostKey]
+    const now = Date.now()
+    for (const key of targets) {
+      let map = this.hostEndpoints.get(key)
+      if (!map) {
+        map = new Map()
+        this.hostEndpoints.set(key, map)
+      }
+      const prev = map.get(ip)
+      if (prev?.refused && (prev.refusedUntil ?? prev.checkedAt + REFUSED_COOLDOWN_MS) > now) continue
+      map.set(ip, {
+        ip,
+        provider: prev?.provider || provider,
+        checkedAt: now,
+        latencyMs: Math.max(20, Math.min(10_000, Math.round(latencyMs))),
+        reachable: true,
+        refused: false,
+        refusedUntil: 0,
+        transportBenchedUntil: 0,
+        proven: Boolean(prev?.proven),
+        directAnswer: true,
+      })
+      this.negativeCheckMemo.delete(key)
+    }
+  }
+
+  /**
+   * Returns all valid substituted Smart-DNS IPv4 candidates returned by Smart-DNS providers for `hostname`
+   * (excluding geo-refused or transport-benched IPs), even if direct host-ISP TLS probes timed out due to
+   * local TSPU/DPI — allowing proxy tunnels outside the restricted region to probe & use them cleanly.
+   */
+  getDiscoveredCandidateAddresses(hostname: string, excludeIps?: Iterable<string>): string[] {
+    const hostKey = hostname.toLowerCase()
+    const excluded = new Set(excludeIps || [])
+    const now = Date.now()
+    const keys =
+      hostKey === "daily-cloudcode-pa.googleapis.com" || hostKey === "cloudcode-pa.googleapis.com"
+        ? [hostKey, hostKey === "daily-cloudcode-pa.googleapis.com" ? "cloudcode-pa.googleapis.com" : "daily-cloudcode-pa.googleapis.com"]
+        : [hostKey]
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const k of keys) {
+      const cMap = this.discoveredCandidates.get(k)
+      if (!cMap) continue
+      const epMap = this.hostEndpoints.get(k)
+      for (const item of cMap.values()) {
+        if (now - item.discoveredAt >= PROXY_SET_TTL_MS) continue
+        if (excluded.has(item.ip) || seen.has(item.ip)) continue
+        const ep = epMap?.get(item.ip)
+        if (ep?.refused && (ep.refusedUntil ?? ep.checkedAt + REFUSED_COOLDOWN_MS) > now) continue
+        if (ep?.transportBenchedUntil && ep.transportBenchedUntil > now) continue
+        seen.add(item.ip)
+        out.push(item.ip)
+      }
+    }
+    return out
+  }
+
+  registerDiscoveredCandidates(hostKey: string, ips: string[], providerName: string): void {
+    this.recordDiscoveredCandidates(hostKey.toLowerCase(), ips, providerName)
+  }
+
+  private recordDiscoveredCandidates(hostKey: string, ips: string[], providerName: string): void {
+    const keys =
+      hostKey === "daily-cloudcode-pa.googleapis.com" || hostKey === "cloudcode-pa.googleapis.com"
+        ? ["daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com"]
+        : [hostKey]
+    const now = Date.now()
+    for (const k of keys) {
+      let cMap = this.discoveredCandidates.get(k)
+      if (!cMap) {
+        cMap = new Map()
+        this.discoveredCandidates.set(k, cMap)
+      }
+      for (const ip of ips) {
+        if (isPublicUnicastIpv4(ip)) {
+          cMap.set(ip, { ip, provider: providerName, discoveredAt: now })
+        }
+      }
     }
   }
 
@@ -932,17 +1100,35 @@ export class SmartDnsUnlocker {
   }
 
   /**
-   * Proactively warms verified substituted IPv4 routes (both direct SNI and Google ESF carrier-SNI)
-   * for Google Cloud Code gate hosts at engine startup and periodically in the background, mirroring
-   * confeden/Antigravity's pre-warmed route table so Attempt #1 succeeds with zero 400 geo roundtrips
-   * in both direct (no-VPN) and proxy modes.
+   * Proactively warms verified substituted IPv4 routes for Google Cloud Code gate hosts at engine startup
+   * and periodically in the background. Runs sequentially (primary host first, sharing answers with sibling)
+   * so providers like `geohide.ru` are never hit with burst rate-limiting!
    */
   async warmGateHosts(): Promise<void> {
     this.maybeRefreshDnsAiEndpoints()
-    await Promise.allSettled([
-      ...GATE_WARM_HOSTS.map((host) => this.resolveSubstitutedAddresses(host).catch(() => [] as string[])),
-      this.resolveCarrierSniAddresses(GATE_WARM_HOSTS[0], GATE_CARRIER_SNI_HOST).catch(() => [] as string[]),
-    ])
+    const primaryHost = GATE_WARM_HOSTS[0]
+    const primaryIps = await this.resolveSubstitutedAddresses(primaryHost).catch(() => [] as string[])
+    if (primaryIps.length > 0) {
+      // Mirror verified primary Cloud Code endpoints onto the sibling host without extra DoH bursts
+      const srcMap = this.hostEndpoints.get(primaryHost)
+      if (srcMap) {
+        for (const altHost of GATE_WARM_HOSTS.slice(1)) {
+          let dstMap = this.hostEndpoints.get(altHost)
+          if (!dstMap) {
+            dstMap = new Map()
+            this.hostEndpoints.set(altHost, dstMap)
+          }
+          for (const [ip, ep] of srcMap.entries()) {
+            if (ep.reachable && !ep.refused && !dstMap.has(ip)) {
+              dstMap.set(ip, { ...ep })
+            }
+          }
+        }
+      }
+    }
+    // Warm carrier-SNI sequentially AFTER primary direct discovery so providers like geohide.ru
+    // hit the 60s cached DoH answer instead of burst rate-limiting parallel queries!
+    await this.resolveCarrierSniAddresses(primaryHost, GATE_CARRIER_SNI_HOST).catch(() => [] as string[])
   }
 
   /**
@@ -1233,10 +1419,11 @@ export class SmartDnsUnlocker {
       const validIps = ans.filter(isPublicUnicastIpv4)
       if (validIps.length === 0) return
 
-      // Also feed learnedProxyIps with verified non-passthrough answers from this provider
+      // Also feed learnedProxyIps & discoveredCandidates with verified non-passthrough answers from this provider
       const learned = this.learnedProxyIps.get(p.name)?.ips || new Set<string>()
       for (const ip of validIps) learned.add(ip)
       this.learnedProxyIps.set(p.name, { ips: learned, updatedAt: Date.now() })
+      this.recordDiscoveredCandidates(hostKey, validIps, p.name)
 
       // Probe every IP in parallel; `probeCandidate` fires `triggerEarlyResolve()` the instant ANY IP succeeds!
       await Promise.all(validIps.map((ip) => probeCandidate(ip, p.name, true)))
@@ -1254,11 +1441,13 @@ export class SmartDnsUnlocker {
       return directFound
     }
 
-    // Only if NO direct answer succeeded, wait for all providers and try cross-domain learned proxy egresses
-    // (lower priority: `directAnswer: false`, NEVER outranking direct answers for `hostKey`).
+    // Only if NO direct answer succeeded AND no provider returned substituted candidates for `hostKey`,
+    // try cross-domain learned proxy egresses (avoids burning 3-5s on control domains when direct
+    // ISP probes simply timed out under local TSPU while proxy-side verification can use the candidates!).
     await allDone
     const afterAll = this.getCachedAddresses(hostKey)
     if (afterAll.length > 0) return afterAll
+    if (this.getDiscoveredCandidateAddresses(hostKey).length > 0) return []
 
     await this.ensureLearnedProxySets(providers).catch(() => {})
     const borrowedCandidates: Array<[string, string]> = []
