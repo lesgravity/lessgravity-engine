@@ -69,8 +69,10 @@ const CONTROL_NAMES = [
 const BENCH_FIRST_MS = 30_000
 const BENCH_MAX_MS = 15 * 60 * 1000
 const ENDPOINT_FRESH_MS = 25 * 60 * 1000
+const REFUSED_COOLDOWN_MS = 5 * 60 * 1000
+const TRANSPORT_BENCH_MS = 20 * 1000
 const PROXY_SET_TTL_MS = 30 * 60 * 1000
-const NEGATIVE_DISCOVERY_TTL_MS = 20_000
+const NEGATIVE_DISCOVERY_TTL_MS = 15_000
 
 const GATE_WARM_HOSTS = [
   "daily-cloudcode-pa.googleapis.com",
@@ -92,6 +94,8 @@ export interface VerifiedSmartDnsEndpoint {
   latencyMs: number
   reachable: boolean
   refused: boolean
+  refusedUntil?: number
+  transportBenchedUntil?: number
   proven: boolean
   /** True when the provider returned this IP directly for the target hostname (beats borrowed cross-domain IPs). */
   directAnswer?: boolean
@@ -380,7 +384,10 @@ export class SmartDnsUnlocker {
 
     ;(async () => {
       try {
-        const resolved = await dns.resolve4("dns.dns-ai.ru").catch(() => [] as string[])
+        const resolved = await Promise.race([
+          dns.resolve4("dns.dns-ai.ru").catch(() => [] as string[]),
+          new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 2500)),
+        ])
         const validDns = resolved.filter(isPublicUnicastIpv4)
 
         const res = await fetch(DNS_AI_ENDPOINTS_URL, {
@@ -821,22 +828,37 @@ export class SmartDnsUnlocker {
 
   /**
    * Records real model outcome on a substituted Smart-DNS IPv4.
-   * A region refusal stays excluded even if unauthenticated transport probes still return 401.
+   * - `"geo_refused"` (HTTP 400/403/451 geo-block from upstream): benches the IP for 5 minutes so
+   *   unauthenticated 401 transport probes cannot resurrect a geo-refused exit IP.
+   * - `"transport_error"` (timeout / socket hang up / transient proxy hiccup): applies ONLY a short
+   *   20-second soft bench without poisoning the IP as geo-refused!
    */
-  feedback(hostname: string, ip: string, answered: boolean): void {
+  feedback(
+    hostname: string,
+    ip: string,
+    answered: boolean,
+    reason: "geo_refused" | "transport_error" = "geo_refused"
+  ): void {
     const hostKey = hostname.toLowerCase()
     const map = this.hostEndpoints.get(hostKey)
     const entry = map?.get(ip)
     if (!entry) return
+    const now = Date.now()
     if (answered) {
       entry.proven = true
       entry.refused = false
+      entry.refusedUntil = 0
+      entry.transportBenchedUntil = 0
       entry.reachable = true
-      entry.checkedAt = Date.now()
+      entry.checkedAt = now
+    } else if (reason === "transport_error") {
+      entry.proven = false
+      entry.transportBenchedUntil = now + TRANSPORT_BENCH_MS
     } else {
       entry.refused = true
+      entry.refusedUntil = now + REFUSED_COOLDOWN_MS
       entry.proven = false
-      entry.checkedAt = Date.now()
+      entry.checkedAt = now
     }
   }
 
@@ -845,9 +867,12 @@ export class SmartDnsUnlocker {
     const map = this.hostEndpoints.get(hostKey)
     if (!map) return []
     const now = Date.now()
-    const usable = Array.from(map.values()).filter(
-      (e) => e.reachable && !e.refused && now - e.checkedAt < ENDPOINT_FRESH_MS
-    )
+    const usable = Array.from(map.values()).filter((e) => {
+      if (!e.reachable || now - e.checkedAt >= ENDPOINT_FRESH_MS) return false
+      if (e.refused && (e.refusedUntil ?? e.checkedAt + REFUSED_COOLDOWN_MS) > now) return false
+      if (e.transportBenchedUntil && e.transportBenchedUntil > now) return false
+      return true
+    })
     usable.sort(
       (a, b) =>
         Number(b.proven) - Number(a.proven) ||
@@ -878,7 +903,8 @@ export class SmartDnsUnlocker {
       this.negativeCheckMemo.delete(hostKey)
     }
 
-    let inflight = forceRefresh ? undefined : this.inflightChecks.get(hostKey)
+    // Reuse an active inflight discovery instead of discarding it and restarting a slow cold crawl!
+    let inflight = this.inflightChecks.get(hostKey)
     if (!inflight) {
       inflight = this.discoverAndVerifyHost(hostKey)
         .then((res) => {
@@ -938,7 +964,7 @@ export class SmartDnsUnlocker {
       this.negativeCheckMemo.delete(cacheKey)
     }
 
-    let inflight = forceRefresh ? undefined : this.inflightChecks.get(cacheKey)
+    let inflight = this.inflightChecks.get(cacheKey)
     if (!inflight) {
       inflight = this.discoverCarrierEndpoints(targetHostname.toLowerCase(), carrierHost.toLowerCase(), cacheKey)
         .then((res) => {
@@ -993,30 +1019,54 @@ export class SmartDnsUnlocker {
       earlyResolve = resolve
     })
 
+    const triggerEarlyResolve = () => {
+      if (!graceTimer) {
+        graceTimer = setTimeout(() => {
+          earlyResolve?.()
+        }, 250)
+      }
+    }
+
     const probeCarrierIp = async (ip: string, providerName: string): Promise<boolean> => {
       if (probedIps.has(ip)) {
         const existing = epMap!.get(ip)
-        return Boolean(existing?.reachable && !existing.refused)
+        const alive = Boolean(
+          existing?.reachable &&
+            !(existing.refused && (existing.refusedUntil ?? existing.checkedAt + REFUSED_COOLDOWN_MS) > Date.now())
+        )
+        if (alive) triggerEarlyResolve()
+        return alive
       }
       probedIps.add(ip)
       const existing = epMap!.get(ip)
-      if (existing?.refused && Date.now() - existing.checkedAt < ENDPOINT_FRESH_MS) return false
-      const probe = await this.probeSubstitutedEndpoint(targetHost, ip, 3000, carrierHost)
+      const now = Date.now()
+      const stillRefused = Boolean(
+        existing?.refused && (existing.refusedUntil ?? existing.checkedAt + REFUSED_COOLDOWN_MS) > now
+      )
+      if (stillRefused) return false
+      const probe = await this.probeSubstitutedEndpoint(targetHost, ip, 2600, carrierHost)
+      const isRefused = probe.refused
       epMap!.set(ip, {
         ip,
         provider: providerName,
         checkedAt: Date.now(),
         latencyMs: probe.latencyMs,
         reachable: probe.reachable,
-        refused: existing?.refused || probe.refused,
-        proven: probe.refused ? false : Boolean(existing?.proven),
+        refused: isRefused,
+        refusedUntil: isRefused ? Date.now() + REFUSED_COOLDOWN_MS : 0,
+        transportBenchedUntil: existing?.transportBenchedUntil && existing.transportBenchedUntil > Date.now()
+          ? existing.transportBenchedUntil
+          : 0,
+        proven: isRefused ? false : Boolean(existing?.proven),
         directAnswer: true,
       })
-      return probe.reachable && !probe.refused
+      const ok = probe.reachable && !isRefused
+      if (ok) triggerEarlyResolve()
+      return ok
     }
 
     const providerTasks = providers.map(async (p) => {
-      const budget = p.name === "geohide.ru" ? 3200 : 2400
+      const budget = p.name === "geohide.ru" ? 3000 : 2200
       const [ansCarrier, ansTarget, refCarrier, refTarget] = await Promise.all([
         this.askProvider(p, carrierHost, budget),
         targetHost !== carrierHost ? this.askProvider(p, targetHost, budget) : Promise.resolve([] as string[]),
@@ -1041,14 +1091,8 @@ export class SmartDnsUnlocker {
       }
       if (candidateIps.size === 0) return
 
-      const results = await Promise.all(
-        Array.from(candidateIps).map((ip) => probeCarrierIp(ip, p.name))
-      )
-      if (results.some(Boolean) && !graceTimer) {
-        graceTimer = setTimeout(() => {
-          earlyResolve?.()
-        }, 300)
-      }
+      // Trigger early resolve as soon as ANY individual IP verifies healthy (never block behind dead sibling IPs!)
+      await Promise.all(Array.from(candidateIps).map((ip) => probeCarrierIp(ip, p.name)))
     })
 
     const allDone = Promise.allSettled(providerTasks).then(() => {
@@ -1081,71 +1125,99 @@ export class SmartDnsUnlocker {
       hostKey === "daily-cloudcode-pa.googleapis.com" || hostKey === "cloudcode-pa.googleapis.com"
     const carrierCacheKey = `${hostKey}@carrier:${GATE_CARRIER_SNI_HOST}`
 
+    // Stream each provider's lookup directly into TLS probing without waiting for dead providers or dead
+    // sibling IPs (e.g. geohide.ru returns 2 fast IPs + 3 dead IPs) to time out!
+    // Trigger a brief 250ms grace window the INSTANT any single direct substituted IP verifies healthy.
+    let earlyResolve: (() => void) | null = null
+    let graceTimer: ReturnType<typeof setTimeout> | null = null
+    const earlyReady = new Promise<void>((resolve) => {
+      earlyResolve = resolve
+    })
+    const triggerEarlyResolve = () => {
+      if (!graceTimer) {
+        graceTimer = setTimeout(() => {
+          earlyResolve?.()
+        }, 250)
+      }
+    }
+
     const probeCandidate = async (ip: string, providerName: string, directAnswer: boolean): Promise<boolean> => {
       if (probedIps.has(ip)) {
         const existing = epMap!.get(ip)
         if (existing && directAnswer && !existing.directAnswer) {
           existing.directAnswer = true
         }
-        return Boolean(existing?.reachable && !existing.refused)
+        const alive = Boolean(
+          existing?.reachable &&
+            !(existing.refused && (existing.refusedUntil ?? existing.checkedAt + REFUSED_COOLDOWN_MS) > Date.now())
+        )
+        if (alive && directAnswer) triggerEarlyResolve()
+        return alive
       }
       probedIps.add(ip)
       const existing = epMap!.get(ip)
-      // Never allow an unauthenticated probe to erase a measured region refusal
-      if (existing?.refused && Date.now() - existing.checkedAt < ENDPOINT_FRESH_MS) {
+      const now = Date.now()
+      // Never allow an unauthenticated probe to erase a fresh measured region refusal (5m window)
+      if (existing?.refused && (existing.refusedUntil ?? existing.checkedAt + REFUSED_COOLDOWN_MS) > now) {
         return false
       }
       const probe = await this.probeSubstitutedEndpoint(hostKey, ip, 2600)
+      const isRefused = probe.refused
       epMap!.set(ip, {
         ip,
         provider: providerName,
         checkedAt: Date.now(),
         latencyMs: probe.latencyMs,
         reachable: probe.reachable,
-        refused: existing?.refused || probe.refused,
-        proven: probe.refused ? false : Boolean(existing?.proven),
+        refused: isRefused,
+        refusedUntil: isRefused ? Date.now() + REFUSED_COOLDOWN_MS : 0,
+        transportBenchedUntil: existing?.transportBenchedUntil && existing.transportBenchedUntil > Date.now()
+          ? existing.transportBenchedUntil
+          : 0,
+        proven: isRefused ? false : Boolean(existing?.proven),
         directAnswer: directAnswer || Boolean(existing?.directAnswer),
       })
-      // Opportunistically test carrier-SNI when direct SNI fails on Cloud Code hosts (e.g. geohide.ru
-      // drops `daily-cloudcode-pa` SNI while forwarding `generativelanguage.googleapis.com` SNI in ~280ms!).
-      if (isCloudCodeHost && (!probe.reachable || probe.refused)) {
-        const cProbe = await this.probeSubstitutedEndpoint(hostKey, ip, 2600, GATE_CARRIER_SNI_HOST)
-        if (cProbe.reachable && !cProbe.refused) {
-          let cMap = this.hostEndpoints.get(carrierCacheKey)
-          if (!cMap) {
-            cMap = new Map()
-            this.hostEndpoints.set(carrierCacheKey, cMap)
-          }
-          const prevC = cMap.get(ip)
-          if (!prevC?.refused || Date.now() - prevC.checkedAt >= ENDPOINT_FRESH_MS) {
-            cMap.set(ip, {
-              ip,
-              provider: providerName,
-              checkedAt: Date.now(),
-              latencyMs: cProbe.latencyMs,
-              reachable: true,
-              refused: false,
-              proven: Boolean(prevC?.proven),
-              directAnswer: true,
-            })
-            this.negativeCheckMemo.delete(carrierCacheKey)
-          }
-        }
+      const ok = probe.reachable && !isRefused
+      if (ok && directAnswer) {
+        triggerEarlyResolve()
       }
-      return probe.reachable && !probe.refused
+      // Opportunistically test carrier-SNI in the background when direct SNI fails on Cloud Code hosts
+      // (non-blocking so a dead IP never doubles discovery latency from 2.6s -> 5.2s!).
+      if (isCloudCodeHost && !ok) {
+        void this.probeSubstitutedEndpoint(hostKey, ip, 2600, GATE_CARRIER_SNI_HOST)
+          .then((cProbe) => {
+            if (!cProbe.reachable || cProbe.refused) return
+            let cMap = this.hostEndpoints.get(carrierCacheKey)
+            if (!cMap) {
+              cMap = new Map()
+              this.hostEndpoints.set(carrierCacheKey, cMap)
+            }
+            const prevC = cMap.get(ip)
+            const prevRefused = Boolean(
+              prevC?.refused && (prevC.refusedUntil ?? prevC.checkedAt + REFUSED_COOLDOWN_MS) > Date.now()
+            )
+            if (!prevRefused) {
+              cMap.set(ip, {
+                ip,
+                provider: providerName,
+                checkedAt: Date.now(),
+                latencyMs: cProbe.latencyMs,
+                reachable: true,
+                refused: false,
+                refusedUntil: 0,
+                proven: Boolean(prevC?.proven),
+                directAnswer: true,
+              })
+              this.negativeCheckMemo.delete(carrierCacheKey)
+            }
+          })
+          .catch(() => {})
+      }
+      return ok
     }
 
-    // Stream each provider's lookup directly into TLS probing without waiting for dead providers to time out!
-    // Once at least one direct substituted endpoint verifies healthy, grant a brief 350ms grace window for
-    // sibling providers before resolving immediately (remaining slow probes finish quietly in the background).
-    let earlyResolve: (() => void) | null = null
-    let graceTimer: ReturnType<typeof setTimeout> | null = null
-    const earlyReady = new Promise<void>((resolve) => {
-      earlyResolve = resolve
-    })
-
     const providerTasks = providers.map(async (p) => {
-      const budget = p.name === "geohide.ru" ? 3200 : 2400
+      const budget = p.name === "geohide.ru" ? 3000 : 2200
       const [ans, refIps] = await Promise.all([this.askProvider(p, hostKey, budget), refPromise])
       const known = Array.from(this.learnedProxyIps.get(p.name)?.ips || [])
       const verdict = classifyDnsAnswer(ans, refIps, known)
@@ -1161,12 +1233,8 @@ export class SmartDnsUnlocker {
       for (const ip of validIps) learned.add(ip)
       this.learnedProxyIps.set(p.name, { ips: learned, updatedAt: Date.now() })
 
-      const results = await Promise.all(validIps.map((ip) => probeCandidate(ip, p.name, true)))
-      if (results.some(Boolean) && !graceTimer) {
-        graceTimer = setTimeout(() => {
-          earlyResolve?.()
-        }, 350)
-      }
+      // Probe every IP in parallel; `probeCandidate` fires `triggerEarlyResolve()` the instant ANY IP succeeds!
+      await Promise.all(validIps.map((ip) => probeCandidate(ip, p.name, true)))
     })
 
     const allDone = Promise.allSettled(providerTasks).then(() => {

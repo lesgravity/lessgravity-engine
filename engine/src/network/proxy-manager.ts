@@ -1985,9 +1985,26 @@ export class ProxyManager {
 
     if (!outcome.ok) {
       const isHardTransportFail = !outcome.domainOnly && outcome.statusCode === 0
-      const baseCooldown = isHardTransportFail
-        ? Math.max(60, Math.round(settings.proxyFailCooldownSec * 0.5))
-        : settings.proxyFailCooldownSec
+      const errLower = String(outcome.error || "").toLowerCase()
+      const isHardDeadProxy =
+        errLower.includes("econnrefused") ||
+        errLower.includes("connect rejected") ||
+        errLower.includes("socks5") ||
+        errLower.includes("enotfound")
+      // Resilient single-blip handling: a single transient `socket hang up` / timeout on a previously
+      // healthy proxy should NOT bench the user's sticky proxy for 90-180s and kick the account onto
+      // a degraded sibling node! Give a brief 15s cooldown on fail #1, escalating on fail #2+ or hard dead.
+      const isSingleTransientBlip =
+        isHardTransportFail &&
+        !outcome.blocked &&
+        !isHardDeadProxy &&
+        proxy.healthStatus === "healthy" &&
+        failCount === 1
+      const baseCooldown = isSingleTransientBlip
+        ? 15
+        : isHardTransportFail
+          ? Math.max(60, Math.round(settings.proxyFailCooldownSec * 0.5))
+          : settings.proxyFailCooldownSec
       const backoffSec =
         outcome.domainCooldownSec ??
         Math.min(3600, baseCooldown * Math.pow(2, Math.min(4, Math.max(0, failCount - 1))))
@@ -2007,6 +2024,15 @@ export class ProxyManager {
       cooldownUntil: domainCooldown,
     }
 
+    const isSingleTransientHealthyBlip =
+      !outcome.ok &&
+      !outcome.domainOnly &&
+      !outcome.blocked &&
+      outcome.statusCode === 0 &&
+      proxy.healthStatus === "healthy" &&
+      failCount === 1 &&
+      !/econnrefused|connect rejected|socks5|enotfound/i.test(String(outcome.error || ""))
+
     const healthStatus: ProxyRecord["healthStatus"] = outcome.domainOnly
       ? outcome.ok && proxy.healthStatus === "unchecked"
         ? "healthy"
@@ -2015,9 +2041,11 @@ export class ProxyManager {
         ? "healthy"
         : outcome.blocked
           ? "blocked"
-          : outcome.statusCode === 0 || failCount >= 2
-            ? "degraded"
-            : proxy.healthStatus
+          : isSingleTransientHealthyBlip
+            ? "healthy"
+            : outcome.statusCode === 0 || failCount >= 2
+              ? "degraded"
+              : proxy.healthStatus
 
     await this.database.execute(
       `UPDATE proxies SET
@@ -2875,6 +2903,23 @@ export class ProxyManager {
    *  - `direct_smart` / `direct_carrier` preserve `proxy: route.proxy` metadata (with `mode: "direct"`)
    *    so sticky proxy pinning and request logs never detach or hop countries!
    */
+  private getWarmSmartDnsAddresses(hostname: string, isGoogleCloudCodeHost: boolean): string[] {
+    const direct = this.smartDns.getCachedAddresses(hostname)
+    if (direct.length > 0 || !isGoogleCloudCodeHost) return direct
+    const sibling =
+      hostname.toLowerCase() === GOOGLE_CLOUDCODE_HOST ? GOOGLE_CLOUDCODE_ALT_HOST : GOOGLE_CLOUDCODE_HOST
+    return this.smartDns.getCachedAddresses(sibling)
+  }
+
+  private getWarmCarrierAddresses(hostname: string, isGoogleCloudCodeHost: boolean): string[] {
+    if (!isGoogleCloudCodeHost) return []
+    const hostLower = hostname.toLowerCase()
+    const direct = this.smartDns.getCachedAddresses(`${hostLower}@carrier:${GOOGLE_CARRIER_SNI_HOST}`)
+    if (direct.length > 0) return direct
+    const sibling = hostLower === GOOGLE_CLOUDCODE_HOST ? GOOGLE_CLOUDCODE_ALT_HOST : GOOGLE_CLOUDCODE_HOST
+    return this.smartDns.getCachedAddresses(`${sibling}@carrier:${GOOGLE_CARRIER_SNI_HOST}`)
+  }
+
   private async resolvePreAppliedSmartDnsRoute(
     route: ResolvedRoute,
     hostname: string,
@@ -2888,7 +2933,17 @@ export class ProxyManager {
   } | null> {
     if (!route.proxy || this.database.getSettings().smartDnsBypassEnabled === false) return null
     const hostLower = hostname.toLowerCase()
-    const learnedMode = this.proxyRequiresSmartDns.get(route.proxy.id)
+    let learnedMode = this.proxyRequiresSmartDns.get(route.proxy.id)
+
+    // Hydrate persisted Smart-DNS mode from DB across Engine restarts so Attempt #1 skips geo-400!
+    if (!learnedMode) {
+      const persistedTag = route.proxy.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]?.blockedReason || ""
+      if (persistedTag === "smart_dns:auto") learnedMode = "proxy_smart"
+      else if (persistedTag === "smart_dns:proxy_carrier") learnedMode = "proxy_carrier"
+      else if (persistedTag === "smart_dns:direct") learnedMode = "direct_smart"
+      else if (persistedTag === "smart_dns:direct_carrier") learnedMode = "direct_carrier"
+      if (learnedMode) this.proxyRequiresSmartDns.set(route.proxy.id, learnedMode)
+    }
 
     if (!learnedMode) {
       // Proactive Attempt #1 Smart-DNS for Google Cloud Code when warm Smart-DNS route is already in RAM
@@ -2898,7 +2953,7 @@ export class ProxyManager {
       const isProvenDirectClean = Boolean(provenEntry?.ok && !provenEntry.blockedReason)
       if (isProvenDirectClean) return null
 
-      const warmSmart = this.smartDns.getCachedAddresses(hostname)[0]
+      const warmSmart = this.getWarmSmartDnsAddresses(hostname, isGoogleCloudCodeHost)[0]
       if (warmSmart) {
         return {
           mode: "proxy_smart",
@@ -2909,7 +2964,7 @@ export class ProxyManager {
         }
       }
       const carrierFbKey = `${hostLower}@carrier:${GOOGLE_CARRIER_SNI_HOST}`
-      const warmCarrier = this.smartDns.getCachedAddresses(carrierFbKey)[0]
+      const warmCarrier = this.getWarmCarrierAddresses(hostname, isGoogleCloudCodeHost)[0]
       if (warmCarrier) {
         return {
           mode: "proxy_carrier",
@@ -2924,13 +2979,13 @@ export class ProxyManager {
 
     if ((learnedMode === "proxy_carrier" || learnedMode === "direct_carrier") && isGoogleCloudCodeHost) {
       const fbKey = `${hostLower}@carrier:${GOOGLE_CARRIER_SNI_HOST}`
-      const cached = this.smartDns.getCachedAddresses(fbKey)
+      const cached = this.getWarmCarrierAddresses(hostname, isGoogleCloudCodeHost)
       const ip =
         cached[0] ||
         (
           await Promise.race([
             this.smartDns.resolveCarrierSniAddresses(hostname, GOOGLE_CARRIER_SNI_HOST).catch(() => [] as string[]),
-            new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 2_500)),
+            new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 3_500)),
           ])
         )[0]
       if (!ip) return null
@@ -2963,13 +3018,13 @@ export class ProxyManager {
       }
     }
 
-    const cached = this.smartDns.getCachedAddresses(hostname)
+    const cached = this.getWarmSmartDnsAddresses(hostname, isGoogleCloudCodeHost)
     const ip =
       cached[0] ||
       (
         await Promise.race([
           this.smartDns.resolveSubstitutedAddresses(hostname).catch(() => [] as string[]),
-          new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 2_500)),
+          new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 3_500)),
         ])
       )[0]
     if (!ip) return null
@@ -3060,10 +3115,17 @@ export class ProxyManager {
     const prevCarrierSni = params.failedCarrierSni ?? route.carrierSni ?? null
     if (prevSmartIp) {
       const fbKey = prevCarrierSni ? `${hostLower}@carrier:${prevCarrierSni}` : hostLower
-      this.smartDns.feedback(fbKey, prevSmartIp, false)
+      this.smartDns.feedback(fbKey, prevSmartIp, false, "geo_refused")
       if (prevCarrierSni) triedCarrier.add(prevSmartIp)
       else triedSmart.add(prevSmartIp)
     }
+
+    // NEVER clamp response-header timeout down to 10s for real model generation calls!
+    // Reasoning models (e.g. `gemini-4-neon-xhigh`) legitimately think for 12-40s before streaming
+    // their first HTTP byte; `connectTimeoutMs` (3.5s/4.5s) already detects dead Smart-DNS IPs fast!
+    const smartHeadersTimeoutMs = isGenerationCall
+      ? options.timeoutMs ?? 120_000
+      : Math.min(options.timeoutMs ?? 60_000, 15_000)
 
     // Keep geo-bypass 100% silent — never emit noisy Smart-DNS/geo-block progress banners into chat UI.
     void attemptNumber
@@ -3104,7 +3166,7 @@ export class ProxyManager {
             },
           }
         }
-        this.smartDns.feedback(fbKey, ip, false)
+        this.smartDns.feedback(fbKey, ip, false, "geo_refused")
         return { accepted: false, geoRefused: true }
       }
       // Non-geo status (e.g. 429 capacity / 401 auth / 5xx): geo-block IS bypassed!
@@ -3135,7 +3197,7 @@ export class ProxyManager {
             ...options,
             skipRecordOutcome: true,
             connectTimeoutMs: 3_500,
-            timeoutMs: Math.min(options.timeoutMs ?? 60_000, 10_000),
+            timeoutMs: smartHeadersTimeoutMs,
           })
           const verdict = await evalSmartResponse(res, ip, carrierFbKey, "proxy_carrier")
           if (verdict.accepted) return verdict.result
@@ -3161,7 +3223,7 @@ export class ProxyManager {
             ...options,
             skipRecordOutcome: true,
             connectTimeoutMs: 4_500,
-            timeoutMs: Math.min(options.timeoutMs ?? 60_000, 12_000),
+            timeoutMs: smartHeadersTimeoutMs,
           })
           const verdict = await evalSmartResponse(res, ip, carrierFbKey, "direct_carrier")
           if (verdict.accepted) return verdict.result
@@ -3183,23 +3245,27 @@ export class ProxyManager {
       if (instantCarrierWin) return instantCarrierWin
     }
 
-    // Try up to 2 discovery passes: normal/cached first, then one forceRefresh pass if cached IPs were empty or geo-refused
-    const hasWarmCarrier = isGoogleCloudCodeHost && this.smartDns.getCachedAddresses(carrierFbKey).length > 0
+    // Try up to 2 discovery passes: warm/live first (resolves in 0ms warm or ~0.7s cold via per-IP early
+    // resolve!), then one forceRefresh pass ONLY if pass 0 hit geo-refusals on stale cached IPs.
+    const hasWarmCarrier = isGoogleCloudCodeHost && this.getWarmCarrierAddresses(hostname, isGoogleCloudCodeHost).length > 0
     for (let pass = 0; pass < 2; pass++) {
       if (options.signal?.aborted) return null
-      const smartIps = await Promise.race([
+      let smartIps = await Promise.race([
         this.smartDns
           .resolveSubstitutedAddresses(hostname, triedSmart, { forceRefresh: pass === 1 })
           .catch(() => [] as string[]),
-        new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 3_500)),
+        new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 5_000)),
       ])
+      if (smartIps.length === 0 && isGoogleCloudCodeHost) {
+        smartIps = this.getWarmSmartDnsAddresses(hostname, true).filter((ip) => !triedSmart.has(ip))
+      }
       if (smartIps.length === 0) {
         if (pass === 0 && !hasWarmCarrier) continue
         break
       }
 
       let sawGeoRefusal = false
-      for (const ip of smartIps.slice(0, 3)) {
+      for (const ip of smartIps.slice(0, 2)) {
         if (options.signal?.aborted) return null
         triedSmart.add(ip)
 
@@ -3221,7 +3287,7 @@ export class ProxyManager {
               ...options,
               skipRecordOutcome: true,
               connectTimeoutMs: 3_500,
-              timeoutMs: Math.min(options.timeoutMs ?? 60_000, 10_000),
+              timeoutMs: smartHeadersTimeoutMs,
             })
             const verdict = await evalSmartResponse(res, ip, hostLower, "proxy_smart")
             if (verdict.accepted) return verdict.result
@@ -3234,8 +3300,9 @@ export class ProxyManager {
           }
         }
 
-        // 2. Direct Smart-DNS (when in direct mode, or proxy couldn't reach <smartDnsIp>:443 — preserving `originProxy`!)
-        if (!refusedOnDefaultSni && (route.mode === "direct" || proxyTransportFailed)) {
+        // 2. Direct Smart-DNS (when in direct mode, OR proxy couldn't reach <smartDnsIp>:443,
+        //    OR proxy tunneled attempt hit geo-400 — preserving `originProxy` metadata!)
+        if (route.mode === "direct" || proxyTransportFailed || refusedOnDefaultSni) {
           try {
             const directSmartRoute: ResolvedRoute = {
               mode: "direct",
@@ -3251,7 +3318,7 @@ export class ProxyManager {
               ...options,
               skipRecordOutcome: true,
               connectTimeoutMs: 4_500,
-              timeoutMs: Math.min(options.timeoutMs ?? 60_000, 12_000),
+              timeoutMs: smartHeadersTimeoutMs,
             })
             const verdict = await evalSmartResponse(res, ip, hostLower, "direct_smart")
             if (verdict.accepted) return verdict.result
@@ -3264,9 +3331,8 @@ export class ProxyManager {
           }
         }
 
-        // 3. CRITICAL: If this Smart-DNS IP (e.g. dns-ai.ru 31.31.207.68) returned geo-400 on default SNI
-        //    (`daily-cloudcode-pa`), IMMEDIATELY retry that SAME IP with Google ESF carrier-SNI
-        //    (`generativelanguage.googleapis.com`) — first through the user's proxy, then direct!
+        // 3. CRITICAL: If this Smart-DNS IP returned geo-400 on default SNI (`daily-cloudcode-pa`),
+        //    IMMEDIATELY retry that SAME IP with Google ESF carrier-SNI (`generativelanguage.googleapis.com`)!
         if (refusedOnDefaultSni && isGoogleCloudCodeHost) {
           const carrierWin = await tryCarrierOnIp(ip, proxyTransportFailed)
           if (carrierWin) return carrierWin
@@ -3279,25 +3345,18 @@ export class ProxyManager {
 
     // 4. Fallback: carrier-SNI (`generativelanguage.googleapis.com`) via Smart-DNS carrier discovery, then over the EXACT SAME proxy
     if (isGoogleCloudCodeHost && !options.signal?.aborted) {
-      for (let cPass = 0; cPass < 2; cPass++) {
-        if (options.signal?.aborted) return null
-        const carrierIps = await Promise.race([
-          this.smartDns
-            .resolveCarrierSniAddresses(hostname, GOOGLE_CARRIER_SNI_HOST, triedCarrier, {
-              forceRefresh: cPass === 1,
-            })
-            .catch(() => [] as string[]),
-          new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 4_500)),
-        ])
-        if (carrierIps.length === 0) {
-          if (cPass === 0) continue
-          break
-        }
-        for (const ip of carrierIps.slice(0, 3)) {
-          const carrierWin = await tryCarrierOnIp(ip)
-          if (carrierWin) return carrierWin
-        }
-        break
+      let carrierIps = await Promise.race([
+        this.smartDns
+          .resolveCarrierSniAddresses(hostname, GOOGLE_CARRIER_SNI_HOST, triedCarrier)
+          .catch(() => [] as string[]),
+        new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 5_000)),
+      ])
+      if (carrierIps.length === 0) {
+        carrierIps = this.getWarmCarrierAddresses(hostname, true).filter((ip) => !triedCarrier.has(ip))
+      }
+      for (const ip of carrierIps.slice(0, 2)) {
+        const carrierWin = await tryCarrierOnIp(ip)
+        if (carrierWin) return carrierWin
       }
 
       if (route.mode === "proxy" && route.proxy && !route.carrierSni) {
@@ -3431,11 +3490,13 @@ export class ProxyManager {
               skipRecordOutcome: true,
             })
           } catch {
-            // Direct Smart-DNS also failed on this IP -> poison it below and retry raw proxy cleanly
-            this.smartDns.feedback(preAppliedSmart.fbKey, preAppliedSmart.smartIp, false)
+            // Direct Smart-DNS also failed transport on this IP -> 20s soft bench (NEVER 25m geo-poison!)
+            if (!options.signal?.aborted) {
+              this.smartDns.feedback(preAppliedSmart.fbKey, preAppliedSmart.smartIp, false, "transport_error")
+            }
           }
-        } else if (!isProxyTunnelSmart) {
-          this.smartDns.feedback(preAppliedSmart.fbKey, preAppliedSmart.smartIp, false)
+        } else if (!isProxyTunnelSmart && !options.signal?.aborted) {
+          this.smartDns.feedback(preAppliedSmart.fbKey, preAppliedSmart.smartIp, false, "transport_error")
         }
         if (directWin) {
           firstRes = directWin
@@ -3546,7 +3607,7 @@ export class ProxyManager {
       } catch (err) {
         if (!route.smartDnsIp || options.signal?.aborted) throw err
         const fbKey = route.carrierSni ? `${hostLower}@carrier:${route.carrierSni}` : hostLower
-        this.smartDns.feedback(fbKey, route.smartDnsIp, false)
+        this.smartDns.feedback(fbKey, route.smartDnsIp, false, "transport_error")
         const bypassed = await this.tryInPlaceGeoBypass({
           url,
           parsedUrl,
@@ -3664,6 +3725,12 @@ export class ProxyManager {
           }
           if (route.smartDnsIp) {
             this.proxyRequiresSmartDns.delete(originProxy.id)
+          } else if (
+            isGoogleCloudCodeHost &&
+            originProxy.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]?.ok &&
+            !originProxy.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]?.blockedReason
+          ) {
+            this.clearProxyProvenBoost(originProxy.id).catch(() => {})
           }
           if (geoRestrictedTarget && parsedUrl.protocol === "https:" && !options.signal?.aborted) {
             const bypassed = await this.tryInPlaceGeoBypass({
@@ -3687,7 +3754,7 @@ export class ProxyManager {
         }
         if (isGeo && route.smartDnsIp) {
           const fbKey = route.carrierSni ? `${hostLower}@carrier:${route.carrierSni}` : hostLower
-          this.smartDns.feedback(fbKey, route.smartDnsIp, false)
+          this.smartDns.feedback(fbKey, route.smartDnsIp, false, "geo_refused")
           if (route.carrierSni) triedCarrierIps.add(route.smartDnsIp)
           else triedSmartDnsIps.add(route.smartDnsIp)
           geoBlockedExitIps.add(route.smartDnsIp)
@@ -3926,11 +3993,13 @@ export class ProxyManager {
               )
               if (directOutcome.ok) return directOutcome.result
             } catch {
-              // Direct Smart-DNS also failed on this IP -> mark refused below and retry raw proxy
-              this.smartDns.feedback(preAppliedSmart.fbKey, preAppliedSmart.smartIp, false)
+              // Direct Smart-DNS also failed transport on this IP -> 20s soft bench (NEVER 25m geo-poison!)
+              if (!options.signal?.aborted) {
+                this.smartDns.feedback(preAppliedSmart.fbKey, preAppliedSmart.smartIp, false, "transport_error")
+              }
             }
-          } else if (!isProxyTunnelSmart) {
-            this.smartDns.feedback(preAppliedSmart.fbKey, preAppliedSmart.smartIp, false)
+          } else if (!isProxyTunnelSmart && !options.signal?.aborted) {
+            this.smartDns.feedback(preAppliedSmart.fbKey, preAppliedSmart.smartIp, false, "transport_error")
           }
 
           this.proxyRequiresSmartDns.delete(route.proxy.id)
@@ -4034,6 +4103,9 @@ export class ProxyManager {
         ]),
         new Promise<[string[], string[]]>((resolve) => setTimeout(() => resolve([[], []]), 6_500)),
       ])
+      const phase3HeadersTimeoutMs = isGenerationCall
+        ? options.timeoutMs ?? 120_000
+        : Math.min(options.timeoutMs ?? 60_000, 15_000)
       for (const ip of smartIps.slice(0, 2)) {
         if (options.signal?.aborted) break
         try {
@@ -4048,7 +4120,8 @@ export class ProxyManager {
           }
           const outcome = await runRouteAttempt(smartRoute, {
             ...options,
-            timeoutMs: Math.min(options.timeoutMs ?? 60_000, 10_000),
+            connectTimeoutMs: 4_000,
+            timeoutMs: phase3HeadersTimeoutMs,
           })
           if (outcome.ok) return outcome.result
         } catch (err) {
@@ -4071,7 +4144,8 @@ export class ProxyManager {
           }
           const outcome = await runRouteAttempt(carrierRoute, {
             ...options,
-            timeoutMs: Math.min(options.timeoutMs ?? 60_000, 10_000),
+            connectTimeoutMs: 4_000,
+            timeoutMs: phase3HeadersTimeoutMs,
           })
           if (outcome.ok) return outcome.result
         } catch (err) {
@@ -4312,7 +4386,9 @@ export class ProxyManager {
         if (settled) return
         settled = true
         cleanupAll()
-        if (!options.skipRecordOutcome && route.mode === "proxy" && route.proxy) {
+        // NEVER penalize or degrade a healthy proxy just because the user clicked Stop / aborted the request!
+        const isAborted = Boolean(options.signal?.aborted) || err.message === "Request aborted"
+        if (!isAborted && !options.skipRecordOutcome && route.mode === "proxy" && route.proxy) {
           this.recordProxyOutcome(route.proxy.id, parsedUrl.hostname, {
             ok: false,
             statusCode: 0,

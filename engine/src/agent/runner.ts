@@ -4096,10 +4096,16 @@ export class AgentSessionRunner {
       msg.includes("gateway timeout") ||
       msg.includes("пустой ответ") ||
       msg.includes("empty upstream") ||
+      /\b(?:429|502|503|504)\b/.test(msg)
+    )
+  }
+
+  private isExhaustedRoutingRetryableError(err: unknown): boolean {
+    const msg = (err instanceof Error ? err.message : String(err || "")).toLowerCase()
+    return (
       msg.includes("отклонил регион") ||
       msg.includes("location is not supported") ||
-      msg.includes("all proxy candidates failed") ||
-      /\b(?:429|502|503|504)\b/.test(msg)
+      msg.includes("all proxy candidates failed")
     )
   }
 
@@ -6839,7 +6845,10 @@ export class AgentSessionRunner {
                 `upstream timeout: provider stream stalled for ${Math.round(STREAM_STALL_MS / 1000)}s without data`
               )
             : err
-          if (streamAttempt < maxStreamRetries && this.isTransientStreamError(streamError)) {
+          const canRetryStream =
+            (streamAttempt < maxStreamRetries && this.isTransientStreamError(streamError)) ||
+            (streamAttempt < 1 && this.isExhaustedRoutingRetryableError(streamError))
+          if (canRetryStream) {
             const backoffMs = Math.min(8_000, 1_500 * (streamAttempt + 1))
             await new Promise<void>((resolve) => {
               const t = setTimeout(resolve, backoffMs)

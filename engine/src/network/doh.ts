@@ -93,12 +93,26 @@ export class DohResolver {
       }
     }
 
-    const addresses = await new Promise<string[]>((resolvePromise, reject) => {
-      dns.lookup(hostname, { family: options.forceIpv4 ? 4 : 0, all: true }, (err, results) => {
-        if (err) return reject(err)
-        resolvePromise(results.map((r) => r.address))
+    const lookupOnce = () =>
+      new Promise<string[]>((resolvePromise, reject) => {
+        dns.lookup(hostname, { family: options.forceIpv4 ? 4 : 0, all: true }, (err, results) => {
+          if (err) return reject(err)
+          resolvePromise(results.map((r) => r.address))
+        })
       })
-    })
+
+    let addresses: string[]
+    try {
+      addresses = await lookupOnce()
+    } catch (firstErr) {
+      const code = (firstErr as NodeJS.ErrnoException | undefined)?.code || ""
+      if (code === "ENOTFOUND" || code === "EAI_AGAIN" || code === "EAI_NONAME") {
+        await new Promise((r) => setTimeout(r, 150))
+        addresses = await lookupOnce()
+      } else {
+        throw firstErr
+      }
+    }
 
     this.cache.set(cacheKey, {
       addresses,
@@ -129,18 +143,32 @@ export class DohResolver {
       const opts = (typeof lookupOptions === "function" ? {} : (lookupOptions as dns.LookupOptions)) || {}
       const wantAll = Boolean("all" in opts && opts.all)
 
-      const fallbackSystem = () => {
+      const fallbackSystem = (attempt = 0) => {
+        const handleErr = (err: NodeJS.ErrnoException | null, retryFn: () => void) => {
+          const code = err?.code || ""
+          if (attempt === 0 && (code === "ENOTFOUND" || code === "EAI_AGAIN" || code === "EAI_NONAME")) {
+            setTimeout(retryFn, 150)
+            return true
+          }
+          return false
+        }
         if (wantAll) {
           dns.lookup(
             hostname,
             { ...opts, all: true, family: options.forceIpv4 ? 4 : opts.family },
-            (err, addresses) => cb(err, addresses)
+            (err, addresses) => {
+              if (handleErr(err, () => fallbackSystem(1))) return
+              cb(err, addresses)
+            }
           )
         } else {
           dns.lookup(
             hostname,
             { ...opts, all: false, family: options.forceIpv4 ? 4 : opts.family },
-            (err, address, family) => cb(err, address, family)
+            (err, address, family) => {
+              if (handleErr(err, () => fallbackSystem(1))) return
+              cb(err, address, family)
+            }
           )
         }
       }

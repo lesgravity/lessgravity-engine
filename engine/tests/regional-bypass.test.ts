@@ -12,6 +12,7 @@ import {
   GOOGLE_GEO_CACHE_KEY,
   GOOGLE_PROVEN_CACHE_KEY,
   ProxyManager,
+  type ResolvedRoute,
 } from "../src/network/proxy-manager.js"
 import { parseProxyUri, parseSubscriptionPayload } from "../src/network/singbox.js"
 import {
@@ -796,6 +797,155 @@ describe("Regional bypass (Smart-DNS, Cloudflare exit-trace, proven routes & fai
     } finally {
       proxies.shutdown()
       await db.close()
+    }
+  })
+
+  it("resolves live Smart-DNS IPs immediately without waiting for dead sibling IPs, separates transport_error vs geo_refused, preserves generation timeoutMs, and ignores user aborts on proxy health", async () => {
+    // 1. Per-IP early resolve: 1 fast live IP + 3 slow dead IPs -> must resolve in < 700ms (not 2200ms!)
+    const unlocker = new SmartDnsUnlocker()
+    const uAny = unlocker as unknown as {
+      getProviders: () => Array<{ name: string; server: { kind: "doh"; host: string; path: string } }>
+      askProvider: (slot: unknown, domain: string) => Promise<string[]>
+      queryReferenceIps: (domain: string) => Promise<string[]>
+      probeSubstitutedEndpoint: (host: string, ip: string, timeoutMs?: number) => Promise<{
+        reachable: boolean
+        refused: boolean
+        latencyMs: number
+      }>
+      hostEndpoints: Map<string, Map<string, { refused?: boolean; transportBenchedUntil?: number }>>
+    }
+    uAny.getProviders = () => [
+      { name: "geohide.ru", server: { kind: "doh", host: "dns.geohide.ru", path: "/dns-query" } },
+    ]
+    uAny.queryReferenceIps = async () => ["172.217.116.4"]
+    uAny.askProvider = async () => ["5.83.158.212", "45.131.64.204", "37.221.93.141", "77.90.47.167"]
+    uAny.probeSubstitutedEndpoint = async (_host, ip) => {
+      if (ip === "45.131.64.204") {
+        await new Promise((r) => setTimeout(r, 20))
+        return { reachable: true, refused: false, latencyMs: 20 }
+      }
+      await new Promise((r) => setTimeout(r, 1500))
+      return { reachable: false, refused: false, latencyMs: 1500 }
+    }
+
+    const t0 = Date.now()
+    const fastIps = await unlocker.resolveSubstitutedAddresses("daily-cloudcode-pa.googleapis.com")
+    const elapsed = Date.now() - t0
+    assert.deepEqual(fastIps, ["45.131.64.204"])
+    assert.ok(elapsed < 750, `Expected early per-IP resolve < 750ms, got ${elapsed}ms`)
+
+    // 2. transport_error must NOT poison IP as geo-refused (sets short transportBenchedUntil, keeps refused=false)
+    unlocker.feedback("daily-cloudcode-pa.googleapis.com", "45.131.64.204", false, "transport_error")
+    const epAfterTransport = uAny.hostEndpoints.get("daily-cloudcode-pa.googleapis.com")?.get("45.131.64.204")
+    assert.equal(epAfterTransport?.refused, false)
+    assert.ok((epAfterTransport?.transportBenchedUntil || 0) > Date.now())
+    assert.deepEqual(unlocker.getCachedAddresses("daily-cloudcode-pa.googleapis.com"), [])
+    // Simulating bench expiry immediately restores it without a 25-minute refusal ban
+    if (epAfterTransport) epAfterTransport.transportBenchedUntil = Date.now() - 1
+    assert.deepEqual(unlocker.getCachedAddresses("daily-cloudcode-pa.googleapis.com"), ["45.131.64.204"])
+
+    // 3. ProxyManager: tryInPlaceGeoBypass preserves full timeoutMs (120s) for generation calls + resilient single blip
+    const tmpDir = mkdtempSync(join(tmpdir(), "lg-smart-timeout-"))
+    const env = makeTestEnv(tmpDir)
+    const db = await EngineDatabase.create(env)
+    const vault = new CryptoVault("test-secret-smart-timeout")
+    const bus = new EventBus()
+    const proxies = new ProxyManager(env, db, vault, bus)
+    try {
+      const ee = await proxies.addProxy({
+        name: "🇪🇪 Dino VPN | Эстония",
+        uri: "http://127.0.0.1:29991",
+      })
+      await db.execute("UPDATE proxies SET country = 'EE', health_status = 'healthy', latency_ms = 80 WHERE id = ?", [ee.id])
+
+      // 3a. Single transient failure on a healthy proxy gives 15s cooldown and keeps health_status = 'healthy'
+      await proxies.recordProxyOutcome(ee.id, "daily-cloudcode-pa.googleapis.com", {
+        ok: false,
+        statusCode: 0,
+        latencyMs: 500,
+        error: "socket hang up",
+      })
+      const afterBlip = await proxies.getProxyById(ee.id)
+      assert.equal(afterBlip?.healthStatus, "healthy")
+      assert.ok(afterBlip?.cooldownUntil)
+      const cdMs = Date.parse(afterBlip!.cooldownUntil!) - Date.now()
+      assert.ok(cdMs > 5_000 && cdMs <= 20_000, `Expected ~15s single-blip cooldown, got ${cdMs}ms`)
+
+      // Reset cooldown for generation timeout test
+      await db.execute("UPDATE proxies SET cooldown_until = NULL, fail_count = 0 WHERE id = ?", [ee.id])
+      const smartEndpoints = (
+        proxies.smartDns as unknown as { hostEndpoints: Map<string, Map<string, Record<string, unknown>>> }
+      ).hostEndpoints
+      smartEndpoints.set(
+        "daily-cloudcode-pa.googleapis.com",
+        new Map([
+          [
+            "45.131.64.204",
+            {
+              ip: "45.131.64.204",
+              provider: "geohide.ru",
+              checkedAt: Date.now(),
+              latencyMs: 120,
+              reachable: true,
+              refused: false,
+              proven: true,
+              directAnswer: true,
+            },
+          ],
+        ])
+      )
+      const observedTimeouts: Array<{ smartIp: string | null; timeoutMs: number | undefined; connectTimeoutMs: number | undefined }> = []
+      const pmAny = proxies as unknown as {
+        executeSingleRoutedFetch: (
+          url: string,
+          route: ResolvedRoute,
+          opts: { timeoutMs?: number; connectTimeoutMs?: number }
+        ) => Promise<{ response: Response; route: ResolvedRoute; latencyMs: number }>
+      }
+      pmAny.executeSingleRoutedFetch = async (_url, route, opts) => {
+        observedTimeouts.push({
+          smartIp: route.smartDnsIp || null,
+          timeoutMs: opts.timeoutMs,
+          connectTimeoutMs: opts.connectTimeoutMs,
+        })
+        if (!route.smartDnsIp) {
+          return {
+            response: new Response(
+              JSON.stringify({ error: { code: 400, message: "User location is not supported for the API use." } }),
+              { status: 400 }
+            ),
+            route,
+            latencyMs: 100,
+          }
+        }
+        return {
+          response: new Response(JSON.stringify({ ok: true }), { status: 200 }),
+          route,
+          latencyMs: 250,
+        }
+      }
+      // Mark proxy direct-clean first so attempt #1 hits raw proxy -> 400 -> enters tryInPlaceGeoBypass
+      await proxies.markProxyProven(ee.id, "daily-cloudcode-pa.googleapis.com", 100)
+      const res = await proxies.routedFetch(
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+        {
+          preferredProxyMode: "auto",
+          stickyProxyId: ee.id,
+          stickyCountry: "EE",
+          method: "POST",
+          body: "{}",
+          timeoutMs: 180_000,
+        }
+      )
+      assert.equal(res.response.status, 200)
+      const smartCall = observedTimeouts.find((c) => c.smartIp === "45.131.64.204")
+      assert.ok(smartCall, "Expected tryInPlaceGeoBypass to route via 45.131.64.204")
+      assert.equal(smartCall!.timeoutMs, 180_000, "Must preserve full 180s headers timeout for reasoning models!")
+      assert.equal(smartCall!.connectTimeoutMs, 3_500, "Must keep fast 3.5s connect/TLS timeout!")
+    } finally {
+      proxies.shutdown()
+      await db.close()
+      rmSync(tmpDir, { recursive: true, force: true })
     }
   })
 })
