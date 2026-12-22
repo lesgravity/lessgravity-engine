@@ -151,10 +151,18 @@ export function registerSessionAndBridgeRoutes(
 
   // --- Persistent Server-Side Sessions ---
   app.get("/api/sessions", { preHandler: authService.requireAuth }, async (req) => {
+    const q = (req.query || {}) as { limit?: string }
+    const parsedLimit = q.limit !== undefined ? Number(q.limit) : undefined
     return {
-      sessions: await sessions.listSessions(req.auth!),
+      sessions: await sessions.listSessions(
+        req.auth!,
+        Number.isFinite(parsedLimit) && parsedLimit! > 0 ? parsedLimit : undefined
+      ),
       projects: await sessions.listProjects(req.auth!),
-      pcOnline: pcBridge.isPcOnlineForUser(req.auth!.userId),
+      pcOnline: pcBridge.isPcOnlineForUser(req.auth!.userId, {
+        userId: req.auth!.userId,
+        isAdmin: req.auth!.role === "admin",
+      }),
     }
   })
 
@@ -254,7 +262,10 @@ export function registerSessionAndBridgeRoutes(
       queue: await sessions.getQueuedMessages(id),
       terminals: sessions.terminals.listForSession(id),
       subagents: sessions.listSessionSubagents(session),
-      pcOnline: pcBridge.isPcOnlineForUser(session.userId),
+      pcOnline: pcBridge.isPcOnlineForUser(session.userId, {
+        userId: req.auth!.userId,
+        isAdmin: req.auth!.role === "admin",
+      }),
     }
   })
 
@@ -673,6 +684,16 @@ export function registerSessionAndBridgeRoutes(
     }
   )
 
+  const formatFileRouteError = (err: unknown): { code: number; message: string } => {
+    const raw = err instanceof Error ? err.message : String(err)
+    const isNotFound = /ENOENT|no such file|not found/i.test(raw)
+    // Strip internal host filesystem paths (`/data/session-temp/...`, `/data/workspaces/...`) from UI errors
+    const sanitized = raw
+      .replace(/\/data\/(?:session-temp|workspaces)\/[^\s'"]+/g, (m) => m.split("/").slice(-2).join("/"))
+      .replace(/ENOENT:\s*no such file or directory,?\s*(?:stat|open|lstat)?\s*/i, "File not found: ")
+    return { code: isNotFound ? 404 : 400, message: sanitized }
+  }
+
   app.get("/api/sessions/:id/files/raw", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
     const session = await requireOwnedSession(req, reply, id)
@@ -692,7 +713,8 @@ export function registerSessionAndBridgeRoutes(
       reply.header("Cache-Control", "no-store")
       return reply.send(res.data)
     } catch (err) {
-      return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+      const fErr = formatFileRouteError(err)
+      return reply.code(fErr.code).send({ error: { message: fErr.message } })
     }
   })
 
@@ -705,7 +727,8 @@ export function registerSessionAndBridgeRoutes(
       try {
         return await sessions.readSandboxOrTempFile(session, q.path)
       } catch (err) {
-        return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+        const fErr = formatFileRouteError(err)
+        return reply.code(fErr.code).send({ error: { message: fErr.message } })
       }
     }
     return await sessions.listSandboxWithTemp(session)
@@ -846,6 +869,8 @@ export function registerSessionAndBridgeRoutes(
       const terminal = await sessions.terminals.openTerminal({
         sessionId: id,
         userId: session.userId,
+        actorUserId: req.auth!.userId,
+        isAdmin: req.auth!.role === "admin",
         sandboxPath: session.sandboxPath,
         target,
         name: body.name,
@@ -871,6 +896,8 @@ export function registerSessionAndBridgeRoutes(
       return await sessions.terminals.execInTerminal({
         sessionId: id,
         userId: session.userId,
+        actorUserId: req.auth!.userId,
+        isAdmin: req.auth!.role === "admin",
         terminalId: tid,
         command: body.command,
         source: "user",
@@ -906,6 +933,8 @@ export function registerSessionAndBridgeRoutes(
       return await sessions.terminals.readTerminal({
         sessionId: id,
         userId: session.userId,
+        actorUserId: req.auth!.userId,
+        isAdmin: req.auth!.role === "admin",
         terminalId: tid,
         fromOffset: parseOptionalNum(q.fromOffset),
         maxLines: parseOptionalNum(q.maxLines) ?? 250,
@@ -931,6 +960,8 @@ export function registerSessionAndBridgeRoutes(
       return await sessions.terminals.writeTerminal({
         sessionId: id,
         userId: session.userId,
+        actorUserId: req.auth!.userId,
+        isAdmin: req.auth!.role === "admin",
         terminalId: tid,
         input: body.input,
         interrupt: Boolean(body.interrupt),
@@ -948,6 +979,8 @@ export function registerSessionAndBridgeRoutes(
     return await sessions.terminals.closeTerminal({
       sessionId: id,
       userId: session.userId,
+      actorUserId: req.auth!.userId,
+      isAdmin: req.auth!.role === "admin",
       terminalId: tid,
     })
   })
@@ -1081,8 +1114,31 @@ export function registerSessionAndBridgeRoutes(
 
   // --- WebSocket: Local PC Bridge Reverse Tunnel (/ws/pc-bridge) ---
   app.get("/ws/pc-bridge", { websocket: true }, async (socket, req) => {
+    // CRITICAL: Synchronously capture any frames that arrive while async PostgreSQL token auth is in flight!
+    // On localhost, Desktop sends `{ type: "register" }` immediately on WS `open` — without buffering,
+    // `ws` emits 'message' before `pcBridge.registerConnection()` attaches its listener and drops `register` forever!
+    const earlyMessages: Buffer[] = []
+    let closedEarly = false
+    const onEarlyMessage = (raw: unknown) => {
+      if (earlyMessages.length >= 32) return
+      if (Buffer.isBuffer(raw)) earlyMessages.push(raw)
+      else if (Array.isArray(raw)) earlyMessages.push(Buffer.concat(raw as Buffer[]))
+      else if (raw instanceof ArrayBuffer) earlyMessages.push(Buffer.from(raw))
+      else earlyMessages.push(Buffer.from(String(raw ?? ""), "utf8"))
+    }
+    const onEarlyClose = () => {
+      closedEarly = true
+    }
+    socket.on("message", onEarlyMessage)
+    socket.once("close", onEarlyClose)
+
     const token = authService.extractToken(req)
     const auth = await authService.authenticateToken(token)
+    socket.off("message", onEarlyMessage)
+    socket.off("close", onEarlyClose)
+
+    if (closedEarly || socket.readyState !== 1) return
+
     if (
       !auth ||
       ((auth.gatewayOnly || auth.scopes.includes("gateway_only")) && !auth.scopes.includes("*")) ||
@@ -1101,6 +1157,10 @@ export function registerSessionAndBridgeRoutes(
       (typeof q.serverUrl === "string" && q.serverUrl.trim()) ||
       (typeof headerServerUrl === "string" && headerServerUrl.trim()) ||
       null
-    pcBridge.registerConnection(auth.userId, socket, { engineOrigin, serverUrl: rawServerUrl })
+    pcBridge.registerConnection(auth.userId, socket, {
+      engineOrigin,
+      serverUrl: rawServerUrl,
+      initialMessages: earlyMessages,
+    })
   })
 }

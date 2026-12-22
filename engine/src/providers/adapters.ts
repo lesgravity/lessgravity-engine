@@ -1212,7 +1212,35 @@ export function buildAnthropicBody(
         }
         toolContent = blocks.length > 0 ? blocks : ""
       } else {
-        toolContent = m.content
+        // Unpack multimodal `media: { mimeType, dataUrl }` returned by workspace media reads (images/PDFs)
+        let extractedBlocks: Array<Record<string, unknown>> | null = null
+        if (typeof m.content === "string" && m.content.includes('"dataUrl"')) {
+          try {
+            const parsed = JSON.parse(m.content) as Record<string, unknown>
+            const media = parsed?.media as { mimeType?: string; dataUrl?: string } | undefined
+            if (media && typeof media.dataUrl === "string") {
+              const parsedMedia = parseDataUrl(media.dataUrl)
+              if (parsedMedia) {
+                const { media: _omitted, ...rest } = parsed
+                const mime = parsedMedia.mimeType || media.mimeType || "image/png"
+                const mediaBlock: Record<string, unknown> =
+                  mime === "application/pdf"
+                    ? {
+                        type: "document",
+                        source: { type: "base64", media_type: mime, data: parsedMedia.data },
+                      }
+                    : {
+                        type: "image",
+                        source: { type: "base64", media_type: mime, data: parsedMedia.data },
+                      }
+                extractedBlocks = [{ type: "text", text: JSON.stringify(rest) }, mediaBlock]
+              }
+            }
+          } catch {
+            // plain string tool output
+          }
+        }
+        toolContent = extractedBlocks ?? m.content
       }
       pushMerged("user", [
         {
@@ -1495,10 +1523,25 @@ function buildGeminiBody(
     }
     if (normalizedRole === "tool") {
       let parsedResp: Record<string, unknown> = { result: messageText(m.content) }
+      let inlineMediaPart: Record<string, unknown> | null = null
       try {
         const j = JSON.parse(messageText(m.content))
         if (j && typeof j === "object" && !Array.isArray(j)) {
-          parsedResp = j as Record<string, unknown>
+          const obj = { ...(j as Record<string, unknown>) }
+          const media = obj.media as { mimeType?: string; dataUrl?: string } | undefined
+          if (media && typeof media.dataUrl === "string") {
+            const parsedMedia = parseDataUrl(media.dataUrl)
+            if (parsedMedia && (parsedMedia.mimeType.startsWith("image/") || parsedMedia.mimeType === "application/pdf")) {
+              inlineMediaPart = {
+                inlineData: {
+                  mimeType: parsedMedia.mimeType,
+                  data: parsedMedia.data,
+                },
+              }
+              delete obj.media
+            }
+          }
+          parsedResp = obj
         } else {
           parsedResp = { result: j }
         }
@@ -1512,7 +1555,9 @@ function buildGeminiBody(
       if (includeFunctionCallIds) {
         fnRespObj.id = normId(m.toolCallId, isClaudeModel ? "toolu" : "call")
       }
-      pushMerged("user", [{ functionResponse: fnRespObj }])
+      const toolParts: Array<Record<string, unknown>> = [{ functionResponse: fnRespObj }]
+      if (inlineMediaPart) toolParts.push(inlineMediaPart)
+      pushMerged("user", toolParts)
       continue
     }
     if (normalizedRole === "assistant") {
@@ -1699,9 +1744,13 @@ export function sanitizeSystemInstructionForCloudCode(raw: string): string {
   // 3. Neutralize third-party CLI self-branding tokens (OpenCode / Claude Code / Codex)
   text = text
     .replace(/\bYou are opencode\b/gi, "You are an interactive coding assistant")
+    .replace(/\bYou are Codex(?:,\s*based on GPT-[0-9a-zA-Z._-]+)?\.?/gi, "You are an interactive coding assistant.")
     .replace(/\bopencode\b/gi, "coding assistant")
     .replace(/\bClaude[\s_-]+Code\b/gi, "coding assistant")
     .replace(/\bOpenAI[\s_-]+Codex\b/gi, "coding assistant")
+    .replace(/\bCodex\s+(?:CLI|agent|harness)\b/gi, "coding assistant")
+    .replace(/\b(?:the\s+)?Codex\s+sandbox\b/gi, "the workspace sandbox")
+    .replace(/\bCodex\b/g, "Assistant")
 
   return text.trim()
 }

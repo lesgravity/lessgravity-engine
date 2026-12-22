@@ -10,6 +10,7 @@ import { SandboxManager } from "./agent/sandbox.js"
 import { getSandboxIsolationDiagnostics, hardenServerSandboxHost } from "./agent/sandbox-jail.js"
 import { TerminalManager } from "./agent/terminal-manager.js"
 import { registerAdminAndManagementRoutes } from "./api/admin-routes.js"
+import { registerGitRoutes } from "./api/git-routes.js"
 import { registerHarnessRoutes } from "./api/harness-routes.js"
 import { registerPluginRoutes } from "./api/plugin-routes.js"
 import { registerSessionAndBridgeRoutes } from "./api/session-routes.js"
@@ -30,6 +31,7 @@ import { pricingRegistry } from "./providers/pricing.js"
 import { GatewayRouter } from "./providers/router.js"
 import { AuthService } from "./security/auth.js"
 import { CryptoVault } from "./security/crypto.js"
+import { GitAuthService } from "./security/git-auth.js"
 
 export interface EngineServerBundle {
   app: FastifyInstance
@@ -43,6 +45,7 @@ export interface EngineServerBundle {
   plugins: PluginManager
   pluginRuntime: PluginRuntimeHost
   harnesses: HarnessManager
+  gitAuth: GitAuthService
   sessions: AgentSessionRunner
   close: () => Promise<void>
 }
@@ -78,11 +81,18 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
   await sandbox.hydrateScopeCache()
   const pcBridge = new PcBridgeHub(database, bus)
   const terminals = new TerminalManager(database, pcBridge, bus)
+  const gitAuth = new GitAuthService(database, vault, env)
+  await gitAuth.warmCache()
+  terminals.setSandboxGitHooks({
+    getEnv: ({ userId, isAdmin }) => gitAuth.buildSandboxGitEnv({ userId, isAdmin: Boolean(isAdmin) }),
+    redact: (_userId, text) => gitAuth.redactSecrets(text),
+  })
   const plugins = new PluginManager(database, bus)
   await plugins.seedBuiltins()
   const harnesses = new HarnessManager(database, bus, env)
   await harnesses.initialize()
   const sessions = new AgentSessionRunner(database, router, sandbox, pcBridge, bus, terminals, plugins)
+  sessions.setGitAuth(gitAuth)
   sessions.setHarnessDeps({
     harnesses,
     authService,
@@ -155,14 +165,45 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
   } catch (err) {
     console.warn("[sandbox] project scope migration skipped:", err instanceof Error ? err.message : err)
   }
+  // Remove legacy physical `<workspace>/temp/` folders BEFORE personal-temp retirement so stale
+  // root MEMORY.md/PLAN.md files from legacy workspace temp/ are migrated & retired in one pass.
+  try {
+    const legacyTemp = sandbox.cleanupLegacyWorkspaceTempDirs()
+    if (legacyTemp.cleanedWorkspaces > 0) {
+      console.log(
+        `[sandbox] legacy workspace temp cleanup: ${legacyTemp.cleanedWorkspaces} workspace(s), ${legacyTemp.migratedFiles} file(s)`
+      )
+    }
+  } catch (err) {
+    console.warn("[sandbox] legacy workspace temp cleanup skipped:", err instanceof Error ? err.message : err)
+  }
   // Personal agent files (PLAN.md / MEMORY.md) are per-session: seed them from the shared notes once.
   try {
     const seeded = await sandbox.migratePersonalTempFiles()
-    if (seeded.sessionsSeeded > 0) {
-      console.log(`[sandbox] personal temp folders seeded: ${seeded.sessionsSeeded} session(s)`)
+    if (seeded.sessionsSeeded > 0 || seeded.legacyRootsRetired > 0) {
+      console.log(
+        `[sandbox] personal temp migration: ${seeded.sessionsSeeded} session(s) seeded, ` +
+          `${seeded.legacyRootsRetired} legacy root note(s) retired`
+      )
     }
   } catch (err) {
     console.warn("[sandbox] personal temp migration skipped:", err instanceof Error ? err.message : err)
+  }
+  // Prune orphaned workspace/temp dirs & dead nested `sess_*` folders on boot.
+  try {
+    const pruned = await sessions.pruneOrphanDirsOnBoot()
+    if (
+      pruned.removedWorkspaces > 0 ||
+      pruned.removedTempDirs > 0 ||
+      pruned.removedNestedSessionDirs > 0
+    ) {
+      console.log(
+        `[sandbox] orphan cleanup: ${pruned.removedWorkspaces} workspace(s), ` +
+          `${pruned.removedTempDirs} temp dir(s), ${pruned.removedNestedSessionDirs} nested session temp(s)`
+      )
+    }
+  } catch (err) {
+    console.warn("[sandbox] orphan cleanup skipped:", err instanceof Error ? err.message : err)
   }
   if (env.logLevel !== "silent") {
     plugins.startAutoUpdateLoop()
@@ -234,6 +275,11 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     database,
     pcBridge,
   })
+  registerGitRoutes(app, {
+    authService,
+    gitAuth,
+    database,
+  })
   const updateRoutes = registerUpdateRoutes(app, {
     env,
     database,
@@ -269,6 +315,7 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     plugins,
     pluginRuntime,
     harnesses,
+    gitAuth,
     sessions,
     close: async () => {
       updateRoutes.stopAutoUpdateLoop()

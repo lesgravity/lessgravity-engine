@@ -84,8 +84,10 @@ const READONLY_PC_TOOLS = new Set([
 const ISOLATED_TEMP_TOOLS = new Set([
   "session_temp_list",
   "session_temp_read",
+  "session_temp_read_raw",
   "session_temp_write",
   "session_temp_delete",
+  "session_temp_prune_orphans",
   "followg_stat_read",
   "followg_scan_tree",
 ])
@@ -179,14 +181,21 @@ export class PcBridgeHub {
   registerConnection(
     userId: string,
     socket: WebSocket,
-    meta?: { engineOrigin?: string | null; serverUrl?: string | null }
+    meta?: { engineOrigin?: string | null; serverUrl?: string | null; initialMessages?: Buffer[] }
   ): void {
     let registeredClientId: string | null = null
     let registeredClientKey: string | null = null
 
-    socket.on("message", (raw) => {
+    const processFrame = (raw: Buffer | string | ArrayBuffer | Buffer[]) => {
       try {
-        const msg = JSON.parse(raw.toString("utf8")) as Record<string, unknown>
+        const text = Buffer.isBuffer(raw)
+          ? raw.toString("utf8")
+          : typeof raw === "string"
+            ? raw
+            : Array.isArray(raw)
+              ? Buffer.concat(raw).toString("utf8")
+              : Buffer.from(raw).toString("utf8")
+        const msg = JSON.parse(text) as Record<string, unknown>
         if (msg.type === "register") {
           const clientId = String(msg.clientId || generateId("pc"))
           registeredClientId = clientId
@@ -211,6 +220,20 @@ export class PcBridgeHub {
           }
           this.clients.set(registeredClientKey!, client)
           this.invalidateHarnessCache(userId)
+          try {
+            if (socket.readyState === 1) {
+              socket.send(
+                JSON.stringify({
+                  type: "registered",
+                  clientId,
+                  userId,
+                  serverTime: now,
+                })
+              )
+            }
+          } catch {
+            // ignore send failure
+          }
           this.bus.publish({
             type: "pc_bridge.status",
             userId,
@@ -219,9 +242,32 @@ export class PcBridgeHub {
           return
         }
 
-        if (msg.type === "heartbeat" && registeredClientId) {
+        if (msg.type === "heartbeat") {
+          if (!registeredClientId) {
+            // Self-heal: client missed registration ACK or server restarted — ask it to re-register immediately!
+            try {
+              if (socket.readyState === 1) {
+                socket.send(JSON.stringify({ type: "re_register" }))
+              }
+            } catch {
+              // ignore
+            }
+            return
+          }
           const c = this.clients.get(registeredClientKey || registeredClientId)
           if (c) c.lastHeartbeatAt = new Date().toISOString()
+          try {
+            if (socket.readyState === 1) {
+              socket.send(
+                JSON.stringify({
+                  type: "heartbeat_ack",
+                  timestamp: typeof msg.timestamp === "number" ? msg.timestamp : Date.now(),
+                })
+              )
+            }
+          } catch {
+            // ignore
+          }
           return
         }
 
@@ -271,7 +317,15 @@ export class PcBridgeHub {
       } catch {
         // ignore malformed frame
       }
-    })
+    }
+
+    socket.on("message", (raw) => processFrame(raw))
+
+    if (meta?.initialMessages && meta.initialMessages.length > 0) {
+      for (const buffered of meta.initialMessages) {
+        processFrame(buffered)
+      }
+    }
 
     socket.on("close", () => {
       // Fail any in-flight RPCs targeting this disconnected PC immediately instead of hanging 60s
@@ -329,55 +383,86 @@ export class PcBridgeHub {
     }
   }
 
-  getClientsForUser(userId: string) {
-    const own: ReturnType<PcBridgeHub["serializeClient"]>[] = []
+  private isClientAlive(c: ConnectedPcClient): boolean {
+    if (c.socket.readyState !== 1) return false
+    const lastBeat = Date.parse(c.lastHeartbeatAt || c.connectedAt)
+    if (Number.isFinite(lastBeat) && Date.now() - lastBeat > 120_000) {
+      return false
+    }
+    return true
+  }
+
+  getClientsForUser(userId: string, actor?: { userId?: string; isAdmin?: boolean }) {
+    const actorOwn: ReturnType<PcBridgeHub["serializeClient"]>[] = []
+    const ownerOwn: ReturnType<PcBridgeHub["serializeClient"]>[] = []
     const other: ReturnType<PcBridgeHub["serializeClient"]>[] = []
+    const allowAdminFallback = userId === "admin" || Boolean(actor?.isAdmin)
     for (const c of this.clients.values()) {
-      if (c.socket.readyState !== 1) continue
-      if (c.userId === userId) {
-        own.push(this.serializeClient(c))
-      } else if (userId === "admin") {
+      if (!this.isClientAlive(c)) continue
+      if (actor?.userId && c.userId === actor.userId && actor.userId !== userId && actor.isAdmin) {
+        actorOwn.push(this.serializeClient(c))
+      } else if (c.userId === userId) {
+        ownerOwn.push(this.serializeClient(c))
+      } else if (allowAdminFallback) {
         other.push(this.serializeClient(c))
       }
     }
-    // Own connected clients ALWAYS come first so admin never accidentally targets another user's PC
-    return [...own, ...other]
+    // Acting admin's own PC or session owner's PC ALWAYS comes first
+    return [...actorOwn, ...ownerOwn, ...other]
   }
 
-  isPcOnlineForUser(userId: string): boolean {
-    return this.getClientsForUser(userId).length > 0
+  isPcOnlineForUser(userId: string, actor?: { userId?: string; isAdmin?: boolean }): boolean {
+    return this.getClientsForUser(userId, actor).length > 0
   }
 
-  private getActiveClientForUser(userId: string): ConnectedPcClient | null {
-    // Strictly prefer a client owned by `userId` first
-    for (const c of this.clients.values()) {
-      if (c.userId === userId && c.socket.readyState === 1) {
-        return c
+  private getActiveClientForUser(
+    userId: string,
+    actor?: { userId?: string; isAdmin?: boolean }
+  ): ConnectedPcClient | null {
+    // 1. If an admin is actively operating another user's session, prefer the acting admin's own connected PC
+    if (actor?.isAdmin && actor.userId && actor.userId !== userId) {
+      for (const c of this.clients.values()) {
+        if (c.userId === actor.userId && this.isClientAlive(c)) return c
       }
     }
-    if (userId === "admin") {
+    // 2. Session owner's own PC
+    for (const c of this.clients.values()) {
+      if (c.userId === userId && this.isClientAlive(c)) return c
+    }
+    // 3. Admin fallback (Master Admin `.env` or DB admin)
+    if (userId === "admin" || actor?.isAdmin) {
       for (const c of this.clients.values()) {
-        if (c.socket.readyState === 1) return c
+        if (this.isClientAlive(c)) return c
       }
     }
     return null
   }
 
-  getEngineOriginForUser(userId: string): string | null {
-    const client = this.getActiveClientForUser(userId)
+  getEngineOriginForUser(userId: string, actor?: { userId?: string; isAdmin?: boolean }): string | null {
+    const client = this.getActiveClientForUser(userId, actor)
     if (!client) return null
     return client.serverUrl || client.engineOrigin?.replace(/\/+$/, "") || null
   }
 
-  private getHarnessClientForUser(userId: string): ConnectedPcClient | null {
+  private getHarnessClientForUser(
+    userId: string,
+    actor?: { userId?: string; isAdmin?: boolean }
+  ): ConnectedPcClient | null {
+    if (actor?.isAdmin && actor.userId && actor.userId !== userId) {
+      for (const c of this.clients.values()) {
+        if (c.userId === actor.userId && this.isClientAlive(c) && c.capabilities.includes("harness_exec")) {
+          return c
+        }
+      }
+    }
     for (const c of this.clients.values()) {
-      if (c.userId === userId && c.socket.readyState === 1 && c.capabilities.includes("harness_exec")) {
+      if (c.userId === userId && this.isClientAlive(c) && c.capabilities.includes("harness_exec")) {
         return c
       }
     }
-    if (userId === "admin") {
+    if (userId === "admin" || actor?.isAdmin) {
       for (const c of this.clients.values()) {
-        if (c.socket.readyState === 1 && c.capabilities.includes("harness_exec")) {
+        if (this.isClientAlive(c) && c.capabilities.includes("harness_exec")) {
           return c
         }
       }
@@ -846,6 +931,8 @@ export class PcBridgeHub {
    */
   async requestAndExecutePcTool(params: {
     userId: string
+    actorUserId?: string
+    isAdmin?: boolean
     sessionId: string
     runId: string
     toolCallId: string
@@ -864,7 +951,10 @@ export class PcBridgeHub {
       return { ok: false, status: "cancelled", error: "Cancelled by user (stop) before execution." }
     }
 
-    const client = this.getActiveClientForUser(params.userId)
+    const client = this.getActiveClientForUser(params.userId, {
+      userId: params.actorUserId,
+      isAdmin: params.isAdmin,
+    })
     if (!client) {
       return {
         ok: false,
@@ -1013,7 +1103,10 @@ export class PcBridgeHub {
       })
     }
 
-    const activeClient = this.getActiveClientForUser(params.userId)
+    const activeClient = this.getActiveClientForUser(params.userId, {
+      userId: params.actorUserId,
+      isAdmin: params.isAdmin,
+    })
     if (!activeClient) {
       await this.database.execute("UPDATE pc_approval_requests SET status = 'offline', resolved_at = ? WHERE id = ?", [
         new Date().toISOString(),
@@ -1104,6 +1197,59 @@ export class PcBridgeHub {
       data: rpcResult.data,
       error: rpcResult.error,
     }
+  }
+
+  /**
+   * Executes an internal AppData temp maintenance tool (`session_temp_prune_orphans` /
+   * `session_temp_delete`) directly on the user's connected PC without writing a
+   * `pc_approval_requests` row (avoids foreign-key errors when no live sessionId exists).
+   */
+  async executeInternalMaintenanceTool(
+    userId: string,
+    toolName: "session_temp_prune_orphans" | "session_temp_delete",
+    args: Record<string, unknown>,
+    opts?: { actorUserId?: string; isAdmin?: boolean; timeoutMs?: number }
+  ): Promise<{ ok: boolean; data?: unknown; error?: string }> {
+    if (!this.database.getSettings().allowPcBridge) {
+      return { ok: false, error: "PC Bridge disabled" }
+    }
+    const client = this.getActiveClientForUser(userId, {
+      userId: opts?.actorUserId,
+      isAdmin: opts?.isAdmin,
+    })
+    if (!client) return { ok: false, error: "PC offline" }
+    const requestId = generateId("pcrpc")
+    const timeoutMs = Math.max(3_000, Math.min(30_000, Number(opts?.timeoutMs || 10_000)))
+    return await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.rpcWaiters.delete(requestId)
+        resolve({ ok: false, error: "Maintenance RPC timed out" })
+      }, timeoutMs)
+      this.rpcWaiters.set(requestId, {
+        resolve: (res) => {
+          clearTimeout(timer)
+          resolve({ ok: res.ok, data: res.data, error: res.error })
+        },
+        timer,
+        sessionId: "system",
+        socket: client.socket,
+      })
+      try {
+        client.socket.send(
+          JSON.stringify({
+            type: "execute_tool",
+            requestId,
+            approvalId: "maint",
+            toolName,
+            args,
+          })
+        )
+      } catch (err) {
+        clearTimeout(timer)
+        this.rpcWaiters.delete(requestId)
+        resolve({ ok: false, error: err instanceof Error ? err.message : String(err) })
+      }
+    })
   }
 
   /**

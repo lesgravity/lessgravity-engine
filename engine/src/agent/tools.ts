@@ -12,7 +12,7 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "sandbox_read_file",
     description:
-      "Flexible token-saving file reader (up to 64MB, streaming & minified-safe!). Modes: (1) line window (`start_line`/`end_line`, default 1..220), (2) in-file search (`pattern` with match-centered ±180-char windows on minified/huge files!), (3) multi-range (`ranges: [{start_line,end_line}]`), (4) `head_lines` / `tail_lines`, (5) column slice (`col_start`/`col_end`) for long lines.",
+      "Read a file inside the server sandbox (up to 64MB text/minified-safe, or visual image/PDF up to 5MB!). Supports line window (`start_line`/`end_line`, default 1..220), in-file `pattern` search, multi-range (`ranges`), `head_lines`/`tail_lines`, and column slicing (`col_start`/`col_end`).",
     parameters: {
       type: "object",
       properties: {
@@ -129,14 +129,14 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "sandbox_apply_patch",
     description:
-      "Atomically apply multiple surgical edits to a single sandbox file in one call (all-or-nothing, returns unified diff). Each edit supports `old_text`->`new_text`, `start_line`+`end_line`, `insert_after`/`insert_before`, `insert_at_line`, or `regex: true`.",
+      "Atomically apply surgical edits (all-or-nothing, returns unified diff). Supports BOTH: (1) single-file `{ path, edits: [...] }` (`old_text`->`new_text`, `start_line`+`end_line`, `insert_after`/`insert_before`, `insert_at_line`, `regex`), AND (2) Codex-style multi-file `{ patch: '*** Begin Patch\\n*** Update File: a.ts\\n@@\\n-old\\n+new\\n*** Add File: b.ts\\n+hello\\n*** Delete File: c.ts\\n*** End Patch' }` (supports `*** Move to:`).",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Relative file path inside sandbox" },
+        path: { type: "string", description: "Relative file path inside sandbox (for single-file `edits` mode)" },
         edits: {
           type: "array",
-          description: "Ordered list of edits to apply atomically",
+          description: "Ordered list of edits to apply atomically to `path`",
           items: {
             type: "object",
             properties: {
@@ -154,14 +154,17 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
             required: ["new_text"],
           },
         },
+        patch: {
+          type: "string",
+          description: "Optional Codex-style multi-file `*** Begin Patch ... *** End Patch` block for atomic multi-file add/update/move/delete",
+        },
       },
-      required: ["path", "edits"],
     },
   },
   {
     name: "sandbox_grep",
     description:
-      "Fast ripgrep-backed regex/text search across the sandbox (no 400-file cap, match-centered windowing on minified lines!). Prefer `output_mode='files'` or `'count'` first on large codebases to save tokens.",
+      "Fast ripgrep-backed regex/text search across the sandbox (match-centered on minified lines). Prefer `output_mode='files'` or `'count'` first on large codebases; use `offset` to paginate.",
     parameters: {
       type: "object",
       properties: {
@@ -171,12 +174,14 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
         exclude_glob: { type: "string", description: "Optional exclude glob (e.g. '*.min.js', '*.lock')" },
         case_insensitive: { type: "boolean", description: "Ignore case (default false)" },
         fixed_strings: { type: "boolean", description: "Treat pattern as literal text instead of regex (default false)" },
+        multiline: { type: "boolean", description: "Allow pattern to match across multiple lines (default false)" },
         context_lines: { type: "number", description: "Optional surrounding context lines (0–5)" },
         output_mode: {
           type: "string",
           enum: ["content", "files", "count"],
           description: "'content' (matching lines), 'files' (paths only), or 'count' (counts per file)",
         },
+        offset: { type: "number", description: "Skip the first N matching lines/files for pagination (default 0)" },
         max_results: { type: "number", description: "Max results to return (default 120, max 300)" },
         max_line_chars: { type: "number", description: "Max snippet length per match (default 260, centered around match)" },
       },
@@ -197,27 +202,36 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
     },
   },
   {
-    name: "sandbox_search_files",
-    description: "Quick case-insensitive literal substring search across the sandbox (alias for sandbox_grep with fixed_strings=true).",
-    parameters: {
-      type: "object",
-      properties: { query: { type: "string" } },
-      required: ["query"],
-    },
-  },
-  {
     name: "sandbox_git_status",
-    description: "Return current git branch and short working-tree status inside the sandbox.",
-    parameters: { type: "object", properties: {} },
-  },
-  {
-    name: "sandbox_git_diff",
-    description: "Return git diff (stat + patch) inside the sandbox, optionally scoped to a path or staged changes.",
+    description: "Return git branch, remotes, ahead/behind, and working-tree status inside the sandbox.",
     parameters: {
       type: "object",
       properties: {
+        repo_path: { type: "string", description: "Optional relative repo subdirectory inside sandbox (default '.')" },
+      },
+    },
+  },
+  {
+    name: "sandbox_git_diff",
+    description: "Return git diff (stat + patch) inside the sandbox, optionally scoped to a repo/path or staged changes.",
+    parameters: {
+      type: "object",
+      properties: {
+        repo_path: { type: "string", description: "Optional relative repo subdirectory inside sandbox (default '.')" },
         path: { type: "string", description: "Optional relative file or folder path" },
         staged: { type: "boolean", description: "Show staged (--cached) diff instead of unstaged (default false)" },
+      },
+    },
+  },
+  {
+    name: "sandbox_git_log",
+    description: "Return recent git commits (hash, date, author, subject) inside the sandbox.",
+    parameters: {
+      type: "object",
+      properties: {
+        repo_path: { type: "string", description: "Optional relative repo subdirectory inside sandbox (default '.')" },
+        path: { type: "string", description: "Optional relative file or folder path" },
+        limit: { type: "number", description: "Number of commits (default 15, max 50)" },
       },
     },
   },
@@ -234,11 +248,12 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "sandbox_run_command",
     description:
-      "Execute a stateless one-shot shell command inside the isolated server-side session sandbox. Prefer `terminal_open` + `terminal_exec` for builds, tests, git, package installs, and any multi-step shell workflow (preserves cwd/env, gives instant output + indexed command history visible in the UI).",
+      "Execute a stateless one-shot shell command inside the isolated server-side session sandbox (prefer `terminal_exec` for persistent cwd/env & command history).",
     parameters: {
       type: "object",
       properties: {
         command: { type: "string", description: "Shell command to execute" },
+        cwd: { type: "string", description: "Optional relative subdirectory inside sandbox" },
         timeout_sec: { type: "number", description: "Optional timeout in seconds" },
       },
       required: ["command"],
@@ -667,11 +682,17 @@ export const TERMINAL_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "terminal_exec",
     description:
-      "PREFERRED over `sandbox_run_command`. Runs a command in an open persistent terminal and IMMEDIATELY returns compact output (default ≤12KB, long lines clamped; full output stays buffered for `terminal_read`), `commandIndex`, `exitCode`, `durationMs`, and `cwd`. Supports `filter_pattern`, `head_lines`, `tail_lines`, `max_chars` to avoid dumping noisy logs into context!",
+      "PREFERRED shell runner (1-turn!). Runs a command in a persistent terminal and returns compact output (<=12KB), `terminalId`, `commandIndex`, `exitCode`, `durationMs`, and `cwd`. If `terminal_id` is omitted, automatically reuses an idle terminal for `target` ('sandbox' default, or 'pc') or opens one — no need to call `terminal_open` first!",
     parameters: {
       type: "object",
       properties: {
-        terminal_id: { type: "string" },
+        terminal_id: { type: "string", description: "Optional existing terminal ID; omit to auto-reuse/open default terminal for `target`" },
+        target: {
+          type: "string",
+          enum: ["sandbox", "pc"],
+          description: "Used when `terminal_id` is omitted: 'sandbox' (default) or 'pc'",
+        },
+        cwd: { type: "string", description: "Optional initial working directory if auto-opening a new terminal" },
         command: { type: "string" },
         wait_ms: { type: "number", description: "Wait ms before returning running status (default 15000, max 180000)" },
         filter_pattern: { type: "string", description: "Optional regex/text filter so ONLY matching output lines are returned" },
@@ -681,7 +702,7 @@ export const TERMINAL_TOOLS: CanonicalToolDefinition[] = [
         max_chars: { type: "number", description: "Override return char cap (1000–32000, default 12000)" },
         reason: { type: "string" },
       },
-      required: ["terminal_id", "command"],
+      required: ["command"],
     },
   },
   {

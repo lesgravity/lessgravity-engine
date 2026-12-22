@@ -8,18 +8,21 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs"
-import { dirname, relative, resolve, sep } from "node:path"
+import { dirname, extname, relative, resolve, sep } from "node:path"
 import type { EngineEnv } from "../config/env.js"
 import type { EngineDatabase } from "../db/database.js"
 import {
   applyFlexibleTextEdit,
+  applyPatchHunksToText,
   compileSearchRegex,
   extractFileOutlineOnDisk,
   extractMatchWindow,
+  parseMultiFilePatch,
   smartReadFileOnDisk,
   type FileOutlineResult,
   type FlexibleEditOptions,
@@ -43,18 +46,26 @@ const SKIP_SCAN_DIRS = new Set([
   ".lg_sandbox_marker",
   ".lg_tmp",
 ])
-const CHECKPOINT_SKIP_DIRS = new Set([
+const SKIP_SEARCH_DIRS = new Set([
   ...SKIP_SCAN_DIRS,
+  "temp",
   "dist",
   "build",
-  "release",
   ".next",
   ".nuxt",
   ".venv",
   "venv",
   "target",
+  "__pycache__",
   "coverage",
+  ".turbo",
+  ".cache",
 ])
+const CHECKPOINT_SKIP_DIRS = new Set([
+  ...SKIP_SEARCH_DIRS,
+  "release",
+])
+const MULTIMODAL_READ_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf"])
 
 /**
  * Generates a compact unified-diff style preview of changed lines between `before` and `after`
@@ -390,24 +401,76 @@ export class SandboxManager {
   }
 
   /**
+   * One-time boot cleanup: removes legacy physical `<workspace>/temp/` directories inside
+   * `/data/workspaces/<scope>/` that collide with virtual `temp/` (`/data/session-temp/<scope>/`) and cause
+   * ghost Explorer entries (`ENOENT` on `temp/.ignoreg`, etc.). Any newer real files are safely
+   * merged into `/data/session-temp/<scope>/` before removing the physical folder.
+   */
+  cleanupLegacyWorkspaceTempDirs(): { cleanedWorkspaces: number; migratedFiles: number } {
+    let cleanedWorkspaces = 0
+    let migratedFiles = 0
+    if (!existsSync(this.env.sandboxRoot)) return { cleanedWorkspaces, migratedFiles }
+    let entries
+    try {
+      entries = readdirSync(this.env.sandboxRoot, { withFileTypes: true })
+    } catch {
+      return { cleanedWorkspaces, migratedFiles }
+    }
+    const tempRoot = resolve(this.env.dataDir, "session-temp")
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith(".")) continue
+      const wsTemp = resolve(this.env.sandboxRoot, entry.name, "temp")
+      if (!existsSync(wsTemp)) continue
+      try {
+        const st = lstatSync(wsTemp)
+        if (!st.isDirectory()) continue
+        const targetTempDir = resolve(tempRoot, entry.name)
+        // Migrate any non-empty legacy files into server session-temp only when missing/newer
+        const beforeFiles = existsSync(targetTempDir)
+          ? this.listFiles(targetTempDir, ".", 6, 2000).filter((f) => f.type === "file").length
+          : 0
+        try {
+          this.mergeCopyDir(wsTemp, targetTempDir)
+          const afterFiles = existsSync(targetTempDir)
+            ? this.listFiles(targetTempDir, ".", 6, 2000).filter((f) => f.type === "file").length
+            : 0
+          migratedFiles += Math.max(0, afterFiles - beforeFiles)
+        } catch {
+          // ignore unreadable legacy entries
+        }
+        rmSync(wsTemp, { recursive: true, force: true })
+        cleanedWorkspaces++
+      } catch {
+        // non-fatal
+      }
+    }
+    return { cleanedWorkspaces, migratedFiles }
+  }
+
+  /**
    * One-time boot migration: gives every project session its own private temp folder
    * (temp/<sessionId>/) and seeds it with the project-level PLAN.md / MEMORY.md notes that used to
-   * be shared, so parallel agents stop overwriting each other.
+   * be shared, then retires the legacy root copies so new sessions never read stale root notes.
    */
-  async migratePersonalTempFiles(): Promise<{ sessionsSeeded: number }> {
+  async migratePersonalTempFiles(): Promise<{ sessionsSeeded: number; legacyRootsRetired: number }> {
     let sessionsSeeded = 0
+    let legacyRootsRetired = 0
     let rows: Array<{ id: string; project_id: string | null }> = []
     try {
       rows = await this.database.query<{ id: string; project_id: string | null }>(
         "SELECT id, project_id FROM sessions WHERE project_id IS NOT NULL AND project_id != ''"
       )
     } catch {
-      return { sessionsSeeded }
+      return { sessionsSeeded, legacyRootsRetired }
     }
     const SEEDS = ["PLAN.md", "MEMORY.md", "NOTES.md"]
+    const touchedProjects = new Set<string>()
     for (const row of rows) {
       try {
-        const scopeDir = resolve(this.env.dataDir, "session-temp", this.scopeDirName(this.projectScopeKey(String(row.project_id))))
+        const pid = String(row.project_id || "").trim()
+        if (!pid) continue
+        touchedProjects.add(pid)
+        const scopeDir = resolve(this.env.dataDir, "session-temp", this.scopeDirName(this.projectScopeKey(pid)))
         const personalDir = resolve(scopeDir, this.scopeDirName(row.id))
         if (existsSync(personalDir)) continue
         const available = SEEDS.filter((name) => existsSync(resolve(scopeDir, name)))
@@ -421,7 +484,28 @@ export class SandboxManager {
         // ignore individual session failures
       }
     }
-    return { sessionsSeeded }
+    // Retire legacy root PLAN.md / MEMORY.md / NOTES.md once migrated to per-session subfolders,
+    // so Explorer and future sessions don't show or inherit stale project-root notes.
+    for (const pid of touchedProjects) {
+      try {
+        const scopeDir = resolve(this.env.dataDir, "session-temp", this.scopeDirName(this.projectScopeKey(pid)))
+        if (!existsSync(scopeDir)) continue
+        const hasPersonalDir = readdirSync(scopeDir, { withFileTypes: true }).some(
+          (d) => d.isDirectory() && d.name.startsWith("sess_")
+        )
+        if (!hasPersonalDir) continue
+        for (const name of SEEDS) {
+          const legacyFile = resolve(scopeDir, name)
+          if (existsSync(legacyFile)) {
+            rmSync(legacyFile, { force: true })
+            legacyRootsRetired++
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return { sessionsSeeded, legacyRootsRetired }
   }
 
   /** Recursively copies missing/newer files from src into dst (never deletes anything). */
@@ -474,7 +558,7 @@ export class SandboxManager {
     // session (temp/<sessionId>/…). Standalone sessions use that root as their private folder.
     const dir = this.getServerSessionTempDir(sessionId)
     if (!existsSync(dir)) return { dir, exists: false, files: [] }
-    return { dir, exists: true, files: this.listFiles(dir, ".", 4) }
+    return { dir, exists: true, files: this.listFiles(dir, ".", 6, 2000) }
   }
 
   /**
@@ -513,6 +597,8 @@ export class SandboxManager {
     fullPath: string
     content: string
     size: number
+    mode?: SmartReadResult["mode"]
+    media?: SmartReadResult["media"]
     totalLines?: number
     startLine?: number
     endLine?: number
@@ -522,29 +608,20 @@ export class SandboxManager {
     isBinary?: boolean
     minifiedHint?: string
   } {
-    const { dir, rel, root, personal } = this.tempDirForPath(
+    const { dir, rel } = this.tempDirForPath(
       sessionId,
       filename,
       Boolean(opts?.rootRelative)
     )
-    const altDir = dir === root ? personal : root
-    const primaryFull = existsSync(dir) ? this.resolveSafePath(dir, rel) : ""
-    if (primaryFull && existsSync(primaryFull)) {
-      const res = this.readFile(dir, rel, opts)
-      return { ...res, fullPath: primaryFull }
-    }
-    if (altDir !== dir && existsSync(altDir)) {
-      const altFull = this.resolveSafePath(altDir, rel)
-      if (existsSync(altFull)) {
-        const res = this.readFile(altDir, rel, opts)
-        return { ...res, fullPath: altFull }
-      }
-    }
     if (!existsSync(dir)) {
       throw new Error(`Session temp file not found: ${filename}`)
     }
+    const primaryFull = this.resolveSafePath(dir, rel)
+    if (!existsSync(primaryFull)) {
+      throw new Error(`Session temp file not found: ${filename}`)
+    }
     const res = this.readFile(dir, rel, opts)
-    return { ...res, fullPath: this.resolveSafePath(dir, rel) }
+    return { ...res, fullPath: primaryFull }
   }
 
   grepSessionTempFiles(
@@ -560,25 +637,26 @@ export class SandboxManager {
       outputMode?: "content" | "files" | "count"
       maxResults?: number
       maxLineChars?: number
+      offset?: number
+      multiline?: boolean
     }
   ) {
     const targetSub = (opts.path || ".").replace(/\\/g, "/").replace(/^(?:\.\/|\/workspace\/|\/)+/, "")
     const stripped = targetSub === "temp" ? "." : targetSub.startsWith("temp/") ? targetSub.slice(5) : targetSub
-    const { dir, rel, root, personal } = this.tempDirForPath(sessionId, stripped || ".", stripped === "." || stripped === "")
-    const altDir = dir === root ? personal : root
+    const { dir, rel, root } = this.tempDirForPath(sessionId, stripped || ".", stripped === "." || stripped === "")
     if (existsSync(dir)) {
       const candidate = this.resolveSafePath(dir, rel || ".")
       if (existsSync(candidate)) {
         return this.grepFiles(dir, { ...opts, path: rel || "." })
       }
     }
-    if (altDir !== dir && existsSync(altDir)) {
-      const altCandidate = this.resolveSafePath(altDir, rel || ".")
-      if (existsSync(altCandidate)) {
-        return this.grepFiles(altDir, { ...opts, path: rel || "." })
+    if (dir !== root && existsSync(root)) {
+      const rootCandidate = this.resolveSafePath(root, stripped || ".")
+      if (existsSync(rootCandidate)) {
+        return this.grepFiles(root, { ...opts, path: stripped || "." })
       }
     }
-    return this.grepFiles(root, { ...opts, path: stripped || "." })
+    return { engine: "node" as const, outputMode: opts.outputMode || ("content" as const), matches: [], truncated: false }
   }
 
   readSessionTempRawFile(
@@ -587,29 +665,20 @@ export class SandboxManager {
     maxBytes = 25 * 1024 * 1024,
     opts?: { rootRelative?: boolean }
   ): { path: string; fullPath: string; data: Buffer; size: number } {
-    const { dir, rel, root, personal } = this.tempDirForPath(
+    const { dir, rel } = this.tempDirForPath(
       sessionId,
       filename,
       Boolean(opts?.rootRelative)
     )
-    const altDir = dir === root ? personal : root
-    const primaryFull = existsSync(dir) ? this.resolveSafePath(dir, rel) : ""
-    if (primaryFull && existsSync(primaryFull)) {
-      const res = this.readRawFile(dir, rel, maxBytes)
-      return { ...res, fullPath: primaryFull }
-    }
-    if (altDir !== dir && existsSync(altDir)) {
-      const altFull = this.resolveSafePath(altDir, rel)
-      if (existsSync(altFull)) {
-        const res = this.readRawFile(altDir, rel, maxBytes)
-        return { ...res, fullPath: altFull }
-      }
-    }
     if (!existsSync(dir)) {
       throw new Error(`Session temp file not found: ${filename}`)
     }
+    const primaryFull = this.resolveSafePath(dir, rel)
+    if (!existsSync(primaryFull)) {
+      throw new Error(`Session temp file not found: ${filename}`)
+    }
     const res = this.readRawFile(dir, rel, maxBytes)
-    return { ...res, fullPath: this.resolveSafePath(dir, rel) }
+    return { ...res, fullPath: primaryFull }
   }
 
   /**
@@ -650,8 +719,27 @@ export class SandboxManager {
   ): { path: string; fullPath: string; bytes: number; created: boolean; addedLines: number; removedLines: number } {
     const { dir, rel } = this.tempDirForPath(sessionId, filename, Boolean(opts?.rootRelative))
     mkdirSync(dir, { recursive: true })
-    const res = this.writeFile(dir, rel, content)
-    return { ...res, fullPath: this.resolveSafePath(dir, rel) }
+    const root = this.canonicalRoot(dir)
+    const full = this.resolveSafePath(root, rel)
+    const existed = existsSync(full)
+    let before: string | null = null
+    if (existed) {
+      try {
+        before = readFileSync(full, "utf8")
+      } catch {
+        before = null
+      }
+    }
+    mkdirSync(dirname(full), { recursive: true })
+    writeFileSync(full, content, "utf8")
+    const diff = computeLineDiffStats(before, content)
+    return {
+      path: relative(root, full).replace(/\\/g, "/"),
+      fullPath: full,
+      bytes: Buffer.byteLength(content, "utf8"),
+      created: !existed,
+      ...diff,
+    }
   }
 
   writeSessionTempBinary(
@@ -666,7 +754,46 @@ export class SandboxManager {
     const full = this.resolveSafePath(root, rel)
     mkdirSync(dirname(full), { recursive: true })
     writeFileSync(full, data)
-    return { path: relative(root, full), fullPath: full, bytes: data.byteLength }
+    return { path: relative(root, full).replace(/\\/g, "/"), fullPath: full, bytes: data.byteLength }
+  }
+
+  /**
+   * Always writes into the session's OWN personal temp directory (`temp/<sessionId>/` inside
+   * a project, or `session-temp/<sessionId>/` for standalone) so imported bundles never clobber
+   * shared project `.followg`/`.ignoreg` or sibling sessions' files.
+   */
+  writeSessionTempPersonalBinary(
+    sessionId: string,
+    filename: string,
+    data: Buffer
+  ): { path: string; fullPath: string; bytes: number } {
+    let clean = (filename || "").replace(/\\/g, "/").replace(/^(?:\.\/|\/workspace\/|\/)+/, "")
+    if (clean.startsWith("temp/")) clean = clean.slice(5)
+    const prefix = this.personalTempPrefix(sessionId)
+    if (prefix && clean.startsWith(prefix)) clean = clean.slice(prefix.length)
+    const personal = this.getSessionPersonalTempDir(sessionId)
+    mkdirSync(personal, { recursive: true })
+    const root = this.canonicalRoot(personal)
+    const full = this.resolveSafePath(root, clean)
+    mkdirSync(dirname(full), { recursive: true })
+    writeFileSync(full, data)
+    return {
+      path: `${prefix}${relative(root, full).replace(/\\/g, "/")}`,
+      fullPath: full,
+      bytes: data.byteLength,
+    }
+  }
+
+  /** Clears ONLY this session's personal temp folder (used before overwrite re-import). */
+  clearSessionPersonalTemp(sessionId: string): void {
+    try {
+      const personal = this.getSessionPersonalTempDir(sessionId)
+      if (existsSync(personal)) {
+        rmSync(personal, { recursive: true, force: true })
+      }
+    } catch {
+      // non-fatal
+    }
   }
 
   deleteSessionTempFile(
@@ -674,42 +801,201 @@ export class SandboxManager {
     filename: string,
     opts?: { rootRelative?: boolean }
   ): { deleted: boolean; path: string } {
-    const { dir, rel, root, personal } = this.tempDirForPath(
+    const { dir, rel } = this.tempDirForPath(
       sessionId,
       filename,
       Boolean(opts?.rootRelative)
     )
-    for (const candDir of dir === root ? [root, personal] : [personal, root]) {
-      if (!existsSync(candDir)) continue
-      const canon = this.canonicalRoot(candDir)
-      const full = this.resolveSafePath(canon, rel)
-      if (existsSync(full)) {
-        rmSync(full, { recursive: true, force: true })
-        return { deleted: true, path: relative(canon, full) }
-      }
+    if (!existsSync(dir)) return { deleted: false, path: filename }
+    const canon = this.canonicalRoot(dir)
+    const full = this.resolveSafePath(canon, rel)
+    if (existsSync(full)) {
+      rmSync(full, { recursive: true, force: true })
+      return { deleted: true, path: relative(canon, full).replace(/\\/g, "/") }
     }
     return { deleted: false, path: filename }
   }
 
-  cleanupSessionTemp(sessionId: string): void {
+  cleanupSessionTemp(sessionId: string, explicitProjectId?: string | null): void {
     try {
-      // The project temp root is shared by every session of that project — never wipe it here,
-      // only the session's private folder (temp/<sessionId>/) with its plan/memory files.
-      const scopeKey = this.getSessionScopeKey(sessionId)
+      const safeSess = this.scopeDirName(sessionId)
+      const tempRoot = resolve(this.env.dataDir, "session-temp")
+      const scopeKey = explicitProjectId
+        ? this.projectScopeKey(explicitProjectId)
+        : this.getSessionScopeKey(sessionId)
+
       if (this.isProjectScopeKey(scopeKey)) {
-        const personal = this.getSessionPersonalTempDir(sessionId)
-        if (existsSync(personal)) rmSync(personal, { recursive: true, force: true })
-        this.forgetScopeCache(sessionId)
-        return
+        const personal = resolve(tempRoot, this.scopeDirName(scopeKey), safeSess)
+        if (personal.startsWith(tempRoot + sep) && existsSync(personal)) {
+          rmSync(personal, { recursive: true, force: true })
+        }
       }
-      const dir = this.getServerSessionTempDir(sessionId)
-      if (existsSync(dir)) {
-        rmSync(dir, { recursive: true, force: true })
+      // Also clean standalone dir if present (handles sessions deleted after scope changes/cold cache)
+      const standaloneDir = resolve(tempRoot, safeSess)
+      if (standaloneDir.startsWith(tempRoot + sep) && existsSync(standaloneDir)) {
+        rmSync(standaloneDir, { recursive: true, force: true })
       }
       this.forgetScopeCache(sessionId)
     } catch {
       // non-fatal
     }
+  }
+
+  /** Deletes a standalone session's private sandbox workspace (`/data/workspaces/sess_*`). */
+  cleanupStandaloneWorkspace(sessionId: string): void {
+    try {
+      const safeSess = this.scopeDirName(sessionId)
+      if (!safeSess || safeSess.startsWith(PROJECT_SCOPE_PREFIX)) return
+      const dir = resolve(this.env.sandboxRoot, safeSess)
+      if (dir.startsWith(this.env.sandboxRoot + sep) && existsSync(dir)) {
+        const cpDir = this.getExternalCheckpointsRoot(dir)
+        rmSync(dir, { recursive: true, force: true })
+        if (existsSync(cpDir)) rmSync(cpDir, { recursive: true, force: true })
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  /** Deletes a deleted project's workspace, temp directory, and external checkpoints. */
+  cleanupProjectDirs(projectId: string): void {
+    try {
+      const scopeDir = this.scopeDirName(this.projectScopeKey(projectId))
+      const wsDir = resolve(this.env.sandboxRoot, scopeDir)
+      if (wsDir.startsWith(this.env.sandboxRoot + sep) && existsSync(wsDir)) {
+        const cpDir = this.getExternalCheckpointsRoot(wsDir)
+        rmSync(wsDir, { recursive: true, force: true })
+        if (existsSync(cpDir)) rmSync(cpDir, { recursive: true, force: true })
+      }
+      const tempRoot = resolve(this.env.dataDir, "session-temp")
+      const tempDir = resolve(tempRoot, scopeDir)
+      if (tempDir.startsWith(tempRoot + sep) && existsSync(tempDir)) {
+        rmSync(tempDir, { recursive: true, force: true })
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  /** Moves a session's personal temp folder when the session changes `projectId`. */
+  moveSessionPersonalTemp(
+    sessionId: string,
+    fromProjectId: string | null | undefined,
+    toProjectId: string | null | undefined
+  ): void {
+    try {
+      const fromPid = typeof fromProjectId === "string" ? fromProjectId.trim() : ""
+      const toPid = typeof toProjectId === "string" ? toProjectId.trim() : ""
+      if (fromPid === toPid) return
+      const safeSess = this.scopeDirName(sessionId)
+      const tempRoot = resolve(this.env.dataDir, "session-temp")
+      const srcDir = fromPid
+        ? resolve(tempRoot, this.scopeDirName(this.projectScopeKey(fromPid)), safeSess)
+        : resolve(tempRoot, safeSess)
+      const dstDir = toPid
+        ? resolve(tempRoot, this.scopeDirName(this.projectScopeKey(toPid)), safeSess)
+        : resolve(tempRoot, safeSess)
+      if (!existsSync(srcDir) || srcDir === dstDir) return
+      mkdirSync(dirname(dstDir), { recursive: true })
+      if (!existsSync(dstDir)) {
+        try {
+          renameSync(srcDir, dstDir)
+          return
+        } catch {
+          // fallback to merge+remove across filesystems
+        }
+      }
+      this.mergeCopyDir(srcDir, dstDir)
+      rmSync(srcDir, { recursive: true, force: true })
+    } catch {
+      // non-fatal
+    }
+  }
+
+  /**
+   * Garbage-collects orphaned `/data/workspaces/*` and `/data/session-temp/*` directories whose
+   * owning sessions/projects no longer exist in PostgreSQL, including dead `sess_*` subfolders
+   * inside active project temp dirs.
+   */
+  pruneOrphanTempAndWorkspaceDirs(
+    validSessionIds: Set<string>,
+    validProjectIds: Set<string>,
+    opts?: { allowEmptyDb?: boolean }
+  ): { removedWorkspaces: number; removedTempDirs: number; removedNestedSessionDirs: number } {
+    let removedWorkspaces = 0
+    let removedTempDirs = 0
+    let removedNestedSessionDirs = 0
+    if (!opts?.allowEmptyDb && validSessionIds.size === 0 && validProjectIds.size === 0) {
+      return { removedWorkspaces, removedTempDirs, removedNestedSessionDirs }
+    }
+    const validSafeSessions = new Set(Array.from(validSessionIds, (id) => this.scopeDirName(id)))
+    const validSafeProjectScopes = new Set(
+      Array.from(validProjectIds, (pid) => this.scopeDirName(this.projectScopeKey(pid)))
+    )
+
+    const isKnownScopeDir = (name: string): boolean => {
+      if (name.startsWith(PROJECT_SCOPE_PREFIX)) return validSafeProjectScopes.has(name)
+      if (name.startsWith("sess_")) return validSafeSessions.has(name)
+      return true // keep non-standard user/system dirs untouched
+    }
+
+    // 1. Prune orphaned workspaces
+    if (existsSync(this.env.sandboxRoot)) {
+      try {
+        for (const item of readdirSync(this.env.sandboxRoot, { withFileTypes: true })) {
+          if (!item.isDirectory() || item.name.startsWith(".")) continue
+          if (isKnownScopeDir(item.name)) continue
+          const full = resolve(this.env.sandboxRoot, item.name)
+          try {
+            const cpDir = this.getExternalCheckpointsRoot(full)
+            rmSync(full, { recursive: true, force: true })
+            if (existsSync(cpDir)) rmSync(cpDir, { recursive: true, force: true })
+            removedWorkspaces++
+          } catch {
+            // ignore
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    // 2. Prune orphaned session-temp dirs & stale nested `sess_*` subfolders inside active project temps
+    const tempRoot = resolve(this.env.dataDir, "session-temp")
+    if (existsSync(tempRoot)) {
+      try {
+        for (const item of readdirSync(tempRoot, { withFileTypes: true })) {
+          if (!item.isDirectory() || item.name.startsWith(".")) continue
+          const full = resolve(tempRoot, item.name)
+          if (!isKnownScopeDir(item.name)) {
+            try {
+              rmSync(full, { recursive: true, force: true })
+              removedTempDirs++
+            } catch {
+              // ignore
+            }
+            continue
+          }
+          if (item.name.startsWith(PROJECT_SCOPE_PREFIX)) {
+            try {
+              for (const child of readdirSync(full, { withFileTypes: true })) {
+                if (!child.isDirectory() || !child.name.startsWith("sess_")) continue
+                if (!validSafeSessions.has(child.name)) {
+                  rmSync(resolve(full, child.name), { recursive: true, force: true })
+                  removedNestedSessionDirs++
+                }
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    return { removedWorkspaces, removedTempDirs, removedNestedSessionDirs }
   }
 
   private resolveSafePath(workspaceDir: string, relPath: string): string {
@@ -776,6 +1062,7 @@ export class SandboxManager {
     content: string
     size: number
     mode?: SmartReadResult["mode"]
+    media?: SmartReadResult["media"]
     totalLines?: number
     startLine?: number
     endLine?: number
@@ -789,19 +1076,21 @@ export class SandboxManager {
     const full = this.resolveSafePath(root, relPath)
     const st = statSync(full)
     const rel = relative(root, full).replace(/\\/g, "/")
+    const isMediaExt = MULTIMODAL_READ_EXTS.has(extname(rel).toLowerCase())
     const useSmart =
-      opts !== undefined &&
-      (opts.startLine !== undefined ||
-        opts.endLine !== undefined ||
-        opts.headLines !== undefined ||
-        opts.tailLines !== undefined ||
-        (Array.isArray(opts.ranges) && opts.ranges.length > 0) ||
-        Boolean(opts.pattern) ||
-        opts.colStart !== undefined ||
-        opts.colEnd !== undefined ||
-        opts.maxLineChars !== undefined ||
-        opts.maxChars !== undefined ||
-        opts.numbered === true)
+      isMediaExt ||
+      (opts !== undefined &&
+        (opts.startLine !== undefined ||
+          opts.endLine !== undefined ||
+          opts.headLines !== undefined ||
+          opts.tailLines !== undefined ||
+          (Array.isArray(opts.ranges) && opts.ranges.length > 0) ||
+          Boolean(opts.pattern) ||
+          opts.colStart !== undefined ||
+          opts.colEnd !== undefined ||
+          opts.maxLineChars !== undefined ||
+          opts.maxChars !== undefined ||
+          opts.numbered === true))
 
     if (!useSmart) {
       const maxBytes = 512 * 1024
@@ -980,6 +1269,145 @@ export class SandboxManager {
   }
 
   /**
+   * Atomically validates and applies a Codex-style `*** Begin Patch` multi-file patch
+   * (Add / Update / Move / Delete across multiple files in a single all-or-nothing transaction).
+   */
+  applyMultiFilePatch(
+    workspaceDir: string,
+    rawPatch: string
+  ): {
+    appliedFiles: Array<{
+      path: string
+      action: "added" | "updated" | "moved" | "deleted"
+      movedFrom?: string
+      addedLines: number
+      removedLines: number
+      diff: string
+    }>
+    totalAddedLines: number
+    totalRemovedLines: number
+  } {
+    const root = this.canonicalRoot(workspaceDir)
+    const ops = parseMultiFilePatch(rawPatch)
+
+    // Phase 1: Validate every file & compute all target contents in memory BEFORE touching disk
+    type PreparedWrite =
+      | { kind: "write"; rel: string; full: string; content: string; before: string | null; action: "added" | "updated" }
+      | { kind: "move"; fromRel: string; fromFull: string; toRel: string; toFull: string; content: string; before: string }
+      | { kind: "delete"; rel: string; full: string; before: string }
+    const prepared: PreparedWrite[] = []
+    const stagedText = new Map<string, string | null>()
+
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i]
+      const full = this.resolveSafePath(root, op.path)
+      const rel = relative(root, full).replace(/\\/g, "/")
+      if (!rel || rel === "." || rel === "..") {
+        throw new Error(`Invalid patch path at op #${i + 1}: ${op.path}`)
+      }
+      if (op.kind === "add") {
+        const content = op.content ?? ""
+        const before = stagedText.has(rel)
+          ? stagedText.get(rel)!
+          : existsSync(full)
+            ? readFileSync(full, "utf8")
+            : null
+        stagedText.set(rel, content)
+        prepared.push({ kind: "write", rel, full, content, before, action: before === null ? "added" : "updated" })
+      } else if (op.kind === "delete") {
+        const current = stagedText.has(rel)
+          ? stagedText.get(rel)
+          : existsSync(full)
+            ? readFileSync(full, "utf8")
+            : null
+        if (current === null || current === undefined) {
+          throw new Error(`Patch delete failed (no files changed): ${rel} does not exist`)
+        }
+        stagedText.set(rel, null)
+        prepared.push({ kind: "delete", rel, full, before: current })
+      } else {
+        const current = stagedText.has(rel)
+          ? stagedText.get(rel)
+          : existsSync(full)
+            ? readFileSync(full, "utf8")
+            : null
+        if (current === null || current === undefined) {
+          throw new Error(`Patch update failed (no files changed): ${rel} does not exist`)
+        }
+        const updated = op.hunks && op.hunks.length > 0 ? applyPatchHunksToText(current, rel, op.hunks) : current
+        if (op.moveTo) {
+          const toFull = this.resolveSafePath(root, op.moveTo)
+          const toRel = relative(root, toFull).replace(/\\/g, "/")
+          stagedText.set(rel, null)
+          stagedText.set(toRel, updated)
+          prepared.push({ kind: "move", fromRel: rel, fromFull: full, toRel, toFull, content: updated, before: current })
+        } else {
+          stagedText.set(rel, updated)
+          prepared.push({ kind: "write", rel, full, content: updated, before: current, action: "updated" })
+        }
+      }
+    }
+
+    // Phase 2: Commit all validated mutations
+    const appliedFiles: Array<{
+      path: string
+      action: "added" | "updated" | "moved" | "deleted"
+      movedFrom?: string
+      addedLines: number
+      removedLines: number
+      diff: string
+    }> = []
+    let totalAddedLines = 0
+    let totalRemovedLines = 0
+
+    for (const p of prepared) {
+      if (p.kind === "write") {
+        mkdirSync(dirname(p.full), { recursive: true })
+        writeFileSync(p.full, p.content, "utf8")
+        syncWorkspacePathOwnership(root, p.full)
+        const stats = computeLineDiffStats(p.before, p.content)
+        totalAddedLines += stats.addedLines
+        totalRemovedLines += stats.removedLines
+        appliedFiles.push({
+          path: p.rel,
+          action: p.action,
+          ...stats,
+          diff: p.before !== null ? buildCompactUnifiedDiff(p.rel, p.before, p.content, 28) : "",
+        })
+      } else if (p.kind === "move") {
+        mkdirSync(dirname(p.toFull), { recursive: true })
+        writeFileSync(p.toFull, p.content, "utf8")
+        syncWorkspacePathOwnership(root, p.toFull)
+        if (p.fromFull !== p.toFull && existsSync(p.fromFull)) {
+          rmSync(p.fromFull, { force: true })
+        }
+        const stats = computeLineDiffStats(p.before, p.content)
+        totalAddedLines += stats.addedLines
+        totalRemovedLines += stats.removedLines
+        appliedFiles.push({
+          path: p.toRel,
+          action: "moved",
+          movedFrom: p.fromRel,
+          ...stats,
+          diff: buildCompactUnifiedDiff(p.toRel, p.before, p.content, 28),
+        })
+      } else {
+        if (existsSync(p.full)) rmSync(p.full, { force: true })
+        const stats = computeLineDiffStats(p.before, null)
+        totalRemovedLines += stats.removedLines
+        appliedFiles.push({
+          path: p.rel,
+          action: "deleted",
+          ...stats,
+          diff: "",
+        })
+      }
+    }
+
+    return { appliedFiles, totalAddedLines, totalRemovedLines }
+  }
+
+  /**
    * Deletes a file OR a whole folder (recursively). Refuses to delete the workspace root itself.
    */
   deleteEntry(
@@ -1153,7 +1581,7 @@ export class SandboxManager {
       }
       for (const item of items) {
         if (visited >= MAX_VISIT) break
-        if (SKIP_SCAN_DIRS.has(item.name)) {
+        if (SKIP_SEARCH_DIRS.has(item.name)) {
           continue
         }
         const full = resolve(dir, item.name)
@@ -1205,6 +1633,8 @@ export class SandboxManager {
       outputMode?: "content" | "files" | "count"
       maxResults?: number
       maxLineChars?: number
+      offset?: number
+      multiline?: boolean
     }
   ): {
     engine: "rg" | "node"
@@ -1221,6 +1651,8 @@ export class SandboxManager {
     }
     const outputMode = opts.outputMode || "content"
     const maxResults = Math.max(1, Math.min(300, Number(opts.maxResults || 120)))
+    const offset = Math.max(0, Math.min(5000, Math.floor(Number(opts.offset || 0))))
+    const collectCap = offset + maxResults
     const ctxLines = Math.max(0, Math.min(5, Number(opts.contextLines || 0)))
     const maxLineChars = Math.max(80, Math.min(1000, Number(opts.maxLineChars || 260)))
     const targetStat = statSync(targetPath)
@@ -1246,10 +1678,23 @@ export class SandboxManager {
       "--glob", "!node_modules/**",
       "--glob", "!.lessgravity-checkpoints/**",
       "--glob", "!.lg_tmp/**",
+      "--glob", "!temp/**",
+      "--glob", "!dist/**",
+      "--glob", "!build/**",
+      "--glob", "!.next/**",
+      "--glob", "!.nuxt/**",
+      "--glob", "!.venv/**",
+      "--glob", "!venv/**",
+      "--glob", "!target/**",
+      "--glob", "!__pycache__/**",
+      "--glob", "!coverage/**",
+      "--glob", "!.turbo/**",
+      "--glob", "!.cache/**",
       "--max-filesize", isSingleFile ? "32M" : "2M",
     ]
     if (opts.caseInsensitive) rgArgs.push("-i")
     if (opts.fixedStrings) rgArgs.push("-F")
+    if (opts.multiline) rgArgs.push("-U", "--multiline-dotall")
     if (opts.glob) rgArgs.push("--glob", opts.glob)
     if (opts.excludeGlob) {
       const cleanEx = opts.excludeGlob.startsWith("!") ? opts.excludeGlob : `!${opts.excludeGlob}`
@@ -1271,43 +1716,53 @@ export class SandboxManager {
     })
     if (!rg.error && (rg.status === 0 || rg.status === 1)) {
       const rawLines = (rg.stdout || "").split(/\r?\n/).filter(Boolean)
-      const matches: Array<{ path: string; line?: number; text?: string; count?: number }> = []
+      const allMatches: Array<{ path: string; line?: number; text?: string; count?: number }> = []
       for (const line of rawLines) {
-        if (matches.length >= maxResults) break
+        if (allMatches.length >= collectCap + 1) break
         if (outputMode === "files") {
           const rel = relative(root, resolve(root, line)).replace(/\\/g, "/")
-          matches.push({ path: rel })
+          allMatches.push({ path: rel })
         } else if (outputMode === "count") {
           const idx = line.lastIndexOf(":")
           if (idx > 0) {
             const rel = relative(root, resolve(root, line.slice(0, idx))).replace(/\\/g, "/")
-            matches.push({ path: rel, count: Number(line.slice(idx + 1)) || 0 })
+            allMatches.push({ path: rel, count: Number(line.slice(idx + 1)) || 0 })
           }
         } else if (isSingleFile) {
           const m = /^(\d+)[:-](.*)$/.exec(line)
           if (m) {
             const rel = relative(root, targetPath).replace(/\\/g, "/")
-            matches.push({ path: rel, line: Number(m[1]), text: formatLineSnippet(m[2]) })
+            allMatches.push({ path: rel, line: Number(m[1]), text: formatLineSnippet(m[2]) })
           } else {
             const mWithPath = /^(.+?)[:-](\d+)[:-](.*)$/.exec(line)
             if (mWithPath) {
               const rel = relative(root, resolve(root, mWithPath[1])).replace(/\\/g, "/")
-              matches.push({ path: rel, line: Number(mWithPath[2]), text: formatLineSnippet(mWithPath[3]) })
+              allMatches.push({ path: rel, line: Number(mWithPath[2]), text: formatLineSnippet(mWithPath[3]) })
             }
           }
         } else {
           const m = /^(.+?)[:-](\d+)[:-](.*)$/.exec(line)
           if (m) {
             const rel = relative(root, resolve(root, m[1])).replace(/\\/g, "/")
-            matches.push({ path: rel, line: Number(m[2]), text: formatLineSnippet(m[3]) })
+            allMatches.push({ path: rel, line: Number(m[2]), text: formatLineSnippet(m[3]) })
           }
         }
       }
-      return { engine: "rg", outputMode, matches, truncated: rawLines.length > maxResults }
+      return {
+        engine: "rg",
+        outputMode,
+        matches: allMatches.slice(offset, offset + maxResults),
+        truncated: allMatches.length > collectCap || rawLines.length > collectCap,
+      }
     }
 
     // 2. Fast pure-Node fallback (no 400-file cap!)
-    const regex = matchRe
+    const regex = opts.multiline
+      ? new RegExp(
+          opts.fixedStrings ? pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : pattern,
+          `gs${opts.caseInsensitive ? "i" : ""}`
+        )
+      : matchRe
     const globRe = opts.glob ? globPatternToRegex(opts.glob) : null
     const excludeRe = opts.excludeGlob ? globPatternToRegex(opts.excludeGlob.replace(/^!/, "")) : null
     const matches: Array<{ path: string; line?: number; text?: string; count?: number }> = []
@@ -1326,7 +1781,7 @@ export class SandboxManager {
           return
         }
         for (const item of items) {
-          if (SKIP_SCAN_DIRS.has(item.name)) {
+          if (SKIP_SEARCH_DIRS.has(item.name)) {
             continue
           }
           const full = resolve(dir, item.name)
@@ -1346,7 +1801,7 @@ export class SandboxManager {
 
     const maxFileSizeBytes = isSingleFile ? 16 * 1024 * 1024 : 2 * 1024 * 1024
     for (const full of filesToScan) {
-      if (matches.length >= maxResults) {
+      if (matches.length >= collectCap + 1) {
         truncated = true
         break
       }
@@ -1356,8 +1811,34 @@ export class SandboxManager {
         const buf = readFileSync(full)
         // Skip binary files quickly (check NUL byte in first 2KB)
         if (buf.subarray(0, 2048).includes(0)) continue
-        const lines = buf.toString("utf8").split(/\r?\n/)
+        const text = buf.toString("utf8")
         const rel = relative(root, full).replace(/\\/g, "/")
+        if (opts.multiline) {
+          regex.lastIndex = 0
+          if (outputMode === "files") {
+            if (regex.test(text)) matches.push({ path: rel })
+          } else if (outputMode === "count") {
+            let count = 0
+            while (regex.exec(text) !== null) {
+              count++
+              if (count > 5000) break
+            }
+            if (count > 0) matches.push({ path: rel, count })
+          } else {
+            let m: RegExpExecArray | null
+            while ((m = regex.exec(text)) !== null) {
+              const lineNum = text.slice(0, m.index).split(/\r?\n/).length
+              matches.push({ path: rel, line: lineNum, text: m[0].slice(0, maxLineChars) })
+              if (m[0].length === 0) regex.lastIndex++
+              if (matches.length >= collectCap + 1) {
+                truncated = true
+                break
+              }
+            }
+          }
+          continue
+        }
+        const lines = text.split(/\r?\n/)
         if (outputMode === "files") {
           if (lines.some((l) => regex.test(l))) {
             matches.push({ path: rel })
@@ -1380,7 +1861,7 @@ export class SandboxManager {
             } else {
               matches.push({ path: rel, line: i + 1, text: formatLineSnippet(lines[i]) })
             }
-            if (matches.length >= maxResults) {
+            if (matches.length >= collectCap + 1) {
               truncated = true
               break
             }
@@ -1390,7 +1871,12 @@ export class SandboxManager {
         // skip unreadable
       }
     }
-    return { engine: "node", outputMode, matches, truncated }
+    return {
+      engine: "node",
+      outputMode,
+      matches: matches.slice(offset, offset + maxResults),
+      truncated: truncated || matches.length > collectCap,
+    }
   }
 
   searchFiles(workspaceDir: string, query: string): Array<{ path: string; line: number; text: string }> {
@@ -1423,7 +1909,8 @@ export class SandboxManager {
     workspaceDir: string,
     command: string,
     timeoutSecOverride?: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    opts?: { extraEnv?: Record<string, string>; cwd?: string }
   ): Promise<{ exitCode: number; stdout: string; stderr: string; timedOut: boolean; aborted?: boolean }> {
     const settings = this.database.getSettings()
     const timeoutMs = Math.min(300, timeoutSecOverride || settings.sandboxCommandTimeoutSec) * 1000
@@ -1440,10 +1927,21 @@ export class SandboxManager {
     }
 
     const isWin = process.platform === "win32"
+    let effectiveCmd = command
+    if (opts?.cwd && opts.cwd.trim() && opts.cwd.trim() !== ".") {
+      const root = this.canonicalRoot(workspaceDir)
+      const safeSub = this.resolveSafePath(root, opts.cwd.trim())
+      const relSub = relative(root, safeSub).replace(/\\/g, "/")
+      if (relSub && relSub !== ".") {
+        const quotedSub = `'${relSub.replace(/'/g, "'\\''")}'`
+        effectiveCmd = `cd ${quotedSub} && ${command}`
+      }
+    }
     let plan
     try {
-      plan = buildSandboxCommandPlan(workspaceDir, command, {
+      plan = buildSandboxCommandPlan(workspaceDir, effectiveCmd, {
         strictIsolation: settings.sandboxStrictIsolation !== false,
+        extraEnv: opts?.extraEnv,
       })
     } catch (err) {
       return {
@@ -1561,22 +2059,58 @@ export class SandboxManager {
     })
   }
 
-  getGitStatus(workspaceDir: string): { isGitRepo: boolean; branch: string; status: string } {
-    if (!existsSync(resolve(workspaceDir, ".git"))) {
+  private resolveGitRepoDir(workspaceDir: string, repoPath?: string): string {
+    const root = this.canonicalRoot(workspaceDir)
+    const dir = repoPath && repoPath.trim() && repoPath.trim() !== "." ? this.resolveSafePath(root, repoPath.trim()) : root
+    return dir
+  }
+
+  private isInsideGitWorkTree(repoDir: string): boolean {
+    if (!existsSync(repoDir)) return false
+    if (existsSync(resolve(repoDir, ".git"))) return true
+    try {
+      const out = execFileSync("git", ["rev-parse", "--is-inside-work-tree"], {
+        cwd: repoDir,
+        encoding: "utf8",
+        timeout: 3000,
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim()
+      return out === "true"
+    } catch {
+      return false
+    }
+  }
+
+  getGitStatus(workspaceDir: string, repoPath?: string): { isGitRepo: boolean; branch: string; status: string; remoteUrl?: string } {
+    const repoDir = this.resolveGitRepoDir(workspaceDir, repoPath)
+    if (!this.isInsideGitWorkTree(repoDir)) {
       return { isGitRepo: false, branch: "", status: "" }
     }
     try {
       const branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
-        cwd: workspaceDir,
+        cwd: repoDir,
         encoding: "utf8",
         timeout: 5000,
       }).trim()
       const status = execFileSync("git", ["status", "--short"], {
-        cwd: workspaceDir,
+        cwd: repoDir,
         encoding: "utf8",
         timeout: 5000,
       })
-      return { isGitRepo: true, branch, status }
+      let remoteUrl = ""
+      try {
+        remoteUrl = execFileSync("git", ["remote", "get-url", "origin"], {
+          cwd: repoDir,
+          encoding: "utf8",
+          timeout: 3000,
+          stdio: ["ignore", "pipe", "ignore"],
+        }).trim()
+        // Never leak embedded credentials in remote URLs
+        remoteUrl = remoteUrl.replace(/^(https?:\/\/)[^/@\s]+@/i, "$1")
+      } catch {
+        // no origin remote
+      }
+      return { isGitRepo: true, branch, status, ...(remoteUrl ? { remoteUrl } : {}) }
     } catch {
       return { isGitRepo: true, branch: "", status: "" }
     }
@@ -1584,23 +2118,51 @@ export class SandboxManager {
 
   getGitDiff(
     workspaceDir: string,
-    opts?: { path?: string; staged?: boolean }
+    opts?: { repoPath?: string; path?: string; staged?: boolean }
   ): { isGitRepo: boolean; status: string; diff: string } {
-    if (!existsSync(resolve(workspaceDir, ".git"))) {
+    const repoDir = this.resolveGitRepoDir(workspaceDir, opts?.repoPath)
+    if (!this.isInsideGitWorkTree(repoDir)) {
       return { isGitRepo: false, status: "", diff: "" }
     }
     try {
-      const status = execFileSync("git", ["status", "--short"], { cwd: workspaceDir, encoding: "utf8", timeout: 5000 })
+      const status = execFileSync("git", ["status", "--short"], { cwd: repoDir, encoding: "utf8", timeout: 5000 })
       const diffArgs = ["diff", "--stat", "-p"]
       if (opts?.staged) diffArgs.splice(1, 0, "--cached")
       if (opts?.path) {
-        const safe = this.resolveSafePath(workspaceDir, opts.path)
-        diffArgs.push("--", relative(this.canonicalRoot(workspaceDir), safe))
+        const safe = this.resolveSafePath(repoDir, opts.path)
+        diffArgs.push("--", relative(this.canonicalRoot(repoDir), safe))
       }
-      const diff = execFileSync("git", diffArgs, { cwd: workspaceDir, encoding: "utf8", timeout: 5000 }).slice(0, 128_000)
+      const diff = execFileSync("git", diffArgs, { cwd: repoDir, encoding: "utf8", timeout: 5000 }).slice(0, 128_000)
       return { isGitRepo: true, status, diff }
     } catch {
       return { isGitRepo: true, status: "", diff: "" }
+    }
+  }
+
+  getGitLog(
+    workspaceDir: string,
+    opts?: { repoPath?: string; path?: string; limit?: number }
+  ): { isGitRepo: boolean; branch: string; log: string } {
+    const repoDir = this.resolveGitRepoDir(workspaceDir, opts?.repoPath)
+    if (!this.isInsideGitWorkTree(repoDir)) {
+      return { isGitRepo: false, branch: "", log: "" }
+    }
+    try {
+      const branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+        cwd: repoDir,
+        encoding: "utf8",
+        timeout: 3000,
+      }).trim()
+      const limit = Math.max(1, Math.min(100, Math.floor(Number(opts?.limit || 15))))
+      const args = ["log", `-${limit}`, "--date=short", "--pretty=format:%h %ad %an | %s"]
+      if (opts?.path) {
+        const safe = this.resolveSafePath(repoDir, opts.path)
+        args.push("--", relative(this.canonicalRoot(repoDir), safe))
+      }
+      const log = execFileSync("git", args, { cwd: repoDir, encoding: "utf8", timeout: 5000 }).slice(0, 64_000)
+      return { isGitRepo: true, branch, log }
+    } catch {
+      return { isGitRepo: true, branch: "", log: "" }
     }
   }
 

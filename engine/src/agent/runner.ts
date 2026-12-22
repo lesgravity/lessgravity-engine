@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { EngineDatabase } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
@@ -44,6 +44,7 @@ import type {
   EphemeralRouteResolvedInfo,
 } from "../security/auth.js"
 import { generateId } from "../security/crypto.js"
+import type { GitAuthService } from "../security/git-auth.js"
 import {
   buildSummarizerMessages,
   buildTranscript,
@@ -312,6 +313,8 @@ export class AgentSessionRunner {
     enginePort: number
     dataDir: string
   } | null = null
+  /** Optional encrypted Git PAT broker wired at server boot. */
+  private gitAuth: GitAuthService | null = null
 
   constructor(
     private readonly database: EngineDatabase,
@@ -322,10 +325,11 @@ export class AgentSessionRunner {
     readonly terminals: TerminalManager,
     private readonly plugins?: PluginManager
   ) {
-    // Automatically sync tracked .followg files (and pending deletions) whenever a user's PC reconnects!
+    // Automatically sync tracked .followg files (and pending deletions) and prune stale PC temp dirs on reconnect!
     this.bus.subscribe((event) => {
       if (event.type === "pc_bridge.status" && event.payload?.online === true && event.userId) {
         this.syncFollowgForUser(event.userId).catch(() => {})
+        this.prunePcOrphanTempForUser(event.userId).catch(() => {})
       }
     })
 
@@ -334,6 +338,75 @@ export class AgentSessionRunner {
       this.reapOrphanedRuns().catch(() => {})
     }, 60_000)
     if (typeof reaper.unref === "function") reaper.unref()
+  }
+
+  setGitAuth(gitAuth: GitAuthService): void {
+    this.gitAuth = gitAuth
+  }
+
+  private pcActor(auth?: AuthContext): { userId?: string; isAdmin?: boolean } | undefined {
+    if (!auth) return undefined
+    return { userId: auth.userId, isAdmin: auth.role === "admin" }
+  }
+
+  private buildSandboxGitEnvFor(auth: AuthContext): Record<string, string> | undefined {
+    if (!this.gitAuth) return undefined
+    return this.gitAuth.buildSandboxGitEnv({
+      userId: auth.userId,
+      isAdmin: auth.role === "admin",
+      canUseGitAuth: auth.quotas?.canUseGitAuth !== false,
+      port: this.harnessDeps?.enginePort,
+    })
+  }
+
+  private redactGitSecrets(text: string): string {
+    return this.gitAuth ? this.gitAuth.redactSecrets(text) : text
+  }
+
+  /** Boot-time orphan directory cleanup across `/data/workspaces` and `/data/session-temp`. */
+  async pruneOrphanDirsOnBoot(): Promise<{
+    removedWorkspaces: number
+    removedTempDirs: number
+    removedNestedSessionDirs: number
+  }> {
+    const [sessRows, projRows] = await Promise.all([
+      this.database.query<{ id: string }>("SELECT id FROM sessions"),
+      this.database.query<{ id: string }>("SELECT id FROM projects"),
+    ])
+    const validSessions = new Set(sessRows.map((r) => String(r.id)))
+    const validProjects = new Set(projRows.map((r) => String(r.id)))
+    return this.sandbox.pruneOrphanTempAndWorkspaceDirs(validSessions, validProjects)
+  }
+
+  /** Best-effort cleanup of stale PC AppData `session-temp` folders for deleted sessions/projects. */
+  private async prunePcOrphanTempForUser(userId: string): Promise<void> {
+    const clients = this.pcBridge.getClientsForUser(userId)
+    if (!clients.some((c) => c.capabilities.includes("session_temp_prune_orphans"))) return
+    const [sessRows, projRows] = await Promise.all([
+      this.database.query<{ id: string; project_id: string | null }>("SELECT id, project_id FROM sessions"),
+      this.database.query<{ id: string }>("SELECT id FROM projects"),
+    ])
+    if (sessRows.length === 0 && projRows.length === 0) return
+    const validScopeKeys = new Set<string>()
+    const validSessionIds = new Set<string>()
+    for (const p of projRows) {
+      validScopeKeys.add(this.sandbox.projectScopeKey(String(p.id)))
+    }
+    for (const s of sessRows) {
+      const sid = String(s.id)
+      validSessionIds.add(sid)
+      if (!s.project_id) validScopeKeys.add(sid)
+    }
+    await this.pcBridge.executeInternalMaintenanceTool(
+      userId,
+      "session_temp_prune_orphans",
+      {
+        validScopeKeys: Array.from(validScopeKeys),
+        validSessionIds: Array.from(validSessionIds),
+        retireLegacyProjectRoots: true,
+      },
+      { timeoutMs: 12_000 }
+    )
   }
 
   setHarnessDeps(deps: {
@@ -446,12 +519,14 @@ export class AgentSessionRunner {
   }
 
   async deleteProject(id: string): Promise<boolean> {
+    const existing = await this.getProject(id)
     const attached = await this.database.query<{ id: string; sandbox_path: string }>(
       "SELECT id, sandbox_path FROM sessions WHERE project_id = ?",
       [id]
     )
     await this.database.execute("UPDATE sessions SET project_id = NULL WHERE project_id = ?", [id])
     for (const row of attached) {
+      this.sandbox.moveSessionPersonalTemp(row.id, id, null)
       const migrated = this.sandbox.migrateStandaloneSessionSandbox(row.id, row.sandbox_path)
       if (migrated.migrated) {
         await this.database.execute("UPDATE sessions SET sandbox_path = ? WHERE id = ?", [
@@ -461,6 +536,17 @@ export class AgentSessionRunner {
       }
     }
     const res = await this.database.execute("DELETE FROM projects WHERE id = ?", [id])
+    this.sandbox.cleanupProjectDirs(id)
+    if (existing && this.pcBridge.isPcOnlineForUser(existing.userId, { userId: existing.userId, isAdmin: true })) {
+      this.pcBridge
+        .executeInternalMaintenanceTool(
+          existing.userId,
+          "session_temp_delete",
+          { sessionId: this.sandbox.projectScopeKey(id), filename: "" },
+          { actorUserId: existing.userId, isAdmin: true, timeoutMs: 8_000 }
+        )
+        .catch(() => {})
+    }
     return Number(res.changes) > 0
   }
 
@@ -718,12 +804,15 @@ export class AgentSessionRunner {
     }
   }
 
-  async listSessions(auth: AuthContext): Promise<SessionRecord[]> {
+  async listSessions(auth: AuthContext, limit = 200): Promise<SessionRecord[]> {
+    const safeLimit = Math.max(1, Math.min(2000, Math.floor(Number(limit) || 200)))
     const rows =
       auth.role === "admin"
-        ? await this.database.query<Record<string, unknown>>("SELECT * FROM sessions ORDER BY updated_at DESC LIMIT 200")
+        ? await this.database.query<Record<string, unknown>>(
+            `SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ${safeLimit}`
+          )
         : await this.database.query<Record<string, unknown>>(
-            "SELECT * FROM sessions WHERE user_id = ? ORDER BY updated_at DESC LIMIT 200",
+            `SELECT * FROM sessions WHERE user_id = ? ORDER BY updated_at DESC LIMIT ${safeLimit}`,
             [auth.userId]
           )
     return rows.map((r) => this.mapSessionRow(r))
@@ -924,8 +1013,10 @@ export class AgentSessionRunner {
         id,
       ]
     )
-    // Sessions that join/leave a project switch to the shared project workspace (or back to their own).
+    // Sessions that join/leave a project switch to the shared project workspace (or back to their own)
+    // and move their personal temp directory cleanly so no orphaned subfolders remain.
     if (nextProjectId !== existing.projectId) {
+      this.sandbox.moveSessionPersonalTemp(id, existing.projectId, nextProjectId)
       this.sandbox.setSessionScope(id, nextProjectId)
       const nextSandboxPath = nextProjectId
         ? this.sandbox.ensureProjectWorkspace(nextProjectId)
@@ -943,11 +1034,26 @@ export class AgentSessionRunner {
   }
 
   async deleteSession(id: string): Promise<boolean> {
+    const existing = await this.getSession(id)
     await this.stopRun(id)
     await this.terminals.closeAllForSession(id)
     this.subagentHub.clearSession(id)
-    this.sandbox.cleanupSessionTemp(id)
+    this.sandbox.cleanupSessionTemp(id, existing?.projectId)
+    if (!existing?.projectId) {
+      this.sandbox.cleanupStandaloneWorkspace(id)
+    }
     this.sandbox.forgetScopeCache(id)
+    if (existing && this.canUsePcCapability(existing, "session_temp_delete")) {
+      const pcScope = existing.projectId ? this.sandbox.projectScopeKey(existing.projectId) : id
+      const pcTarget = existing.projectId ? id.replace(/[^a-zA-Z0-9_-]/g, "_") : ""
+      this.callPcSyncTool(
+        existing,
+        "session_temp_delete",
+        { sessionId: pcScope, filename: pcTarget },
+        `Cleanup deleted session temp/${id}`,
+        "sdel"
+      ).catch(() => {})
+    }
     const res = await this.database.execute("DELETE FROM sessions WHERE id = ?", [id])
     return Number(res.changes) > 0
   }
@@ -1088,8 +1194,11 @@ export class AgentSessionRunner {
    * Returns the resolved per-session AppData temp folder path (PC AppData when PC Bridge is connected,
    * otherwise server AppData fallback). Created lazily only when the agent writes a temp file.
    */
-  getSessionTempInfo(session: SessionRecord): { path: string; location: "pc_appdata" | "server_appdata" } {
-    const clients = this.pcBridge.getClientsForUser(session.userId)
+  getSessionTempInfo(
+    session: SessionRecord,
+    actor?: { userId?: string; isAdmin?: boolean }
+  ): { path: string; location: "pc_appdata" | "server_appdata" } {
+    const clients = this.pcBridge.getClientsForUser(session.userId, actor)
     const withAppData = clients.find((c) => Boolean(c.appDataDir))
     const prefix = this.sandbox.personalTempPrefix(session.id).replace(/\/$/, "")
     if (withAppData) {
@@ -1119,9 +1228,13 @@ export class AgentSessionRunner {
 
   // --- Unified Session Temp Folder (Server AppData <-> PC AppData) & .followg File Sync ---
 
-  private canUsePcCapability(session: SessionRecord, capability: string): boolean {
+  private canUsePcCapability(
+    session: SessionRecord,
+    capability: string,
+    actor?: { userId?: string; isAdmin?: boolean }
+  ): boolean {
     if (!this.database.getSettings().allowPcBridge) return false
-    const clients = this.pcBridge.getClientsForUser(session.userId)
+    const clients = this.pcBridge.getClientsForUser(session.userId, actor)
     return clients.some(
       (c) =>
         c.capabilities.includes(capability) ||
@@ -1285,6 +1398,8 @@ export class AgentSessionRunner {
     content: string
     size: number
     location: "pc_appdata" | "server_appdata"
+    mode?: SmartReadOptions extends never ? never : "range" | "ranges" | "head" | "tail" | "pattern" | "binary" | "media"
+    media?: { mimeType: string; dataUrl: string }
     totalLines?: number
     startLine?: number
     endLine?: number
@@ -1310,55 +1425,81 @@ export class AgentSessionRunner {
           opts.maxChars !== undefined ||
           opts.numbered === true)
     )
-    if (!hasSmartOpts && this.canUsePcCapability(session, "session_temp_read")) {
-      const primaryArgs = this.pcTempArgs(session, cleanName, opts)
-      const altArgs = this.pcTempArgs(session, cleanName, { rootRelative: !opts?.rootRelative })
-      const tryList =
-        altArgs.filename !== primaryArgs.filename ? [primaryArgs, altArgs] : [primaryArgs]
 
-      for (const args of tryList) {
-        const pcRes = await this.callPcSyncTool(
-          session,
-          "session_temp_read",
-          args,
-          `Read temp/${args.filename}`,
-          "tmpr"
-        )
-        if (pcRes.ok && pcRes.data && typeof pcRes.data === "object") {
-          const d = pcRes.data as { path?: string; content?: string; size?: number }
-          if (typeof d.content === "string") {
-            const matchedRootRel = args.filename === cleanName
+    // 1. Check authoritative server session-temp copy FIRST so stale PC AppData files NEVER
+    // overwrite newer server/imported files (and never fall back from personal MEMORY.md to root).
+    let serverCopy: ReturnType<SandboxManager["readSessionTempFile"]> | null = null
+    let serverMtimeMs = 0
+    try {
+      serverCopy = this.sandbox.readSessionTempFile(session.id, cleanName, opts)
+      try {
+        serverMtimeMs = statSync(serverCopy.fullPath).mtimeMs
+      } catch {
+        serverMtimeMs = 0
+      }
+    } catch {
+      serverCopy = null
+    }
+
+    // For shared sync configs (`.followg` / `.ignoreg`), also check PC if online & newer so manual PC edits reflect immediately.
+    const isSharedSyncConfig =
+      cleanName === FOLLOWG_FILENAME || cleanName === IGNOREG_FILENAME
+    if (
+      !hasSmartOpts &&
+      (!serverCopy || isSharedSyncConfig) &&
+      this.canUsePcCapability(session, "session_temp_read")
+    ) {
+      const primaryArgs = this.pcTempArgs(session, cleanName, opts)
+      const pcRes = await this.callPcSyncTool(
+        session,
+        "session_temp_read",
+        primaryArgs,
+        `Read temp/${primaryArgs.filename}`,
+        "tmpr"
+      )
+      if (pcRes.ok && pcRes.data && typeof pcRes.data === "object") {
+        const d = pcRes.data as { path?: string; content?: string; size?: number; mtimeMs?: number; truncated?: boolean }
+        const pcMtimeMs = typeof d.mtimeMs === "number" ? d.mtimeMs : 0
+        const pcIsNewer = !serverCopy || (pcMtimeMs > serverMtimeMs + 1000 && !d.truncated)
+        if (typeof d.content === "string" && pcIsNewer) {
+          if (!d.truncated) {
             try {
-              this.sandbox.writeSessionTempFile(session.id, args.filename, d.content, {
+              this.sandbox.writeSessionTempFile(session.id, primaryArgs.filename, d.content, {
                 rootRelative: true,
               })
             } catch {
               // non-fatal
             }
-            return {
-              path: matchedRootRel ? cleanName : d.path || cleanName,
-              content: d.content,
-              size: typeof d.size === "number" ? d.size : Buffer.byteLength(d.content, "utf8"),
-              location: "pc_appdata",
-            }
+          }
+          return {
+            path: primaryArgs.filename === cleanName ? cleanName : d.path || cleanName,
+            content: d.content,
+            size: typeof d.size === "number" ? d.size : Buffer.byteLength(d.content, "utf8"),
+            location: "pc_appdata",
+            ...(d.truncated ? { truncated: true, hasMore: true } : {}),
           }
         }
       }
     }
-    const srv = this.sandbox.readSessionTempFile(session.id, cleanName, opts)
+
+    if (!serverCopy) {
+      throw new Error(`Session temp file not found: ${cleanName}`)
+    }
     return {
-      path: srv.path,
-      content: srv.content,
-      size: srv.size,
+      path: serverCopy.path,
+      content: serverCopy.content,
+      size: serverCopy.size,
       location: "server_appdata",
-      ...(srv.totalLines !== undefined ? { totalLines: srv.totalLines } : {}),
-      ...(srv.startLine !== undefined ? { startLine: srv.startLine } : {}),
-      ...(srv.endLine !== undefined ? { endLine: srv.endLine } : {}),
-      ...(srv.matchCount !== undefined ? { matchCount: srv.matchCount } : {}),
-      ...(srv.truncated !== undefined ? { truncated: srv.truncated } : {}),
-      ...(srv.hasMore !== undefined ? { hasMore: srv.hasMore } : {}),
-      ...(srv.isBinary !== undefined ? { isBinary: srv.isBinary } : {}),
-      ...(srv.minifiedHint ? { minifiedHint: srv.minifiedHint } : {}),
+      ...(serverCopy.mode ? { mode: serverCopy.mode } : {}),
+      ...(serverCopy.media ? { media: serverCopy.media } : {}),
+      ...(serverCopy.totalLines !== undefined ? { totalLines: serverCopy.totalLines } : {}),
+      ...(serverCopy.startLine !== undefined ? { startLine: serverCopy.startLine } : {}),
+      ...(serverCopy.endLine !== undefined ? { endLine: serverCopy.endLine } : {}),
+      ...(serverCopy.matchCount !== undefined ? { matchCount: serverCopy.matchCount } : {}),
+      ...(serverCopy.truncated !== undefined ? { truncated: serverCopy.truncated } : {}),
+      ...(serverCopy.hasMore !== undefined ? { hasMore: serverCopy.hasMore } : {}),
+      ...(serverCopy.isBinary !== undefined ? { isBinary: serverCopy.isBinary } : {}),
+      ...(serverCopy.minifiedHint ? { minifiedHint: serverCopy.minifiedHint } : {}),
     }
   }
 
@@ -1391,19 +1532,51 @@ export class AgentSessionRunner {
         location = "pc_appdata"
         if (d.dir) dir = d.dir
         if (d.exists) exists = true
+        const retiredProjectRoots = new Set(["MEMORY.md", "PLAN.md", "NOTES.md"])
         for (const f of d.files || []) {
           const norm = f.path.replace(/\\/g, "/")
           if (!norm) continue
-          byPath.set(norm, { ...f, path: norm })
+          // Never re-introduce retired legacy project-root notes from stale PC AppData!
+          if (session.projectId && retiredProjectRoots.has(norm) && !byPath.has(norm)) {
+            continue
+          }
+          // Prefer authoritative server entry size/type if already present on server
+          if (!byPath.has(norm)) {
+            byPath.set(norm, { ...f, path: norm })
+          }
         }
       }
     }
 
-    const files = Array.from(byPath.values()).sort((a, b) => {
-      if (a.path === FOLLOWG_FILENAME) return -1
-      if (b.path === FOLLOWG_FILENAME) return 1
-      return a.path.localeCompare(b.path)
-    })
+    // Filter out deleted `sess_*` sibling subfolders inside a project scope so dead sessions never ghost in Explorer
+    let validSiblingSessionDirs: Set<string> | null = null
+    if (session.projectId) {
+      try {
+        const liveRows = await this.database.query<{ id: string }>(
+          "SELECT id FROM sessions WHERE project_id = ?",
+          [session.projectId]
+        )
+        validSiblingSessionDirs = new Set(
+          liveRows.map((r) => String(r.id).replace(/[^a-zA-Z0-9_-]/g, "_"))
+        )
+        validSiblingSessionDirs.add(session.id.replace(/[^a-zA-Z0-9_-]/g, "_"))
+      } catch {
+        validSiblingSessionDirs = null
+      }
+    }
+
+    const files = Array.from(byPath.values())
+      .filter((entry) => {
+        if (!validSiblingSessionDirs) return true
+        const m = /^(sess_[a-zA-Z0-9_-]+)(?:\/|$)/.exec(entry.path)
+        if (!m) return true
+        return validSiblingSessionDirs.has(m[1])
+      })
+      .sort((a, b) => {
+        if (a.path === FOLLOWG_FILENAME) return -1
+        if (b.path === FOLLOWG_FILENAME) return 1
+        return a.path.localeCompare(b.path)
+      })
     return { location, dir, exists: exists || files.length > 0, files }
   }
 
@@ -2407,13 +2580,27 @@ export class AgentSessionRunner {
     const clean = this.physicalSandboxPath(requested) || requested
     if (clean.startsWith("temp/")) {
       const res = await this.deleteTempFileEverywhere(session, clean.slice(5), { rootRelative: true })
+      // Also clean up any legacy physical `<sandboxPath>/temp/<rel>` ghost entry if present
+      let deletedLegacyPhysical = false
+      try {
+        const phys = this.sandbox.deleteEntry(session.sandboxPath, clean)
+        deletedLegacyPhysical = phys.deleted
+      } catch {
+        // non-fatal
+      }
       this.bus.publish({
         type: "session.updated",
         userId: session.userId,
         sessionId: session.id,
         payload: { action: "file_deleted", path: requested },
       })
-      return { ok: true, deletedSandbox: res.deleted, deletedPc: res.deleted, pendingPcDelete: false, path: requested }
+      return {
+        ok: true,
+        deletedSandbox: res.deleted || deletedLegacyPhysical,
+        deletedPc: res.deleted,
+        pendingPcDelete: false,
+        path: requested,
+      }
     }
 
     let deletedSandbox = false
@@ -2561,6 +2748,8 @@ export class AgentSessionRunner {
 
     for (const f of this.sandbox.listFiles(session.sandboxPath)) {
       const norm = f.path.replace(/\\/g, "/")
+      // NEVER let a legacy physical `<workspace>/temp/...` directory leak into virtual `temp/` Explorer entries!
+      if (norm === "temp" || norm.startsWith("temp/")) continue
       const tracked = f.type === "file" ? trackedMap.get(norm) : undefined
       // Engine scratch paths (pc-files/, stray tmp-*) are exposed INSIDE temp/, never at the root.
       const visible = this.virtualSandboxPath(norm)
@@ -2612,7 +2801,23 @@ export class AgentSessionRunner {
         const res = this.sandbox.readSessionTempRawFile(session.id, rel, maxBytes, { rootRelative: true })
         return { path: `temp/${res.path}`, data: res.data, size: res.size, source: "temp" }
       } catch {
-        // Fallback to unified temp read (e.g. PC-mirrored text file)
+        // Try binary read from PC AppData first (images, PDFs, archives), then text fallback
+        if (this.canUsePcCapability(session, "session_temp_read_raw")) {
+          const pcRes = await this.callPcSyncTool(
+            session,
+            "session_temp_read_raw",
+            { ...this.pcTempArgs(session, rel, { rootRelative: true }), maxBytes },
+            `Read raw temp/${rel}`,
+            "tmprb"
+          )
+          if (pcRes.ok && pcRes.data && typeof pcRes.data === "object") {
+            const d = pcRes.data as { path?: string; dataBase64?: string; size?: number }
+            if (typeof d.dataBase64 === "string") {
+              const buf = Buffer.from(d.dataBase64, "base64")
+              return { path: `temp/${d.path || rel}`, data: buf, size: buf.byteLength, source: "temp" }
+            }
+          }
+        }
         const txt = await this.readTempFileUnified(session, rel, { rootRelative: true })
         const buf = Buffer.from(txt.content, "utf8")
         return { path: `temp/${txt.path}`, data: buf, size: buf.byteLength, source: "temp" }
@@ -3577,36 +3782,58 @@ export class AgentSessionRunner {
       let savedPath: string | undefined =
         typeof item.savedPath === "string" && item.savedPath.trim() ? item.savedPath.trim() : undefined
 
-      try {
-        if (typeof item.textContent === "string") {
-          const w = this.sandbox.writeSessionTempFile(sessionId, relTempPath, item.textContent)
-          const shownRel =
-            personalPrefix && !w.path.startsWith(personalPrefix) ? `${personalPrefix}${w.path}` : w.path
-          savedPath = `temp/${shownRel}`
-          // Also mirror text attachments to PC AppData so PC tools & "Show in Finder" find them seamlessly!
-          if (opts?.mirrorToPc !== false && session && this.canUsePcCapability(session, "session_temp_write")) {
-            this.callPcSyncTool(
-              session,
-              "session_temp_write",
-              { ...this.pcTempArgs(session, relTempPath), content: item.textContent },
-              `Mirror attachment temp/${shownRel}`,
-              "attw"
-            ).catch(() => {})
-          }
-        } else if (typeof item.dataUrl === "string" && item.dataUrl.startsWith("data:")) {
-          const b64Idx = item.dataUrl.indexOf("base64,")
-          if (b64Idx >= 0) {
-            const buf = Buffer.from(item.dataUrl.slice(b64Idx + 7), "base64")
-            if (buf.byteLength <= 20 * 1024 * 1024) {
-              const w = this.sandbox.writeSessionTempBinary(sessionId, relTempPath, buf)
-              const shownRel =
-                personalPrefix && !w.path.startsWith(personalPrefix) ? `${personalPrefix}${w.path}` : w.path
-              savedPath = `temp/${shownRel}`
+      // Deduplicate: if an imported attachment already points to a file saved in this session's
+      // personal temp folder (e.g. `temp/attachments/media_...`), reuse it instead of writing a 2nd copy!
+      let alreadyStoredOnDisk = false
+      if (savedPath && savedPath.startsWith("temp/")) {
+        const relWithoutTemp = savedPath.slice(5).replace(/^\/+/, "")
+        const expectedPersonalPath =
+          personalPrefix && !relWithoutTemp.startsWith(personalPrefix)
+            ? `${personalPrefix}${relWithoutTemp}`
+            : relWithoutTemp
+        try {
+          this.sandbox.readSessionTempRawFile(sessionId, expectedPersonalPath, 25 * 1024 * 1024, {
+            rootRelative: true,
+          })
+          savedPath = `temp/${expectedPersonalPath}`
+          alreadyStoredOnDisk = true
+        } catch {
+          alreadyStoredOnDisk = false
+        }
+      }
+
+      if (!alreadyStoredOnDisk) {
+        try {
+          if (typeof item.textContent === "string") {
+            const w = this.sandbox.writeSessionTempFile(sessionId, relTempPath, item.textContent)
+            const shownRel =
+              personalPrefix && !w.path.startsWith(personalPrefix) ? `${personalPrefix}${w.path}` : w.path
+            savedPath = `temp/${shownRel}`
+            // Also mirror text attachments to PC AppData so PC tools & "Show in Finder" find them seamlessly!
+            if (opts?.mirrorToPc !== false && session && this.canUsePcCapability(session, "session_temp_write")) {
+              this.callPcSyncTool(
+                session,
+                "session_temp_write",
+                { ...this.pcTempArgs(session, relTempPath), content: item.textContent },
+                `Mirror attachment temp/${shownRel}`,
+                "attw"
+              ).catch(() => {})
+            }
+          } else if (typeof item.dataUrl === "string" && item.dataUrl.startsWith("data:")) {
+            const b64Idx = item.dataUrl.indexOf("base64,")
+            if (b64Idx >= 0) {
+              const buf = Buffer.from(item.dataUrl.slice(b64Idx + 7), "base64")
+              if (buf.byteLength <= 20 * 1024 * 1024) {
+                const w = this.sandbox.writeSessionTempBinary(sessionId, relTempPath, buf)
+                const shownRel =
+                  personalPrefix && !w.path.startsWith(personalPrefix) ? `${personalPrefix}${w.path}` : w.path
+                savedPath = `temp/${shownRel}`
+              }
             }
           }
+        } catch {
+          // non-fatal
         }
-      } catch {
-        // non-fatal
       }
 
       const inlineDataUrl =
@@ -4520,10 +4747,99 @@ export class AgentSessionRunner {
     return tools
   }
 
-  private async buildEnvironmentSystemPrompt(
+  /**
+   * Auto-discovers repository instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`,
+   * `.lessgravity/rules.md`) in the sandbox root (<= 6 KB total) so Vanilla inherits repo conventions
+   * automatically just like Claude Code / Codex / OpenCode / Gemini CLI.
+   */
+  private readWorkspaceInstructionFiles(sandboxPath: string): string {
+    const candidates = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", ".lessgravity/rules.md"]
+    const sections: string[] = []
+    let remainingChars = 6000
+    for (const rel of candidates) {
+      if (remainingChars < 200) break
+      try {
+        const full = join(sandboxPath, rel)
+        if (!existsSync(full)) continue
+        const st = statSync(full)
+        if (!st.isFile() || st.size === 0 || st.size > 64 * 1024) continue
+        const text = readFileSync(full, "utf8").trim()
+        if (!text) continue
+        const slice = text.length > remainingChars ? `${text.slice(0, remainingChars)}\n...[truncated]` : text
+        sections.push(`--- ${rel} ---\n${slice}`)
+        remainingChars -= slice.length
+      } catch {
+        // ignore unreadable instruction file
+      }
+    }
+    if (sections.length === 0) return ""
+    return `WORKSPACE_INSTRUCTIONS:\n${sections.join("\n\n")}`
+  }
+
+  /**
+   * Builds the volatile per-turn runtime reminder (PC online state, memory notes, execution plan,
+   * active terminals, subagent runs, orchestrator role). Injected near the latest user turn rather
+   * than inside `messages[0]` so cross-turn KV prompt caches stay hot on every provider!
+   */
+  private async buildDynamicRuntimeReminder(
     auth: AuthContext,
     session: SessionRecord,
     orchestratorStage?: OrchestratorStage | null,
+    opts?: { isLocalModel?: boolean }
+  ): Promise<string> {
+    const settings = this.database.getSettings()
+    const actor = this.pcActor(auth)
+    const clients = this.pcBridge.getClientsForUser(session.userId, actor)
+    const pcOnline = clients.length > 0 && settings.allowPcBridge && auth.quotas.canUsePcBridge
+    const permMode = (session.metadata?.permissionMode as PcPermissionMode | undefined) || "ask_always"
+    const permDesc =
+      permMode === "full_access"
+        ? "FULL ACCESS"
+        : permMode === "ask_smart"
+          ? "SMART APPROVAL (reads auto-run; writes/commands ask)"
+          : "ALWAYS ASK"
+    const pcLine = pcOnline
+      ? `USER_PC: ONLINE (${clients.map((c) => `${c.hostname} [${c.platform}/${c.arch}]`).join(", ")}) · policy=${permDesc}`
+      : "USER_PC: OFFLINE (use server sandbox)"
+
+    const activePlan = this.extractSessionPlan(session)
+    const activeTerminals = this.terminals.listForSession(session.id).filter((t) => t.status !== "closed")
+    const customSubagents = this.extractCustomSubagents(session)
+    const recentSubagentRuns = this.subagentHub
+      .listRuns(session.id, this.sandbox.getSessionPersonalTempDir(session.id))
+      .slice(0, 8)
+
+    const blocks = [
+      pcLine,
+      !opts?.isLocalModel && activePlan ? `CURRENT_EXECUTION_PLAN:\n${this.formatPlanMarkdown(activePlan).trim()}` : "",
+      recentSubagentRuns.length > 0
+        ? `SESSION_SUBAGENT_RUNS:\n${recentSubagentRuns
+            .map((r) => `  - ${r.name} (id=${r.subagentId}, role=${r.role}, model=${r.model}, status=${r.status}, msgs=${r.messageCount})`)
+            .join("\n")}`
+        : "",
+      customSubagents.length > 0
+        ? `SESSION_CUSTOM_SUBAGENTS:\n${customSubagents
+            .map((sa) => `  - ${sa.name} (${sa.role}, preset=${sa.toolPreset}${sa.model ? `, model=${sa.model}` : ""}): ${sa.description || sa.systemPrompt.slice(0, 120)}`)
+            .join("\n")}`
+        : "",
+      !opts?.isLocalModel && activeTerminals.length > 0
+        ? `ACTIVE_TERMINALS:\n${activeTerminals
+            .map((t) => `  - ${t.id} ("${t.name}", target=${t.target}, status=${t.status}, cwd=${t.cwd})`)
+            .join("\n")}`
+        : "",
+      orchestratorStage
+        ? `ORCHESTRATOR_ACTIVE_ROLE: ${orchestratorStage.role.toUpperCase()} (${orchestratorStage.roleLabel})\n${orchestratorStage.instruction}`
+        : "",
+    ].filter(Boolean)
+
+    if (blocks.length === 0) return ""
+    return `<runtime-context>\n${blocks.join("\n\n")}\n</runtime-context>`
+  }
+
+  private async buildEnvironmentSystemPrompt(
+    auth: AuthContext,
+    session: SessionRecord,
+    _orchestratorStage?: OrchestratorStage | null,
     opts?: { compactFastChat?: boolean; isLocalModel?: boolean }
   ): Promise<string> {
     const effectiveAgent = await this.database.getEffectiveAgentSettings(session.userId)
@@ -4534,8 +4850,6 @@ export class AgentSessionRunner {
         : ""
     const { project, rootPath } = await this.getResolvedProjectRoot(session)
 
-    // Ultra-lean prompt for trivial conversational turns (e.g. "Привет"):
-    // avoids 6,000+ token prefill overhead on local LLMs and saves tokens on all providers!
     if (opts?.compactFastChat) {
       const fastParts = [
         effectiveAgent.globalSystemPromptPrefix,
@@ -4550,23 +4864,11 @@ export class AgentSessionRunner {
     }
 
     const settings = this.database.getSettings()
-    const clients = this.pcBridge.getClientsForUser(session.userId)
-    const pcOnline = clients.length > 0 && settings.allowPcBridge && auth.quotas.canUsePcBridge
-    const tempInfo = this.getSessionTempInfo(session)
-    const memoryContext = this.buildTempMemoryContext(session)
-    const activePlan = this.extractSessionPlan(session)
+    const tempInfo = this.getSessionTempInfo(session, this.pcActor(auth))
     const projectTreeSummary =
       typeof session.metadata?.projectTreeSummary === "string"
         ? session.metadata.projectTreeSummary
         : ""
-
-    const permMode = (session.metadata?.permissionMode as PcPermissionMode | undefined) || "ask_always"
-    const permDesc =
-      permMode === "full_access"
-        ? "FULL ACCESS (PC tools execute automatically without pausing for confirmation)."
-        : permMode === "ask_smart"
-          ? "SMART APPROVAL (read-only PC tools & GET/HEAD localhost probes run automatically; commands and file writes require manual confirmation)."
-          : "ALWAYS ASK (every single pc_* call pauses execution and requires manual user confirmation)."
 
     const visibleSandboxPath = getVisibleSandboxWorkspace(
       session.sandboxPath,
@@ -4576,125 +4878,73 @@ export class AgentSessionRunner {
     const engineeringDiscipline = opts?.isLocalModel
       ? [
           "ENGINEERING_DISCIPLINE:",
-          "1. Read minimally (`file_outline`/`grep`/line ranges) and edit surgically (`edit_file`). For large new files, write a clean core (<150 lines) first and extend with `edit_file` so JSON arguments stay valid.",
-          "2. Run commands via persistent terminals (`terminal_open` + `terminal_exec`). `terminal_exec` returns output and `exitCode` immediately — do NOT call `terminal_read` right after unless a background command is still running.",
-          "3. Anti-thrashing: NEVER repeat a failed path or dead `terminal_id`. Read the error message and switch environment (`sandbox` vs `pc`) or open a fresh terminal.",
-          "4. Verify code actually executes cleanly, report real observed output, and match the user's language.",
+          "1. Read minimally (`file_outline`/`grep`/line ranges) and edit surgically (`edit_file` or `apply_patch`).",
+          "2. Run commands in 1 call via `terminal_exec(command=...)` (auto-reuses or opens a terminal) and inspect returned output + `exitCode` directly.",
+          "3. Never repeat a failed path or dead `terminal_id`; read the error and adjust.",
+          "4. Verify code runs cleanly, report observed output, and match the user's language.",
         ].join("\n")
       : [
-          "ENGINEERING_DISCIPLINE (TOKEN-EFFICIENT):",
-          "1. Explore smartly & save tokens: map unfamiliar files with `sandbox_file_outline`/`pc_file_outline` and locate symbols with `grep(output_mode='files'|'count')` BEFORE full reads. For large or minified files (up to 64MB!), NEVER dump the whole file — use `read_file(pattern=...)` (match-centered snippets!), `read_file(ranges=[...])`, `head_lines`/`tail_lines`, or `read_files` to read up to 8 related files in ONE call.",
-          "2. Surgical minimal edits: prefer `edit_file` (supports `old_text`->`new_text`, `start_line`+`end_line`, `insert_after`/`insert_before`, `insert_at_line`, `regex: true`) or `apply_patch` (atomic multi-edit) instead of rewriting whole files. Never leave dead code, placeholders, or hardcoded hacks.",
-          "3. Verify cleanly: run builds/tests in a persistent terminal (`terminal_open` + `terminal_exec`), using `filter_pattern` / `tail_lines` on noisy commands so you never dump megabytes of logs into context. Report actual observed results; never fabricate paths or outputs.",
-          "4. Anti-thrashing: if an edit or command fails twice with the same error, stop and diagnose the root cause (re-read failing lines, inspect diff/status, or ask via `session_ask_user`) rather than retrying identically.",
-          "5. Workspace workflow matrix: use `sandbox_*` for fast autonomous work on synced/sandbox files; use `followg_project_inspect` + `followg_sync_paths` to pull only relevant project folders from PC; use `pc_*` or `terminal_open(target='pc')` for direct local PC execution/verification; use `subagent_create`, `agent_delegate`, and `agent_delegate_parallel` to isolate heavy exploration/reviews in subagents without bloating your main context.",
-          "6. Safety & scope: never run destructive commands (`rm -rf`, force pushes, dropping data) without explicit user intent. Always match the user's language in explanations and plans.",
+          "ENGINEERING_DISCIPLINE:",
+          "1. Explore minimally: use `file_outline`, `glob`, and `grep(output_mode='files'|'count', offset=...)` before full reads. Read targeted ranges (`start_line`/`end_line`, `ranges`, `pattern`) or batch up to 8 files via `read_files`. `sandbox_read_file` also renders workspace images & PDFs directly.",
+          "2. Edit surgically: prefer `edit_file` (handles fuzzy/indentation matching) or `sandbox_apply_patch` (single-file `edits` OR atomic multi-file `*** Begin Patch` across multiple files in 1 call) over full-file rewrites.",
+          "3. Execute in 1 turn: call `terminal_exec(command=..., target='sandbox'|'pc')` directly — it automatically reuses an active terminal or opens one (no extra `terminal_open` turn needed), returning stdout/stderr and `exitCode` immediately. Use `filter_pattern`/`tail_lines` for noisy logs.",
+          "4. Parallelize & isolate: batch independent read/search calls in one turn; use `agent_delegate` / `agent_delegate_parallel` for heavy multi-file exploration or independent subtasks.",
+          "5. Anti-thrashing & verification: if an edit or command fails twice identically, stop and diagnose root cause. Verify fixes with real commands/tests, report actual observed results, and match the user's language.",
         ].join("\n")
 
     const projectSection = rootPath
       ? [
           project ? `ACTIVE_PROJECT: ${project.name}${project.description ? ` — ${project.description}` : ""}` : "",
           `PROJECT_ROOT_PATH (on USER PC): ${rootPath}`,
-          "TWO SEPARATE FILESYSTEMS: `sandbox_*` and `terminal_open(target='sandbox')` operate inside the isolated Linux container at `/workspace`; `pc_*` and `terminal_open(target='pc')` operate on the user's actual computer (`PROJECT_ROOT_PATH`). Never mix `/workspace` into `pc_*` or host paths into `sandbox_*`.",
+          "TWO SEPARATE FILESYSTEMS: `sandbox_*` / `terminal_exec(target='sandbox')` run in isolated Linux `/workspace`; `pc_*` / `terminal_exec(target='pc')` run on the user's PC (`PROJECT_ROOT_PATH`). Never mix `/workspace` into `pc_*` or host paths into `sandbox_*`.",
           projectTreeSummary ? `PROJECT_TREE_OVERVIEW:\n${projectTreeSummary}` : "",
         ]
           .filter(Boolean)
           .join("\n")
       : [
-          "ENVIRONMENTS (TWO SEPARATE MACHINES — NEVER MIX THEIR PATHS):",
-          "1. SANDBOX (default, isolated Linux container, root `/workspace`):",
-          "   - Tools: `sandbox_*` and `terminal_open(target='sandbox')`.",
-          "   - Files created by `sandbox_write_file` exist ONLY inside `/workspace` on the Linux server — they are NOT on the user's PC filesystem, so NEVER search for them in `/Users`, `~`, or `/tmp` on PC.",
-          "   - The sandbox CANNOT access `/Applications`, `/Users`, `/Library`, or host `/tmp` (for scratch files inside sandbox, use `./tmp`).",
-          "   - Because this session has NO bound PC project, ALWAYS create, edit, and run new standalone code/scripts inside SANDBOX (`/workspace`).",
-          "2. USER PC (user's actual macOS/Windows computer):",
-          "   - Tools: `pc_*` and `terminal_open(target='pc')`.",
-          "   - Has `/Applications`, `/Users`, `~`, host `/tmp`, and local apps. Does NOT have `/workspace`!",
-          "   - Use ONLY when inspecting/modifying host paths explicitly requested by the user. To copy a file from PC into `/workspace`, use `pc_copy_to_sandbox`.",
+          "ENVIRONMENTS (TWO SEPARATE MACHINES — NEVER MIX PATHS):",
+          "- SANDBOX (default, Linux container `/workspace`): `sandbox_*`, `terminal_exec(target='sandbox')`. No host `/Users` or `/Applications`; create standalone code/scripts here.",
+          "- USER PC (`pc_*`, `terminal_exec(target='pc')`): user's computer (`/Users`, `/Applications`, `~`). No `/workspace`. Use `pc_copy_to_sandbox` to copy files between them.",
         ].join("\n")
+
+    const configuredGitHosts = this.gitAuth
+      ? this.gitAuth.listConfiguredHostsSync(
+          auth.userId,
+          auth.role === "admin",
+          auth.quotas?.canUseGitAuth !== false
+        )
+      : []
 
     const staticWorkflowRules = opts?.isLocalModel
-      ? [
-          `SESSION_TEMP_DIR: ${tempInfo.path} (personal notes in temp/).`,
-        ].join("\n")
+      ? [`SESSION_TEMP_DIR: ${tempInfo.path} (personal notes in temp/).`].join("\n")
       : [
-          "PLAN & QUESTIONS: For multi-step engineering tasks, call `session_update_plan` FIRST (3–8 steps, mark step 1 `in_progress`, keep statuses current, mark all done before final reply). Use `session_ask_user` sparingly when genuine ambiguity exists.",
-          "SESSION TITLE: If this session still has a generic placeholder title ('Новая сессия', 'New Session', 'Сессия №N'), call `session_set_title` once with a crisp 2–5 word title in the user's language.",
-          "STRICT SERVER SANDBOX ISOLATION: On the server, you can ONLY access files and run commands strictly inside YOUR session sandbox workspace. Host paths (/data, /app, /etc, /root, other sessions) and server secrets are inaccessible.",
-          "PERSISTENT MULTI-TERMINAL WORKFLOW (PREFERRED OVER `sandbox_run_command`): Always prefer opening a persistent named terminal (`terminal_open`) and reusing it with `terminal_exec` for builds, tests, git, scripts, package installs, and diagnostics. `terminal_exec` IMMEDIATELY returns the command's output, `commandIndex`, `exitCode`, and updated `cwd` in a single call — DO NOT waste an extra `terminal_read` call after `terminal_exec` unless a background process is still running. When inspecting history, use `terminal_read` by command index (`command_index: 1` from top, `command_index: -1` for latest, `last_commands: 3`, `order: 'asc' | 'desc'`).",
-          `SESSION_TEMP_DIR: ${tempInfo.path} (visible in Explorer as 'temp/')`,
-          "PERSONAL TEMP MEMORY: Files written via `session_temp_*` live in THIS session's isolated folder `temp/<sessionId>/` (e.g. `MEMORY.md` for architecture, verified commands, key file paths). Only `.followg`/`.ignoreg` are project-shared.",
-          "SMART SYNC (temp/.followg & temp/.ignoreg): `.ignoreg` excludes build artifacts/junk; `.followg` tracks project files strictly inside PROJECT_ROOT_PATH for bidirectional sync (PC writes/deletes follow session PC_ACCESS_POLICY).",
-          "Your session and sandbox files persist on the server even if the user shuts down their computer.",
+          "PLAN & QUESTIONS: For multi-step tasks (3+ steps), use `session_update_plan` to track progress; skip it for trivial 1–2 step tasks. Use `session_ask_user` only for genuine ambiguity.",
+          "STRICT SANDBOX ISOLATION: Server tools access only your session workspace and `temp/`. Host `/data`, `/app`, `/etc`, `/root`, and other sessions are inaccessible.",
+          `SESSION_TEMP_DIR: ${tempInfo.path} (Explorer 'temp/'). Personal notes via \`session_temp_*\` live in \`temp/<sessionId>/\`; only \`.followg\`/\`.ignoreg\` are project-shared.`,
+          ...(configuredGitHosts.length > 0
+            ? [`SANDBOX_GIT_AUTH_HOSTS: ${configuredGitHosts.join(", ")} (HTTPS git credentials configured in sandbox)`]
+            : []),
         ].join("\n")
 
-    const pcSection = pcOnline
-      ? [
-          `USER_PC_STATUS: ONLINE (${clients.map((c) => `${c.hostname} [${c.platform}/${c.arch}]`).join(", ")})`,
-          `PC_ACCESS_POLICY: ${permDesc} Always provide a clear 'reason'.`,
-        ].join("\n")
-      : [
-          "USER_PC_STATUS: OFFLINE (The user's PC is disconnected or turned off).",
-          "PC_ACCESS_POLICY: Local PC tools are UNAVAILABLE right now. Work autonomously inside your persistent server sandbox workspace.",
-        ].join("\n")
-
-    const activeTerminals = this.terminals.listForSession(session.id).filter((t) => t.status !== "closed")
-    const customSubagents = this.extractCustomSubagents(session)
+    const workspaceInstructions = this.readWorkspaceInstructionFiles(session.sandboxPath)
     const subagentCatalog = opts?.isLocalModel
       ? []
       : await this.getCompactAvailableModelsForSubagents(auth).catch(() => [])
-    const recentSubagentRuns = this.subagentHub
-      .listRuns(session.id, this.sandbox.getSessionPersonalTempDir(session.id))
-      .slice(0, 8)
-
     const pluginCtx = this.plugins
       ? await this.plugins.buildPromptContextForUser(auth).catch(() => ({ promptSection: "", skillCount: 0 }))
       : { promptSection: "", skillCount: 0 }
 
-    // Dynamic tail blocks placed AFTER the static prefix so KV prompt caches (llama.cpp/Anthropic/DeepSeek/OpenAI)
-    // keep high prefix hit rates! Never embed volatile live `quota=XX%` numbers here (they churn KV cache every turn).
-    // For local models (llama.cpp/Ollama), also omit mutable per-turn snapshots (`ACTIVE_SESSION_TERMINALS`,
-    // `CURRENT_EXECUTION_PLAN`) from `messages[0]` so KV cache stays ~99% hot across multi-turn chats —
-    // terminals & plans are already in the conversation history and error hints return `activeTerminals` on demand!
-    const dynamicTail = [
-      memoryContext,
-      !opts?.isLocalModel && activePlan ? `CURRENT_EXECUTION_PLAN:\n${this.formatPlanMarkdown(activePlan).trim()}` : "",
+    const staticSubagentModels =
       subagentCatalog.length > 0
-        ? `AVAILABLE_MODELS_FOR_SUBAGENTS (omit \`model\` in agent_delegate/agent_delegate_parallel to inherit your own current model, or choose any ID below):\n${subagentCatalog
+        ? `AVAILABLE_MODELS_FOR_SUBAGENTS (omit \`model\` in agent_delegate to inherit your current model):\n${subagentCatalog
             .map(
               (m) =>
                 `  - ${m.id}${m.displayName && m.displayName !== m.id ? ` (${m.displayName})` : ""} [${m.providers.join("/")}]`
             )
             .join("\n")}`
-        : "",
-      recentSubagentRuns.length > 0
-        ? `SESSION_SUBAGENT_RUNS (inspect with \`subagent_read_chat\` or coordinate with \`subagent_send_message\`):\n${recentSubagentRuns
-            .map(
-              (r) =>
-                `  - ${r.name} (id=${r.subagentId}, role=${r.role}, model=${r.model}, status=${r.status}, msgs=${r.messageCount})`
-            )
-            .join("\n")}`
-        : "",
-      customSubagents.length > 0
-        ? `SESSION_CUSTOM_SUBAGENTS (invoke via \`agent_delegate\` or \`agent_delegate_parallel\` with agent_name):\n${customSubagents
-            .map(
-              (sa) =>
-                `  - ${sa.name} (${sa.role}, preset=${sa.toolPreset}${sa.model ? `, model=${sa.model}` : ""}): ${sa.description || sa.systemPrompt.slice(0, 120)}`
-            )
-            .join("\n")}`
-        : "",
-      !opts?.isLocalModel && activeTerminals.length > 0
-        ? `ACTIVE_SESSION_TERMINALS:\n${activeTerminals
-            .map((t) => `  - ${t.id} ("${t.name}", target=${t.target}, status=${t.status}, cwd=${t.cwd})`)
-            .join("\n")}`
-        : "",
-      orchestratorStage
-        ? `ORCHESTRATOR_ACTIVE_ROLE: ${orchestratorStage.role.toUpperCase()} (${orchestratorStage.roleLabel})\n${orchestratorStage.instruction}`
-        : "",
-    ]
-      .filter(Boolean)
-      .join("\n\n")
+        : ""
 
+    const memoryContext = this.buildTempMemoryContext(session)
     const parts = [
       effectiveAgent.globalSystemPromptPrefix,
       personalPrefix,
@@ -4704,12 +4954,13 @@ export class AgentSessionRunner {
       session.systemPrompt,
       "You are an autonomous AI software engineering agent running on Lessgravity Engine.",
       engineeringDiscipline,
+      workspaceInstructions,
       pluginCtx.promptSection,
       staticWorkflowRules,
       projectSection,
       `SERVER_SANDBOX_WORKSPACE: ${visibleSandboxPath}`,
-      pcSection,
-      dynamicTail,
+      staticSubagentModels,
+      memoryContext,
     ].filter(Boolean)
 
     return parts.join("\n\n")
@@ -4789,7 +5040,7 @@ export class AgentSessionRunner {
     }
     for (const relPath of toDelete) {
       try {
-        this.sandbox.deleteSessionTempFile(sessionId, relPath, { rootRelative: true })
+        await this.deleteTempFileEverywhere(sess, relPath, { rootRelative: true })
       } catch {
         // non-fatal
       }
@@ -4849,7 +5100,7 @@ export class AgentSessionRunner {
           const relName =
             personalPrefix && norm.startsWith(personalPrefix) ? norm.slice(personalPrefix.length) : norm
           if (relName.toLowerCase().endsWith(".md")) {
-            this.sandbox.deleteSessionTempFile(sessionId, relName)
+            await this.deleteTempFileEverywhere(sess, relName)
           }
         }
       } catch {
@@ -5041,7 +5292,7 @@ export class AgentSessionRunner {
     const isLocalModel = await this.isLocalOnlyModel(auth, effectiveModelForLocal)
     const settings = this.database.getSettings()
     const pcOnline =
-      this.pcBridge.isPcOnlineForUser(session.userId) &&
+      this.pcBridge.isPcOnlineForUser(session.userId, this.pcActor(auth)) &&
       settings.allowPcBridge &&
       auth.quotas.canUsePcBridge
     const toolCapChars = isLocalModel ? 8_000 : CONTEXT_COMPACT_DEFAULTS.cacheStableToolResultChars
@@ -5559,7 +5810,7 @@ export class AgentSessionRunner {
     }
     const settings = this.database.getSettings()
     const pcOnline =
-      this.pcBridge.isPcOnlineForUser(session.userId) &&
+      this.pcBridge.isPcOnlineForUser(session.userId, this.pcActor(auth)) &&
       settings.allowPcBridge &&
       auth.quotas.canUsePcBridge
 
@@ -5703,7 +5954,7 @@ export class AgentSessionRunner {
       harnessSettings.customBinaryPath && existsSync(harnessSettings.customBinaryPath)
     )
     const engineInstalled = (await harnesses.isHarnessInstalled(harnessId)) || hasCustomSandboxBin
-    const pcOnline = this.pcBridge.isPcOnlineForUser(session.userId)
+    const pcOnline = this.pcBridge.isPcOnlineForUser(session.userId, this.pcActor(auth))
 
     let target: HarnessExecutionTarget
     if (explicitSessionTarget) {
@@ -5972,7 +6223,7 @@ export class AgentSessionRunner {
     const localGateway = `http://127.0.0.1:${enginePort || 8787}`
     const gatewayBaseUrl =
       target === "pc"
-        ? this.pcBridge.getEngineOriginForUser(session.userId) || localGateway
+        ? this.pcBridge.getEngineOriginForUser(session.userId, this.pcActor(auth)) || localGateway
         : localGateway
 
     // When running in Engine Sandbox while user's PC Bridge is online, inform the external harness
@@ -5984,8 +6235,20 @@ export class AgentSessionRunner {
       settings.allowPcBridge &&
       auth.quotas.canUsePcBridge
     let effectiveSystemPrompt = session.systemPrompt?.trim() || ""
+    const sandboxGitHosts =
+      target === "sandbox" && this.gitAuth
+        ? this.gitAuth.listConfiguredHostsSync(
+            auth.userId,
+            auth.role === "admin",
+            auth.quotas?.canUseGitAuth !== false
+          )
+        : []
+    if (sandboxGitHosts.length > 0) {
+      const gitLine = `SANDBOX_GIT_AUTH_HOSTS: ${sandboxGitHosts.join(", ")} (HTTPS git credentials configured in sandbox)`
+      effectiveSystemPrompt = effectiveSystemPrompt ? `${effectiveSystemPrompt}\n\n${gitLine}` : gitLine
+    }
     if (canBridgePcFromSandbox) {
-      const pcClient = this.pcBridge.getClientsForUser(session.userId)[0]
+      const pcClient = this.pcBridge.getClientsForUser(session.userId, this.pcActor(auth))[0]
       const pcHintLines = [
         "[Lessgravity Sandbox + PC Bridge Context]",
         "You are executing inside the isolated Linux server sandbox (`/workspace`).",
@@ -6064,7 +6327,13 @@ export class AgentSessionRunner {
         gatewayToken: minted.token,
         signal,
         harnesses,
-        spawnSandbox: (spec) => runJailedHarnessProcess(spec, { dataDir }),
+        spawnSandbox: (spec) => {
+          const gitEnv = this.buildSandboxGitEnvFor(auth)
+          return runJailedHarnessProcess(
+            gitEnv ? { ...spec, env: { ...spec.env, ...gitEnv } } : spec,
+            { dataDir }
+          )
+        },
         runOnPc: (spec) => this.pcBridge.runHarnessOnPc(session.userId, runId, spec, signal),
         onStage: (phase, label, detail) => {
           const activeModel = getActiveResolvedModel()
@@ -6595,7 +6864,7 @@ export class AgentSessionRunner {
 
       const stepStartedAt = Date.now()
       const pcOnline =
-        this.pcBridge.isPcOnlineForUser(currentSession.userId) &&
+        this.pcBridge.isPcOnlineForUser(currentSession.userId, this.pcActor(auth)) &&
         settings.allowPcBridge &&
         auth.quotas.canUsePcBridge
 
@@ -6722,7 +6991,7 @@ export class AgentSessionRunner {
         : CONTEXT_COMPACT_DEFAULTS.cacheStableToolResultChars
 
       const contextView = this.buildContextView(currentSession, history, { maxSeq: activeHistory.maxSeq })
-      const promptCacheKey = `${activeStage?.nodeId || activeStage?.role || "default"}:${pcOnline ? 1 : 0}:${isTrivialDirectChat ? "fast" : isLocalModel ? "local" : "full"}`
+      const promptCacheKey = `${isTrivialDirectChat ? "fast" : isLocalModel ? "local" : "full"}`
       let systemPromptContent = pinnedSystemPrompts.get(promptCacheKey)
       if (!systemPromptContent) {
         systemPromptContent = await this.buildEnvironmentSystemPrompt(auth, currentSession, activeStage, {
@@ -6731,13 +7000,38 @@ export class AgentSessionRunner {
         })
         pinnedSystemPrompts.set(promptCacheKey, systemPromptContent)
       }
+      const historyCanonical = this.toCanonicalHistory(contextView.messages, {
+        cacheStableToolResultChars: toolResultCharCap,
+      })
+      const runtimeReminder = !isTrivialDirectChat
+        ? await this.buildDynamicRuntimeReminder(auth, currentSession, activeStage, { isLocalModel })
+        : ""
+      // Attach volatile runtime context to the latest user turn (or trailing user block) so `messages[0]`
+      // stays 100% byte-identical across turns and preserves KV prompt caches!
+      if (runtimeReminder && historyCanonical.length > 0) {
+        const lastIdx = historyCanonical.length - 1
+        const lastMsg = historyCanonical[lastIdx]
+        if (lastMsg.role === "user") {
+          if (typeof lastMsg.content === "string") {
+            historyCanonical[lastIdx] = {
+              ...lastMsg,
+              content: `${lastMsg.content}\n\n${runtimeReminder}`,
+            }
+          } else if (Array.isArray(lastMsg.content)) {
+            historyCanonical[lastIdx] = {
+              ...lastMsg,
+              content: [...lastMsg.content, { type: "text", text: `\n\n${runtimeReminder}` }],
+            }
+          }
+        }
+      }
       const canonicalMessages: CanonicalMessage[] = [
         {
           role: "system",
           content: systemPromptContent,
         },
         ...(contextView.summaryText ? [{ role: "system" as const, content: contextView.summaryText }] : []),
-        ...this.toCanonicalHistory(contextView.messages, { cacheStableToolResultChars: toolResultCharCap }),
+        ...historyCanonical,
       ]
       // Always inject internal handoff / recovery / hook nudges as synthetic `role: "user"` messages
       // (NEVER trailing `role: "system"` after `assistant`, which breaks Anthropic thinking & Gemini!).
@@ -8087,6 +8381,8 @@ export class AgentSessionRunner {
             const terminal = await this.terminals.openTerminal({
               sessionId: session.id,
               userId: session.userId,
+              actorUserId: auth.userId,
+              isAdmin: auth.role === "admin",
               sandboxPath: session.sandboxPath,
               target,
               name: typeof args.name === "string" ? args.name : undefined,
@@ -8105,18 +8401,60 @@ export class AgentSessionRunner {
           }
         }
         case "terminal_exec": {
-          const terminalId = String(args.terminal_id || "").trim()
+          let terminalId = String(args.terminal_id || "").trim()
           const command = String(args.command || "")
-          if (!terminalId || !command.trim()) {
-            return { ok: false, error: "terminal_id and command are required" }
+          if (!command.trim()) {
+            return { ok: false, error: "command is required" }
           }
-          const info = this.terminals.getInfo(session.id, terminalId)
+          // 1-turn execution: if terminal_id is omitted, reuse an idle terminal of the requested target
+          // or auto-open a persistent terminal on the fly (eliminates an entire LLM roundtrip!).
+          let info = terminalId ? this.terminals.getInfo(session.id, terminalId) : null
+          if (!terminalId) {
+            const desiredTarget: "sandbox" | "pc" = args.target === "pc" ? "pc" : "sandbox"
+            if (desiredTarget === "sandbox" && !auth.quotas.canUseSandbox) {
+              return { ok: false, error: "Sandbox execution is disabled for your user API key." }
+            }
+            if (desiredTarget === "pc" && !auth.quotas.canUsePcBridge) {
+              return { ok: false, error: "PC Bridge access is disabled for your user API key." }
+            }
+            const reusable = !args.cwd ? this.terminals.findReusableTerminal(session.id, desiredTarget) : null
+            if (reusable) {
+              terminalId = reusable.id
+              info = reusable
+            } else {
+              let autoCwd = typeof args.cwd === "string" ? args.cwd.trim() : ""
+              if (desiredTarget === "pc") {
+                const { rootPath } = await this.getResolvedProjectRoot(session)
+                if (!autoCwd || autoCwd === ".") autoCwd = rootPath
+              }
+              if (desiredTarget === "pc" && permMode !== "full_access") {
+                await this.setSessionStatus(session.id, session.userId, "awaiting_pc_approval", runId)
+              }
+              const opened = await this.terminals.openTerminal({
+                sessionId: session.id,
+                userId: session.userId,
+                actorUserId: auth.userId,
+                isAdmin: auth.role === "admin",
+                sandboxPath: session.sandboxPath,
+                target: desiredTarget,
+                name: desiredTarget === "pc" ? "pc-main" : "main",
+                cwd: autoCwd || undefined,
+                runId,
+                toolCallId,
+                permissionMode: permMode,
+                reason: typeof args.reason === "string" ? args.reason : `Auto-open ${desiredTarget} terminal for command`,
+                signal,
+              })
+              terminalId = opened.id
+              info = opened
+            }
+          }
           if (!info || info.status === "closed") {
             return {
               ok: false,
               error: !info
-                ? `Terminal '${terminalId}' is not active (it was closed or the server restarted). Reuse one of 'activeTerminals' below or open a new terminal with 'terminal_open'.`
-                : `Terminal '${terminalId}' is closed. Reuse one of 'activeTerminals' below or open a new terminal with 'terminal_open'.`,
+                ? `Terminal '${terminalId}' is not active (it was closed or the server restarted). Reuse one of 'activeTerminals' below or omit terminal_id to auto-open a fresh terminal.`
+                : `Terminal '${terminalId}' is closed. Reuse one of 'activeTerminals' below or omit terminal_id to auto-open a fresh terminal.`,
               activeTerminals: listActiveTerminalsSummary(),
             }
           }
@@ -8127,6 +8465,8 @@ export class AgentSessionRunner {
             const execRes = await this.terminals.execInTerminal({
               sessionId: session.id,
               userId: session.userId,
+              actorUserId: auth.userId,
+              isAdmin: auth.role === "admin",
               terminalId,
               command,
               source: "agent",
@@ -8160,7 +8500,7 @@ export class AgentSessionRunner {
             ) {
               return {
                 ...execRes,
-                hint: "'/workspace' exists ONLY inside the isolated Linux server sandbox (use sandbox_* tools or terminal_open(target='sandbox')), NOT on the user's PC.",
+                hint: "'/workspace' exists ONLY inside the isolated Linux server sandbox (use sandbox_* tools or terminal_exec(target='sandbox')), NOT on the user's PC.",
               }
             }
             return execRes
@@ -8188,6 +8528,8 @@ export class AgentSessionRunner {
             return await this.terminals.readTerminal({
               sessionId: session.id,
               userId: session.userId,
+              actorUserId: auth.userId,
+              isAdmin: auth.role === "admin",
               terminalId,
               commandIndex: typeof args.command_index === "number" ? args.command_index : undefined,
               lastCommands: typeof args.last_commands === "number" ? args.last_commands : undefined,
@@ -8228,6 +8570,8 @@ export class AgentSessionRunner {
             return await this.terminals.writeTerminal({
               sessionId: session.id,
               userId: session.userId,
+              actorUserId: auth.userId,
+              isAdmin: auth.role === "admin",
               terminalId,
               input: typeof args.input === "string" ? args.input : undefined,
               interrupt: Boolean(args.interrupt),
@@ -8246,6 +8590,8 @@ export class AgentSessionRunner {
           return await this.terminals.closeTerminal({
             sessionId: session.id,
             userId: session.userId,
+            actorUserId: auth.userId,
+            isAdmin: auth.role === "admin",
             terminalId,
           })
         }
@@ -8379,7 +8725,15 @@ export class AgentSessionRunner {
           return { ok: true, ...outline }
         }
         case "sandbox_write_file": {
-          const wr = this.sandbox.writeFile(session.sandboxPath, String(args.path || ""), String(args.content || ""))
+          const targetPath = String(args.path || "")
+          if (isTempVirtualPath(targetPath)) {
+            const relTemp = targetPath.replace(/\\/g, "/").replace(/^(?:\.\/|\/workspace\/|\/)+/, "").replace(/^temp\/?/, "")
+            return await this.writeTempFileMirrored(session, relTemp, String(args.content || ""), {
+              initiatedBy: "agent",
+              signal,
+            })
+          }
+          const wr = this.sandbox.writeFile(session.sandboxPath, targetPath, String(args.content || ""))
           if (rootPath) {
             await this.trackFileInFollowg(session, wr.path, join(rootPath, wr.path), {
               direction: "to_pc",
@@ -8391,9 +8745,16 @@ export class AgentSessionRunner {
           return { ok: true, ...wr, ...(globRules.length > 0 ? { appliedPluginRules: globRules } : {}) }
         }
         case "sandbox_edit_file": {
+          const targetPath = String(args.path || "")
+          if (isTempVirtualPath(targetPath)) {
+            return {
+              ok: false,
+              error: `Path '${targetPath}' is inside virtual session temp/. Read it with session_temp_read and write updates via session_temp_write.`,
+            }
+          }
           const ed = this.sandbox.editFile(
             session.sandboxPath,
-            String(args.path || ""),
+            targetPath,
             String(args.old_text ?? ""),
             String(args.new_text ?? ""),
             {
@@ -8418,6 +8779,27 @@ export class AgentSessionRunner {
           return { ok: true, ...ed, ...(globRules.length > 0 ? { appliedPluginRules: globRules } : {}) }
         }
         case "sandbox_apply_patch": {
+          if (typeof args.patch === "string" && args.patch.trim()) {
+            const multi = this.sandbox.applyMultiFilePatch(session.sandboxPath, args.patch)
+            if (rootPath) {
+              for (const f of multi.appliedFiles) {
+                if (f.action === "deleted") continue
+                await this.trackFileInFollowg(session, f.path, join(rootPath, f.path), {
+                  direction: "to_pc",
+                  initiatedBy: "agent",
+                  signal,
+                })
+              }
+            }
+            return { ok: true, ...multi }
+          }
+          const targetPath = String(args.path || "")
+          if (isTempVirtualPath(targetPath)) {
+            return {
+              ok: false,
+              error: `Path '${targetPath}' is inside virtual session temp/. Use session_temp_write instead.`,
+            }
+          }
           const rawEdits = Array.isArray(args.edits) ? args.edits : []
           const edits = rawEdits.map((e) => {
             const obj = e && typeof e === "object" ? (e as Record<string, unknown>) : {}
@@ -8434,7 +8816,7 @@ export class AgentSessionRunner {
               caseInsensitive: Boolean(obj.case_insensitive ?? obj.caseInsensitive),
             }
           })
-          const patched = this.sandbox.applyPatch(session.sandboxPath, String(args.path || ""), edits)
+          const patched = this.sandbox.applyPatch(session.sandboxPath, targetPath, edits)
           if (rootPath) {
             await this.trackFileInFollowg(session, patched.path, join(rootPath, patched.path), {
               direction: "to_pc",
@@ -8460,6 +8842,8 @@ export class AgentSessionRunner {
             ) as "content" | "files" | "count",
             maxResults: typeof args.max_results === "number" ? args.max_results : undefined,
             maxLineChars: typeof args.max_line_chars === "number" ? args.max_line_chars : undefined,
+            offset: typeof args.offset === "number" ? args.offset : undefined,
+            multiline: Boolean(args.multiline),
           }
           if (grepPath && isTempVirtualPath(grepPath)) {
             return { ok: true, ...this.sandbox.grepSessionTempFiles(session.id, grepOpts) }
@@ -8479,13 +8863,29 @@ export class AgentSessionRunner {
             }),
           }
         case "sandbox_git_status":
-          return { ok: true, ...this.sandbox.getGitStatus(session.sandboxPath) }
+          return {
+            ok: true,
+            ...this.sandbox.getGitStatus(
+              session.sandboxPath,
+              typeof args.repo_path === "string" ? args.repo_path : undefined
+            ),
+          }
         case "sandbox_git_diff":
           return {
             ok: true,
             ...this.sandbox.getGitDiff(session.sandboxPath, {
+              repoPath: typeof args.repo_path === "string" ? args.repo_path : undefined,
               path: typeof args.path === "string" ? args.path : undefined,
               staged: Boolean(args.staged),
+            }),
+          }
+        case "sandbox_git_log":
+          return {
+            ok: true,
+            ...this.sandbox.getGitLog(session.sandboxPath, {
+              repoPath: typeof args.repo_path === "string" ? args.repo_path : undefined,
+              path: typeof args.path === "string" ? args.path : undefined,
+              limit: typeof args.limit === "number" ? args.limit : undefined,
             }),
           }
         case "sandbox_delete_file":
@@ -8495,13 +8895,24 @@ export class AgentSessionRunner {
           })
         case "sandbox_search_files":
           return { ok: true, matches: this.sandbox.searchFiles(session.sandboxPath, String(args.query || "")) }
-        case "sandbox_run_command":
-          return await this.sandbox.runCommand(
+        case "sandbox_run_command": {
+          const gitEnv = this.buildSandboxGitEnvFor(auth)
+          const cmdRes = await this.sandbox.runCommand(
             session.sandboxPath,
             String(args.command || ""),
             typeof args.timeout_sec === "number" ? args.timeout_sec : undefined,
-            signal
+            signal,
+            {
+              extraEnv: gitEnv,
+              cwd: typeof args.cwd === "string" ? args.cwd : undefined,
+            }
           )
+          return {
+            ...cmdRes,
+            stdout: this.redactGitSecrets(cmdRes.stdout),
+            stderr: this.redactGitSecrets(cmdRes.stderr),
+          }
+        }
         default:
           return { ok: false, error: `Unknown sandbox tool: ${name}` }
       }
@@ -8595,6 +9006,8 @@ export class AgentSessionRunner {
       try {
         const res = await this.pcBridge.requestAndExecutePcTool({
           userId: session.userId,
+          actorUserId: auth.userId,
+          isAdmin: auth.role === "admin",
           sessionId: session.id,
           runId,
           toolCallId,
@@ -8951,6 +9364,18 @@ export class AgentSessionRunner {
             : null
 
     const collabToolNames = new Set(SUBAGENT_COLLAB_TOOLS.map((t) => t.name))
+    const pcReadOnlyNames = new Set([
+      "pc_list_dir",
+      "pc_read_file",
+      "pc_read_files",
+      "pc_file_outline",
+      "pc_grep",
+      "pc_glob",
+    ])
+    const subPcOnline =
+      this.pcBridge.isPcOnlineForUser(latestSess.userId, this.pcActor(auth)) &&
+      srvSettings.allowPcBridge &&
+      auth.quotas.canUsePcBridge
     const readOnlyFileTools = new Set([
       "sandbox_list_files",
       "sandbox_read_file",
@@ -8961,13 +9386,17 @@ export class AgentSessionRunner {
       "sandbox_search_files",
       "sandbox_git_status",
       "sandbox_git_diff",
+      "sandbox_git_log",
       "session_temp_read",
       "session_temp_list",
+      ...(subPcOnline ? pcReadOnlyNames : []),
       ...collabToolNames,
     ])
     const researchTools = new Set([...readOnlyFileTools, "web_search", "web_fetch"])
     const basePool: CanonicalToolDefinition[] = [
       ...SANDBOX_TOOLS,
+      ...(effectivePreset === "coding" || effectivePreset === "full" ? TERMINAL_TOOLS : []),
+      ...(subPcOnline ? PC_BRIDGE_TOOLS.filter((t) => pcReadOnlyNames.has(t.name)) : []),
       ...WEB_TOOLS,
       ...(effectivePreset === "full"
         ? SESSION_TEMP_TOOLS
@@ -9837,7 +10266,7 @@ export class AgentSessionRunner {
       }
     }
 
-    const existingSessions = await this.listSessions(auth)
+    const existingSessions = await this.listSessions(auth, 2000)
     const existingByKey = new Map<string, SessionRecord>()
     for (const s of existingSessions) {
       const imp = s.metadata?.importedFrom as { externalKey?: string } | undefined
@@ -9939,9 +10368,17 @@ export class AgentSessionRunner {
         ...(sanitizedPlan ? { plan: sanitizedPlan } : {}),
         ...(sanitizedCustomSubs ? { customSubagents: sanitizedCustomSubs } : {}),
       }
-      // On re-import overwrite, clear any stale unfinished plan when explicitly cleared (`plan: null`)
-      if (isOverwrite && "plan" in item && item.plan === null && "plan" in metadata) {
-        delete metadata.plan
+      // On re-import overwrite, wipe stale compaction/interrupted state and clear old personal temp files
+      // so stale Dec-1 artifacts or broken compactions never haunt a freshly overwritten session!
+      if (isOverwrite) {
+        delete metadata.contextCompaction
+        delete metadata.contextCompactions
+        delete metadata.interrupted
+        delete metadata.followgState
+        if ("plan" in item && item.plan === null && "plan" in metadata) {
+          delete metadata.plan
+        }
+        this.sandbox.clearSessionPersonalTemp(id)
       }
 
       if (existingSess) {
@@ -10260,7 +10697,7 @@ export class AgentSessionRunner {
           const buf =
             f.encoding === "utf8" ? Buffer.from(f.data, "utf8") : Buffer.from(f.data, "base64")
           if (buf.byteLength > 10 * 1024 * 1024) continue
-          this.sandbox.writeSessionTempBinary(sessionId, cleanRel, buf)
+          this.sandbox.writeSessionTempPersonalBinary(sessionId, cleanRel, buf)
           importedFilesCount++
         } catch {
           // skip unsafe or invalid temp path cleanly
@@ -10411,12 +10848,14 @@ export class AgentSessionRunner {
       throw new Error("Forbidden")
     }
 
-    const maxSeqRow = await this.database.queryOne<{ max_seq: number | null; cnt: number | null }>(
-      "SELECT COALESCE(MAX(seq), 0) AS max_seq, COUNT(*) AS cnt FROM session_messages WHERE session_id = ?",
+    const maxSeqRow = await this.database.queryOne<{ max_seq: number | null; bytes: number | null }>(
+      `SELECT COALESCE(MAX(seq), 0) AS max_seq,
+              COALESCE(SUM(octet_length(COALESCE(content, '')) + octet_length(COALESCE(thinking, ''))), 0) AS bytes
+       FROM session_messages WHERE session_id = ?`,
       [sessionId]
     )
     const startSeq = Number(maxSeqRow?.max_seq || 0)
-    const existingApproxTokens = Number(maxSeqRow?.cnt || 0) * 120
+    const existingApproxTokens = Math.max(0, Math.round(Number(maxSeqRow?.bytes || 0) / 4))
 
     const importedMeta = session.metadata?.importedFrom as { sourceApp?: string } | undefined
     const res = await this.writeImportedFilesAndMessages(sessionId, session.sandboxPath, {

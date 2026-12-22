@@ -71,6 +71,8 @@ export interface ServerSettings {
   maxSubagentSteps: number
   /** Allow non-admin users to run or manage external CLI harnesses (beyond Vanilla). */
   allowUserHarnesses: boolean
+  /** Allow sandboxed shell commands and harnesses to authenticate with remote Git repos using encrypted stored PATs. */
+  allowSandboxGitAuth: boolean
   /** Per-harness user configuration overrides (target, default plugin, args, env, binary path, hiddenOnPc). */
   harnessSettings: Record<string, HarnessUserSettings>
 }
@@ -123,6 +125,7 @@ export const DEFAULT_SERVER_SETTINGS: ServerSettings = {
   maxSubagentsPerTurn: 5,
   maxSubagentSteps: 0,
   allowUserHarnesses: false,
+  allowSandboxGitAuth: true,
   harnessSettings: {},
 }
 
@@ -200,6 +203,7 @@ export interface UserQuotas {
   canUseSandbox: boolean
   canUsePcBridge: boolean
   canManageOwnProxies: boolean
+  canUseGitAuth?: boolean
   maxConcurrentSessions: number
 }
 
@@ -215,6 +219,7 @@ export const DEFAULT_USER_QUOTAS: UserQuotas = {
   canUseSandbox: true,
   canUsePcBridge: true,
   canManageOwnProxies: true,
+  canUseGitAuth: true,
   maxConcurrentSessions: 5,
 }
 
@@ -585,12 +590,35 @@ export class EngineDatabase {
         PRIMARY KEY (plugin_id, scope_user_id, key)
       );
 
+      CREATE TABLE IF NOT EXISTS git_credentials (
+        id TEXT PRIMARY KEY,
+        owner_user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+        is_shared INTEGER NOT NULL DEFAULT 0,
+        label TEXT NOT NULL,
+        provider TEXT NOT NULL DEFAULT 'github',
+        host TEXT NOT NULL,
+        username TEXT NOT NULL DEFAULT 'x-access-token',
+        token_enc TEXT NOT NULL,
+        token_prefix TEXT NOT NULL DEFAULT '',
+        author_name TEXT NOT NULL DEFAULT '',
+        author_email TEXT NOT NULL DEFAULT '',
+        default_branch TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_used_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_git_creds_owner ON git_credentials(owner_user_id, enabled);
+
       ${HARNESS_TABLES_DDL}
     `)
 
     // Idempotent forward migrations for existing PostgreSQL deployments
     await this.driver.exec(`
       ALTER TABLE sessions ADD COLUMN IF NOT EXISTS project_id TEXT;
+      ALTER TABLE projects ADD COLUMN IF NOT EXISTS git_repo_url TEXT DEFAULT '';
+      ALTER TABLE projects ADD COLUMN IF NOT EXISTS git_branch TEXT DEFAULT '';
       ALTER TABLE model_routes ADD COLUMN IF NOT EXISTS owner_user_id TEXT;
       ALTER TABLE model_routes ADD COLUMN IF NOT EXISTS orchestrator_json TEXT NOT NULL DEFAULT '{}';
       ALTER TABLE session_messages ADD COLUMN IF NOT EXISTS attachments_json TEXT NOT NULL DEFAULT '[]';
@@ -869,6 +897,7 @@ export class EngineDatabase {
       allowPcBridge: s.allowPcBridge,
       allowUserServerPlugins: s.allowUserServerPlugins,
       allowUserHarnesses: s.allowUserHarnesses,
+      allowSandboxGitAuth: s.allowSandboxGitAuth !== false,
       subagentsEnabled: s.subagentsEnabled,
       maxSubagentsPerTurn: s.maxSubagentsPerTurn,
       maxSubagentSteps: s.maxSubagentSteps,

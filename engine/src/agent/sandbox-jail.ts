@@ -1000,7 +1000,12 @@ export function buildJailedBashPreamble(jailedRoot: string, opts?: { isolatedUid
   ].join("\n")
 }
 
-function buildBwrapBaseArgs(workspaceReal: string, probe: BwrapProbeResult, interactive: boolean): string[] {
+function buildBwrapBaseArgs(
+  workspaceReal: string,
+  probe: BwrapProbeResult,
+  interactive: boolean,
+  extraEnv?: Record<string, string>
+): string[] {
   const bwrapArgs: string[] = []
   if (probe.useUserNs) {
     bwrapArgs.push("--unshare-user", "--uid", "1000", "--gid", "1000")
@@ -1084,6 +1089,12 @@ function buildBwrapBaseArgs(workspaceReal: string, probe: BwrapProbeResult, inte
     "SANDBOX_ROOT",
     "/workspace"
   )
+  if (extraEnv) {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      if (!k || v === undefined || v === null) continue
+      bwrapArgs.push("--setenv", k, String(v))
+    }
+  }
   return bwrapArgs
 }
 
@@ -1109,11 +1120,12 @@ function assertLinuxKernelIsolationOrFailClosed(strict: boolean): void {
 export function buildSandboxCommandPlan(
   workspaceDir: string,
   command: string,
-  opts?: { strictIsolation?: boolean }
+  opts?: { strictIsolation?: boolean; extraEnv?: Record<string, string> }
 ): SandboxJailPlan {
   mkdirSync(workspaceDir, { recursive: true })
   const workspaceReal = realpathSync(workspaceDir)
   const strict = opts?.strictIsolation !== false
+  const extraEnv = opts?.extraEnv
 
   if (strict) {
     const check = validateSandboxCommand(command, workspaceReal)
@@ -1128,7 +1140,7 @@ export function buildSandboxCommandPlan(
       command: process.env.ComSpec || "cmd.exe",
       args: ["/d", "/s", "/c", command],
       cwd: workspaceReal,
-      env: buildSanitizedSandboxEnv(workspaceReal),
+      env: { ...buildSanitizedSandboxEnv(workspaceReal), ...(extraEnv || {}) },
       visibleWorkspaceDir: workspaceReal,
     }
   }
@@ -1138,7 +1150,7 @@ export function buildSandboxCommandPlan(
 
   if (strict && probe?.available) {
     const bwrapArgs = [
-      ...buildBwrapBaseArgs(workspaceReal, probe, false),
+      ...buildBwrapBaseArgs(workspaceReal, probe, false, extraEnv),
       "--",
       "/bin/bash",
       "-c",
@@ -1149,7 +1161,7 @@ export function buildSandboxCommandPlan(
       command: "bwrap",
       args: bwrapArgs,
       cwd: workspaceReal,
-      env: buildSanitizedSandboxEnv(workspaceReal, "/workspace"),
+      env: { ...buildSanitizedSandboxEnv(workspaceReal, "/workspace"), ...(extraEnv || {}) },
       visibleWorkspaceDir: "/workspace",
       // When using userns, spawn bwrap itself under the workspace UID so host DAC + mountns both apply!
       ...(probe.useUserNs && uidGid ? { uid: uidGid.uid, gid: uidGid.gid } : {}),
@@ -1163,7 +1175,7 @@ export function buildSandboxCommandPlan(
       command: "/bin/bash",
       args: ["--noprofile", "--norc", "-c", wrappedCmd],
       cwd: workspaceReal,
-      env: buildSanitizedSandboxEnv(workspaceReal),
+      env: { ...buildSanitizedSandboxEnv(workspaceReal), ...(extraEnv || {}) },
       visibleWorkspaceDir: workspaceReal,
       uid: uidGid.uid,
       gid: uidGid.gid,
@@ -1179,7 +1191,7 @@ export function buildSandboxCommandPlan(
     command: "/bin/bash",
     args: ["--noprofile", "--norc", "-c", wrappedCmd],
     cwd: workspaceReal,
-    env: buildSanitizedSandboxEnv(workspaceReal),
+    env: { ...buildSanitizedSandboxEnv(workspaceReal), ...(extraEnv || {}) },
     visibleWorkspaceDir: workspaceReal,
   }
 }
@@ -1189,11 +1201,12 @@ export function buildSandboxCommandPlan(
  */
 export function buildJailedTerminalSpawn(
   workspaceDir: string,
-  opts?: { strictIsolation?: boolean }
+  opts?: { strictIsolation?: boolean; extraEnv?: Record<string, string> }
 ): SandboxJailPlan {
   mkdirSync(workspaceDir, { recursive: true })
   const workspaceReal = realpathSync(workspaceDir)
   const strict = opts?.strictIsolation !== false
+  const extraEnv = opts?.extraEnv
 
   if (process.platform === "win32") {
     return {
@@ -1201,7 +1214,7 @@ export function buildJailedTerminalSpawn(
       command: process.env.ComSpec || "cmd.exe",
       args: ["/Q"],
       cwd: workspaceReal,
-      env: buildSanitizedSandboxEnv(workspaceReal, undefined, { interactive: true }),
+      env: { ...buildSanitizedSandboxEnv(workspaceReal, undefined, { interactive: true }), ...(extraEnv || {}) },
       visibleWorkspaceDir: workspaceReal,
     }
   }
@@ -1211,7 +1224,7 @@ export function buildJailedTerminalSpawn(
 
   if (strict && probe?.available) {
     const bwrapArgs = [
-      ...buildBwrapBaseArgs(workspaceReal, probe, true),
+      ...buildBwrapBaseArgs(workspaceReal, probe, true, extraEnv),
       "--",
       "/bin/bash",
       "--noprofile",
@@ -1222,7 +1235,7 @@ export function buildJailedTerminalSpawn(
       command: "bwrap",
       args: bwrapArgs,
       cwd: workspaceReal,
-      env: buildSanitizedSandboxEnv(workspaceReal, "/workspace", { interactive: true }),
+      env: { ...buildSanitizedSandboxEnv(workspaceReal, "/workspace", { interactive: true }), ...(extraEnv || {}) },
       visibleWorkspaceDir: "/workspace",
       ...(probe.useUserNs && uidGid ? { uid: uidGid.uid, gid: uidGid.gid } : {}),
     }
@@ -1234,7 +1247,7 @@ export function buildJailedTerminalSpawn(
       command: "/bin/bash",
       args: ["--noprofile", "--norc"],
       cwd: workspaceReal,
-      env: buildSanitizedSandboxEnv(workspaceReal, undefined, { interactive: true }),
+      env: { ...buildSanitizedSandboxEnv(workspaceReal, undefined, { interactive: true }), ...(extraEnv || {}) },
       visibleWorkspaceDir: workspaceReal,
       uid: uidGid.uid,
       gid: uidGid.gid,
@@ -1248,7 +1261,7 @@ export function buildJailedTerminalSpawn(
     command: "/bin/bash",
     args: ["--noprofile", "--norc"],
     cwd: workspaceReal,
-    env: buildSanitizedSandboxEnv(workspaceReal, undefined, { interactive: true }),
+    env: { ...buildSanitizedSandboxEnv(workspaceReal, undefined, { interactive: true }), ...(extraEnv || {}) },
     visibleWorkspaceDir: workspaceReal,
   }
 }

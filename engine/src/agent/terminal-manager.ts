@@ -79,6 +79,8 @@ interface SandboxTerminalState {
 interface PcTerminalRecord {
   info: TerminalInfo
   userId: string
+  actorUserId?: string
+  isAdmin?: boolean
   remoteTerminalId: string
   lastReadCursor: number
   cachedOutput: string
@@ -101,12 +103,34 @@ const MAX_COMMAND_RAW_CHARS = 48_000
 export class TerminalManager {
   private readonly sandboxTerminals = new Map<string, SandboxTerminalState>() // key = terminalId
   private readonly pcTerminals = new Map<string, PcTerminalRecord>() // key = terminalId
+  private sandboxEnvProvider:
+    | ((params: { sessionId: string; userId: string; isAdmin?: boolean }) => Record<string, string> | undefined)
+    | null = null
+  private outputRedactor: ((userId: string, text: string) => string) | null = null
 
   constructor(
     private readonly database: EngineDatabase,
     private readonly pcBridge: PcBridgeHub,
     private readonly bus: EventBus
   ) {}
+
+  setSandboxGitHooks(hooks: {
+    getEnv: (params: { sessionId: string; userId: string; isAdmin?: boolean }) => Record<string, string> | undefined
+    redact: (userId: string, text: string) => string
+  }): void {
+    this.sandboxEnvProvider = hooks.getEnv
+    this.outputRedactor = hooks.redact
+  }
+
+  private redact(userId: string, text: string): string {
+    if (!text || !this.outputRedactor) return text
+    return this.outputRedactor(userId, text)
+  }
+
+  findReusableTerminal(sessionId: string, target: TerminalTarget): TerminalInfo | null {
+    const list = this.listForSession(sessionId).filter((t) => t.target === target && t.status !== "closed")
+    return list.find((t) => t.status === "idle") || list[0] || null
+  }
 
   listForSession(sessionId: string): TerminalInfo[] {
     const out: TerminalInfo[] = []
@@ -147,6 +171,8 @@ export class TerminalManager {
   async openTerminal(params: {
     sessionId: string
     userId: string
+    actorUserId?: string
+    isAdmin?: boolean
     sandboxPath: string
     target: TerminalTarget
     name?: string
@@ -173,6 +199,8 @@ export class TerminalManager {
     if (params.target === "pc") {
       const rpc = await this.pcBridge.requestAndExecutePcTool({
         userId: params.userId,
+        actorUserId: params.actorUserId,
+        isAdmin: params.isAdmin,
         sessionId: params.sessionId,
         runId: params.runId || "terminal",
         toolCallId: params.toolCallId || generateId("pcterm"),
@@ -208,6 +236,8 @@ export class TerminalManager {
       this.pcTerminals.set(terminalId, {
         info,
         userId: params.userId,
+        actorUserId: params.actorUserId,
+        isAdmin: params.isAdmin,
         remoteTerminalId: String(data.terminalId || terminalId),
         lastReadCursor: 0,
         cachedOutput: "",
@@ -230,8 +260,14 @@ export class TerminalManager {
       initialSubDir = safeSub.slice(workspaceReal.length).replace(/^[/\\]+/, "")
     }
 
+    const extraGitEnv = this.sandboxEnvProvider?.({
+      sessionId: params.sessionId,
+      userId: params.actorUserId || params.userId,
+      isAdmin: params.isAdmin,
+    })
     const plan = buildJailedTerminalSpawn(workspaceReal, {
       strictIsolation: settings.sandboxStrictIsolation !== false,
+      extraEnv: extraGitEnv,
     })
 
     const isWin = process.platform === "win32"
@@ -523,6 +559,8 @@ export class TerminalManager {
   async execInTerminal(params: {
     sessionId: string
     userId: string
+    actorUserId?: string
+    isAdmin?: boolean
     terminalId: string
     command: string
     source?: TerminalCommandSource
@@ -601,6 +639,8 @@ export class TerminalManager {
 
       const rpc = await this.pcBridge.requestAndExecutePcTool({
         userId: params.userId,
+        actorUserId: params.actorUserId ?? pcTerm.actorUserId,
+        isAdmin: params.isAdmin ?? pcTerm.isAdmin,
         sessionId: params.sessionId,
         runId: params.runId || "terminal",
         toolCallId: params.toolCallId || generateId("pcexec"),
@@ -828,7 +868,7 @@ export class TerminalManager {
     })
 
     // Read from `sentinel.startOffset` (which adjusts automatically if buffer trimmed past 256 KB!)
-    const rawDelta = sb.buffer.slice(Math.max(0, sentinel.startOffset))
+    const rawDelta = this.redact(params.actorUserId || params.userId, sb.buffer.slice(Math.max(0, sentinel.startOffset)))
     sb.lastReadCursor = sb.buffer.length
     const formatted =
       compact || params.filterPattern || params.headLines || params.tailLines
@@ -862,6 +902,8 @@ export class TerminalManager {
   async readTerminal(params: {
     sessionId: string
     userId: string
+    actorUserId?: string
+    isAdmin?: boolean
     terminalId: string
     fromOffset?: number
     maxLines?: number
@@ -933,6 +975,8 @@ export class TerminalManager {
       const fromOffset = params.fromOffset !== undefined ? Math.max(0, params.fromOffset) : pcTerm.lastReadCursor
       const rpc = await this.pcBridge.requestAndExecutePcTool({
         userId: params.userId,
+        actorUserId: params.actorUserId ?? pcTerm.actorUserId,
+        isAdmin: params.isAdmin ?? pcTerm.isAdmin,
         sessionId: params.sessionId,
         runId: "terminal",
         toolCallId: generateId("pcrd"),
@@ -1022,6 +1066,8 @@ export class TerminalManager {
   async writeTerminal(params: {
     sessionId: string
     userId: string
+    actorUserId?: string
+    isAdmin?: boolean
     terminalId: string
     input?: string
     interrupt?: boolean
@@ -1032,6 +1078,8 @@ export class TerminalManager {
     if (pcTerm && pcTerm.info.sessionId === params.sessionId) {
       const rpc = await this.pcBridge.requestAndExecutePcTool({
         userId: params.userId,
+        actorUserId: params.actorUserId ?? pcTerm.actorUserId,
+        isAdmin: params.isAdmin ?? pcTerm.isAdmin,
         sessionId: params.sessionId,
         runId: "terminal",
         toolCallId: generateId("pcwr"),
@@ -1098,6 +1146,8 @@ export class TerminalManager {
   async closeTerminal(params: {
     sessionId: string
     userId: string
+    actorUserId?: string
+    isAdmin?: boolean
     terminalId: string
   }): Promise<{ ok: boolean; terminalId: string }> {
     const pcTerm = this.pcTerminals.get(params.terminalId)
@@ -1106,6 +1156,8 @@ export class TerminalManager {
       try {
         await this.pcBridge.requestAndExecutePcTool({
           userId: params.userId,
+          actorUserId: params.actorUserId ?? pcTerm.actorUserId,
+          isAdmin: params.isAdmin ?? pcTerm.isAdmin,
           sessionId: params.sessionId,
           runId: "terminal",
           toolCallId: generateId("pccl"),

@@ -65,6 +65,28 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=singbox-fetcher /usr/local/bin/sing-box /usr/local/bin/sing-box
 COPY --from=singbox-fetcher /usr/local/bin/xray /usr/local/bin/xray
 
+# Ephemeral loopback-only Git askpass helper (tokens never enter sandbox env or .git/config)
+RUN printf '%s\n' \
+  '#!/usr/bin/env node' \
+  'const prompt = process.argv[2] || "";' \
+  'const ticket = process.env.LG_GIT_TICKET || "";' \
+  'const authUrl = process.env.LG_GIT_AUTH_URL || "";' \
+  'if (!ticket || !authUrl) process.exit(0);' \
+  '(async () => {' \
+  '  try {' \
+  '    const res = await fetch(authUrl, {' \
+  '      method: "POST",' \
+  '      headers: { "Content-Type": "application/json" },' \
+  '      body: JSON.stringify({ ticket, prompt }),' \
+  '      signal: AbortSignal.timeout(8000),' \
+  '    });' \
+  '    if (!res.ok) process.exit(0);' \
+  '    const val = await res.text();' \
+  '    if (val) process.stdout.write(val + "\n");' \
+  '  } catch { process.exit(0); }' \
+  '})();' \
+  > /usr/local/bin/lg-git-askpass && chmod 755 /usr/local/bin/lg-git-askpass
+
 WORKDIR /app
 # Order layers from least-frequently-changing to most-frequently-changing for fast OTA pulls
 COPY --from=prod-deps /deps/node_modules ./engine/node_modules

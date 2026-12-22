@@ -31,7 +31,7 @@ export interface SmartReadResult {
   path: string
   content: string
   size: number
-  mode: "range" | "ranges" | "head" | "tail" | "pattern" | "binary"
+  mode: "range" | "ranges" | "head" | "tail" | "pattern" | "binary" | "media"
   totalLines?: number
   startLine?: number
   endLine?: number
@@ -40,9 +40,21 @@ export interface SmartReadResult {
   hasMore?: boolean
   isBinary?: boolean
   minifiedHint?: string
+  /** Populated for workspace image/PDF reads (<= 5 MB) so multimodal models can view them natively. */
+  media?: { mimeType: string; dataUrl: string }
   /** Populated ONLY for small non-truncated plain reads when requested (for PC followg caching). */
   rawContent?: string
 }
+
+const MULTIMODAL_EXT_MIME: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".pdf": "application/pdf",
+}
+const MAX_MULTIMODAL_READ_BYTES = 5 * 1024 * 1024
 
 export interface OutlineSymbol {
   line: number
@@ -291,6 +303,33 @@ export function smartReadFileOnDisk(
     throw new Error(
       `File too large (${st.size} bytes, limit ${Math.round(MAX_SMART_READ_BYTES / (1024 * 1024))}MB). Use terminal_exec with rg/strings/head/tail for larger binaries.`
     )
+  }
+
+  const extLower = extname(fullPath).toLowerCase()
+  const mediaMime = MULTIMODAL_EXT_MIME[extLower]
+  if (mediaMime && !opts?.pattern && opts?.startLine === undefined && opts?.tailLines === undefined && opts?.headLines === undefined) {
+    if (st.size <= MAX_MULTIMODAL_READ_BYTES) {
+      const b64 = readFileSync(fullPath).toString("base64")
+      return {
+        path: displayPath,
+        mode: "media",
+        size: st.size,
+        isBinary: true,
+        content: `[Visual media loaded: ${displayPath} (${mediaMime}, ${Math.round(st.size / 1024)} KB)]`,
+        media: { mimeType: mediaMime, dataUrl: `data:${mediaMime};base64,${b64}` },
+        truncated: false,
+        hasMore: false,
+      }
+    }
+    return {
+      path: displayPath,
+      mode: "binary",
+      size: st.size,
+      isBinary: true,
+      content: `[Media file ${displayPath} (${mediaMime}) is ${Math.round(st.size / 1024)} KB, exceeding the 5 MB inline visual inspection limit.]`,
+      truncated: false,
+      hasMore: false,
+    }
   }
 
   if (isFileBinaryHead(fullPath, st.size)) {
@@ -1115,6 +1154,25 @@ export function applyFlexibleTextEdit(
 
   const srcLines = normSource.split("\n")
   const oldLines = normOld.split("\n")
+  const reindentBlock = (matchedSrcLines: string[], targetOldLines: string[], replacementLines: string[]): string[] => {
+    // Detect base indentation shift between first non-empty line in `matchedSrcLines` vs `targetOldLines`
+    // so trimmed-whitespace fallback preserves the file's real indentation (OpenCode-style!).
+    const firstIdx = targetOldLines.findIndex((l) => l.trim().length > 0)
+    if (firstIdx < 0) return replacementLines
+    const srcIndent = /^([ \t]*)/.exec(matchedSrcLines[firstIdx] || "")?.[1] || ""
+    const oldIndent = /^([ \t]*)/.exec(targetOldLines[firstIdx] || "")?.[1] || ""
+    if (srcIndent === oldIndent) return replacementLines
+    return replacementLines.map((line) => {
+      if (!line.trim()) return ""
+      if (oldIndent && line.startsWith(oldIndent)) {
+        return `${srcIndent}${line.slice(oldIndent.length)}`
+      }
+      const lineIndent = /^([ \t]*)/.exec(line)?.[1] || ""
+      if (!oldIndent && !lineIndent) return `${srcIndent}${line}`
+      return line
+    })
+  }
+
   if (oldLines.length >= 2) {
     const trimmedOld = oldLines.map((l) => l.trim())
     const matches: number[] = []
@@ -1130,7 +1188,9 @@ export function applyFlexibleTextEdit(
     }
     if (matches.length === 1) {
       const startIdx = matches[0]
-      const nextLines = [...srcLines.slice(0, startIdx), ...normNew.split("\n"), ...srcLines.slice(startIdx + oldLines.length)]
+      const matchedSlice = srcLines.slice(startIdx, startIdx + oldLines.length)
+      const adjustedNew = reindentBlock(matchedSlice, oldLines, normNew.split("\n"))
+      const nextLines = [...srcLines.slice(0, startIdx), ...adjustedNew, ...srcLines.slice(startIdx + oldLines.length)]
       return { updated: nextLines.join(eol), replaced: 1 }
     }
     if (matches.length > 1 && !opts.replaceAll) {
@@ -1138,7 +1198,169 @@ export function applyFlexibleTextEdit(
         `Ambiguous edit in ${relPath}: found ${matches.length} whitespace-trimmed matches at lines ${matches.map((m) => m + 1).join(", ")}. Provide exact indentation or more surrounding context.`
       )
     }
+
+    // Strategy 6: Multi-space normalized fallback (handles minor internal whitespace drift uniquely)
+    const collapseWs = (s: string) => s.trim().replace(/\s+/g, " ")
+    const collapsedOld = oldLines.map(collapseWs)
+    if (collapsedOld.some((l) => l.length > 0)) {
+      const wsMatches: number[] = []
+      for (let i = 0; i <= srcLines.length - oldLines.length; i++) {
+        let ok = true
+        for (let j = 0; j < oldLines.length; j++) {
+          if (collapseWs(srcLines[i + j]) !== collapsedOld[j]) {
+            ok = false
+            break
+          }
+        }
+        if (ok) wsMatches.push(i)
+      }
+      if (wsMatches.length === 1) {
+        const startIdx = wsMatches[0]
+        const matchedSlice = srcLines.slice(startIdx, startIdx + oldLines.length)
+        const adjustedNew = reindentBlock(matchedSlice, oldLines, normNew.split("\n"))
+        const nextLines = [...srcLines.slice(0, startIdx), ...adjustedNew, ...srcLines.slice(startIdx + oldLines.length)]
+        return { updated: nextLines.join(eol), replaced: 1 }
+      }
+    }
   }
 
   throw new Error(`Target snippet not found in ${relPath}. Re-read the relevant line range first to verify exact text.`)
+}
+
+export interface MultiFilePatchOp {
+  kind: "add" | "update" | "delete"
+  path: string
+  moveTo?: string
+  content?: string
+  hunks?: Array<{ oldLines: string[]; newLines: string[]; header?: string }>
+}
+
+/**
+ * Parses a Codex-style `*** Begin Patch` multi-file patch supporting atomic
+ * Add File / Update File (+ optional Move to) / Delete File across multiple files in 1 call.
+ */
+export function parseMultiFilePatch(rawPatch: string): MultiFilePatchOp[] {
+  const lines = String(rawPatch || "").replace(/\r\n/g, "\n").split("\n")
+  const ops: MultiFilePatchOp[] = []
+  let i = 0
+  while (i < lines.length && lines[i].trim() !== "*** Begin Patch") i++
+  if (i >= lines.length) {
+    throw new Error("Invalid multi-file patch: missing '*** Begin Patch' header")
+  }
+  i++
+
+  while (i < lines.length) {
+    const line = lines[i]
+    if (line.trim() === "*** End Patch") break
+    if (!line.trim()) {
+      i++
+      continue
+    }
+
+    if (line.startsWith("*** Add File:")) {
+      const path = line.slice("*** Add File:".length).trim()
+      if (!path) throw new Error("Empty path in '*** Add File:'")
+      i++
+      const bodyLines: string[] = []
+      while (i < lines.length && !lines[i].startsWith("*** ")) {
+        const l = lines[i]
+        bodyLines.push(l.startsWith("+") ? l.slice(1) : l)
+        i++
+      }
+      ops.push({ kind: "add", path, content: bodyLines.join("\n") })
+      continue
+    }
+
+    if (line.startsWith("*** Delete File:")) {
+      const path = line.slice("*** Delete File:".length).trim()
+      if (!path) throw new Error("Empty path in '*** Delete File:'")
+      ops.push({ kind: "delete", path })
+      i++
+      continue
+    }
+
+    if (line.startsWith("*** Update File:")) {
+      const path = line.slice("*** Update File:".length).trim()
+      if (!path) throw new Error("Empty path in '*** Update File:'")
+      i++
+      let moveTo: string | undefined
+      if (i < lines.length && lines[i].startsWith("*** Move to:")) {
+        moveTo = lines[i].slice("*** Move to:".length).trim() || undefined
+        i++
+      }
+      const hunks: Array<{ oldLines: string[]; newLines: string[]; header?: string }> = []
+      let curOld: string[] = []
+      let curNew: string[] = []
+      let curHeader: string | undefined
+      let inHunk = false
+      const flushHunk = () => {
+        if (inHunk && (curOld.length > 0 || curNew.length > 0)) {
+          hunks.push({ oldLines: curOld, newLines: curNew, header: curHeader })
+        }
+        curOld = []
+        curNew = []
+        curHeader = undefined
+        inHunk = false
+      }
+      while (i < lines.length && !lines[i].startsWith("*** ")) {
+        const l = lines[i]
+        if (l.startsWith("@@")) {
+          flushHunk()
+          inHunk = true
+          curHeader = l.slice(2).trim() || undefined
+        } else if (l === "*** End of File") {
+          // ignore optional EOF marker
+        } else if (l.startsWith("+")) {
+          inHunk = true
+          curNew.push(l.slice(1))
+        } else if (l.startsWith("-")) {
+          inHunk = true
+          curOld.push(l.slice(1))
+        } else if (l.startsWith(" ")) {
+          inHunk = true
+          curOld.push(l.slice(1))
+          curNew.push(l.slice(1))
+        } else if (l === "") {
+          if (inHunk) {
+            curOld.push("")
+            curNew.push("")
+          }
+        }
+        i++
+      }
+      flushHunk()
+      ops.push({ kind: "update", path, moveTo, hunks })
+      continue
+    }
+
+    throw new Error(`Unexpected line in multi-file patch at line ${i + 1}: ${line.slice(0, 80)}`)
+  }
+
+  if (ops.length === 0) {
+    throw new Error("Multi-file patch contains no file operations")
+  }
+  return ops
+}
+
+export function applyPatchHunksToText(
+  source: string,
+  relPath: string,
+  hunks: Array<{ oldLines: string[]; newLines: string[]; header?: string }>
+): string {
+  let current = source
+  for (const hunk of hunks) {
+    if (hunk.oldLines.length === 0) {
+      // Pure append hunk
+      const eol = current.includes("\r\n") ? "\r\n" : "\n"
+      const addText = hunk.newLines.join(eol)
+      current = current ? `${current}${current.endsWith("\n") ? "" : eol}${addText}` : addText
+      continue
+    }
+    const res = applyFlexibleTextEdit(current, relPath, {
+      oldText: hunk.oldLines.join("\n"),
+      newText: hunk.newLines.join("\n"),
+    })
+    current = res.updated
+  }
+  return current
 }
