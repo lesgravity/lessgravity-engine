@@ -206,6 +206,8 @@ export function registerAdminAndManagementRoutes(
   app.get("/api/auth/me", { preHandler: authService.requireAuth }, async (req) => {
     const auth = req.auth!
     const settings = database.getSettings()
+    const boundPc = auth.quotas.canUsePcBridge ? await pcBridge.getBoundPcForUser(auth.userId) : null
+    const pcOnline = auth.quotas.canUsePcBridge ? pcBridge.isPcOnlineForUser(auth.userId) : false
     return {
       user: {
         id: auth.userId,
@@ -215,10 +217,12 @@ export function registerAdminAndManagementRoutes(
         isMasterAdmin: auth.isMasterAdmin,
         scopes: auth.scopes,
         quotas: auth.quotas,
+        boundPcBridge: boundPc ? { ...boundPc, online: pcOnline } : null,
       },
       server: {
         name: settings.serverName,
         version: ENGINE_VERSION,
+        allowPcBridge: settings.allowPcBridge !== false,
         ...(auth.role === "admin"
           ? {
               database: database.getBackendInfo(),
@@ -233,7 +237,7 @@ export function registerAdminAndManagementRoutes(
         agentCore: await sessions.getRuntimeTelemetry(
           auth.role === "admin" ? undefined : auth.userId
         ),
-        pcOnline: auth.quotas.canUsePcBridge ? pcBridge.isPcOnlineForUser(auth.userId) : false,
+        pcOnline,
       },
     }
   })
@@ -2437,29 +2441,65 @@ export function registerAdminAndManagementRoutes(
     )
 
     return {
-      users: users.map((u) => ({
-        id: u.id,
-        username: u.username,
-        displayName: u.display_name,
-        role: u.role,
-        enabled: Boolean(u.enabled),
-        quotas: JSON.parse(String(u.quotas_json || "{}")),
-        notes: u.notes,
-        createdAt: u.created_at,
-        apiKeys: keys
-          .filter((k) => k.user_id === u.id)
-          .map((k) => ({
-            id: k.id,
-            name: k.name,
-            keyPrefix: k.key_prefix,
-            scopes: JSON.parse(String(k.scopes_json || '["*"]')),
-            revoked: Boolean(k.revoked),
-            expiresAt: k.expires_at,
-            lastUsedAt: k.last_used_at,
-            createdAt: k.created_at,
-          })),
-      })),
+      users: users.map((u) => {
+        let boundPcBridge: Record<string, unknown> | null = null
+        try {
+          const parsedPrefs = JSON.parse(String(u.preferences_json || "{}")) as {
+            boundPcBridge?: Record<string, unknown> | null
+          }
+          if (parsedPrefs?.boundPcBridge && typeof parsedPrefs.boundPcBridge === "object") {
+            boundPcBridge = parsedPrefs.boundPcBridge
+          }
+        } catch {
+          boundPcBridge = null
+        }
+        const uid = String(u.id)
+        const pcBridgeOnline = pcBridge
+          .getClientsForUser(uid)
+          .some((c) => c.userId === uid)
+        return {
+          id: u.id,
+          username: u.username,
+          displayName: u.display_name,
+          role: u.role,
+          enabled: Boolean(u.enabled),
+          quotas: JSON.parse(String(u.quotas_json || "{}")),
+          notes: u.notes,
+          createdAt: u.created_at,
+          boundPcBridge: boundPcBridge ? { ...boundPcBridge, online: pcBridgeOnline } : null,
+          apiKeys: keys
+            .filter((k) => k.user_id === u.id)
+            .map((k) => ({
+              id: k.id,
+              name: k.name,
+              keyPrefix: k.key_prefix,
+              scopes: JSON.parse(String(k.scopes_json || '["*"]')),
+              revoked: Boolean(k.revoked),
+              expiresAt: k.expires_at,
+              lastUsedAt: k.last_used_at,
+              createdAt: k.created_at,
+            })),
+        }
+      }),
     }
+  })
+
+  app.delete("/api/users/:id/pc-bridge/binding", { preHandler: authService.requireAdmin }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const existing = await database.queryOne<{ id: string }>("SELECT id FROM users WHERE id = ?", [id])
+    if (!existing) return reply.code(404).send({ error: { message: "User not found" } })
+    const res = await pcBridge.unbindUserPcBridge(id)
+    await database.addAuditLog({
+      actorUserId: req.auth!.userId,
+      action: "admin.pc_bridge.unbind",
+      targetType: "user",
+      targetId: id,
+      details: res.previous
+        ? { hostname: res.previous.hostname, machineId: res.previous.machineId }
+        : {},
+      ipAddress: req.ip,
+    })
+    return { ok: true, unbound: res.unbound, previous: res.previous }
   })
 
   app.post("/api/users", { preHandler: authService.requireAdmin }, async (req, reply) => {
@@ -2610,7 +2650,8 @@ export function registerAdminAndManagementRoutes(
     const userId = req.auth!.userId
     const preferences = await database.getUserPreferences(userId)
     const effective = await database.getEffectiveAgentSettings(userId)
-    return { preferences, effective }
+    const { boundPcBridge: _ignored, ...publicPreferences } = preferences
+    return { preferences: publicPreferences, effective }
   })
 
   app.patch("/api/user/preferences", { preHandler: authService.requireAuth }, async (req) => {
@@ -2618,7 +2659,13 @@ export function registerAdminAndManagementRoutes(
     const patch = (req.body || {}) as Partial<UserAgentPreferences>
     const preferences = await database.updateUserPreferences(userId, patch)
     const effective = await database.getEffectiveAgentSettings(userId)
-    return { preferences, effective }
+    const { boundPcBridge: _ignored, ...publicPreferences } = preferences
+    bus.publish({
+      type: "user.preferences.updated",
+      userId,
+      payload: { preferences: publicPreferences, effective },
+    })
+    return { preferences: publicPreferences, effective }
   })
 
   // --- Admin: Full Server Settings & Runtime Controls (no SSH needed!) ---

@@ -985,10 +985,29 @@ export function registerSessionAndBridgeRoutes(
     })
   })
 
-  // --- Local PC Bridge Status & Manual Per-Call Approvals ---
+  // --- Local PC Bridge Status, Single-PC Binding & Manual Per-Call Approvals ---
   app.get("/api/pc-bridge/status", { preHandler: authService.requireAuth }, async (req) => {
-    const clients = pcBridge.getClientsForUser(req.auth!.userId)
-    return { online: clients.length > 0, clients }
+    const userId = req.auth!.userId
+    const clients = pcBridge.getClientsForUser(userId)
+    const boundPc = await pcBridge.getBoundPcForUser(userId)
+    const allowPcBridge = database ? database.getSettings().allowPcBridge !== false : true
+    return { online: clients.length > 0, clients, boundPc, allowPcBridge }
+  })
+
+  app.delete("/api/pc-bridge/binding", { preHandler: authService.requireAuth }, async (req) => {
+    const userId = req.auth!.userId
+    const res = await pcBridge.unbindUserPcBridge(userId)
+    if (database && res.previous) {
+      await database.addAuditLog({
+        actorUserId: userId,
+        action: "pc_bridge.unbind",
+        targetType: "user",
+        targetId: userId,
+        details: { hostname: res.previous.hostname, machineId: res.previous.machineId },
+        ipAddress: req.ip,
+      })
+    }
+    return { ok: true, unbound: res.unbound, previous: res.previous }
   })
 
   app.get("/api/pc-approvals", { preHandler: authService.requireAuth }, async (req) => {

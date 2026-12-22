@@ -30,6 +30,7 @@ export interface EngineEvent {
     | "harnesses.updated"
     | "request.logged"
     | "settings.updated"
+    | "user.preferences.updated"
   userId?: string | null
   sessionId?: string
   seq?: number

@@ -47,7 +47,7 @@ export interface ServerSettings {
   pinnedServerVersion: string
   /** Enforce strict server-side sandbox jail (namespace/path isolation + stripped secrets). */
   sandboxStrictIsolation: boolean
-  /** Maximum concurrent persistent terminals per session. */
+  /** Maximum concurrent persistent terminals per session (0 = unlimited). */
   maxTerminalsPerSession: number
   /** Strip ANSI/progress spam and deduplicate terminal output to save tokens. */
   terminalCompactOutput: boolean
@@ -65,9 +65,9 @@ export interface ServerSettings {
   smartDnsBypassEnabled: boolean
   /** Allow agent sessions to spawn isolated subagents (`agent_delegate`, `subagent_create`). */
   subagentsEnabled: boolean
-  /** Max concurrent subagents per turn (1-5). */
+  /** Max concurrent subagents per turn (0 = unlimited). */
   maxSubagentsPerTurn: number
-  /** Max tool/LLM steps per delegated subagent (1-25). */
+  /** Max tool/LLM steps per delegated subagent (0 = unlimited). */
   maxSubagentSteps: number
   /** Allow non-admin users to run or manage external CLI harnesses (beyond Vanilla). */
   allowUserHarnesses: boolean
@@ -129,6 +129,15 @@ export const DEFAULT_SERVER_SETTINGS: ServerSettings = {
   harnessSettings: {},
 }
 
+export interface BoundPcBridgeInfo {
+  machineId: string
+  hostname: string
+  platform: string
+  arch: string
+  boundAt: string
+  lastSeenAt: string
+}
+
 export interface UserAgentPreferences {
   autoCompactEnabled?: boolean
   autoCompactAtPct?: number
@@ -139,7 +148,7 @@ export interface UserAgentPreferences {
   autoSkipOn403?: boolean
   /** Global auto-update toggle for this user's own personal plugins (`scope === "user"`). */
   pluginAutoUpdate?: boolean
-  /** Preferred client UI theme key (e.g. "obsidian", "midnight-violet", "emerald-matrix", "daylight"). */
+  /** Preferred client UI theme key (e.g. "obsidian"). */
   appTheme?: string
   /** Preferred client UI language ("auto" | "ru" | "en"). */
   appLanguage?: "auto" | "ru" | "en"
@@ -148,11 +157,11 @@ export interface UserAgentPreferences {
   compactUi?: boolean
   desktopNotifications?: boolean
   defaultModel?: string
-  defaultReasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-  defaultPermissionMode?: "ask_always" | "ask_smart" | "full_access"
+  defaultReasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | ""
+  defaultPermissionMode?: "ask_always" | "ask_smart" | "full_access" | ""
   cursorSpotlight?: boolean
   reduceMotion?: boolean
-  chatWidth?: "narrow" | "normal" | "wide"
+  chatWidth?: "compact" | "standard" | "wide" | "full"
   autoScroll?: boolean
   autoExpandThinking?: boolean
   showMessageFooters?: boolean
@@ -160,6 +169,8 @@ export interface UserAgentPreferences {
   soundEffects?: boolean
   subagentLiveStream?: boolean
   displayCurrency?: "USD" | "EUR" | "RUB" | "CNY"
+  /** Server-managed single-PC Bridge binding for this user (1 PC max per account). */
+  boundPcBridge?: BoundPcBridgeInfo | null
 }
 
 export interface EffectiveAgentSettings {
@@ -179,10 +190,10 @@ export interface EffectiveAgentSettings {
   desktopNotifications: boolean
   defaultModel: string
   defaultReasoningEffort: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | ""
-  defaultPermissionMode: "ask_always" | "ask_smart" | "full_access"
+  defaultPermissionMode: "ask_always" | "ask_smart" | "full_access" | ""
   cursorSpotlight: boolean
   reduceMotion: boolean
-  chatWidth: "narrow" | "normal" | "wide"
+  chatWidth: "compact" | "standard" | "wide" | "full"
   autoScroll: boolean
   autoExpandThinking: boolean
   showMessageFooters: boolean
@@ -248,7 +259,31 @@ export class EngineDatabase {
     await instance.maybeImportLegacySqlite()
     await instance.seedDefaults()
     await instance.reloadSettingsCache()
+    await instance.preloadUserPreferencesCache()
     return instance
+  }
+
+  private async preloadUserPreferencesCache(): Promise<void> {
+    try {
+      const rows = await this.query<{ id: string; preferences_json: string }>(
+        "SELECT id, preferences_json FROM users"
+      )
+      for (const row of rows) {
+        if (!row.id) continue
+        let parsed: UserAgentPreferences = {}
+        if (row.preferences_json) {
+          try {
+            const obj = JSON.parse(row.preferences_json)
+            if (obj && typeof obj === "object") parsed = obj as UserAgentPreferences
+          } catch {
+            parsed = {}
+          }
+        }
+        this.userPrefsCache.set(row.id, parsed)
+      }
+    } catch {
+      // ignore if table not ready
+    }
   }
 
   getBackendInfo(): {
@@ -967,21 +1002,26 @@ export class EngineDatabase {
     if (typeof patch.desktopNotifications === "boolean") next.desktopNotifications = patch.desktopNotifications
     if (typeof patch.defaultModel === "string") next.defaultModel = patch.defaultModel.trim().slice(0, 160)
     if (
-      patch.defaultReasoningEffort &&
-      ["minimal", "low", "medium", "high", "xhigh", "max"].includes(patch.defaultReasoningEffort)
+      patch.defaultReasoningEffort !== undefined &&
+      ["", "minimal", "low", "medium", "high", "xhigh", "max"].includes(patch.defaultReasoningEffort)
     ) {
       next.defaultReasoningEffort = patch.defaultReasoningEffort
     }
     if (
-      patch.defaultPermissionMode &&
-      ["ask_always", "ask_smart", "full_access"].includes(patch.defaultPermissionMode)
+      patch.defaultPermissionMode !== undefined &&
+      ["", "ask_always", "ask_smart", "full_access"].includes(patch.defaultPermissionMode)
     ) {
       next.defaultPermissionMode = patch.defaultPermissionMode
     }
     if (typeof patch.cursorSpotlight === "boolean") next.cursorSpotlight = patch.cursorSpotlight
     if (typeof patch.reduceMotion === "boolean") next.reduceMotion = patch.reduceMotion
-    if (patch.chatWidth && ["narrow", "normal", "wide"].includes(patch.chatWidth)) {
-      next.chatWidth = patch.chatWidth
+    if (typeof patch.chatWidth === "string") {
+      const rawW = String(patch.chatWidth)
+      const normalizedWidth =
+        rawW === "narrow" ? "compact" : rawW === "normal" ? "standard" : rawW
+      if (["compact", "standard", "wide", "full"].includes(normalizedWidth)) {
+        next.chatWidth = normalizedWidth as UserAgentPreferences["chatWidth"]
+      }
     }
     if (typeof patch.autoScroll === "boolean") next.autoScroll = patch.autoScroll
     if (typeof patch.autoExpandThinking === "boolean") next.autoExpandThinking = patch.autoExpandThinking
@@ -991,6 +1031,10 @@ export class EngineDatabase {
     if (typeof patch.subagentLiveStream === "boolean") next.subagentLiveStream = patch.subagentLiveStream
     if (patch.displayCurrency && ["USD", "EUR", "RUB", "CNY"].includes(patch.displayCurrency)) {
       next.displayCurrency = patch.displayCurrency
+    }
+    // Always preserve server-managed boundPcBridge — never allow arbitrary user-pref patches to spoof it
+    if (prev.boundPcBridge !== undefined) {
+      next.boundPcBridge = prev.boundPcBridge
     }
 
     await this.execute("UPDATE users SET preferences_json = ?, updated_at = ? WHERE id = ?", [
@@ -1002,9 +1046,74 @@ export class EngineDatabase {
     return { ...next }
   }
 
+  getUserBoundPcBridgeSync(userId: string): BoundPcBridgeInfo | null {
+    if (!userId) return null
+    const cached = this.userPrefsCache.get(userId)
+    const raw = cached?.boundPcBridge
+    if (!raw || typeof raw !== "object" || !raw.machineId) return null
+    return { ...raw }
+  }
+
+  async getUserBoundPcBridge(userId: string): Promise<BoundPcBridgeInfo | null> {
+    if (!userId) return null
+    const prefs = await this.getUserPreferences(userId)
+    const raw = prefs.boundPcBridge
+    if (!raw || typeof raw !== "object" || !raw.machineId) return null
+    return { ...raw }
+  }
+
+  setUserBoundPcBridgeSync(userId: string, bound: BoundPcBridgeInfo | null): Promise<BoundPcBridgeInfo | null> {
+    if (!userId) return Promise.resolve(null)
+    const prev = this.userPrefsCache.get(userId) || {}
+    const next: UserAgentPreferences = { ...prev }
+    if (bound) {
+      next.boundPcBridge = { ...bound }
+    } else {
+      delete next.boundPcBridge
+    }
+    this.userPrefsCache.set(userId, next)
+    return this.execute("UPDATE users SET preferences_json = ?, updated_at = ? WHERE id = ?", [
+      JSON.stringify(next),
+      new Date().toISOString(),
+      userId,
+    ])
+      .then(() => (bound ? { ...bound } : null))
+      .catch(() => (bound ? { ...bound } : null))
+  }
+
+  async setUserBoundPcBridge(
+    userId: string,
+    bound: BoundPcBridgeInfo | null
+  ): Promise<BoundPcBridgeInfo | null> {
+    if (!userId) return null
+    const prev = await this.getUserPreferences(userId)
+    const next: UserAgentPreferences = { ...prev }
+    if (bound) {
+      next.boundPcBridge = { ...bound }
+    } else {
+      delete next.boundPcBridge
+    }
+    this.userPrefsCache.set(userId, next)
+    await this.execute("UPDATE users SET preferences_json = ?, updated_at = ? WHERE id = ?", [
+      JSON.stringify(next),
+      new Date().toISOString(),
+      userId,
+    ])
+    return bound ? { ...bound } : null
+  }
+
   async getEffectiveAgentSettings(userId: string): Promise<EffectiveAgentSettings> {
     const srv = this.settingsCache
     const prefs = await this.getUserPreferences(userId)
+    const rawWidth = String(prefs.chatWidth || "standard")
+    const chatWidth: EffectiveAgentSettings["chatWidth"] =
+      rawWidth === "compact" || rawWidth === "narrow"
+        ? "compact"
+        : rawWidth === "wide"
+          ? "wide"
+          : rawWidth === "full"
+            ? "full"
+            : "standard"
     return {
       autoCompactEnabled: prefs.autoCompactEnabled ?? srv.autoCompactEnabled,
       autoCompactAtPct: prefs.autoCompactAtPct ?? srv.autoCompactAtPct,
@@ -1022,10 +1131,10 @@ export class EngineDatabase {
       desktopNotifications: prefs.desktopNotifications ?? true,
       defaultModel: prefs.defaultModel || "",
       defaultReasoningEffort: prefs.defaultReasoningEffort || "",
-      defaultPermissionMode: prefs.defaultPermissionMode || "ask_smart",
+      defaultPermissionMode: prefs.defaultPermissionMode ?? "",
       cursorSpotlight: prefs.cursorSpotlight ?? true,
       reduceMotion: prefs.reduceMotion ?? false,
-      chatWidth: prefs.chatWidth || "normal",
+      chatWidth,
       autoScroll: prefs.autoScroll ?? true,
       autoExpandThinking: prefs.autoExpandThinking ?? false,
       showMessageFooters: prefs.showMessageFooters ?? true,
@@ -1043,6 +1152,15 @@ export class EngineDatabase {
     }
     if (typeof sanitizedPatch.maxSubagentSteps === "number" && Number.isFinite(sanitizedPatch.maxSubagentSteps)) {
       sanitizedPatch.maxSubagentSteps = Math.max(0, Math.round(sanitizedPatch.maxSubagentSteps))
+    }
+    if (typeof sanitizedPatch.maxSubagentsPerTurn === "number" && Number.isFinite(sanitizedPatch.maxSubagentsPerTurn)) {
+      sanitizedPatch.maxSubagentsPerTurn = Math.max(0, Math.round(sanitizedPatch.maxSubagentsPerTurn))
+    }
+    if (typeof sanitizedPatch.maxTerminalsPerSession === "number" && Number.isFinite(sanitizedPatch.maxTerminalsPerSession)) {
+      sanitizedPatch.maxTerminalsPerSession = Math.max(0, Math.round(sanitizedPatch.maxTerminalsPerSession))
+    }
+    if (typeof sanitizedPatch.maxConcurrentRunsPerUser === "number" && Number.isFinite(sanitizedPatch.maxConcurrentRunsPerUser)) {
+      sanitizedPatch.maxConcurrentRunsPerUser = Math.max(0, Math.round(sanitizedPatch.maxConcurrentRunsPerUser))
     }
     const merged: ServerSettings = {
       ...this.settingsCache,

@@ -1017,7 +1017,7 @@ export const DELEGATION_TOOLS: CanonicalToolDefinition[] = [
         },
         max_steps: {
           type: "number",
-          description: "Max tool steps for the subagent (default 10, max 15)",
+          description: "Optional max tool steps for the subagent (omit or 0 for unlimited / server default)",
         },
       },
       required: ["task"],
@@ -1026,13 +1026,13 @@ export const DELEGATION_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "agent_delegate_parallel",
     description:
-      "Spawn 2 to 5 collaborating subagents concurrently (each optionally on a different available model, defaulting to your own current model) and return all reports together. Sibling subagents automatically receive each other's roster and can read each other's chats (`subagent_read_chat`) and coordinate in real time (`subagent_send_message`).",
+      "Spawn multiple collaborating subagents concurrently (each optionally on a different available model, defaulting to your own current model) and return all reports together. Sibling subagents automatically receive each other's roster and can read each other's chats (`subagent_read_chat`) and coordinate in real time (`subagent_send_message`).",
     parameters: {
       type: "object",
       properties: {
         tasks: {
           type: "array",
-          description: "Array of 2-5 subagent task specifications to execute in parallel (they can read each other's chats and exchange messages)",
+          description: "Array of subagent task specifications to execute in parallel (they can read each other's chats and exchange messages)",
           items: {
             type: "object",
             properties: {

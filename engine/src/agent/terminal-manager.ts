@@ -184,8 +184,12 @@ export class TerminalManager {
     signal?: AbortSignal
   }): Promise<TerminalInfo> {
     const settings = this.database.getSettings()
-    const limit = Math.max(1, Math.min(20, Number(settings.maxTerminalsPerSession || 8)))
-    if (this.countActiveForSession(params.sessionId) >= limit) {
+    const rawLimit = settings.maxTerminalsPerSession
+    const limit =
+      typeof rawLimit === "number" && Number.isFinite(rawLimit)
+        ? Math.max(0, Math.round(rawLimit))
+        : 8
+    if (limit > 0 && this.countActiveForSession(params.sessionId) >= limit) {
       throw new Error(
         `Достигнут лимит активных терминалов в сессии (${limit}). Закройте ненужный терминал через terminal_close.`
       )

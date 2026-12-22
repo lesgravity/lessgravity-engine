@@ -8255,10 +8255,14 @@ export class AgentSessionRunner {
       }
       const rawTasks = Array.isArray(args.tasks) ? (args.tasks as Array<Record<string, unknown>>) : []
       if (rawTasks.length === 0) {
-        return { ok: false, error: "tasks array with 1-5 subagent task objects is required." }
+        return { ok: false, error: "tasks array with at least 1 subagent task object is required." }
       }
-      const maxPerTurn = Math.max(1, Math.min(5, Math.round(settings.maxSubagentsPerTurn || 5)))
-      const sliced = rawTasks.slice(0, maxPerTurn)
+      const rawMax = settings.maxSubagentsPerTurn
+      const maxPerTurn =
+        typeof rawMax === "number" && Number.isFinite(rawMax)
+          ? Math.max(0, Math.round(rawMax))
+          : 5
+      const sliced = maxPerTurn > 0 ? rawTasks.slice(0, maxPerTurn) : rawTasks
       const parentModel = runCtx?.parentModel || session.model
       // Pre-assign stable subagent IDs & roster so all parallel teammates know each other immediately!
       const prepared = sliced.map((item, idx) => {

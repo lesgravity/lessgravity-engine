@@ -759,6 +759,10 @@ describe("Lessgravity Engine — Full E2E Integration Suite", () => {
     assert.ok(lastAssistant?.content.includes("LOCAL_PC_SECRET_VALUE=42"))
 
     pcWs.close()
+    await fetch(`${engineUrl}/api/pc-bridge/binding`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+    })
   })
 
   it("6. Preserves Gemini 4 thought_signature in tool calls, computes accurate thousandth USD costs, collapses effort stats & tracks active quota refreshes", async () => {

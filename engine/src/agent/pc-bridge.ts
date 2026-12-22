@@ -1,5 +1,5 @@
 import type { WebSocket } from "ws"
-import type { EngineDatabase } from "../db/database.js"
+import type { BoundPcBridgeInfo, EngineDatabase } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
 import type { PcHarnessExecSpec as BasePcHarnessExecSpec } from "../harnesses/adapter.js"
 import type { PcHarnessAvailability } from "../harnesses/types.js"
@@ -172,11 +172,68 @@ export class PcBridgeHub {
     { harnesses: Record<string, PcHarnessAvailability>; expiresAt: number }
   >()
   private readonly harnessCheckInflight = new Map<string, Promise<Record<string, PcHarnessAvailability>>>()
+  private readonly registerLocks = new Map<string, Promise<void>>()
 
   constructor(
     private readonly database: EngineDatabase,
     private readonly bus: EventBus
   ) {}
+
+  private withUserRegisterLock(userId: string, fn: () => Promise<void>): Promise<void> {
+    const prev = this.registerLocks.get(userId) || Promise.resolve()
+    const next = prev.catch(() => {}).then(fn)
+    const tracked = next.finally(() => {
+      if (this.registerLocks.get(userId) === tracked) {
+        this.registerLocks.delete(userId)
+      }
+    })
+    this.registerLocks.set(userId, tracked)
+    return tracked
+  }
+
+  async getBoundPcForUser(userId: string): Promise<BoundPcBridgeInfo | null> {
+    return await this.database.getUserBoundPcBridge(userId)
+  }
+
+  async unbindUserPcBridge(
+    userId: string
+  ): Promise<{ unbound: boolean; previous: BoundPcBridgeInfo | null }> {
+    let result: { unbound: boolean; previous: BoundPcBridgeInfo | null } = {
+      unbound: false,
+      previous: null,
+    }
+    await this.withUserRegisterLock(userId, async () => {
+      const previous = await this.database.getUserBoundPcBridge(userId)
+      // Disconnect any live PC Bridge socket(s) belonging to this user
+      for (const [key, client] of Array.from(this.clients.entries())) {
+        if (client.userId !== userId) continue
+        this.clients.delete(key)
+        try {
+          if (client.socket.readyState === 1) {
+            client.socket.send(
+              JSON.stringify({
+                type: "unbound",
+                code: "PC_BRIDGE_UNBOUND",
+                message: "Этот ПК был отвязан от аккаунта.",
+              })
+            )
+            client.socket.close(4410, "PC Bridge unbound")
+          }
+        } catch {
+          // ignore
+        }
+      }
+      await this.database.setUserBoundPcBridge(userId, null)
+      this.invalidateHarnessCache(userId)
+      this.bus.publish({
+        type: "pc_bridge.status",
+        userId,
+        payload: { online: false, boundPc: null, unbound: true },
+      })
+      result = { unbound: Boolean(previous), previous }
+    })
+    return result
+  }
 
   registerConnection(
     userId: string,
@@ -185,6 +242,7 @@ export class PcBridgeHub {
   ): void {
     let registeredClientId: string | null = null
     let registeredClientKey: string | null = null
+    let socketClosed = false
 
     const processFrame = (raw: Buffer | string | ArrayBuffer | Buffer[]) => {
       try {
@@ -197,28 +255,99 @@ export class PcBridgeHub {
               : Buffer.from(raw).toString("utf8")
         const msg = JSON.parse(text) as Record<string, unknown>
         if (msg.type === "register") {
-          const clientId = String(msg.clientId || generateId("pc"))
-          registeredClientId = clientId
-          registeredClientKey = `${userId}:${clientId}`
-          const now = new Date().toISOString()
+          const clientId = String(msg.clientId || generateId("pc")).trim()
+          const hostname = String(msg.hostname || "Unknown PC")
+          const platform = String(msg.platform || "unknown")
+          const arch = String(msg.arch || "")
+          const homeDir = String(msg.homeDir || "")
+          const appDataDir = String(msg.appDataDir || "")
+          const capabilities = Array.isArray(msg.capabilities) ? msg.capabilities.map(String) : []
           const verifiedServerUrl =
             normalizeVerifiedServerUrl(msg.serverUrl) ?? normalizeVerifiedServerUrl(meta?.serverUrl)
+
+          if (socketClosed || socket.readyState !== 1) return
+
+          if (!this.database.getSettings().allowPcBridge) {
+            try {
+              socket.send(
+                JSON.stringify({
+                  type: "rejected",
+                  code: "PC_BRIDGE_DISABLED",
+                  message: "PC Bridge отключён администратором на сервере.",
+                })
+              )
+              socket.close(4403, "PC Bridge disabled on server")
+            } catch {
+              // ignore
+            }
+            return
+          }
+
+          const now = new Date().toISOString()
+          const existingBound = this.database.getUserBoundPcBridgeSync(userId)
+
+          // Enforce strict 1-PC-per-user rule synchronously (zero race window):
+          // once a PC binds PC Bridge for this account, no second/different computer may bind PC Bridge
+          // until the user or admin explicitly unbinds the first PC.
+          // (Regular logins without PC Bridge remain completely unlimited!)
+          if (existingBound && existingBound.machineId !== clientId) {
+            try {
+              socket.send(
+                JSON.stringify({
+                  type: "rejected",
+                  code: "PC_BRIDGE_ALREADY_BOUND",
+                  message: `К этому аккаунту уже привязан ПК «${existingBound.hostname}». С одного аккаунта можно привязать только 1 ПК для PC Bridge (входы без PC Bridge не ограничены).`,
+                  boundPc: existingBound,
+                })
+              )
+              socket.close(4409, "PC Bridge already bound to another computer")
+            } catch {
+              // ignore
+            }
+            return
+          }
+
+          const nextBound: BoundPcBridgeInfo = {
+            machineId: clientId,
+            hostname,
+            platform,
+            arch,
+            boundAt: existingBound?.boundAt || now,
+            lastSeenAt: now,
+          }
+          // Update cache synchronously and persist to PostgreSQL asynchronously
+          void this.database.setUserBoundPcBridgeSync(userId, nextBound)
+
+          // Close any previous lingering socket for this user so strictly 1 live PC Bridge socket exists per user
+          for (const [oldKey, oldClient] of Array.from(this.clients.entries())) {
+            if (oldClient.userId === userId && oldClient.socket !== socket) {
+              this.clients.delete(oldKey)
+              try {
+                oldClient.socket.close(4000, "Replaced by newer connection from the same bound PC")
+              } catch {
+                // ignore
+              }
+            }
+          }
+
+          registeredClientId = clientId
+          registeredClientKey = `${userId}:${clientId}`
           const client: ConnectedPcClient = {
             clientId,
             userId,
-            hostname: String(msg.hostname || "Unknown PC"),
-            platform: String(msg.platform || "unknown"),
-            arch: String(msg.arch || ""),
-            homeDir: String(msg.homeDir || ""),
-            appDataDir: String(msg.appDataDir || ""),
-            capabilities: Array.isArray(msg.capabilities) ? msg.capabilities.map(String) : [],
+            hostname,
+            platform,
+            arch,
+            homeDir,
+            appDataDir,
+            capabilities,
             engineOrigin: meta?.engineOrigin || null,
             serverUrl: verifiedServerUrl,
             connectedAt: now,
             lastHeartbeatAt: now,
             socket,
           }
-          this.clients.set(registeredClientKey!, client)
+          this.clients.set(registeredClientKey, client)
           this.invalidateHarnessCache(userId)
           try {
             if (socket.readyState === 1) {
@@ -227,6 +356,7 @@ export class PcBridgeHub {
                   type: "registered",
                   clientId,
                   userId,
+                  boundPc: nextBound,
                   serverTime: now,
                 })
               )
@@ -237,7 +367,7 @@ export class PcBridgeHub {
           this.bus.publish({
             type: "pc_bridge.status",
             userId,
-            payload: { online: true, client: this.serializeClient(client) },
+            payload: { online: true, client: this.serializeClient(client), boundPc: nextBound },
           })
           return
         }
@@ -328,6 +458,7 @@ export class PcBridgeHub {
     }
 
     socket.on("close", () => {
+      socketClosed = true
       // Fail any in-flight RPCs targeting this disconnected PC immediately instead of hanging 60s
       for (const [reqId, waiter] of Array.from(this.rpcWaiters.entries())) {
         if (waiter.socket !== socket) continue
