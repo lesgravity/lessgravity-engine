@@ -275,4 +275,85 @@ describe("v2.46: Context 1M threshold, >512KB temp attachments, VPN sticky reset
       await db.close()
     }
   })
+
+  it("4. Computes getContextStatus via O(1)-memory SQL fast-path on >350-message uncompacted sessions", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "lg-v246-bigctx-"))
+    dirsToClean.push(dataDir)
+    const env = makeTestEnv(dataDir)
+    const db = await EngineDatabase.create(env)
+    const vault = new CryptoVault(env.encryptionSecret)
+    const bus = new EventBus()
+    const proxies = new ProxyManager(env, db, vault, bus)
+    const accounts = new AccountManager(db, vault, proxies, bus)
+    const oauth = new OAuthManager(env, db, accounts, proxies)
+    const router = new GatewayRouter(db, accounts, oauth, proxies, bus)
+    const sandbox = new SandboxManager(env, db)
+    const pcBridge = new PcBridgeHub(db, bus)
+    const terminals = new TerminalManager(sandbox, pcBridge, bus)
+    const runner = new AgentSessionRunner(db, router, sandbox, pcBridge, bus, terminals)
+
+    const adminAuth = {
+      userId: "user_admin",
+      username: "admin",
+      role: "admin" as const,
+      apiKeyId: null,
+      quotas: {
+        maxRequestsPerMinute: 0,
+        maxDailyTokens: 0,
+        maxMonthlyTokens: 0,
+        allowedProviders: ["*"],
+        allowedModels: ["*"],
+        canUseSharedAccounts: true,
+        canAddOwnAccounts: true,
+        canUseSandbox: true,
+        canUsePcBridge: true,
+        canManageOwnProxies: true,
+        maxConcurrentSessions: 5,
+      },
+    }
+
+    try {
+      const sess = await runner.createSession(adminAuth, {
+        title: "Huge Uncompacted Chat",
+        model: "gemini-4-neon",
+      })
+      const now = new Date().toISOString()
+      const placeholders: string[] = []
+      const params: unknown[] = []
+      for (let i = 1; i <= 360; i++) {
+        const isAssistant = i % 2 === 0
+        placeholders.push("(?, ?, ?, ?, ?, '', NULL, NULL, NULL, ?, '', ?, '[]', ?)")
+        params.push(
+          `msg_big_${i}`,
+          sess.id,
+          i,
+          isAssistant ? "assistant" : "user",
+          `Message #${i} payload with sample text for token estimation`,
+          isAssistant ? "gemini-4-neon" : "",
+          isAssistant && i === 358
+            ? JSON.stringify({ inputTokens: 185_400, outputTokens: 600, provider: "antigravity" })
+            : "{}",
+          now
+        )
+      }
+      await db.execute(
+        `INSERT INTO session_messages (
+          id, session_id, seq, role, content, thinking, tool_calls_json,
+          tool_call_id, tool_name, model, account_id, usage_json, attachments_json, created_at
+        ) VALUES ${placeholders.join(", ")}`,
+        params
+      )
+
+      const ctx = await runner.getContextStatus(adminAuth, sess)
+      assert.equal(ctx.messagesTotal, 360)
+      assert.equal(ctx.messagesInPrompt, 360)
+      assert.equal(ctx.limitTokens, 1_048_576)
+      assert.equal(ctx.lastRequestInputTokens, 185_400)
+      assert.ok(ctx.usedTokens >= 185_400, `Expected calibrated usedTokens >= 185400, got ${ctx.usedTokens}`)
+      assert.equal(ctx.canCompact, true)
+    } finally {
+      proxies.shutdown()
+      await db.close()
+    }
+  })
 })

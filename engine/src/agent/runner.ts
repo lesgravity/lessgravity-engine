@@ -686,11 +686,20 @@ export class AgentSessionRunner {
   }
 
   private mapMessageRow(row: Record<string, unknown>): SessionMessageRecord {
-    const parsedAttachments = safeJsonParse<unknown>(row.attachments_json, [])
+    const rawAtt = typeof row.attachments_json === "string" ? row.attachments_json : ""
+    const parsedAttachments =
+      !rawAtt || rawAtt === "[]" ? [] : safeJsonParse<unknown>(rawAtt, [])
     const attachments: ChatAttachment[] = Array.isArray(parsedAttachments)
       ? (parsedAttachments as ChatAttachment[])
       : []
-    const parsedTools = row.tool_calls_json ? safeJsonParse<CanonicalToolCall[] | null>(row.tool_calls_json, null) : null
+    const rawTools = typeof row.tool_calls_json === "string" ? row.tool_calls_json : ""
+    const parsedTools =
+      !rawTools || rawTools === "null" || rawTools === "[]"
+        ? null
+        : safeJsonParse<CanonicalToolCall[] | null>(rawTools, null)
+    const rawUsage = typeof row.usage_json === "string" ? row.usage_json : ""
+    const parsedUsage =
+      !rawUsage || rawUsage === "{}" ? {} : safeJsonParse<Record<string, unknown>>(rawUsage, {})
     return {
       id: String(row.id),
       sessionId: String(row.session_id),
@@ -703,7 +712,7 @@ export class AgentSessionRunner {
       toolName: row.tool_name ? String(row.tool_name) : null,
       model: String(row.model || ""),
       accountId: String(row.account_id || ""),
-      usage: safeJsonParse<Record<string, unknown>>(row.usage_json, {}),
+      usage: parsedUsage,
       attachments,
       createdAt: String(row.created_at),
     }
@@ -3540,7 +3549,8 @@ export class AgentSessionRunner {
 
   private async persistUploadedAttachments(
     sessionOrId: SessionRecord | string,
-    raw?: ChatAttachment[]
+    raw?: ChatAttachment[],
+    opts?: { mirrorToPc?: boolean }
   ): Promise<ChatAttachment[]> {
     if (!Array.isArray(raw) || raw.length === 0) return []
     const session = typeof sessionOrId === "string" ? await this.getSession(sessionOrId) : sessionOrId
@@ -3574,7 +3584,7 @@ export class AgentSessionRunner {
             personalPrefix && !w.path.startsWith(personalPrefix) ? `${personalPrefix}${w.path}` : w.path
           savedPath = `temp/${shownRel}`
           // Also mirror text attachments to PC AppData so PC tools & "Show in Finder" find them seamlessly!
-          if (session && this.canUsePcCapability(session, "session_temp_write")) {
+          if (opts?.mirrorToPc !== false && session && this.canUsePcCapability(session, "session_temp_write")) {
             this.callPcSyncTool(
               session,
               "session_temp_write",
@@ -4959,6 +4969,158 @@ export class AgentSessionRunner {
     preloaded?: SessionMessageRecord[],
     totalMessagesOverride?: number
   ): Promise<SessionContextStatus> {
+    const orchForLocal = await this.router.resolveOrchestratorStage(auth, session.model, {
+      step: 1,
+      toolStepsInRun: 1,
+      isSimpleChat: false,
+      hasPlan: false,
+    })
+    const effectiveModelForLocal = orchForLocal?.stage.model || session.model
+    const isLocalModel = await this.isLocalOnlyModel(auth, effectiveModelForLocal)
+    const settings = this.database.getSettings()
+    const pcOnline =
+      this.pcBridge.isPcOnlineForUser(session.userId) &&
+      settings.allowPcBridge &&
+      auth.quotas.canUsePcBridge
+    const toolCapChars = isLocalModel ? 8_000 : CONTEXT_COMPACT_DEFAULTS.cacheStableToolResultChars
+
+    // O(1)-memory SQL fast-path for huge uncompacted sessions (e.g. 15,000+ messages / 60+ MB):
+    // avoids deserializing tens of megabytes of historical JSON into V8 heap on every UI open/poll!
+    if (!preloaded) {
+      const metaRow = await this.database.queryOne<{ total: number; max_seq: number }>(
+        "SELECT COUNT(*) AS total, COALESCE(MAX(seq), 0) AS max_seq FROM session_messages WHERE session_id = ?",
+        [session.id]
+      )
+      const totalAll = Number(metaRow?.total || 0)
+      const maxSeqAll = Number(metaRow?.max_seq || 0)
+      const rawCompaction = this.readCompaction(session)
+      const compactionValid = Boolean(rawCompaction && rawCompaction.upToSeq > 0 && rawCompaction.upToSeq <= maxSeqAll)
+      const afterSeq = compactionValid ? rawCompaction!.upToSeq : 0
+      const activeStats = await this.database.queryOne<{ active_cnt: number; active_bytes: number }>(
+        `SELECT COUNT(*) AS active_cnt,
+                COALESCE(SUM(
+                  octet_length(COALESCE(content, '')) +
+                  octet_length(COALESCE(thinking, '')) +
+                  octet_length(COALESCE(tool_calls_json, '')) +
+                  octet_length(COALESCE(attachments_json, ''))
+                ), 0) AS active_bytes
+         FROM session_messages
+         WHERE session_id = ? AND seq > ?`,
+        [session.id, afterSeq]
+      )
+      const activeCnt = Number(activeStats?.active_cnt || 0)
+      const activeBytes = Number(activeStats?.active_bytes || 0)
+
+      if (activeCnt > 300 || activeBytes > 2_000_000) {
+        const tailRows = await this.database.query<Record<string, unknown>>(
+          `SELECT * FROM session_messages
+           WHERE session_id = ? AND seq > ?
+           ORDER BY seq DESC LIMIT 24`,
+          [session.id, afterSeq]
+        )
+        const tailMessages = tailRows.reverse().map((r) => this.mapMessageRow(r))
+        const wantsPcTools = shouldAttachPcToolsForSession({
+          pcOnline,
+          isLocalModel,
+          hasProjectOrWorkingDir: Boolean(session.projectId || session.metadata?.workingDir),
+          messages: tailMessages,
+        })
+        const activeTools = this.buildActiveToolsForStep({
+          auth,
+          session,
+          pcOnline,
+          isTrivialDirectChat: false,
+          isFastChatTurn: false,
+          isLocalModel,
+          wantsPcTools,
+          hasPluginSkills: false,
+        })
+        const toolSchemaTokens =
+          activeTools.length > 0
+            ? Math.round(estimateTokens(JSON.stringify(activeTools)) * 1.25) + 250
+            : CONTEXT_COMPACT_DEFAULTS.toolSchemaOverheadTokens
+        const systemTokens =
+          estimateTokens(await this.buildEnvironmentSystemPrompt(auth, session, null, { isLocalModel })) +
+          toolSchemaTokens
+        const cappedSql = await this.database.queryOne<{ capped_bytes: number }>(
+          `SELECT COALESCE(SUM(
+              CASE
+                WHEN role = 'tool' THEN LEAST(octet_length(COALESCE(content, '')), ?)
+                ELSE LEAST(octet_length(COALESCE(content, '')), ?)
+              END +
+              LEAST(octet_length(COALESCE(thinking, '')), 8000) +
+              LEAST(octet_length(COALESCE(tool_calls_json, '')), 8000)
+            ), 0) AS capped_bytes
+           FROM session_messages
+           WHERE session_id = ? AND seq > ?`,
+          [toolCapChars, CONTEXT_COMPACT_DEFAULTS.maxMessageChars, session.id, afterSeq]
+        )
+        const historyTokens = Math.round(Number(cappedSql?.capped_bytes || 0) / 3.4) + activeCnt * 12
+        const summaryText = compactionValid ? renderCompactionSystemMessage(rawCompaction!) : null
+        const summaryTokens = summaryText ? estimateTokens(summaryText) : 0
+        const limitTokens = await this.resolveSessionContextWindow(auth, session, tailMessages)
+
+        const lastReqRow = await this.database.queryOne<{ seq: number; usage_json: string }>(
+          `SELECT seq, usage_json FROM session_messages
+           WHERE session_id = ? AND seq > ? AND role = 'assistant'
+             AND (usage_json LIKE '%contextInputTokens%' OR usage_json LIKE '%inputTokens%')
+           ORDER BY seq DESC LIMIT 1`,
+          [session.id, afterSeq]
+        )
+        let lastRequestInputTokens: number | null = null
+        let usedTokens = systemTokens + historyTokens + summaryTokens
+        if (lastReqRow?.usage_json) {
+          const parsedLastUsage = safeJsonParse<Record<string, unknown>>(lastReqRow.usage_json, {})
+          const rawIn = Number(parsedLastUsage.contextInputTokens || parsedLastUsage.inputTokens || 0)
+          if (Number.isFinite(rawIn) && rawIn > 0) {
+            lastRequestInputTokens = rawIn
+            const deltaRows = await this.database.query<Record<string, unknown>>(
+              `SELECT * FROM session_messages
+               WHERE session_id = ? AND seq > ?
+               ORDER BY seq DESC LIMIT 60`,
+              [session.id, Number(lastReqRow.seq)]
+            )
+            const deltaMsgs = deltaRows.reverse().map((r) => this.mapMessageRow(r))
+            const deltaTokens =
+              deltaMsgs.length > 0
+                ? estimateMessagesTokens(deltaMsgs, {
+                    applyPromptCaps: true,
+                    cacheStableToolResultChars: toolCapChars,
+                  })
+                : 0
+            usedTokens = rawIn + deltaTokens
+          }
+        }
+
+        const effectiveTotal =
+          typeof totalMessagesOverride === "number" && totalMessagesOverride >= totalAll
+            ? totalMessagesOverride
+            : totalAll
+        const coveredMessages = compactionValid ? Math.max(0, effectiveTotal - activeCnt) : 0
+        const effectiveAgent = await this.database.getEffectiveAgentSettings(session.userId)
+        return {
+          sessionId: session.id,
+          model: session.model,
+          limitTokens,
+          usedTokens,
+          percent: Math.min(100, Math.round((usedTokens / Math.max(1, limitTokens)) * 1000) / 10),
+          systemTokens,
+          summaryTokens,
+          historyTokens,
+          lastRequestInputTokens,
+          messagesTotal: effectiveTotal,
+          messagesInPrompt: activeCnt,
+          compactedMessages: coveredMessages,
+          autoCompactEnabled: effectiveAgent.autoCompactEnabled,
+          autoCompactAtPct: effectiveAgent.autoCompactAtPct,
+          canCompact: activeCnt >= 4,
+          compaction: compactionValid ? rawCompaction : null,
+          compactionsCount: compactionValid ? this.readCompactionCount(session) : 0,
+          updatedAt: new Date().toISOString(),
+        }
+      }
+    }
+
     let messages: SessionMessageRecord[]
     let loadedTotal = 0
     let loadedCovered = 0
@@ -4976,19 +5138,6 @@ export class AgentSessionRunner {
     }
     const view = this.buildContextView(session, messages, { maxSeq: loadedMaxSeq })
     const compaction = view.compaction
-    const orchForLocal = await this.router.resolveOrchestratorStage(auth, session.model, {
-      step: 1,
-      toolStepsInRun: 1,
-      isSimpleChat: false,
-      hasPlan: false,
-    })
-    const effectiveModelForLocal = orchForLocal?.stage.model || session.model
-    const isLocalModel = await this.isLocalOnlyModel(auth, effectiveModelForLocal)
-    const settings = this.database.getSettings()
-    const pcOnline =
-      this.pcBridge.isPcOnlineForUser(session.userId) &&
-      settings.allowPcBridge &&
-      auth.quotas.canUsePcBridge
     const wantsPcTools = shouldAttachPcToolsForSession({
       pcOnline,
       isLocalModel,
@@ -5012,7 +5161,6 @@ export class AgentSessionRunner {
     const systemTokens =
       estimateTokens(await this.buildEnvironmentSystemPrompt(auth, session, null, { isLocalModel })) +
       toolSchemaTokens
-    const toolCapChars = isLocalModel ? 8_000 : CONTEXT_COMPACT_DEFAULTS.cacheStableToolResultChars
     const historyTokens = estimateMessagesTokens(view.messages, {
       applyPromptCaps: true,
       cacheStableToolResultChars: toolCapChars,
@@ -10046,7 +10194,9 @@ export class AgentSessionRunner {
           })
         : []
       const storedAttachments =
-        rawAttachments.length > 0 ? await this.persistUploadedAttachments(sessionId, rawAttachments) : []
+        rawAttachments.length > 0
+          ? await this.persistUploadedAttachments(sessionId, rawAttachments, { mirrorToPc: false })
+          : []
 
       if (
         !text.trim() &&
