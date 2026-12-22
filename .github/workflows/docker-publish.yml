@@ -19,6 +19,10 @@ permissions:
   contents: write
   packages: write
 
+concurrency:
+  group: engine-docker-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: Typecheck & Test Engine
