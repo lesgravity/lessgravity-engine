@@ -104,6 +104,8 @@ export function isPublicUnicastIpv4(ip: string): boolean {
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false
   const [a, b, c] = parts
   if (a === 0 || a === 10 || a === 127) return false
+  // Russian ISP DPI DNS stub prefixes (`8.6.112.*`, `8.47.69.*`)
+  if (a === 8 && ((b === 6 && c === 112) || (b === 47 && c === 69))) return false
   if (a === 100 && b >= 64 && b <= 127) return false // CGNAT
   if (a === 169 && b === 254) return false // Link-local
   if (a === 172 && b >= 16 && b <= 31) return false // RFC1918
@@ -976,9 +978,14 @@ export class SmartDnsUnlocker {
       this.hostEndpoints.set(cacheKey, epMap)
     }
 
-    // Stream each provider's lookup directly into TLS carrier-SNI probing with early resolve (~650ms cold
-    // instead of waiting 4.8s+ for dead UDP/DoH providers like geohide.ru or xbox-dns!).
-    const refPromise = this.queryReferenceIps(carrierHost, 1400)
+    // Stream each provider's lookup directly into TLS carrier-SNI probing with early resolve.
+    // CRITICAL: Some providers (e.g. geohide.ru) return substituted IPs ONLY for `targetHost`
+    // (`daily-cloudcode-pa.googleapis.com`) and return empty for `generativelanguage.googleapis.com`,
+    // yet those exact IPs accept carrier-SNI `generativelanguage.googleapis.com` in ~280ms!
+    // Query BOTH `carrierHost` and `targetHost` (plus any already-learned proxy IPs) in parallel.
+    const refCarrierPromise = this.queryReferenceIps(carrierHost, 1600)
+    const refTargetPromise =
+      targetHost !== carrierHost ? this.queryReferenceIps(targetHost, 1600) : refCarrierPromise
     const probedIps = new Set<string>()
     let earlyResolve: (() => void) | null = null
     let graceTimer: ReturnType<typeof setTimeout> | null = null
@@ -986,36 +993,56 @@ export class SmartDnsUnlocker {
       earlyResolve = resolve
     })
 
+    const probeCarrierIp = async (ip: string, providerName: string): Promise<boolean> => {
+      if (probedIps.has(ip)) {
+        const existing = epMap!.get(ip)
+        return Boolean(existing?.reachable && !existing.refused)
+      }
+      probedIps.add(ip)
+      const existing = epMap!.get(ip)
+      if (existing?.refused && Date.now() - existing.checkedAt < ENDPOINT_FRESH_MS) return false
+      const probe = await this.probeSubstitutedEndpoint(targetHost, ip, 3000, carrierHost)
+      epMap!.set(ip, {
+        ip,
+        provider: providerName,
+        checkedAt: Date.now(),
+        latencyMs: probe.latencyMs,
+        reachable: probe.reachable,
+        refused: existing?.refused || probe.refused,
+        proven: probe.refused ? false : Boolean(existing?.proven),
+        directAnswer: true,
+      })
+      return probe.reachable && !probe.refused
+    }
+
     const providerTasks = providers.map(async (p) => {
-      const [ans, refIps] = await Promise.all([this.askProvider(p, carrierHost, 2000), refPromise])
+      const budget = p.name === "geohide.ru" ? 3200 : 2400
+      const [ansCarrier, ansTarget, refCarrier, refTarget] = await Promise.all([
+        this.askProvider(p, carrierHost, budget),
+        targetHost !== carrierHost ? this.askProvider(p, targetHost, budget) : Promise.resolve([] as string[]),
+        refCarrierPromise,
+        refTargetPromise,
+      ])
       const known = Array.from(this.learnedProxyIps.get(p.name)?.ips || [])
-      const verdict = classifyDnsAnswer(ans, refIps, known)
-      if (verdict !== "substituted" && verdict !== "sibling") return
-      const validIps = ans.filter(isPublicUnicastIpv4)
-      if (validIps.length === 0) return
+      const candidateIps = new Set<string>()
+
+      const vCarrier = classifyDnsAnswer(ansCarrier, refCarrier, known)
+      if (vCarrier === "substituted" || vCarrier === "sibling") {
+        for (const ip of ansCarrier.filter(isPublicUnicastIpv4)) candidateIps.add(ip)
+      }
+      if (targetHost !== carrierHost) {
+        const vTarget = classifyDnsAnswer(ansTarget, refTarget, known)
+        if (vTarget === "substituted" || vTarget === "sibling") {
+          for (const ip of ansTarget.filter(isPublicUnicastIpv4)) candidateIps.add(ip)
+        }
+      }
+      for (const ip of known) {
+        if (isPublicUnicastIpv4(ip)) candidateIps.add(ip)
+      }
+      if (candidateIps.size === 0) return
 
       const results = await Promise.all(
-        validIps.map(async (ip) => {
-          if (probedIps.has(ip)) {
-            const existing = epMap!.get(ip)
-            return Boolean(existing?.reachable && !existing.refused)
-          }
-          probedIps.add(ip)
-          const existing = epMap!.get(ip)
-          if (existing?.refused && Date.now() - existing.checkedAt < ENDPOINT_FRESH_MS) return false
-          const probe = await this.probeSubstitutedEndpoint(targetHost, ip, 2600, carrierHost)
-          epMap!.set(ip, {
-            ip,
-            provider: p.name,
-            checkedAt: Date.now(),
-            latencyMs: probe.latencyMs,
-            reachable: probe.reachable,
-            refused: existing?.refused || probe.refused,
-            proven: probe.refused ? false : Boolean(existing?.proven),
-            directAnswer: true,
-          })
-          return probe.reachable && !probe.refused
-        })
+        Array.from(candidateIps).map((ip) => probeCarrierIp(ip, p.name))
       )
       if (results.some(Boolean) && !graceTimer) {
         graceTimer = setTimeout(() => {
@@ -1050,6 +1077,10 @@ export class SmartDnsUnlocker {
     const refPromise = this.queryReferenceIps(hostKey, 1400)
     const probedIps = new Set<string>()
 
+    const isCloudCodeHost =
+      hostKey === "daily-cloudcode-pa.googleapis.com" || hostKey === "cloudcode-pa.googleapis.com"
+    const carrierCacheKey = `${hostKey}@carrier:${GATE_CARRIER_SNI_HOST}`
+
     const probeCandidate = async (ip: string, providerName: string, directAnswer: boolean): Promise<boolean> => {
       if (probedIps.has(ip)) {
         const existing = epMap!.get(ip)
@@ -1075,6 +1106,32 @@ export class SmartDnsUnlocker {
         proven: probe.refused ? false : Boolean(existing?.proven),
         directAnswer: directAnswer || Boolean(existing?.directAnswer),
       })
+      // Opportunistically test carrier-SNI when direct SNI fails on Cloud Code hosts (e.g. geohide.ru
+      // drops `daily-cloudcode-pa` SNI while forwarding `generativelanguage.googleapis.com` SNI in ~280ms!).
+      if (isCloudCodeHost && (!probe.reachable || probe.refused)) {
+        const cProbe = await this.probeSubstitutedEndpoint(hostKey, ip, 2600, GATE_CARRIER_SNI_HOST)
+        if (cProbe.reachable && !cProbe.refused) {
+          let cMap = this.hostEndpoints.get(carrierCacheKey)
+          if (!cMap) {
+            cMap = new Map()
+            this.hostEndpoints.set(carrierCacheKey, cMap)
+          }
+          const prevC = cMap.get(ip)
+          if (!prevC?.refused || Date.now() - prevC.checkedAt >= ENDPOINT_FRESH_MS) {
+            cMap.set(ip, {
+              ip,
+              provider: providerName,
+              checkedAt: Date.now(),
+              latencyMs: cProbe.latencyMs,
+              reachable: true,
+              refused: false,
+              proven: Boolean(prevC?.proven),
+              directAnswer: true,
+            })
+            this.negativeCheckMemo.delete(carrierCacheKey)
+          }
+        }
+      }
       return probe.reachable && !probe.refused
     }
 
@@ -1088,7 +1145,8 @@ export class SmartDnsUnlocker {
     })
 
     const providerTasks = providers.map(async (p) => {
-      const [ans, refIps] = await Promise.all([this.askProvider(p, hostKey, 2200), refPromise])
+      const budget = p.name === "geohide.ru" ? 3200 : 2400
+      const [ans, refIps] = await Promise.all([this.askProvider(p, hostKey, budget), refPromise])
       const known = Array.from(this.learnedProxyIps.get(p.name)?.ips || [])
       const verdict = classifyDnsAnswer(ans, refIps, known)
       // Accept both "substituted" and "sibling" for direct answers: `classifyDnsAnswer` has already rejected

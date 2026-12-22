@@ -230,6 +230,19 @@ export class GatewayRouter {
     return hit.accountId
   }
 
+  private clearSessionAccountAffinity(
+    sessionId: string | undefined,
+    modelId: string,
+    failedAccountId: string
+  ): void {
+    if (!sessionId || !failedAccountId) return
+    const key = `${sessionId}::${canonicalModelKey(parseEffortVariant(modelId).baseId)}`
+    const hit = this.sessionAccountAffinity.get(key)
+    if (hit && hit.accountId === failedAccountId) {
+      this.sessionAccountAffinity.delete(key)
+    }
+  }
+
   constructor(
     private readonly database: EngineDatabase,
     private readonly accounts: AccountManager,
@@ -1475,12 +1488,11 @@ export class GatewayRouter {
           }
         }
 
-        // Do NOT rotate across other accounts of the SAME provider on geo_block (in-place Smart-DNS +
-        // carrier-SNI already ran; cycling 3 Antigravity accounts only burns time and triggers proxy churn).
-        // Still allow `auto` model mode to fail over to a different provider if one remains.
+        // ALWAYS continue rotating to the next healthy account (including other accounts of the SAME
+        // provider with different VPN/exits) — NEVER stop the user's run prematurely on geo_block!
         return {
           retrySameAccount: false,
-          stopRotating: !opts?.hasDifferentProviderRemaining,
+          stopRotating: false,
           parsed,
         }
       }
@@ -1768,12 +1780,13 @@ export class GatewayRouter {
               await this.sleepAbortable(recovery.retryDelayMs || 1500, signal)
               continue
             }
-            if (!recovery.isCapacityRetry && nonCapacityRetries < 1) {
+            if (!recovery.isCapacityRetry && nonCapacityRetries < 2) {
               nonCapacityRetries++
               if (recovery.refreshedAccount) account = recovery.refreshedAccount
               continue
             }
           }
+          this.clearSessionAccountAffinity(req.sessionId, resolvedModel, account.id)
           failedAttempts.push({
             accountLabel: account.label,
             provider: account.provider,
@@ -2197,9 +2210,9 @@ export class GatewayRouter {
             msgLower.includes("socket hang up") ||
             msgLower.includes("other side closed") ||
             msgLower.includes("timeout")
-          if (isTransientDrop && nonCapacityRetries < 1) {
+          if (isTransientDrop && nonCapacityRetries < 2) {
             nonCapacityRetries++
-            await this.sleepAbortable(700, signal)
+            await this.sleepAbortable(700 * nonCapacityRetries, signal)
             continue
           }
           const hasDifferentModelRemaining = candidates
@@ -2231,12 +2244,13 @@ export class GatewayRouter {
               await this.sleepAbortable(recovery.retryDelayMs || 1500, signal)
               continue
             }
-            if (!recovery.isCapacityRetry && nonCapacityRetries < 1) {
+            if (!recovery.isCapacityRetry && nonCapacityRetries < 2) {
               nonCapacityRetries++
               if (recovery.refreshedAccount) account = recovery.refreshedAccount
               continue
             }
           }
+          this.clearSessionAccountAffinity(req.sessionId, resolvedModel, account.id)
           failedAttempts.push({
             accountLabel: account.label,
             provider: account.provider,

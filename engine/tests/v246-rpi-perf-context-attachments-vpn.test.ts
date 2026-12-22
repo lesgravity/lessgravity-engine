@@ -12,6 +12,7 @@ import type { EngineEnv } from "../src/config/env.js"
 import { EngineDatabase } from "../src/db/database.js"
 import { EventBus } from "../src/events/bus.js"
 import { ProxyManager } from "../src/network/proxy-manager.js"
+import { isPublicUnicastIpv4 } from "../src/network/smart-dns.js"
 import { AccountManager } from "../src/providers/accounts.js"
 import { OAuthManager } from "../src/providers/oauth.js"
 import { pricingRegistry, resolveEffectiveContextWindow } from "../src/providers/pricing.js"
@@ -354,6 +355,106 @@ describe("v2.46: Context 1M threshold, >512KB temp attachments, VPN sticky reset
     } finally {
       proxies.shutdown()
       await db.close()
+    }
+  })
+
+  it("5. Rotates to next same-provider account on geo_block instead of stopping prematurely & filters ISP DPI stub IPs", async () => {
+    // ISP DPI stub ranges (8.6.112.* and 8.47.69.*) must never be accepted as public unicast IPs
+    assert.equal(isPublicUnicastIpv4("8.6.112.5"), false)
+    assert.equal(isPublicUnicastIpv4("8.47.69.7"), false)
+    assert.equal(isPublicUnicastIpv4("37.221.93.128"), true)
+
+    const { createServer } = await import("node:http")
+    const hits: string[] = []
+    const srv = createServer((req, res) => {
+      const authHdr = String(req.headers.authorization || "")
+      hits.push(authHdr)
+      if (authHdr.includes("tok_geo_blocked")) {
+        res.writeHead(400, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ error: { message: "User location is not supported for the API use." } }))
+        return
+      }
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(
+        JSON.stringify({
+          response: {
+            candidates: [{ content: { parts: [{ text: "ROTATED_OK" }] }, finishReason: "STOP" }],
+            usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 4 },
+          },
+        })
+      )
+    })
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()))
+    const port = (srv.address() as { port: number }).port
+    const baseUrl = `http://127.0.0.1:${port}`
+
+    const dataDir = mkdtempSync(join(tmpdir(), "lg-v246-georot-"))
+    dirsToClean.push(dataDir)
+    const env = makeTestEnv(dataDir)
+    const db = await EngineDatabase.create(env)
+    const vault = new CryptoVault(env.encryptionSecret)
+    const bus = new EventBus()
+    const proxies = new ProxyManager(env, db, vault, bus)
+    const accounts = new AccountManager(db, vault, proxies, bus)
+    const oauth = new OAuthManager(env, db, accounts, proxies)
+    const router = new GatewayRouter(db, accounts, oauth, proxies, bus)
+
+    try {
+      await accounts.createAccount({
+        ownerUserId: null,
+        isShared: true,
+        provider: "antigravity",
+        authType: "oauth",
+        label: "GeoBlockedAcc",
+        priority: 100,
+        proxyMode: "direct",
+        models: ["gemini-4-neon"],
+        credentials: { accessToken: "tok_geo_blocked", projectId: "p1", baseUrl },
+      })
+      await accounts.createAccount({
+        ownerUserId: null,
+        isShared: true,
+        provider: "antigravity",
+        authType: "oauth",
+        label: "HealthyBackupAcc",
+        priority: 50,
+        proxyMode: "direct",
+        models: ["gemini-4-neon"],
+        credentials: { accessToken: "tok_healthy_ok", projectId: "p2", baseUrl },
+      })
+
+      const auth = {
+        userId: "user_admin",
+        username: "admin",
+        role: "admin" as const,
+        apiKeyId: null,
+        quotas: {
+          maxRequestsPerMinute: 0,
+          maxDailyTokens: 0,
+          maxMonthlyTokens: 0,
+          allowedProviders: ["*"],
+          allowedModels: ["*"],
+          canUseSharedAccounts: true,
+          canAddOwnAccounts: true,
+          canUseSandbox: true,
+          canUsePcBridge: true,
+          canManageOwnProxies: true,
+          maxConcurrentSessions: 5,
+        },
+      }
+      const res = await router.dispatchChat(
+        auth,
+        { model: "gemini-4-neon", messages: [{ role: "user", content: "ping" }] },
+        "openai"
+      )
+      assert.equal(res.content, "ROTATED_OK")
+      assert.equal(res.accountLabel, "HealthyBackupAcc")
+      assert.ok(hits.some((h) => h.includes("tok_geo_blocked")))
+      assert.ok(hits.some((h) => h.includes("tok_healthy_ok")))
+    } finally {
+      proxies.shutdown()
+      await db.close()
+      srv.close()
     }
   })
 })

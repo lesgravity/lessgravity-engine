@@ -785,8 +785,8 @@ describe("Regional bypass (Smart-DNS, Cloudflare exit-trace, proven routes & fai
         },
         /геоблок|локац|location/i
       )
-      // Must NOT waste cycles rotating to AG-Two (same provider!) when geo_block occurred!
-      assert.equal(geoFetchCalls, 1)
+      // Must rotate cleanly to AG-Two instead of aborting prematurely on the first account's geo_block!
+      assert.equal(geoFetchCalls, 2)
       // Must emit ZERO noisy geo-block / Smart-DNS / proxy-switch status labels!
       assert.equal(
         stageLabels.some((l) => /геоблок|smart-dns|carrier-sni|переключени|резервных узлов/i.test(l)),

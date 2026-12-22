@@ -4081,11 +4081,25 @@ export class AgentSessionRunner {
       msg === "aborted" ||
       msg.includes("premature close") ||
       msg.includes("econnreset") ||
+      msg.includes("econnrefused") ||
       msg.includes("etimedout") ||
+      msg.includes("epipe") ||
       msg.includes("socket hang up") ||
       msg.includes("other side closed") ||
+      msg.includes("fetch failed") ||
       msg.includes("terminated") ||
-      msg.includes("upstream timeout")
+      msg.includes("upstream timeout") ||
+      msg.includes("overloaded") ||
+      msg.includes("capacity") ||
+      msg.includes("bad gateway") ||
+      msg.includes("service unavailable") ||
+      msg.includes("gateway timeout") ||
+      msg.includes("пустой ответ") ||
+      msg.includes("empty upstream") ||
+      msg.includes("отклонил регион") ||
+      msg.includes("location is not supported") ||
+      msg.includes("all proxy candidates failed") ||
+      /\b(?:429|502|503|504)\b/.test(msg)
     )
   }
 
@@ -6663,7 +6677,7 @@ export class AgentSessionRunner {
       const dispatchFallbacks = orchResolved ? orchResolved.stage.fallbackModels : undefined
       const dispatchStrategy = orchResolved ? orchResolved.strategy : undefined
 
-      const maxStreamRetries = 2
+      const maxStreamRetries = 4
       let emergencyCompactRetries = 0
       for (let streamAttempt = 0; streamAttempt <= maxStreamRetries; streamAttempt++) {
         if (streamAttempt > 0) {
@@ -6826,7 +6840,12 @@ export class AgentSessionRunner {
               )
             : err
           if (streamAttempt < maxStreamRetries && this.isTransientStreamError(streamError)) {
-            await new Promise((r) => setTimeout(r, 1400 * (streamAttempt + 1)))
+            const backoffMs = Math.min(8_000, 1_500 * (streamAttempt + 1))
+            await new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, backoffMs)
+              signal.addEventListener("abort", () => { clearTimeout(t); resolve() }, { once: true })
+            })
+            if (signal.aborted) break
             continue
           }
           // Emergency auto-compaction on upstream context_length overflow instead of failing the run!

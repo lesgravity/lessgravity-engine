@@ -3279,15 +3279,25 @@ export class ProxyManager {
 
     // 4. Fallback: carrier-SNI (`generativelanguage.googleapis.com`) via Smart-DNS carrier discovery, then over the EXACT SAME proxy
     if (isGoogleCloudCodeHost && !options.signal?.aborted) {
-      const carrierIps = await Promise.race([
-        this.smartDns
-          .resolveCarrierSniAddresses(hostname, GOOGLE_CARRIER_SNI_HOST, triedCarrier)
-          .catch(() => [] as string[]),
-        new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 3_500)),
-      ])
-      for (const ip of carrierIps.slice(0, 2)) {
-        const carrierWin = await tryCarrierOnIp(ip)
-        if (carrierWin) return carrierWin
+      for (let cPass = 0; cPass < 2; cPass++) {
+        if (options.signal?.aborted) return null
+        const carrierIps = await Promise.race([
+          this.smartDns
+            .resolveCarrierSniAddresses(hostname, GOOGLE_CARRIER_SNI_HOST, triedCarrier, {
+              forceRefresh: cPass === 1,
+            })
+            .catch(() => [] as string[]),
+          new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 4_500)),
+        ])
+        if (carrierIps.length === 0) {
+          if (cPass === 0) continue
+          break
+        }
+        for (const ip of carrierIps.slice(0, 3)) {
+          const carrierWin = await tryCarrierOnIp(ip)
+          if (carrierWin) return carrierWin
+        }
+        break
       }
 
       if (route.mode === "proxy" && route.proxy && !route.carrierSni) {
@@ -3646,8 +3656,9 @@ export class ProxyManager {
           headers: res.response.headers,
         })
         if (isGeo && originProxy) {
-          // Regional/geo refusal on a WORKING proxy: NEVER penalize the proxy and NEVER rotate to another proxy!
-          // Solve it in-place via Smart-DNS over the EXACT SAME proxy (with carrier-SNI & direct Smart-DNS fallback).
+          // Regional/geo refusal on a WORKING proxy: close pooled keep-alive tunnels immediately (D26)
+          // and solve in-place via Smart-DNS + carrier-SNI without blaming or hopping user's proxy country.
+          this.cutProxyTunnels(originProxy)
           if (route.carrierSni && !route.smartDnsIp) {
             this.proxyRequiresCarrierSni.delete(originProxy.id)
           }
