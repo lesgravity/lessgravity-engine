@@ -352,7 +352,7 @@ export function resolveModelPricingPer1M(modelId: string, provider?: ProviderId)
   if (base.includes("gpt-6")) return { input: 2.0, output: 12.0 }
   if (base.includes("gpt-5") && base.includes("pro")) return { input: 15.0, output: 60.0 }
   if (base.includes("gpt-5") && (base.includes("mini") || base.includes("nano"))) return { input: 0.25, output: 2.0 }
-  if (base.includes("gpt-5") || base.includes("codex")) return { input: 1.25, output: 10.0 }
+  if (base.includes("gpt-5") || base.includes("gpt-6") || base.includes("codex")) return { input: 1.25, output: 10.0 }
   if (base.includes("gpt-4") && (base.includes("mini") || base.includes("nano"))) return { input: 0.4, output: 1.6 }
   if (base.includes("gpt-4")) return { input: 2.0, output: 8.0 }
   if (/\bo3-pro\b/.test(base)) return { input: 20.0, output: 80.0 }

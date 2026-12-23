@@ -46,7 +46,7 @@ import type {
 } from "./types.js"
 
 const NATIVE_REASONING_MODEL_RE =
-  /^(?:gemini-(?:2\.5|3|4)|claude-(?:opus|sonnet)-(?:4|5)|o[134](?:-|$)|gpt-5|deepseek-(?:r1|reasoner)|glm-5)/i
+  /^(?:gemini-(?:2\.5|3|4)|claude-(?:opus|sonnet)-(?:4|5)|o[134](?:-|$)|gpt-[56]|deepseek-(?:r1|reasoner)|glm-5)/i
 
 /**
  * Given a base or explicit model ID and an optional desired EffortLevel, find the exact
@@ -461,11 +461,15 @@ export class GatewayRouter {
       const accModelSet = new Set(acc.models)
       const displayNames = acc.quota.modelDisplayNames || {}
 
-      // Reverse map from Antigravity's native groupedModels: memberId -> { baseId, effort }
+      // Reverse map from native effort groups (Antigravity groupedModels & Codex supported_reasoning_levels)
       const declaredMemberMap = new Map<string, { baseId: string; effort: EffortLevel }>()
+      const declaredMultiEfforts = new Map<string, EffortLevel[]>()
       for (const [groupKey, variants] of Object.entries(acc.quota.modelEffortGroups || {})) {
         for (const [eff, memberId] of Object.entries(variants)) {
           declaredMemberMap.set(memberId, { baseId: groupKey, effort: eff as EffortLevel })
+          const list = declaredMultiEfforts.get(memberId) || []
+          list.push(eff as EffortLevel)
+          declaredMultiEfforts.set(memberId, list)
         }
       }
 
@@ -554,7 +558,16 @@ export class GatewayRouter {
           agg.bestTier = acc.tier
         }
 
-        if (parsed.effort) {
+        const multiEffs = declaredMultiEfforts.get(rawModelId)
+        if (multiEffs && multiEffs.length > 0) {
+          for (const eff of multiEffs) {
+            agg.efforts.add(eff)
+            if (!agg.effortVariants[eff]) {
+              agg.effortVariants[eff] = rawModelId
+            }
+          }
+          agg.hasDirectBase = true
+        } else if (parsed.effort) {
           agg.efforts.add(parsed.effort)
           if (!agg.effortVariants[parsed.effort]) {
             agg.effortVariants[parsed.effort] = rawModelId

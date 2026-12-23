@@ -38,6 +38,13 @@ import type {
   QuotaWindowLimit,
 } from "./types.js"
 
+/**
+ * `client_version` sent to the ChatGPT Codex backend. The backend FILTERS the model list by this version
+ * (e.g. 0.99.0 -> only a hidden helper model, 0.200.0 -> the gpt-6.x family), so a deliberately high
+ * value always returns every model the account is entitled to, no matter how new the models are.
+ */
+const CODEX_CLIENT_VERSION = "99.0.0"
+
 function defaultSubscriptionName(acc: Pick<AccountRecord, "provider" | "tier" | "authType">): string {
   if (acc.authType === "api_key") return "API Key (PAYG)"
   if (acc.authType === "relay") return "Relay / Proxy"
@@ -2606,6 +2613,14 @@ export class AccountManager {
         if (!currentAcc.credentials.apiKey && currentAcc.credentials.accessToken) {
           hdrs.Authorization = `Bearer ${currentAcc.credentials.accessToken}`
         }
+      } else if (currentAcc.provider === "codex") {
+        // The ChatGPT Codex backend rejects /models without `client_version` (HTTP 400 "Field required")
+        url = `${curBaseUrl}/models?client_version=${CODEX_CLIENT_VERSION}`
+        const token = currentAcc.credentials.accessToken || currentAcc.credentials.apiKey || ""
+        if (token) hdrs.Authorization = `Bearer ${token}`
+        if (currentAcc.credentials.accountId) hdrs["ChatGPT-Account-Id"] = currentAcc.credentials.accountId
+        hdrs["User-Agent"] = `codex-cli/${CODEX_CLIENT_VERSION}`
+        hdrs.originator = "codex_cli_rs"
       } else if (currentAcc.provider === "copilot") {
         url = `${curBaseUrl}/models`
         if (currentAcc.credentials.accessToken) hdrs.Authorization = `Bearer ${currentAcc.credentials.accessToken}`
@@ -2713,6 +2728,8 @@ export class AccountManager {
       const discoveredDisplayNames: Record<string, string> = {}
       const discoveredContextWindows: Record<string, number> = {}
       const discoveredBilling: Record<string, { premium: boolean; multiplier: number }> = {}
+      const discoveredEffortGroups: Record<string, Record<string, string>> = {}
+      const VALID_CODEX_EFFORTS = new Set(["minimal", "low", "medium", "high", "xhigh", "max"])
       const NON_CHAT_GENERIC_RE =
         /(?:^|\/|-|_)(?:text-embedding|embedding|embed|whisper|tts|dall-e|gpt-image|imagen|sora|veo|omni-moderation|moderation|realtime|transcribe|audio-preview|babbage|davinci)(?:$|[-_0-9])/i
 
@@ -2736,6 +2753,10 @@ export class AccountManager {
           n_ctx?: number
           inputTokenLimit?: number
           meta?: { n_ctx?: number; n_ctx_train?: number }
+          /** ChatGPT Codex /models: `visibility: "hide"` entries are internal and not selectable */
+          visibility?: string
+          context_window?: number
+          supported_reasoning_levels?: Array<{ effort?: string }>
           pricing?: {
             prompt?: string | number
             completion?: string | number
@@ -2833,7 +2854,8 @@ export class AccountManager {
                 m.context_length ??
                 m.max_model_len ??
                 m.max_context_length ??
-                m.inputTokenLimit
+                m.inputTokenLimit ??
+                m.context_window
             )
             if (Number.isFinite(rawCtx) && rawCtx >= 1_024) {
               const roundedCtx = Math.round(rawCtx)
@@ -2864,14 +2886,34 @@ export class AccountManager {
           }
           if (cleanIds.length > 0) discovered = Array.from(new Set(cleanIds)).slice(0, 150)
         } else if (Array.isArray(json.models)) {
-          const ids = json.models
-            .filter(
-              (m) =>
-                !Array.isArray(m.supportedGenerationMethods) ||
-                m.supportedGenerationMethods.includes("generateContent")
-            )
+          const usable = json.models.filter(
+            (m) =>
+              (!Array.isArray(m.supportedGenerationMethods) ||
+                m.supportedGenerationMethods.includes("generateContent")) &&
+              String(m.visibility || "").toLowerCase() !== "hide"
+          )
+          const ids = usable
             .map((m) => (m.id || m.slug || m.name || "").replace(/^models\//, ""))
             .filter((id) => Boolean(id) && !NON_CHAT_GENERIC_RE.test(id))
+          for (const m of usable) {
+            const id = (m.id || m.slug || m.name || "").replace(/^models\//, "")
+            if (!id || !ids.includes(id)) continue
+            const niceName = (m.display_name || "").trim()
+            if (niceName && niceName.toLowerCase() !== id.toLowerCase()) discoveredDisplayNames[id] = niceName
+            const ctx = Number(m.context_window)
+            if (Number.isFinite(ctx) && ctx >= 1_024) {
+              discoveredContextWindows[id] = Math.round(ctx)
+              pricingRegistry.registerAccountModelContextWindow(providerId, id, Math.round(ctx))
+            }
+            if (Array.isArray(m.supported_reasoning_levels) && m.supported_reasoning_levels.length > 0) {
+              const variants: Record<string, string> = {}
+              for (const lvl of m.supported_reasoning_levels) {
+                const eff = String(lvl?.effort || "").trim().toLowerCase()
+                if (VALID_CODEX_EFFORTS.has(eff)) variants[eff] = id
+              }
+              if (Object.keys(variants).length > 0) discoveredEffortGroups[id] = variants
+            }
+          }
           if (ids.length > 0) discovered = Array.from(new Set(ids)).slice(0, 150)
         }
       } catch {
@@ -2888,6 +2930,9 @@ export class AccountManager {
           : {}),
         ...(Object.keys(discoveredBilling).length > 0
           ? { modelBilling: { ...(acc.quota.modelBilling || {}), ...discoveredBilling } }
+          : {}),
+        ...(Object.keys(discoveredEffortGroups).length > 0
+          ? { modelEffortGroups: { ...(acc.quota.modelEffortGroups || {}), ...discoveredEffortGroups } }
           : {}),
       }
       let nextTier: AccountTier = acc.tier
@@ -3003,11 +3048,24 @@ export class AccountManager {
           // non-fatal
         }
       } else if (acc.provider === "codex" && acc.credentials.accessToken) {
+        // Clear stale per-model "unavailable" errors for Codex models freshly confirmed by /models
+        if (response.ok && discovered.length > 0 && acc.quota.perModel) {
+          const cleanedPerModel: Record<string, import("./types.js").ModelQuotaBucket> = { ...acc.quota.perModel }
+          let changed = false
+          for (const mid of discovered) {
+            const b = cleanedPerModel[mid]
+            if (b?.lastError && /недоступн|unavailable|not supported|not_supported/i.test(b.lastError)) {
+              delete cleanedPerModel[mid]
+              changed = true
+            }
+          }
+          if (changed) extraQuotaPatch.perModel = cleanedPerModel
+        }
         try {
           const whamHeaders: Record<string, string> = {
             Authorization: `Bearer ${acc.credentials.accessToken}`,
             Accept: "application/json",
-            "User-Agent": "codex-cli/1.0",
+            "User-Agent": `codex-cli/${CODEX_CLIENT_VERSION}`,
           }
           if (acc.credentials.accountId) whamHeaders["ChatGPT-Account-Id"] = acc.credentials.accountId
           const whamRes = await this.proxies.routedFetch("https://chatgpt.com/backend-api/wham/usage", {

@@ -1052,7 +1052,7 @@ export function buildOpenAIBody(
   const lowerModel = upstreamModel.toLowerCase()
   const isOpenAIReasoningModel =
     (provider === "openai" || provider === "codex" || provider === "openrouter") &&
-    (/(?:^|\/)(?:o1|o3|o4|gpt-5)/i.test(lowerModel) || lowerModel.includes("codex"))
+    (/(?:^|\/)(?:o1|o3|o4|gpt-[56])/i.test(lowerModel) || lowerModel.includes("codex"))
   const supportsReasoningEffort =
     isOpenAIReasoningModel ||
     (provider === "xai" && /grok-(?:3-mini|4)/i.test(lowerModel))
@@ -1755,7 +1755,163 @@ export function sanitizeSystemInstructionForCloudCode(raw: string): string {
   return text.trim()
 }
 
-function getProtocolFamily(provider: AccountRecord["provider"]): "openai" | "anthropic" | "gemini" {
+/**
+ * Builds a ChatGPT Codex / OpenAI Responses API payload (`POST /responses`).
+ * Codex backend mandates `stream: true`, `store: false`, non-empty `instructions`,
+ * flat function tool definitions, and rejects `temperature` / `top_p` / `stop`.
+ */
+export function buildOpenAIResponsesBody(
+  req: CanonicalChatRequest,
+  upstreamModel: string
+): Record<string, unknown> {
+  const normId = createToolIdNormalizer(64)
+  const knownCallIds = new Set<string>()
+  const instructionParts: string[] = []
+  const input: Array<Record<string, unknown>> = []
+
+  const hasExplicitSystem = req.messages.some(
+    (m) => m.role === "system" || (m.role as string) === "developer"
+  )
+  if (!hasExplicitSystem && req.systemBlocks && req.systemBlocks.length > 0) {
+    for (const b of req.systemBlocks) {
+      if (typeof b.text === "string" && b.text.trim()) instructionParts.push(b.text)
+    }
+  }
+
+  for (const m of req.messages) {
+    const role = (m.role as string) === "developer" ? "system" : m.role
+    if (role === "system") {
+      const txt = messageText(m.content).trim()
+      if (txt) instructionParts.push(txt)
+      continue
+    }
+    if (role === "tool") {
+      const callId = normId(m.toolCallId, "call")
+      // Responses API rejects HTTP 400 on any function_call_output without a matching preceding function_call
+      if (!knownCallIds.has(callId)) continue
+      input.push({
+        type: "function_call_output",
+        call_id: callId,
+        output: messageText(m.content),
+      })
+      continue
+    }
+    if (role === "assistant") {
+      const txt = messageText(m.content)
+      if (txt) {
+        input.push({
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: txt }],
+        })
+      }
+      if (m.toolCalls && m.toolCalls.length > 0) {
+        for (const tc of m.toolCalls) {
+          const callId = normId(tc.id, "call")
+          knownCallIds.add(callId)
+          let argsStr = (tc.arguments || "").trim()
+          if (!argsStr) {
+            argsStr = "{}"
+          } else {
+            try {
+              JSON.parse(argsStr)
+            } catch {
+              argsStr = JSON.stringify({ _invalid_json_arguments: argsStr.slice(0, 600) })
+            }
+          }
+          input.push({
+            type: "function_call",
+            call_id: callId,
+            name: tc.name,
+            arguments: argsStr,
+          })
+        }
+      }
+      continue
+    }
+    // User message
+    const contentItems: Array<Record<string, unknown>> = []
+    if (Array.isArray(m.content)) {
+      for (const p of m.content) {
+        if (p.type === "text") {
+          if (p.text) contentItems.push({ type: "input_text", text: p.text })
+        } else {
+          const parsed = parseDataUrl(p.url)
+          if (!parsed || parsed.mimeType.startsWith("image/")) {
+            contentItems.push({ type: "input_image", image_url: p.url })
+          } else {
+            contentItems.push({
+              type: "input_text",
+              text: `[Прикреплённый файл: ${p.name || "file"} (${parsed.mimeType})]`,
+            })
+          }
+        }
+      }
+    } else if (typeof m.content === "string" && m.content) {
+      contentItems.push({ type: "input_text", text: m.content })
+    }
+    if (contentItems.length > 0) {
+      input.push({ type: "message", role: "user", content: contentItems })
+    }
+  }
+
+  if (input.length === 0) {
+    input.push({ type: "message", role: "user", content: [{ type: "input_text", text: " " }] })
+  }
+
+  const instructions = instructionParts.join("\n\n").trim() || "You are a helpful assistant."
+  const body: Record<string, unknown> = {
+    model: upstreamModel,
+    instructions,
+    input,
+    store: false,
+    stream: true,
+  }
+
+  const isTinyMaxTokens = req.maxTokens !== undefined && req.maxTokens <= 64
+  if (req.maxTokens !== undefined && Number.isFinite(req.maxTokens) && req.maxTokens > 0) {
+    body.max_output_tokens = Math.max(16, Math.round(req.maxTokens))
+  }
+  if (req.reasoningEffort && !isTinyMaxTokens) {
+    const mappedEffort = req.reasoningEffort === "minimal" ? "low" : req.reasoningEffort
+    body.reasoning = { effort: mappedEffort, summary: "auto" }
+  } else if (!isTinyMaxTokens) {
+    body.reasoning = { summary: "auto" }
+  }
+
+  if (req.tools && req.tools.length > 0) {
+    body.tools = req.tools.map((t) => {
+      const rawParams =
+        t.parameters && typeof t.parameters === "object" && !Array.isArray(t.parameters)
+          ? (t.parameters as Record<string, unknown>)
+          : {}
+      const parameters: Record<string, unknown> = {
+        type: "object",
+        properties: {},
+        ...rawParams,
+      }
+      return {
+        type: "function",
+        name: t.name,
+        description: t.description || "",
+        parameters,
+        strict: false,
+      }
+    })
+    body.parallel_tool_calls = true
+    if (req.toolChoice) {
+      body.tool_choice =
+        typeof req.toolChoice === "string"
+          ? req.toolChoice
+          : { type: "function", name: req.toolChoice.name }
+    }
+  }
+  return body
+}
+
+function getProtocolFamily(
+  provider: AccountRecord["provider"]
+): "openai" | "openai_responses" | "anthropic" | "gemini" {
   if (
     provider === "claude" ||
     provider === "anthropic" ||
@@ -1767,6 +1923,9 @@ function getProtocolFamily(provider: AccountRecord["provider"]): "openai" | "ant
   if (provider === "gemini" || provider === "antigravity") {
     return "gemini"
   }
+  if (provider === "codex") {
+    return "openai_responses"
+  }
   return "openai"
 }
 
@@ -1775,7 +1934,12 @@ export function buildUpstreamRequest(
   req: CanonicalChatRequest,
   resolvedModel: string,
   stream: boolean
-): { url: string; headers: Record<string, string>; body: string; family: "openai" | "anthropic" | "gemini" } {
+): {
+  url: string
+  headers: Record<string, string>
+  body: string
+  family: "openai" | "openai_responses" | "anthropic" | "gemini"
+} {
   const family = getProtocolFamily(account.provider)
   const upstreamModel = getUpstreamModelName(account, resolvedModel)
   const baseUrl = (account.credentials.baseUrl || PROVIDER_META[account.provider].defaultBaseUrl).replace(
@@ -1970,7 +2134,24 @@ export function buildUpstreamRequest(
     return { url, headers, body: JSON.stringify(geminiPayload), family }
   }
 
-  // OpenAI-compatible (OpenAI, Codex, GLM, DeepSeek, OpenRouter, CLIProxyAPI, Custom)
+  if (family === "openai_responses") {
+    const token = account.credentials.accessToken || account.credentials.apiKey || ""
+    if (token) headers.Authorization = `Bearer ${token}`
+    if (account.credentials.accountId) headers["ChatGPT-Account-Id"] = account.credentials.accountId
+    headers["User-Agent"] = "codex-cli/99.0.0"
+    headers.originator = "codex_cli_rs"
+    headers.Accept = "text/event-stream"
+    headers["Accept-Encoding"] = "identity"
+    const url = baseUrl.endsWith("/responses") ? baseUrl : `${baseUrl}/responses`
+    return {
+      url,
+      headers,
+      body: JSON.stringify(buildOpenAIResponsesBody(req, upstreamModel)),
+      family,
+    }
+  }
+
+  // OpenAI-compatible (OpenAI, GLM, DeepSeek, OpenRouter, CLIProxyAPI, Custom)
   const token = account.credentials.apiKey || account.credentials.accessToken || ""
   if (token) headers.Authorization = `Bearer ${token}`
   if (account.credentials.orgId) headers["OpenAI-Organization"] = account.credentials.orgId
@@ -2156,6 +2337,145 @@ export async function invokeUpstreamChat(params: UpstreamChatCallParams): Promis
     })
   }
   const rateLimit = extractRateLimitSnapshot(response.headers)
+
+  if (built.family === "openai_responses") {
+    // Codex Responses API mandates SSE (`stream: true`); assemble the SSE stream into a single response.
+    let responseId = generateId("resp")
+    let content = ""
+    let thinking = ""
+    let finishReason: CanonicalChatResponse["finishReason"] = "stop"
+    const usage: CanonicalUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 }
+    const toolByKey = new Map<string, { id: string; name: string; arguments: string; hadDelta: boolean }>()
+    const orderedTools: Array<{ id: string; name: string; arguments: string; hadDelta: boolean }> = []
+    let hadSummaryPart = false
+
+    for (const rawLine of rawText.split(/\r?\n/)) {
+      const line = rawLine.trim()
+      if (!line.startsWith("data:")) continue
+      const dataStr = line.slice(5).trim()
+      if (!dataStr || dataStr === "[DONE]") continue
+      let ev: Record<string, unknown>
+      try {
+        ev = JSON.parse(dataStr) as Record<string, unknown>
+      } catch {
+        continue
+      }
+      const evType = String(ev.type || "")
+      if (evType === "response.created") {
+        const r = ev.response as Record<string, unknown> | undefined
+        if (typeof r?.id === "string" && r.id) responseId = r.id
+      } else if (evType === "response.output_text.delta" && typeof ev.delta === "string") {
+        content += ev.delta
+      } else if (evType === "response.reasoning_summary_part.added") {
+        if (hadSummaryPart && thinking && !thinking.endsWith("\n")) thinking += "\n"
+        hadSummaryPart = true
+      } else if (
+        (evType === "response.reasoning_summary_text.delta" || evType === "response.reasoning_text.delta") &&
+        typeof ev.delta === "string"
+      ) {
+        thinking += ev.delta
+      } else if (evType === "response.output_item.added") {
+        const item = ev.item as Record<string, unknown> | undefined
+        if (item?.type === "function_call") {
+          const itemKey = String(item.id || (ev.output_index ?? orderedTools.length))
+          const entry = {
+            id: String(item.call_id || item.id || generateId("call")),
+            name: String(item.name || ""),
+            arguments: typeof item.arguments === "string" ? item.arguments : "",
+            hadDelta: false,
+          }
+          toolByKey.set(itemKey, entry)
+          orderedTools.push(entry)
+          finishReason = "tool_calls"
+        }
+      } else if (evType === "response.function_call_arguments.delta" && typeof ev.delta === "string") {
+        const key = String(ev.item_id || (ev.output_index ?? ""))
+        const entry = toolByKey.get(key) || orderedTools[orderedTools.length - 1]
+        if (entry) {
+          entry.arguments += ev.delta
+          entry.hadDelta = true
+        }
+      } else if (evType === "response.output_item.done") {
+        const item = ev.item as Record<string, unknown> | undefined
+        if (item?.type === "function_call") {
+          const itemKey = String(item.id || (ev.output_index ?? ""))
+          const existing = toolByKey.get(itemKey)
+          if (existing) {
+            if (!existing.hadDelta && typeof item.arguments === "string" && item.arguments) {
+              existing.arguments = item.arguments
+            }
+          } else {
+            const entry = {
+              id: String(item.call_id || item.id || generateId("call")),
+              name: String(item.name || ""),
+              arguments: typeof item.arguments === "string" ? item.arguments : "{}",
+              hadDelta: true,
+            }
+            toolByKey.set(itemKey, entry)
+            orderedTools.push(entry)
+          }
+          finishReason = "tool_calls"
+        }
+      } else if (evType === "response.completed" || evType === "response.incomplete") {
+        const resp = (ev.response as Record<string, unknown>) || {}
+        if (typeof resp.id === "string" && resp.id) responseId = resp.id
+        if (evType === "response.incomplete" || resp.status === "incomplete") {
+          const reason = String((resp.incomplete_details as Record<string, unknown> | undefined)?.reason || "")
+          if (finishReason !== "tool_calls" && (reason === "max_output_tokens" || reason === "length")) {
+            finishReason = "length"
+          }
+        }
+        const u = (resp.usage as Record<string, unknown>) || {}
+        if (typeof u.input_tokens === "number") usage.inputTokens = u.input_tokens
+        if (typeof u.output_tokens === "number") usage.outputTokens = u.output_tokens
+        const inDet = (u.input_tokens_details as Record<string, unknown>) || {}
+        if (typeof inDet.cached_tokens === "number" && inDet.cached_tokens > 0) {
+          usage.cachedTokens = inDet.cached_tokens
+        }
+        if (typeof inDet.cache_write_tokens === "number" && inDet.cache_write_tokens > 0) {
+          usage.cacheWriteTokens = inDet.cache_write_tokens
+        }
+      } else if (evType === "response.failed" || evType === "error") {
+        const errObj =
+          ((ev.response as Record<string, unknown> | undefined)?.error as Record<string, unknown> | undefined) ||
+          (ev.error as Record<string, unknown> | undefined) ||
+          ev
+        const errCode = String(errObj?.code || "")
+        const errMsg = String(errObj?.message || "Codex response failed")
+        const httpStatus = /rate_limit|usage_limit|quota/i.test(`${errCode} ${errMsg}`) ? 429 : 502
+        throw new UpstreamHttpError(httpStatus, JSON.stringify({ error: { code: errCode, message: errMsg } }), route, response.headers)
+      }
+    }
+
+    const toolCalls: CanonicalToolCall[] = orderedTools.map((t) => ({
+      id: t.id,
+      name: t.name,
+      arguments: t.arguments || "{}",
+    }))
+    if (toolCalls.length > 0) finishReason = "tool_calls"
+
+    return {
+      route,
+      rateLimit,
+      response: {
+        id: responseId,
+        model: params.request.model,
+        resolvedModel: params.resolvedModel,
+        provider: params.account.provider,
+        accountId: params.account.id,
+        accountLabel: params.account.label,
+        proxyId: route.proxy?.id || null,
+        proxyName: route.proxy?.name || "direct",
+        content,
+        thinking: thinking || undefined,
+        toolCalls,
+        finishReason,
+        usage,
+        retries: 0,
+        latencyMs: Date.now() - started,
+      },
+    }
+  }
 
   const json = JSON.parse(rawText) as Record<string, unknown>
   let content = ""
@@ -2353,6 +2673,9 @@ export async function* streamUpstreamChat(params: UpstreamChatCallParams): Async
   let buffer = ""
   let toolIndexCounter = 0
   const anthropicBlockToToolIdx = new Map<number, number>()
+  const responsesItemToToolIdx = new Map<string, number>()
+  const responsesToolHadDelta = new Set<number>()
+  let responsesHadSummaryPart = false
   let lastThoughtSignature: string | undefined
 
   while (true) {
@@ -2375,7 +2698,131 @@ export async function* streamUpstreamChat(params: UpstreamChatCallParams): Async
         continue
       }
 
-      if (built.family === "openai") {
+      if (built.family === "openai_responses") {
+        const evType = String(parsed.type || "")
+        if (evType === "response.output_text.delta" && typeof parsed.delta === "string" && parsed.delta) {
+          yield { type: "text", delta: parsed.delta }
+        } else if (evType === "response.reasoning_summary_part.added") {
+          if (responsesHadSummaryPart) {
+            yield { type: "thinking", delta: "\n" }
+          }
+          responsesHadSummaryPart = true
+        } else if (
+          (evType === "response.reasoning_summary_text.delta" || evType === "response.reasoning_text.delta") &&
+          typeof parsed.delta === "string" &&
+          parsed.delta
+        ) {
+          yield { type: "thinking", delta: parsed.delta }
+        } else if (evType === "response.output_item.added") {
+          const item = (parsed.item as Record<string, unknown>) || {}
+          if (item.type === "function_call") {
+            finishReason = "tool_calls"
+            const mappedToolIdx = toolIndexCounter++
+            const itemId = String(item.id || "")
+            const outIdxKey = parsed.output_index !== undefined ? `out:${String(parsed.output_index)}` : ""
+            if (itemId) responsesItemToToolIdx.set(itemId, mappedToolIdx)
+            if (outIdxKey) responsesItemToToolIdx.set(outIdxKey, mappedToolIdx)
+            const initialArgs = typeof item.arguments === "string" ? item.arguments : ""
+            if (initialArgs) responsesToolHadDelta.add(mappedToolIdx)
+            yield {
+              type: "tool_call_delta",
+              index: mappedToolIdx,
+              id: String(item.call_id || itemId || generateId("call")),
+              name: String(item.name || ""),
+              argumentsDelta: initialArgs,
+            }
+          }
+        } else if (
+          evType === "response.function_call_arguments.delta" &&
+          typeof parsed.delta === "string" &&
+          parsed.delta
+        ) {
+          const itemId = String(parsed.item_id || "")
+          const outIdxKey = parsed.output_index !== undefined ? `out:${String(parsed.output_index)}` : ""
+          let mappedToolIdx =
+            (itemId ? responsesItemToToolIdx.get(itemId) : undefined) ??
+            (outIdxKey ? responsesItemToToolIdx.get(outIdxKey) : undefined)
+          if (mappedToolIdx === undefined) {
+            mappedToolIdx = toolIndexCounter++
+            if (itemId) responsesItemToToolIdx.set(itemId, mappedToolIdx)
+            if (outIdxKey) responsesItemToToolIdx.set(outIdxKey, mappedToolIdx)
+          }
+          responsesToolHadDelta.add(mappedToolIdx)
+          finishReason = "tool_calls"
+          yield {
+            type: "tool_call_delta",
+            index: mappedToolIdx,
+            argumentsDelta: parsed.delta,
+          }
+        } else if (evType === "response.output_item.done") {
+          const item = (parsed.item as Record<string, unknown>) || {}
+          if (item.type === "function_call") {
+            finishReason = "tool_calls"
+            const itemId = String(item.id || "")
+            const outIdxKey = parsed.output_index !== undefined ? `out:${String(parsed.output_index)}` : ""
+            const existingIdx =
+              (itemId ? responsesItemToToolIdx.get(itemId) : undefined) ??
+              (outIdxKey ? responsesItemToToolIdx.get(outIdxKey) : undefined)
+            const fullArgs = typeof item.arguments === "string" ? item.arguments : ""
+            if (existingIdx === undefined) {
+              const mappedToolIdx = toolIndexCounter++
+              if (itemId) responsesItemToToolIdx.set(itemId, mappedToolIdx)
+              if (outIdxKey) responsesItemToToolIdx.set(outIdxKey, mappedToolIdx)
+              responsesToolHadDelta.add(mappedToolIdx)
+              yield {
+                type: "tool_call_delta",
+                index: mappedToolIdx,
+                id: String(item.call_id || itemId || generateId("call")),
+                name: String(item.name || ""),
+                argumentsDelta: fullArgs || "{}",
+              }
+            } else if (!responsesToolHadDelta.has(existingIdx) && fullArgs) {
+              responsesToolHadDelta.add(existingIdx)
+              yield {
+                type: "tool_call_delta",
+                index: existingIdx,
+                argumentsDelta: fullArgs,
+              }
+            }
+          }
+        } else if (evType === "response.completed" || evType === "response.incomplete") {
+          const resp = (parsed.response as Record<string, unknown>) || {}
+          if (evType === "response.incomplete" || resp.status === "incomplete") {
+            const reason = String((resp.incomplete_details as Record<string, unknown> | undefined)?.reason || "incomplete")
+            rawFinishReason = reason
+            if (finishReason !== "tool_calls" && (reason === "max_output_tokens" || reason === "length")) {
+              finishReason = "length"
+            }
+          } else if (typeof resp.status === "string" && resp.status) {
+            rawFinishReason = resp.status
+          }
+          if (resp.usage && typeof resp.usage === "object") {
+            const u = resp.usage as Record<string, unknown>
+            usage.inputTokens = Number(u.input_tokens || usage.inputTokens)
+            usage.outputTokens = Number(u.output_tokens || usage.outputTokens)
+            const inDet = (u.input_tokens_details as Record<string, unknown>) || {}
+            const cached = Number(inDet.cached_tokens || 0)
+            if (cached > 0) usage.cachedTokens = cached
+            const cacheWrite = Number(inDet.cache_write_tokens || 0)
+            if (cacheWrite > 0) usage.cacheWriteTokens = cacheWrite
+            yield { type: "usage", usage: { ...usage } }
+          }
+        } else if (evType === "response.failed" || evType === "error") {
+          const errObj =
+            ((parsed.response as Record<string, unknown> | undefined)?.error as Record<string, unknown> | undefined) ||
+            (parsed.error as Record<string, unknown> | undefined) ||
+            parsed
+          const errCode = String(errObj?.code || "")
+          const errMsg = String(errObj?.message || "Codex response failed")
+          const httpStatus = /rate_limit|usage_limit|quota/i.test(`${errCode} ${errMsg}`) ? 429 : 502
+          throw new UpstreamHttpError(
+            httpStatus,
+            JSON.stringify({ error: { code: errCode, message: errMsg } }),
+            route,
+            response.headers
+          )
+        }
+      } else if (built.family === "openai") {
         const choice = (parsed.choices as Array<Record<string, unknown>> | undefined)?.[0]
         const delta = (choice?.delta as Record<string, unknown>) || {}
         if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
