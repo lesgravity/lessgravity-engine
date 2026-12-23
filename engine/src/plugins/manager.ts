@@ -172,6 +172,25 @@ const BUILTIN_STARTER_PLUGINS: Array<PluginImportBundle & { slug: string; source
   },
 ]
 
+/**
+ * Plugins every engine must have. They are installed automatically from GitHub (once; a plugin that an
+ * admin later removes on purpose is not silently reinstalled) and carry `required: true` in their manifest.
+ */
+export const REQUIRED_GITHUB_PLUGINS: ReadonlyArray<{
+  slug: string
+  repo: string
+  /** Older slugs / repo names that must be migrated in place (settings, KV storage and runtime are kept). */
+  legacySlugs: string[]
+  legacyRepoNames: string[]
+}> = [
+  {
+    slug: "antigravity-fix",
+    repo: "lesgravity/antigravity-fix",
+    legacySlugs: ["lesgravity-lessgravity-antigravity-fix", "lessgravity-antigravity-fix"],
+    legacyRepoNames: ["lessgravity-antigravity-fix"],
+  },
+]
+
 export class PluginManager {
   private runtimeHost: PluginRuntimeHost | null = null
   private autoUpdateTimer: ReturnType<typeof setInterval> | null = null
@@ -242,6 +261,80 @@ export class PluginManager {
         // best-effort repair
       }
     }
+  }
+
+  /**
+   * Migrates legacy copies of required plugins to their canonical slug/repo and installs the missing ones.
+   * Never throws: network failures are retried in the background with backoff.
+   */
+  async ensureRequiredPlugins(attempt = 0): Promise<void> {
+    const retryDelays = [30_000, 120_000, 600_000, 1_800_000, 3_600_000]
+    let needsRetry = false
+    for (const req of REQUIRED_GITHUB_PLUGINS) {
+      try {
+        const markerKey = `required_plugin:${req.slug}`
+        const allGlobal = await this.database.query<Record<string, unknown>>(
+          "SELECT id, slug, name, source_url, owner_user_id FROM installed_plugins WHERE owner_user_id IS NULL"
+        )
+        const rows = allGlobal.filter(
+          (r) =>
+            String(r.slug) === req.slug ||
+            req.legacySlugs.includes(String(r.slug)) ||
+            req.legacyRepoNames.some((n) => String(r.source_url || "").toLowerCase().includes(`/${n}`))
+        )
+        const canonical = rows.find((r) => String(r.slug) === req.slug)
+        const legacy = rows.filter((r) => String(r.slug) !== req.slug)
+        const nowIso = new Date().toISOString()
+
+        for (const old of legacy) {
+          if (canonical) {
+            await this.runtimeHost?.removePlugin(String(old.id)).catch(() => {})
+            await this.database.execute("DELETE FROM installed_plugins WHERE id = ?", [old.id])
+            continue
+          }
+          await this.database.execute(
+            "UPDATE installed_plugins SET slug = ?, name = ?, source_url = ?, updated_at = ? WHERE id = ?",
+            [req.slug, req.slug, `https://github.com/${req.repo}`, nowIso, old.id]
+          )
+          try {
+            await this.updatePluginFromSource(String(old.id))
+          } catch (err) {
+            console.warn(`[plugins] ${req.slug}: refresh after migration deferred:`, err instanceof Error ? err.message : err)
+          }
+        }
+
+        const seededRow = await this.database.queryOne<{ key: string }>(
+          "SELECT key FROM server_settings WHERE key = ?",
+          [markerKey]
+        )
+        if (canonical || legacy.length > 0) {
+          if (!seededRow) await this.markRequiredPluginSeeded(markerKey)
+          continue
+        }
+        if (seededRow) continue // was installed before and removed on purpose
+
+        const plugin = await this.importFromGitHub(req.repo, { userId: null, isShared: true, slug: req.slug })
+        await this.markRequiredPluginSeeded(markerKey)
+        console.log(`[plugins] required plugin installed: ${plugin.name} v${plugin.version}`)
+      } catch (err) {
+        needsRetry = true
+        console.warn(`[plugins] required plugin ${req.slug} not ready:`, err instanceof Error ? err.message : err)
+      }
+    }
+    if (needsRetry && attempt < retryDelays.length) {
+      const timer = setTimeout(() => void this.ensureRequiredPlugins(attempt + 1), retryDelays[attempt])
+      timer.unref?.()
+    }
+  }
+
+  private async markRequiredPluginSeeded(key: string): Promise<void> {
+    const now = new Date().toISOString()
+    await this.database
+      .execute(
+        "INSERT INTO server_settings (key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING",
+        [key, JSON.stringify({ seededAt: now }), now]
+      )
+      .catch(() => {})
   }
 
   private mapRow(row: Record<string, unknown>): InstalledPlugin {
@@ -962,7 +1055,14 @@ export class PluginManager {
    */
   async importFromGitHub(
     repoInput: string,
-    opts: { userId: string | null; isShared: boolean; ref?: string; actorRole?: "admin" | "user" }
+    opts: {
+      userId: string | null
+      isShared: boolean
+      ref?: string
+      actorRole?: "admin" | "user"
+      /** Keep a stable slug across repo renames / updates (defaults to `owner-repo`). */
+      slug?: string
+    }
   ): Promise<InstalledPlugin> {
     const spec = parseGitHubRepoSpec(repoInput)
     if (!spec) {
@@ -1079,7 +1179,7 @@ export class PluginManager {
     return await this.installPlugin(
       {
         files,
-        slug: slugifyPluginName(slugBase),
+        slug: slugifyPluginName(opts.slug || slugBase),
         name: fallbackName,
         description: repoMeta?.description?.trim() || undefined,
         author: resolvedOwner,
@@ -1329,6 +1429,7 @@ export class PluginManager {
     const refreshed = await this.importFromGitHub(repoRef, {
       userId: existing.ownerUserId,
       isShared: existing.isShared,
+      slug: existing.slug,
     })
     // Preserve previous enabled & autoUpdate flags explicitly (importFromGitHub preserves settingsValues)
     const finalPlugin =

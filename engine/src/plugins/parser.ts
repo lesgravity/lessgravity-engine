@@ -939,6 +939,10 @@ export function parsePluginFiles(
     ...(uiCfg ? { ui: uiCfg } : {}),
     minEngineVersion: typeof rawManifest.minEngineVersion === "string" ? rawManifest.minEngineVersion : undefined,
     minClientVersion: typeof rawManifest.minClientVersion === "string" ? rawManifest.minClientVersion : undefined,
+    ...(rawManifest.required === true ? { required: true } : {}),
+    ...(typeof rawManifest.riskWarning === "string" && rawManifest.riskWarning.trim()
+      ? { riskWarning: rawManifest.riskWarning.trim().slice(0, 600) }
+      : {}),
     settingsSchema,
   }
 

@@ -685,7 +685,7 @@ export function formatFriendlyFailureMessage(
         ? `Google Antigravity отклонил запрос проверкой доступности региона/тарифа для модели «${requestedModel}».`
         : `Google Cloud Code отклонил регион для модели «${requestedModel}» (User location is not supported).`,
       looksLocalEligibility
-        ? `Если используется плагин lessgravity-antigravity-fix — нажмите «Проверить и применить гео-патч agy» в разделе «Плагины» (или обновите плагин до v1.3+).`
+        ? `Если используется плагин antigravity-fix — нажмите «Проверить и применить гео-патч agy» в разделе «Плагины» (или обновите плагин до v1.3+).`
         : `Проверьте активный гео-патч плагина Antigravity или маршрут выхода для cloudcode-pa.googleapis.com.`,
       ...summaryLines,
     ].join("\n")

@@ -207,6 +207,8 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
   }
   if (env.logLevel !== "silent") {
     plugins.startAutoUpdateLoop()
+    // Required plugins (antigravity-fix): auto-install / migrate in the background (skipped in silent test runs)
+    if (process.env.LESSGRAVITY_SKIP_REQUIRED_PLUGINS !== "1") void plugins.ensureRequiredPlugins()
   }
   accounts.startActiveQuotaRefresher(30_000, () => {
     const s = database.getSettings()

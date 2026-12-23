@@ -222,7 +222,7 @@ describe("OAuth auto-refresh lifecycle & proxy failover regression suite", () =>
     // Register a mock active plugin for provider "antigravity" — this previously caused
     // router.ts to set `isPluginManaged = true` and SKIP OAuth refresh on 401!
     const fakePluginRuntime = {
-      findActiveProviderPluginForUserId: () => ({ id: "plg_fake_antigravity", name: "lessgravity-antigravity-fix" }),
+      findActiveProviderPluginForUserId: () => ({ id: "plg_fake_antigravity", name: "antigravity-fix" }),
       getProviderPluginMeta: () => ({ oauthMode: "engine_pkce" }),
       callPluginRoute: async () => ({ status: 200, json: {} }),
       runProviderBeforeRequest: async (_provider: string, req: unknown) => req,

@@ -47,6 +47,26 @@ function sanitizePluginForActor(
   }
 }
 
+/** Required plugins (manifest.required) can only be disabled / removed after an explicit risk confirmation. */
+function requiredRiskBlock(
+  plugin: InstalledPlugin,
+  confirmed: boolean,
+  action: "disable" | "delete"
+): { error: { message: string; code: string; warning: string; pluginName: string } } | null {
+  if (!plugin.manifest?.required || confirmed) return null
+  const warning =
+    plugin.manifest.riskWarning ||
+    `Плагин «${plugin.name}» обязателен для работы системы. Его ${action === "delete" ? "удаление" : "отключение"} может сделать работу небезопасной.`
+  return {
+    error: {
+      message: warning,
+      code: "PLUGIN_REQUIRED_CONFIRM",
+      warning,
+      pluginName: plugin.name,
+    },
+  }
+}
+
 export function registerPluginRoutes(
   app: FastifyInstance,
   deps: {
@@ -253,7 +273,13 @@ export function registerPluginRoutes(
     const { id } = req.params as { id: string }
     const existing = await requirePluginAccess(req, reply, id, true, "Cannot edit another user's or shared plugin")
     if (!existing) return reply
-    const updated = await plugins.updatePlugin(id, (req.body || {}) as never)
+    const patchBody = (req.body || {}) as { enabled?: boolean; confirmRisk?: boolean }
+    if (patchBody.enabled === false && existing.enabled) {
+      const block = requiredRiskBlock(existing, patchBody.confirmRisk === true, "disable")
+      if (block) return reply.code(409).send(block)
+    }
+    const { confirmRisk: _confirm, ...patchRest } = patchBody
+    const updated = await plugins.updatePlugin(id, patchRest as never)
     return { plugin: updated ? sanitizePluginForActor(updated, req.auth!, false) : null }
   })
 
@@ -268,6 +294,11 @@ export function registerPluginRoutes(
     const body = (req.body || {}) as {
       enabledOverride?: boolean | null
       settingsValues?: Record<string, unknown>
+      confirmRisk?: boolean
+    }
+    if (body.enabledOverride === false) {
+      const block = requiredRiskBlock(existing, body.confirmRisk === true, "disable")
+      if (block) return reply.code(409).send(block)
     }
     const saved = await plugins.setUserPluginSettings(id, req.auth!.userId, body)
     return { ok: true, ...saved }
@@ -422,7 +453,7 @@ export function registerPluginRoutes(
   })
 
   // --- Provider-Owned Auth Delegation (`/api/providers/:provider/auth/*`) ---
-  // Keeps authentication state strictly inside the provider plugin (e.g. lessgravity-antigravity-fix);
+  // Keeps authentication state strictly inside the provider plugin (e.g. antigravity-fix);
   // Lessgravity simply calls the plugin and returns its response.
   app.all("/api/providers/:provider/auth/*", { preHandler: authService.requireAuth }, async (req, reply) => {
     if (!pluginRuntime) {
@@ -476,6 +507,8 @@ export function registerPluginRoutes(
     const { id } = req.params as { id: string }
     const existing = await requirePluginAccess(req, reply, id, true)
     if (!existing) return reply
+    const block = requiredRiskBlock(existing, (req.query as { confirmRisk?: string })?.confirmRisk === "1", "delete")
+    if (block) return reply.code(409).send(block)
     await plugins.deletePlugin(id)
     await database.addAuditLog({
       actorUserId: req.auth!.userId,

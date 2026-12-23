@@ -43,6 +43,8 @@
 - **Строгая изоляция песочницы (`bwrap` + UID jail + Fail-Closed):** в Linux Docker процессы песочницы и харнессов запускаются под уникальным непривилегированным UID на каждую сессию в изолированном mount/PID/IPC/UTS namespace (`bubblewrap` с `--cap-drop ALL`, `/workspace`, `/tmp`, строгим фильтром `env` и защитой от симлинков); диагностика изоляции видна прямо в `GET /health`.
 - **Мульти-терминалы и токен-эффективные инструменты:** постоянные терминалы на сессию (`sandbox` и `pc`), чтение вывода по индексации команд (прямой и обратный порядок), моментальный возврат ответа, компактное сжатие ANSI/прогресс-баров/длинных строк и гибкие файловые инструменты (`outline`, диапазоны, патч, поиск по шаблону).
 - **Субагенты с совместной работой:** выбор модели для субагентов (или наследование модели родителя), параллельное делегирование, обмен сообщениями и чтение чатов соседних субагентов (`SubagentCollaborationHub`).
+- **Обязательные плагины:** манифест может содержать `"required": true` и `riskWarning`. Движок сам ставит `antigravity-fix` при первом запуске (старый `lessgravity-antigravity-fix` переносится на месте), а отключение или удаление такого плагина через API требует `confirmRisk` — иначе ответ `409 PLUGIN_REQUIRED_CONFIRM`.
+- **Несколько ПК через PC Bridge:** к одному аккаунту можно подключить любое число компьютеров; агент выбирает ПК параметром `pc_id` (`pc_list_devices`), видит источник запроса, а локальные папки проектов хранятся по каждому ПК отдельно (если пути нет — работа идёт в папке сессии).
 - **Нативные плагины Lessgravity (Platform v2):** формат `lessgravity-plugin.json` с 24/7-сервисами, провайдерными хуками (`provider.beforeRequest`), кастомными HTTP-маршрутами, MCP, правилами, скиллами, `settingsSchema`, автообновлением и автоподгрузкой иконок с GitHub.
 - **Прокси, `sing-box` / `xray` и изоляция «1 IP на провайдера»:** HTTP/SOCKS5, VLESS Reality (`finalmask`), VMess, Shadowsocks, Trojan, Hysteria2, подписки с поддержкой `x-hwid` и фильтрацией заглушек; строгий запрет использовать один выходной IP одновременно для двух аккаунтов одного сервиса (при разрешении разных провайдеров на одном IP), fallback по стране и DoH.
 - **Локальные LLM и пулы подписок:** автообнаружение локальных API (`Ollama`, `LM Studio`, `vLLM`, `llama.cpp`) на хосте движка и на ПК пользователя, плюс Antigravity, Claude, Codex, GitHub Copilot (точный парсер AI-кредитов), Gemini, GLM, Kimi, ZCode, DeepSeek, OpenRouter, xAI.
@@ -117,13 +119,13 @@ curl -s -H "Authorization: Bearer $LESSGRAVITY_ADMIN_KEY" http://127.0.0.1:8787/
 | --- | --- |
 | Шлюз | `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /v1beta/models/:action`, `GET /v1/models` |
 | Харнессы и их плагины | `GET /api/harnesses`, `POST /api/harnesses/check-updates`, `POST /api/harnesses/:id/{install,update}`, `DELETE /api/harnesses/:id`, `GET /api/harnesses/:id/plugins/search`, `POST /api/harnesses/:id/plugins/import-github`, `GET /api/harnesses/:id/plugins/:pid/details`, `PATCH /api/harnesses/:id/plugins/:pid{/config}` |
-| Плагины Lessgravity | `GET/POST /api/plugins`, `POST /api/plugins/import-github`, `GET /api/plugins/github-search`, `POST /api/plugins/{check-updates,update-all}`, `PATCH/DELETE /api/plugins/:id` |
+| Плагины Lessgravity | `GET/POST /api/plugins`, `POST /api/plugins/import-github`, `GET /api/plugins/github-search`, `POST /api/plugins/{check-updates,update-all}`, `PATCH/DELETE /api/plugins/:id` (для обязательных плагинов — `confirmRisk`) |
 | Аккаунты, локальные API, квоты | `GET/POST /api/accounts`, `POST /api/accounts/discover-local`, `GET /api/accounts/stats`, `GET /api/pricing/fx`, `POST /api/accounts/refresh-all`, `/api/accounts/oauth/*` |
 | Прокси и обход | `/api/proxies`, `/api/proxies/:id/probe`, `/api/proxies/canary-sweep`, `/api/proxy-subscriptions`, `/api/bypass-rules`, `POST /api/singbox/reload`, `POST /api/doh/test` |
 | Проекты, сессии и очередь | `/api/projects`, `/api/sessions`, `/api/import/sessions`, `/api/sessions/:id/messages`, `/api/sessions/:id/queue(+/:itemId,/reorder,/run-next)`, `/api/sessions/:id/questions/:qId/answer`, `/api/sessions/:id/{stop,continue}` |
 | Терминалы, превью, контекст | `/api/sessions/:id/terminals(+/:tid/{exec,output,write})`, `GET /api/sessions/:id/files/raw`, `GET /api/sessions/:id/context`, `POST /api/sessions/:id/context/compact`, `/api/sessions/:id/followg(+/sync)` |
 | Версии и самообновление | `GET /api/updates/status`, `GET /api/updates/server-progress`, `POST /api/updates/apply-server`, `PATCH /api/updates/config` |
-| PC Bridge | `GET /api/pc-bridge/status`, `GET /api/pc-approvals`, `POST /api/pc-approvals/:id/decision`, `WS /ws/pc-bridge` |
+| PC Bridge | `GET /api/pc-bridge/status` (все ПК аккаунта), `DELETE /api/pc-bridge/binding?clientId=` (отключить ПК), `GET /api/pc-approvals`, `POST /api/pc-approvals/:id/decision`, `WS /ws/pc-bridge` |
 | Админ и события | `/api/users`, `/api/admin/settings`, `/api/model-routes`, `/api/dashboard/overview`, `/api/stats/tokens`, `/api/logs/{requests,audit}`, `GET /health`, `WS /ws/events` |
 
 ## Архитектура
@@ -162,7 +164,7 @@ cd engine
 npm ci
 npm run typecheck  # tsc --noEmit
 npm run build      # tsc -> engine/dist
-npm test           # node:test (142+ E2E и юнит-тестов)
+npm test           # node:test (180+ E2E и юнит-тестов)
 ```
 
 Сборка multi-arch образа (`linux/amd64`, `linux/arm64`) выполняется автоматически в `.github/workflows/docker-publish.yml` после прохождения всех Linux-тестов.
@@ -171,7 +173,9 @@ npm test           # node:test (142+ E2E и юнит-тестов)
 
 - **Клиент (Desktop & Web):** [lesgravity/Lessgravity](https://github.com/lesgravity/Lessgravity)
 - **Плагин интеграции для харнессов:** [lesgravity/lessgravity-harness-plugin](https://github.com/lesgravity/lessgravity-harness-plugin)
-- **Официальный плагин Antigravity:** [lesgravity/lessgravity-antigravity-fix](https://github.com/lesgravity/lessgravity-antigravity-fix)
+- **Обязательный плагин Antigravity (ставится автоматически):** [lesgravity/antigravity-fix](https://github.com/lesgravity/antigravity-fix)
+- **Telegram-бот (плагин сервера):** [lesgravity/lessgravity-tg-bot](https://github.com/lesgravity/lessgravity-tg-bot)
+- **Скиллы для создания плагинов:** [lesgravity/lessgravity-plugin-skills](https://github.com/lesgravity/lessgravity-plugin-skills)
 - **Участие и правила:** [CONTRIBUTING.md](./CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) · [Security Policy](https://github.com/lesgravity/.github/blob/main/SECURITY.md)
 
 ## Лицензия

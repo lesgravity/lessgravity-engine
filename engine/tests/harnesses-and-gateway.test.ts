@@ -29,13 +29,13 @@ describe("Harness Platform, Gateway Protocols, Scoped Auth & Auto-Fetched Repo I
     assert.equal(
       resolveRepoIconUrl({
         owner: "lesgravity",
-        repo: "lessgravity-antigravity-fix",
+        repo: "antigravity-fix",
         branch: "main",
         manifestIcon: "assets/icon.svg",
         treePaths: ["assets/icon.svg", "logo.png"],
         ownerAvatarUrl: "https://avatars.githubusercontent.com/u/1?v=4",
       }),
-      "https://raw.githubusercontent.com/lesgravity/lessgravity-antigravity-fix/main/assets/icon.svg"
+      "https://raw.githubusercontent.com/lesgravity/antigravity-fix/main/assets/icon.svg"
     )
     assert.equal(
       resolveRepoIconUrl({

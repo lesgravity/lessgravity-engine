@@ -225,6 +225,13 @@ export interface PluginManifest {
   ui?: PluginUiConfig
   minEngineVersion?: string
   minClientVersion?: string
+  /**
+   * Required (critical) plugin: disabling / removing it makes a core feature unsafe or unusable.
+   * The engine installs such plugins automatically and demands explicit confirmation to disable/remove them.
+   */
+  required?: boolean
+  /** Human-readable danger text shown in the confirmation dialog when a required plugin is disabled/removed. */
+  riskWarning?: string
   /** Declarative settings rendered in the Settings window's Plugins section */
   settingsSchema?: PluginSettingField[]
 }
