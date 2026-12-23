@@ -1,9 +1,19 @@
 import type { WebSocket } from "ws"
-import type { BoundPcBridgeInfo, EngineDatabase } from "../db/database.js"
+import type { EngineDatabase } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
 import type { PcHarnessExecSpec as BasePcHarnessExecSpec } from "../harnesses/adapter.js"
 import type { PcHarnessAvailability } from "../harnesses/types.js"
 import { generateId } from "../security/crypto.js"
+
+/** Snapshot of one connected PC Bridge computer (no persistent per-account binding exists). */
+export interface PcClientSnapshot {
+  machineId: string
+  hostname: string
+  platform: string
+  arch: string
+  boundAt: string
+  lastSeenAt: string
+}
 
 export interface PcHarnessExecSpec extends BasePcHarnessExecSpec {
   envUnset?: string[]
@@ -193,22 +203,6 @@ export class PcBridgeHub {
     return tracked
   }
 
-  async getBoundPcForUser(userId: string): Promise<BoundPcBridgeInfo | null> {
-    const clients = this.getClientsForUser(userId).filter((c) => c.userId === userId)
-    if (clients.length > 0) {
-      const c = clients[0]
-      return {
-        machineId: c.clientId,
-        hostname: c.hostname,
-        platform: c.platform,
-        arch: c.arch,
-        boundAt: c.connectedAt,
-        lastSeenAt: c.lastHeartbeatAt,
-      }
-    }
-    return await this.database.getUserBoundPcBridge(userId)
-  }
-
   /**
    * Disconnects either a specific PC (`clientId`) or all connected PC Bridge sockets for `userId`.
    * Multi-PC Bridge allows any number of computers to connect under one account simultaneously,
@@ -217,15 +211,15 @@ export class PcBridgeHub {
   async disconnectUserPcBridge(
     userId: string,
     clientId?: string
-  ): Promise<{ disconnected: number; previous: BoundPcBridgeInfo | null }> {
-    let result: { disconnected: number; previous: BoundPcBridgeInfo | null } = {
+  ): Promise<{ disconnected: number; previous: PcClientSnapshot | null }> {
+    let result: { disconnected: number; previous: PcClientSnapshot | null } = {
       disconnected: 0,
       previous: null,
     }
     const cleanTarget = (clientId || "").trim()
     await this.withUserRegisterLock(userId, async () => {
       let disconnected = 0
-      let previous: BoundPcBridgeInfo | null = null
+      let previous: PcClientSnapshot | null = null
       for (const [key, client] of Array.from(this.clients.entries())) {
         if (client.userId !== userId) continue
         if (cleanTarget && client.clientId !== cleanTarget && client.hostname.toLowerCase() !== cleanTarget.toLowerCase()) {
@@ -258,11 +252,6 @@ export class PcBridgeHub {
           // ignore
         }
       }
-      if (!cleanTarget) {
-        const storedPrev = await this.database.getUserBoundPcBridge(userId)
-        if (!previous && storedPrev) previous = storedPrev
-        await this.database.setUserBoundPcBridge(userId, null)
-      }
       this.invalidateHarnessCache(userId)
       const remaining = this.getClientsForUser(userId)
       this.bus.publish({
@@ -277,14 +266,6 @@ export class PcBridgeHub {
       result = { disconnected, previous }
     })
     return result
-  }
-
-  async unbindUserPcBridge(
-    userId: string,
-    clientId?: string
-  ): Promise<{ unbound: boolean; disconnected: number; previous: BoundPcBridgeInfo | null }> {
-    const res = await this.disconnectUserPcBridge(userId, clientId)
-    return { unbound: res.disconnected > 0 || Boolean(res.previous), disconnected: res.disconnected, previous: res.previous }
   }
 
   registerConnection(

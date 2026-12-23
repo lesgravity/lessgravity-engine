@@ -129,15 +129,6 @@ export const DEFAULT_SERVER_SETTINGS: ServerSettings = {
   harnessSettings: {},
 }
 
-export interface BoundPcBridgeInfo {
-  machineId: string
-  hostname: string
-  platform: string
-  arch: string
-  boundAt: string
-  lastSeenAt: string
-}
-
 export interface UserAgentPreferences {
   autoCompactEnabled?: boolean
   autoCompactAtPct?: number
@@ -169,8 +160,6 @@ export interface UserAgentPreferences {
   soundEffects?: boolean
   subagentLiveStream?: boolean
   displayCurrency?: "USD" | "EUR" | "RUB" | "CNY"
-  /** Server-managed single-PC Bridge binding for this user (1 PC max per account). */
-  boundPcBridge?: BoundPcBridgeInfo | null
 }
 
 export interface EffectiveAgentSettings {
@@ -274,7 +263,11 @@ export class EngineDatabase {
         if (row.preferences_json) {
           try {
             const obj = JSON.parse(row.preferences_json)
-            if (obj && typeof obj === "object") parsed = obj as UserAgentPreferences
+            if (obj && typeof obj === "object") {
+          parsed = obj as UserAgentPreferences
+          // Legacy: the old single-PC account binding no longer exists
+          delete (parsed as Record<string, unknown>).boundPcBridge
+        }
           } catch {
             parsed = {}
           }
@@ -954,7 +947,11 @@ export class EngineDatabase {
     if (row?.preferences_json) {
       try {
         const obj = JSON.parse(row.preferences_json)
-        if (obj && typeof obj === "object") parsed = obj as UserAgentPreferences
+        if (obj && typeof obj === "object") {
+          parsed = obj as UserAgentPreferences
+          // Legacy: the old single-PC account binding no longer exists
+          delete (parsed as Record<string, unknown>).boundPcBridge
+        }
       } catch {
         parsed = {}
       }
@@ -1032,10 +1029,6 @@ export class EngineDatabase {
     if (patch.displayCurrency && ["USD", "EUR", "RUB", "CNY"].includes(patch.displayCurrency)) {
       next.displayCurrency = patch.displayCurrency
     }
-    // Always preserve server-managed boundPcBridge — never allow arbitrary user-pref patches to spoof it
-    if (prev.boundPcBridge !== undefined) {
-      next.boundPcBridge = prev.boundPcBridge
-    }
 
     await this.execute("UPDATE users SET preferences_json = ?, updated_at = ? WHERE id = ?", [
       JSON.stringify(next),
@@ -1044,62 +1037,6 @@ export class EngineDatabase {
     ])
     this.userPrefsCache.set(userId, next)
     return { ...next }
-  }
-
-  getUserBoundPcBridgeSync(userId: string): BoundPcBridgeInfo | null {
-    if (!userId) return null
-    const cached = this.userPrefsCache.get(userId)
-    const raw = cached?.boundPcBridge
-    if (!raw || typeof raw !== "object" || !raw.machineId) return null
-    return { ...raw }
-  }
-
-  async getUserBoundPcBridge(userId: string): Promise<BoundPcBridgeInfo | null> {
-    if (!userId) return null
-    const prefs = await this.getUserPreferences(userId)
-    const raw = prefs.boundPcBridge
-    if (!raw || typeof raw !== "object" || !raw.machineId) return null
-    return { ...raw }
-  }
-
-  setUserBoundPcBridgeSync(userId: string, bound: BoundPcBridgeInfo | null): Promise<BoundPcBridgeInfo | null> {
-    if (!userId) return Promise.resolve(null)
-    const prev = this.userPrefsCache.get(userId) || {}
-    const next: UserAgentPreferences = { ...prev }
-    if (bound) {
-      next.boundPcBridge = { ...bound }
-    } else {
-      delete next.boundPcBridge
-    }
-    this.userPrefsCache.set(userId, next)
-    return this.execute("UPDATE users SET preferences_json = ?, updated_at = ? WHERE id = ?", [
-      JSON.stringify(next),
-      new Date().toISOString(),
-      userId,
-    ])
-      .then(() => (bound ? { ...bound } : null))
-      .catch(() => (bound ? { ...bound } : null))
-  }
-
-  async setUserBoundPcBridge(
-    userId: string,
-    bound: BoundPcBridgeInfo | null
-  ): Promise<BoundPcBridgeInfo | null> {
-    if (!userId) return null
-    const prev = await this.getUserPreferences(userId)
-    const next: UserAgentPreferences = { ...prev }
-    if (bound) {
-      next.boundPcBridge = { ...bound }
-    } else {
-      delete next.boundPcBridge
-    }
-    this.userPrefsCache.set(userId, next)
-    await this.execute("UPDATE users SET preferences_json = ?, updated_at = ? WHERE id = ?", [
-      JSON.stringify(next),
-      new Date().toISOString(),
-      userId,
-    ])
-    return bound ? { ...bound } : null
   }
 
   async getEffectiveAgentSettings(userId: string): Promise<EffectiveAgentSettings> {

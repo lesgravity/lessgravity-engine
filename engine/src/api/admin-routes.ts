@@ -2644,7 +2644,7 @@ export function registerAdminAndManagementRoutes(
     const userId = req.auth!.userId
     const preferences = await database.getUserPreferences(userId)
     const effective = await database.getEffectiveAgentSettings(userId)
-    const { boundPcBridge: _ignored, ...publicPreferences } = preferences
+    const publicPreferences = preferences
     return { preferences: publicPreferences, effective }
   })
 
@@ -2653,7 +2653,7 @@ export function registerAdminAndManagementRoutes(
     const patch = (req.body || {}) as Partial<UserAgentPreferences>
     const preferences = await database.updateUserPreferences(userId, patch)
     const effective = await database.getEffectiveAgentSettings(userId)
-    const { boundPcBridge: _ignored, ...publicPreferences } = preferences
+    const publicPreferences = preferences
     bus.publish({
       type: "user.preferences.updated",
       userId,

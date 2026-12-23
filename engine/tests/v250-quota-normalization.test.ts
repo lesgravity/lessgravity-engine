@@ -30,7 +30,7 @@ test("quota: weekly-only sub-groups do not drag the 5h-based figure", () => {
   assert.equal(computeOverallQuotaPct([sonnet]), 0)
 })
 
-test("quota: normalization is idempotent, zeroes <=1% and caps per-model by weekly", () => {
+test("quota: normalization is idempotent, zeroes <=1% and keeps windows/models independent", () => {
   const q: AccountQuotaState = {
     overallRemainingPct: 100,
     resetAt: null,
@@ -40,7 +40,8 @@ test("quota: normalization is idempotent, zeroes <=1% and caps per-model by week
   } as AccountQuotaState
   const once = normalizeAccountQuotaState(q)
   assert.equal(once.overallRemainingPct, 30)
-  assert.equal(once.perModel?.["model-a"].remainingPct, 30)
+  assert.equal(once.perModel?.["model-a"].remainingPct, 100)
+  assert.equal(once.groups?.[0].windows.find((w) => w.id === "5h")?.remainingPct, 100)
   assert.equal(once.perModel?.["model-b"].remainingPct, 0)
   assert.deepEqual(normalizeAccountQuotaState(once), once)
 })

@@ -53,7 +53,9 @@ export function computeOverallQuotaPct(groups: QuotaGroup[] | undefined, fallbac
 /**
  * Idempotent normalization applied on every read/write of an account's quota:
  *  - remaining <= 1% becomes 0% (exhausted) for windows, per-model buckets, 5h and weekly figures;
- *  - each model bucket is capped by the weekly window of the group it belongs to;
+
+ *  Every window (5h, weekly, ...) stays an independent figure and is never altered by another window;
+ *  only the single account-level `overall` estimate combines the time limits:
  *  - overall = min(stored overall, 5h/weekly-combined estimate) so `weekly 0% + 5h 100%` => 0%.
  */
 export function normalizeAccountQuotaState(quota: AccountQuotaState): AccountQuotaState {
@@ -66,19 +68,6 @@ export function normalizeAccountQuotaState(quota: AccountQuotaState): AccountQuo
     const next: NonNullable<AccountQuotaState["perModel"]> = {}
     for (const [key, bucket] of Object.entries(perModel)) {
       next[key] = { ...bucket, remainingPct: normalizeRemainingPct(bucket.remainingPct) }
-    }
-    if (groups) {
-      for (const g of groups) {
-        const weekly = g.windows.find((w) => w.id === "weekly" && !w.unlimited)
-        if (!weekly || !Array.isArray(g.models)) continue
-        const cap = weekly.remainingPct
-        const wanted = new Set(g.models.map((m) => String(m).toLowerCase()))
-        for (const key of Object.keys(next)) {
-          if (wanted.has(key.toLowerCase()) && next[key].remainingPct > cap) {
-            next[key] = { ...next[key], remainingPct: cap }
-          }
-        }
-      }
     }
     perModel = next
   }
