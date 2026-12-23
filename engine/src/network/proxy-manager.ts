@@ -130,6 +130,10 @@ export interface RoutedFetchOptions {
   ownerUserId?: string | null
   excludeProxyIds?: string[]
   skipRecordOutcome?: boolean
+  /** Pre-resolved route reused on attempt 0 to eliminate redundant route resolution work. */
+  preResolvedRoute?: ResolvedRoute
+  /** Internal flag used when retrying without Content-Encoding: gzip if an upstream rejects gzip. */
+  skipAutoGzip?: boolean
   onProgress?: (info: RoutedFetchProgress) => void
 }
 
@@ -202,14 +206,15 @@ export function isPlaceholderSubscriptionNode(node: ParsedProxyUri): boolean {
   return false
 }
 
-function isModelGenerationUrl(rawUrl: string): boolean {
+export function isModelGenerationUrl(rawUrl: string): boolean {
   const lower = rawUrl.toLowerCase()
   return (
     lower.includes(":generatecontent") ||
     lower.includes(":streamgeneratecontent") ||
     lower.includes("/chat/completions") ||
     lower.includes("/v1/messages") ||
-    lower.includes("/v1/responses")
+    lower.includes("/v1/responses") ||
+    lower.includes("/responses")
   )
 }
 
@@ -358,9 +363,16 @@ const HTTP2_UPSTREAM_HOSTS = new Set([
   "generativelanguage.googleapis.com",
   "api.anthropic.com",
   "api.openai.com",
+  "chatgpt.com",
   "api.deepseek.com",
   "openrouter.ai",
   "api.githubcopilot.com",
+  "api.individual.githubcopilot.com",
+  "api.business.githubcopilot.com",
+  "zcode.z.ai",
+  "api.z.ai",
+  "api.x.ai",
+  "api.moonshot.ai",
 ])
 
 const GZIP_REQUEST_HOSTS = new Set([
@@ -370,6 +382,11 @@ const GZIP_REQUEST_HOSTS = new Set([
   "generativelanguage.googleapis.com",
   "api.anthropic.com",
   "api.openai.com",
+  "chatgpt.com",
+  "api.individual.githubcopilot.com",
+  "api.deepseek.com",
+  "openrouter.ai",
+  "api.x.ai",
 ])
 
 const H2_FORBIDDEN_REQ_HEADERS = new Set([
@@ -382,7 +399,7 @@ const H2_FORBIDDEN_REQ_HEADERS = new Set([
 ])
 
 const H2_POOL_IDLE_TTL_MS = 120_000
-const H2_POOL_PING_INTERVAL_MS = 25_000
+const H2_POOL_PING_INTERVAL_MS = 15_000
 const H2_POOL_MAX_SESSIONS = 24
 const PROXY_LIST_CACHE_TTL_MS = 5_000
 
@@ -415,6 +432,9 @@ export class ProxyManager {
   private readonly freeSocketCloseHooked = new WeakSet<net.Socket>()
   private readonly tunnelRouteCache = new Map<string, { route: ResolvedRoute; expiresAt: number }>()
   private readonly proxyExitIps = new Map<string, string>()
+  private readonly persistedExitIps = new Set<string>()
+  private readonly gzipRejectedHosts = new Set<string>()
+  private readonly smartDnsRecheckAt = new Map<string, number>()
   private readonly proxyRequiresCarrierSni = new Set<string>()
   /** Maps proxyId -> learned Smart-DNS bypass mode so follow-up turns succeed on Attempt 1 in ~1.5s! */
   private readonly proxyRequiresSmartDns = new Map<
@@ -624,11 +644,11 @@ export class ProxyManager {
   private getOrCreateProxyAgent(proxyUrl: string): http.Agent {
     let cached = this.agentCache.get(proxyUrl)
     if (!cached) {
-      const agentOpts = { keepAlive: true, keepAliveMsecs: 10_000, maxFreeSockets: 4 }
+      const agentOpts = { keepAlive: true, keepAliveMsecs: 15_000, maxFreeSockets: 4 }
       cached = proxyUrl.startsWith("socks")
         ? new SocksProxyAgent(proxyUrl, agentOpts)
         : new HttpsProxyAgent(proxyUrl, agentOpts)
-      // Evict idle free sockets after 25s using WeakMap timers (0 "timeout" listeners on TLSSocket!)
+      // Evict idle free sockets after 90s using WeakMap timers (0 "timeout" listeners on TLSSocket!)
       const agentRef = cached
       cached.on("free", (sock: net.Socket) => {
         this.clearFreeSocketTimer(sock)
@@ -645,7 +665,7 @@ export class ProxyManager {
               // ignore
             }
           }
-        }, 25_000)
+        }, 90_000)
         timer.unref?.()
         this.freeSocketTimers.set(sock, timer)
         if (!this.freeSocketCloseHooked.has(sock)) {
@@ -669,6 +689,34 @@ export class ProxyManager {
     const clean = String(ip || "").trim()
     if (!clean) return
     this.proxyExitIps.set(proxyId, clean)
+    const dedupeKey = `${proxyId}:${clean}`
+    if (this.persistedExitIps.has(dedupeKey)) return
+    this.persistedExitIps.add(dedupeKey)
+    if (this.persistedExitIps.size > 1024) {
+      const oldest = this.persistedExitIps.values().next().value
+      if (oldest) this.persistedExitIps.delete(oldest)
+    }
+    this.getProxyById(proxyId)
+      .then((proxy) => {
+        if (!proxy) return
+        const existingTag = proxy.verifiedDomains[PROXY_EXIT_META_KEY]?.blockedReason
+        if (existingTag === `ip:${clean}`) return
+        const nextVd = {
+          ...proxy.verifiedDomains,
+          [PROXY_EXIT_META_KEY]: {
+            ok: true,
+            statusCode: 200,
+            latencyMs: proxy.latencyMs || 0,
+            checkedAt: new Date().toISOString(),
+            blockedReason: `ip:${clean}`,
+            cooldownUntil: null,
+          },
+        }
+        return this.database
+          .execute("UPDATE proxies SET verified_domains_json = ? WHERE id = ?", [JSON.stringify(nextVd), proxyId])
+          .then(() => this.invalidateProxyCache())
+      })
+      .catch(() => {})
   }
 
   private getKnownExitIp(proxy: ProxyRecord): string | null {
@@ -3464,12 +3512,47 @@ export class ProxyManager {
 
     // Hydrate persisted Smart-DNS mode from DB across Engine restarts so Attempt #1 skips geo-400!
     if (!learnedMode) {
-      const persistedTag = route.proxy.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]?.blockedReason || ""
+      const provenEntry = route.proxy.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]
+      const persistedTag = provenEntry?.blockedReason || ""
       if (persistedTag === "smart_dns:auto") learnedMode = "proxy_smart"
       else if (persistedTag === "smart_dns:proxy_carrier") learnedMode = "proxy_carrier"
       else if (persistedTag === "smart_dns:direct") learnedMode = "direct_smart"
-      else if (persistedTag === "smart_dns:direct_carrier") learnedMode = "direct_carrier"
+      else if (provenEntry && persistedTag === "smart_dns:direct_carrier") learnedMode = "direct_carrier"
       if (learnedMode) this.proxyRequiresSmartDns.set(route.proxy.id, learnedMode)
+    }
+
+    // Periodically allow a background 1-hop re-check every 30 min for 2-hop `smart_dns:auto` relays
+    // so proxies whose upstream IP becomes direct-clean aren't permanently stuck on 2-hop Smart-DNS.
+    if (learnedMode === "proxy_smart" && isGoogleCloudCodeHost) {
+      const provenEntry = route.proxy.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]
+      const ageMs = provenEntry?.checkedAt ? Date.now() - Date.parse(provenEntry.checkedAt) : 0
+      const lastRecheck = this.smartDnsRecheckAt.get(route.proxy.id) || 0
+      if (ageMs > 30 * 60_000 && Date.now() - lastRecheck > 30 * 60_000) {
+        this.smartDnsRecheckAt.set(route.proxy.id, Date.now())
+        const recheckProxy = route.proxy
+        const recheckRoute: ResolvedRoute = { ...route, smartDnsIp: null, carrierSni: null }
+        this.executeSingleRoutedFetch(
+          `https://${GOOGLE_CLOUDCODE_HOST}/v1internal:loadCodeAssist`,
+          recheckRoute,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "application/json" },
+            body: "{}",
+            timeoutMs: 3_500,
+            skipRecordOutcome: true,
+          }
+        )
+          .then(async (probeRes) => {
+            const st = probeRes.response.status
+            const bodyTxt = await probeRes.response.text().catch(() => "")
+            const isGeo = st === 451 || ((st === 400 || st === 403) && GEO_BLOCK_SIGNATURES.some((sig) => bodyTxt.toLowerCase().includes(sig)))
+            if (st > 0 && st < 500 && !isGeo) {
+              this.proxyRequiresSmartDns.delete(recheckProxy.id)
+              await this.markProxyProven(recheckProxy.id, GOOGLE_CLOUDCODE_HOST, probeRes.latencyMs)
+            }
+          })
+          .catch(() => {})
+      }
     }
 
     // Never route stale persisted `direct_smart` / `direct_carrier` through a blocked local host ISP!
@@ -4061,18 +4144,26 @@ export class ProxyManager {
     const isGenerationCall = isModelGenerationUrl(url)
 
     if (mode === "specific") {
-      const route = await this.resolveRoute(url, {
-        preferredProxyMode: mode,
-        preferredProxyId: options.preferredProxyId,
-        stickyProxyId: options.stickyProxyId,
-        stickyCountry: options.stickyCountry,
-        strictCountry: options.strictCountry,
-        avoidProxyIds: options.avoidProxyIds,
-        blockedExitIps: options.blockedExitIps,
-        blockDirectForSameService: options.blockDirectForSameService,
-        ownerUserId: options.ownerUserId,
-        excludeProxyIds: options.excludeProxyIds,
-      })
+      const preRoute =
+        options.preResolvedRoute?.mode === "proxy" &&
+        options.preResolvedRoute.proxy?.id &&
+        options.preResolvedRoute.proxy.id === options.preferredProxyId
+          ? options.preResolvedRoute
+          : null
+      const route =
+        preRoute ||
+        (await this.resolveRoute(url, {
+          preferredProxyMode: mode,
+          preferredProxyId: options.preferredProxyId,
+          stickyProxyId: options.stickyProxyId,
+          stickyCountry: options.stickyCountry,
+          strictCountry: options.strictCountry,
+          avoidProxyIds: options.avoidProxyIds,
+          blockedExitIps: options.blockedExitIps,
+          blockDirectForSameService: options.blockDirectForSameService,
+          ownerUserId: options.ownerUserId,
+          excludeProxyIds: options.excludeProxyIds,
+        }))
       const specGuard = await this.buildSameServiceIpGuard(options)
       if (
         route.proxy &&
@@ -4508,20 +4599,31 @@ export class ProxyManager {
       if (attempt > 0 && !hasBudget()) break
       let route: ResolvedRoute
       try {
-        route = await this.resolveRoute(url, {
-          preferredProxyMode: mode,
-          preferredProxyId: options.preferredProxyId,
-          stickyProxyId: options.stickyProxyId,
-          stickyCountry: options.stickyCountry,
-          strictCountry: options.strictCountry,
-          avoidProxyIds: options.avoidProxyIds,
-          softAvoidProxyId: options.softAvoidProxyId,
-          blockedExitIps: Array.from(fetchIpGuard.blockedIps),
-          blockDirectForSameService: options.blockDirectForSameService,
-          allowCrossCountryFallback: allowCrossCountry,
-          ownerUserId: options.ownerUserId,
-          excludeProxyIds: Array.from(triedProxyIds),
-        })
+        const usablePreRoute =
+          attempt === 0 &&
+          options.preResolvedRoute?.mode === "proxy" &&
+          options.preResolvedRoute.proxy &&
+          !triedProxyIds.has(options.preResolvedRoute.proxy.id) &&
+          !fetchIpGuard.isBlocked(options.preResolvedRoute.proxy) &&
+          this.getEffectiveProxyUrl(options.preResolvedRoute.proxy)
+            ? options.preResolvedRoute
+            : null
+        route =
+          usablePreRoute ||
+          (await this.resolveRoute(url, {
+            preferredProxyMode: mode,
+            preferredProxyId: options.preferredProxyId,
+            stickyProxyId: options.stickyProxyId,
+            stickyCountry: options.stickyCountry,
+            strictCountry: options.strictCountry,
+            avoidProxyIds: options.avoidProxyIds,
+            softAvoidProxyId: options.softAvoidProxyId,
+            blockedExitIps: Array.from(fetchIpGuard.blockedIps),
+            blockDirectForSameService: options.blockDirectForSameService,
+            allowCrossCountryFallback: allowCrossCountry,
+            ownerUserId: options.ownerUserId,
+            excludeProxyIds: Array.from(triedProxyIds),
+          }))
       } catch (err) {
         ipIsolationError = err
         // NEVER abort Phase 2 (unchecked proxies) & Phase 3 (Smart-DNS / carrier-SNI) prematurely!
@@ -5238,8 +5340,8 @@ export class ProxyManager {
                 this.evictH2Entry(poolKey)
                 if (route.proxy) this.cutProxyTunnels(route.proxy)
                 benchSmartDnsOnStall()
-                reject(new RoutedTransportError("HTTP/2 tunnel stalled (no PING ACK within 4000ms)", route))
-              }, 4_000)
+                reject(new RoutedTransportError("HTTP/2 tunnel stalled (no PING ACK within 2500ms)", route))
+              }, 2_500)
               try {
                 session.ping((pingErr) => {
                   if (pingAckTimer) {
@@ -5291,7 +5393,7 @@ export class ProxyManager {
             }, delayMs)
           }
           if (timeoutMs > 8_000) {
-            scheduleH2LivenessPing(reused && idleBeforeReqMs > 8_000 ? 5_000 : 10_000)
+            scheduleH2LivenessPing(reused && idleBeforeReqMs > 10_000 ? 1_500 : 10_000)
           }
 
           // Upload-flush deadline: on healthy tunnels 378KB flushes in 200-650ms. If a choked proxy or
@@ -5643,6 +5745,37 @@ export class ProxyManager {
     return null
   }
 
+  private async maybeRetryWithoutGzip(
+    result: RoutedFetchResult,
+    url: string,
+    route: ResolvedRoute,
+    options: RoutedFetchOptions,
+    hostLower: string,
+    usedAutoGzip: boolean,
+    uncompressedBody?: Buffer
+  ): Promise<RoutedFetchResult> {
+    if (!usedAutoGzip || !uncompressedBody || options.signal?.aborted) return result
+    const st = result.response.status
+    if (st !== 415 && st !== 400 && st !== 501) return result
+    const errText = await result.response.text().catch(() => "")
+    if (st === 415 || /gzip|content-encoding|decompress|unsupported media|invalid json|parse/i.test(errText)) {
+      this.gzipRejectedHosts.add(hostLower)
+      return await this.executeSingleRoutedFetch(url, route, {
+        ...options,
+        body: uncompressedBody,
+        skipAutoGzip: true,
+      })
+    }
+    return {
+      ...result,
+      response: new Response(errText, {
+        status: st,
+        statusText: result.response.statusText,
+        headers: result.response.headers,
+      }),
+    }
+  }
+
   private async executeSingleRoutedFetch(
     url: string,
     route: ResolvedRoute,
@@ -5704,22 +5837,28 @@ export class ProxyManager {
     }
 
     // Optimize large upstream POST payloads (e.g. 400K-token chats):
-    // 1. Compress >=8KB request bodies with gzip on verified official AI hosts (Google Cloud Code/Gemini, Anthropic, OpenAI)
-    //    (cuts 1–4 MB JSON payloads 4x-6x smaller, preventing multi-minute upload stalls on slow links!).
+    // 1. Compress >=8KB request bodies with gzip (level 3) on verified AI hosts
+    //    (auto-learning `gzipRejectedHosts` + retrying uncompressed if an endpoint rejects gzip).
     // 2. Always send explicit `Content-Length` instead of HTTP/1.1 `Transfer-Encoding: chunked`.
     let wireBody: Buffer | undefined
+    let uncompressedBody: Buffer | undefined
+    let usedAutoGzip = false
     if (options.body !== undefined && options.body !== "") {
       wireBody = Buffer.isBuffer(options.body) ? options.body : Buffer.from(options.body, "utf8")
       const hasContentEncoding = Object.keys(requestHeaders).some((k) => k.toLowerCase() === "content-encoding")
       if (
+        !options.skipAutoGzip &&
         !hasContentEncoding &&
         wireBody.length >= 8_192 &&
-        GZIP_REQUEST_HOSTS.has(hostLower)
+        GZIP_REQUEST_HOSTS.has(hostLower) &&
+        !this.gzipRejectedHosts.has(hostLower)
       ) {
-        const compressed = gzipSync(wireBody, { level: 6 })
+        uncompressedBody = wireBody
+        const compressed = gzipSync(wireBody, { level: 3 })
         if (compressed.length < wireBody.length * 0.9) {
           wireBody = compressed
           requestHeaders["Content-Encoding"] = "gzip"
+          usedAutoGzip = true
         }
       }
       const existingClKey = Object.keys(requestHeaders).find((k) => k.toLowerCase() === "content-length")
@@ -5760,7 +5899,17 @@ export class ProxyManager {
           customLookup,
           started,
         })
-        if (h2Res) return h2Res
+        if (h2Res) {
+          return await this.maybeRetryWithoutGzip(
+            h2Res,
+            url,
+            route,
+            options,
+            hostLower,
+            usedAutoGzip,
+            uncompressedBody
+          )
+        }
       } catch (h2Err) {
         const msg = h2Err instanceof Error ? h2Err.message : String(h2Err)
         const isAborted = Boolean(options.signal?.aborted) || msg === "Request aborted"
@@ -5783,7 +5932,7 @@ export class ProxyManager {
       }
     }
 
-    return new Promise<RoutedFetchResult>((resolvePromise, reject) => {
+    const http1Res = await new Promise<RoutedFetchResult>((resolvePromise, reject) => {
       let settled = false
       let handshakeCompleted = false
       let attachedSocket: net.Socket | null = null
@@ -6016,6 +6165,15 @@ export class ProxyManager {
       if (wireBody && wireBody.length > 0) req.end(wireBody)
       else req.end()
     })
+    return await this.maybeRetryWithoutGzip(
+      http1Res,
+      url,
+      route,
+      options,
+      hostLower,
+      usedAutoGzip,
+      uncompressedBody
+    )
   }
 
   async probeProxyCanary(proxyId: string | null, canaryUrl: string): Promise<DomainVerification> {

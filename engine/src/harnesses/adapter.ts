@@ -2,6 +2,7 @@ import { spawn } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync } from "node:fs"
 import { delimiter, dirname, resolve } from "node:path"
 import { buildSanitizedSandboxEnv } from "../agent/sandbox-jail.js"
+import { resolveEffectiveContextWindow } from "../providers/pricing.js"
 import { DEFAULT_LESSGRAVITY_HARNESS_PLUGIN_REPO, getHarnessCatalogEntry } from "./catalog.js"
 import type { HarnessManager } from "./manager.js"
 import type { ExternalHarnessId, HarnessExecutionTarget } from "./types.js"
@@ -421,7 +422,7 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
     case "opencode": {
       const fullModelId = `lessgravity/${params.model}`
       const effectiveOpenCodePrompt =
-        params.systemPrompt && params.systemPrompt.trim()
+        !params.harnessSessionId && params.systemPrompt && params.systemPrompt.trim()
           ? `<lessgravity_instructions>\n${params.systemPrompt.trim()}\n</lessgravity_instructions>\n\n${params.prompt}`
           : params.prompt
       const args: string[] = [
@@ -439,6 +440,7 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
       }
       args.push("--", effectiveOpenCodePrompt)
 
+      const ocContextLimit = resolveEffectiveContextWindow(params.model)
       const configPayload: Record<string, unknown> = {
         model: fullModelId,
         small_model: fullModelId,
@@ -458,7 +460,7 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
                 reasoning: true,
                 attachment: true,
                 limit: {
-                  context: 200000,
+                  context: ocContextLimit,
                   output: 32768,
                 },
               },
@@ -543,7 +545,7 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
         args.push(...safeExtraArgs)
       }
       const effectiveGeminiPrompt =
-        params.systemPrompt && params.systemPrompt.trim()
+        !params.harnessSessionId && params.systemPrompt && params.systemPrompt.trim()
           ? `<lessgravity_instructions>\n${params.systemPrompt.trim()}\n</lessgravity_instructions>\n\n${params.prompt}`
           : params.prompt
       // Use `--prompt=<text>` when prompt starts with `-` so yargs never misinterprets it as a flag!
@@ -827,10 +829,12 @@ function parseClaudeCodeLine(obj: Record<string, unknown>): HarnessParsedEvent[]
     }
 
     const usage = asRecord(message.usage)
-    const inTok = Number(usage.input_tokens || 0)
+    const baseIn = Number(usage.input_tokens || 0)
+    const cacheRead = Number(usage.cache_read_input_tokens || 0)
+    const cacheCreate = Number(usage.cache_creation_input_tokens || 0)
+    const inTok = baseIn + cacheRead + cacheCreate
     const outTok = Number(usage.output_tokens || 0)
-    const cachedTok =
-      Number(usage.cache_read_input_tokens || 0) + Number(usage.cache_creation_input_tokens || 0)
+    const cachedTok = cacheRead
     if (inTok > 0 || outTok > 0 || cachedTok > 0) {
       events.push({
         type: "usage",
@@ -869,10 +873,12 @@ function parseClaudeCodeLine(obj: Record<string, unknown>): HarnessParsedEvent[]
 
   if (type === "result") {
     const usage = asRecord(obj.usage)
-    const inTok = Number(usage.input_tokens || 0)
+    const baseIn = Number(usage.input_tokens || 0)
+    const cacheRead = Number(usage.cache_read_input_tokens || 0)
+    const cacheCreate = Number(usage.cache_creation_input_tokens || 0)
+    const inTok = baseIn + cacheRead + cacheCreate
     const outTok = Number(usage.output_tokens || 0)
-    const cachedTok =
-      Number(usage.cache_read_input_tokens || 0) + Number(usage.cache_creation_input_tokens || 0)
+    const cachedTok = cacheRead
     if (inTok > 0 || outTok > 0 || cachedTok > 0) {
       events.push({
         type: "usage",
@@ -1262,11 +1268,21 @@ function parseGeminiCliLine(obj: Record<string, unknown>): HarnessParsedEvent[] 
     const id = asNonEmptyString(obj.tool_id || obj.id)
     const name = asNonEmptyString(obj.tool_name || obj.name)
     const isErr = obj.status === "error" || Boolean(obj.error)
+    const resolvedResult =
+      obj.error !== undefined
+        ? obj.error
+        : obj.output !== undefined && obj.output !== ""
+          ? obj.output
+          : obj.result !== undefined && obj.result !== ""
+            ? obj.result
+            : obj.resultDisplay !== undefined
+              ? obj.resultDisplay
+              : obj.response
     events.push({
       type: "tool_result",
       id,
       name,
-      result: obj.error !== undefined ? obj.error : obj.output !== undefined ? obj.output : obj.result,
+      result: resolvedResult,
       isError: isErr,
     })
     return events

@@ -1,6 +1,6 @@
 import type { EngineDatabase } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
-import { RoutedTransportError, type ProxyManager } from "../network/proxy-manager.js"
+import { RoutedTransportError, type ProxyManager, type ResolvedRoute } from "../network/proxy-manager.js"
 import type { AuthContext } from "../security/auth.js"
 import { generateId } from "../security/crypto.js"
 import type { AccountManager } from "./accounts.js"
@@ -206,6 +206,46 @@ export class GatewayRouter {
   private pluginRuntime: import("../plugins/runtime-host.js").PluginRuntimeHost | null = null
   /** Session-level KV prompt cache affinity: keeps multi-step sessions on the same healthy account to maintain 95%+ KV cache hits! */
   private readonly sessionAccountAffinity = new Map<string, { accountId: string; ts: number }>()
+  /** EWMA TTFT latency per account/model so `lowest_latency` routes cleanly to the fastest healthy upstream. */
+  private readonly accountEwmaTtftMs = new Map<string, number>()
+  private readonly lastProvenPinAt = new Map<string, number>()
+  private readonly unifiedCatalogCache = new Map<string, { at: number; items: UnifiedModelEntry[] }>()
+  private static readonly UNIFIED_CATALOG_TTL_MS = 5_000
+
+  private recordAccountLatency(accountId: string, resolvedModel: string, latencyMs: number): void {
+    if (!Number.isFinite(latencyMs) || latencyMs <= 0) return
+    const updateKey = (k: string) => {
+      const prev = this.accountEwmaTtftMs.get(k)
+      this.accountEwmaTtftMs.set(k, prev === undefined ? latencyMs : Math.round(prev * 0.7 + latencyMs * 0.3))
+    }
+    updateKey(`${accountId}::${resolvedModel}`)
+    updateKey(accountId)
+  }
+
+  private getCandidateLatencyMs(account: AccountRecord, resolvedModel: string): number {
+    return (
+      this.accountEwmaTtftMs.get(`${account.id}::${resolvedModel}`) ??
+      this.accountEwmaTtftMs.get(account.id) ??
+      2_500
+    )
+  }
+
+  private async maybePinStickyProxy(
+    account: AccountRecord,
+    proxy: import("../network/proxy-manager.js").ProxyRecord,
+    startedAtMs: number
+  ): Promise<void> {
+    const key = `${account.id}:${proxy.id}`
+    const lastPin = this.lastProvenPinAt.get(key) || 0
+    if (account.quota.stickyProxyId === proxy.id && Date.now() - lastPin < 10 * 60_000) {
+      return
+    }
+    this.lastProvenPinAt.set(key, Date.now())
+    await this.accounts.pinStickyProxy(account.id, proxy, {
+      provenByModel: true,
+      startedAtMs,
+    })
+  }
 
   private rememberSessionAccountAffinity(sessionId: string | undefined, modelId: string, accountId: string): void {
     if (!sessionId || !accountId) return
@@ -249,7 +289,13 @@ export class GatewayRouter {
     private readonly oauth: OAuthManager,
     private readonly proxies: ProxyManager,
     private readonly bus: EventBus
-  ) {}
+  ) {
+    this.bus?.subscribe?.((ev) => {
+      if (ev.type === "account.updated" || ev.type === "routes.updated" || ev.type === "settings.updated") {
+        this.unifiedCatalogCache.clear()
+      }
+    })
+  }
 
   setPluginRuntime(host: import("../plugins/runtime-host.js").PluginRuntimeHost): void {
     this.pluginRuntime = host
@@ -423,6 +469,11 @@ export class GatewayRouter {
    * collapsed into a single model entry with `availableEfforts` and `effortVariants`.
    */
   async getUnifiedModelCatalog(auth: AuthContext): Promise<UnifiedModelEntry[]> {
+    const cacheKey = `${auth.userId}:${auth.role}:${auth.quotas.canUseSharedAccounts ? 1 : 0}:${(auth.quotas.allowedProviders || []).join(",")}:${(auth.quotas.allowedModels || []).join(",")}`
+    const cached = this.unifiedCatalogCache.get(cacheKey)
+    if (cached && Date.now() - cached.at < GatewayRouter.UNIFIED_CATALOG_TTL_MS) {
+      return cached.items
+    }
     const visibleAccounts = (await this.accounts.listVisibleAccounts(auth)).filter((a) => a.enabled)
     const now = Date.now()
     const byBaseModel = new Map<
@@ -843,11 +894,13 @@ export class GatewayRouter {
     }
     entries.push(...mergedByDisplay.values())
 
-    return entries.sort((a, b) => {
+    const sorted = entries.sort((a, b) => {
       if (a.family === "router" && b.family !== "router") return -1
       if (b.family === "router" && a.family !== "router") return 1
       return b.avgQuotaPct - a.avgQuotaPct || a.id.localeCompare(b.id)
     })
+    this.unifiedCatalogCache.set(cacheKey, { at: Date.now(), items: sorted })
+    return sorted
   }
 
   async findMatchingRoute(auth: AuthContext, requestedModel: string): Promise<ModelRouteRule | null> {
@@ -1125,6 +1178,17 @@ export class GatewayRouter {
             allCandidates.splice(0, allCandidates.length, ...head, ...tail)
           }
         }
+      } else if (strategy === "lowest_latency") {
+        allCandidates.sort((a, b) => {
+          const aExhausted = a.quotaPct <= 0 ? 1 : 0
+          const bExhausted = b.quotaPct <= 0 ? 1 : 0
+          if (aExhausted !== bExhausted) return aExhausted - bExhausted
+          if (a.modelIdx !== b.modelIdx) return a.modelIdx - b.modelIdx
+          const aLat = this.getCandidateLatencyMs(a.account, a.resolvedModel)
+          const bLat = this.getCandidateLatencyMs(b.account, b.resolvedModel)
+          if (aLat !== bLat) return aLat - bLat
+          return b.quotaPct - a.quotaPct || b.account.priority - a.account.priority
+        })
       } else {
         // Strict profile fallback order (tiered_priority / default), skipping known 0%-exhausted models first
         allCandidates.sort((a, b) => {
@@ -1607,6 +1671,7 @@ export class GatewayRouter {
           const avoidProxyIds = ipConstraints.usedProxyIds
           const blockedExitIps = ipConstraints.blockedExitIps
           const blockDirectForSameService = ipConstraints.directUsed
+          const preResolvedRouteHolder: { route?: ResolvedRoute } = {}
           const { response, route, rateLimit } = await invokeUpstreamChat({
             account,
             request: req,
@@ -1616,6 +1681,7 @@ export class GatewayRouter {
             blockedExitIps,
             blockDirectForSameService,
             excludeProxyIds,
+            preResolvedRouteHolder,
             signal,
             transformBuiltRequest: this.pluginRuntime
               ? async (built) => {
@@ -1651,6 +1717,7 @@ export class GatewayRouter {
                               excludeProxyIds,
                             })
                             .catch(() => null)
+                    if (preRoute) preResolvedRouteHolder.route = preRoute
                     proxyUrl = preRoute?.effectiveProxyUrl || null
                   }
                   return await this.pluginRuntime!.runProviderBeforeRequest({
@@ -1682,12 +1749,8 @@ export class GatewayRouter {
           ) {
             throw new EmptyUpstreamResponseError(response.finishReason, response.usage.inputTokens, route)
           }
-          if (route.proxy) {
-            await this.accounts.pinStickyProxy(account.id, route.proxy, {
-              provenByModel: true,
-              startedAtMs: started,
-            })
-          }
+          const reqLatencyMs = Date.now() - started
+          this.recordAccountLatency(account.id, resolvedModel, reqLatencyMs)
           this.rememberSessionAccountAffinity(req.sessionId, resolvedModel, account.id)
           response.retries = retries
           const totalTokens = response.usage.inputTokens + response.usage.outputTokens
@@ -1712,37 +1775,41 @@ export class GatewayRouter {
           auth.onRequestCompleted?.({
             ...routeTelemetry,
             usage: response.usage,
+            latencyMs: reqLatencyMs,
             costUsd: reqCost.costUsd,
             costNative: reqCost.costNative,
             costCurrency: reqCost.costCurrency,
             costSource: reqCost.costSource,
             billingMode: isSubscriptionBilling(account.provider, { authType: account.authType }) ? "subscription" : "per_token",
           })
-          await this.accounts.recordUsage(
-            account.id,
-            totalTokens,
-            resolvedModel,
-            reqCost.costUsd,
-            rateLimit,
-            reqCost.costNative,
-            reqCost.costCurrency
-          )
-          await this.logRequest({
-            userId: auth.userId,
-            apiKeyId: auth.apiKeyId,
-            protocol,
-            requestedModel: req.model,
-            resolvedModel,
-            provider: account.provider,
-            accountId: account.id,
-            accountLabel: account.label,
-            proxyId: response.proxyId,
-            proxyName: response.proxyName,
-            statusCode: 200,
-            latencyMs: Date.now() - started,
-            usage: response.usage,
-            retries,
-          })
+          await Promise.allSettled([
+            route.proxy ? this.maybePinStickyProxy(account, route.proxy, started) : Promise.resolve(),
+            this.accounts.recordUsage(
+              account.id,
+              totalTokens,
+              resolvedModel,
+              reqCost.costUsd,
+              rateLimit,
+              reqCost.costNative,
+              reqCost.costCurrency
+            ),
+            this.logRequest({
+              userId: auth.userId,
+              apiKeyId: auth.apiKeyId,
+              protocol,
+              requestedModel: req.model,
+              resolvedModel,
+              provider: account.provider,
+              accountId: account.id,
+              accountLabel: account.label,
+              proxyId: response.proxyId,
+              proxyName: response.proxyName,
+              statusCode: 200,
+              latencyMs: reqLatencyMs,
+              usage: response.usage,
+              retries,
+            }),
+          ])
           return response
         } catch (err) {
           lastError = err instanceof Error ? err : new Error(String(err))
@@ -1927,6 +1994,7 @@ export class GatewayRouter {
           const avoidProxyIds = ipConstraints.usedProxyIds
           const blockedExitIps = ipConstraints.blockedExitIps
           const blockDirectForSameService = ipConstraints.directUsed
+          const preResolvedRouteHolder: { route?: ResolvedRoute } = {}
           const gen = streamUpstreamChat({
             account,
             request: req,
@@ -1936,6 +2004,7 @@ export class GatewayRouter {
             blockedExitIps,
             blockDirectForSameService,
             excludeProxyIds,
+            preResolvedRouteHolder,
             signal,
             transformBuiltRequest: this.pluginRuntime
               ? async (built) => {
@@ -1971,6 +2040,7 @@ export class GatewayRouter {
                               excludeProxyIds,
                             })
                             .catch(() => null)
+                    if (preRoute) preResolvedRouteHolder.route = preRoute
                     proxyUrl = preRoute?.effectiveProxyUrl || null
                   }
                   return await this.pluginRuntime!.runProviderBeforeRequest({
@@ -2126,12 +2196,8 @@ export class GatewayRouter {
             yield pendingDone
             pendingDone = null
           }
-          if (routeRef?.proxy) {
-            await this.accounts.pinStickyProxy(account.id, routeRef.proxy, {
-              provenByModel: true,
-              startedAtMs: attemptStarted,
-            })
-          }
+          const ttftMs = firstTokenLatencyMs ?? (Date.now() - attemptStarted)
+          this.recordAccountLatency(account.id, resolvedModel, ttftMs)
           this.rememberSessionAccountAffinity(req.sessionId, resolvedModel, account.id)
 
           const streamCost = pricingRegistry.resolveRequestCost({
@@ -2150,39 +2216,44 @@ export class GatewayRouter {
             proxyName: proxyName || "direct",
             isTinyProbe,
             usage,
+            latencyMs: Date.now() - attemptStarted,
             costUsd: streamCost.costUsd,
             costNative: streamCost.costNative,
             costCurrency: streamCost.costCurrency,
             costSource: streamCost.costSource,
             billingMode: isSubscriptionBilling(account.provider, { authType: account.authType }) ? "subscription" : "per_token",
           })
-          await this.accounts.recordUsage(
-            account.id,
-            usage.inputTokens + usage.outputTokens,
-            resolvedModel,
-            streamCost.costUsd,
-            rateLimit,
-            streamCost.costNative,
-            streamCost.costCurrency
-          )
-          // Record TTFT (time-to-first-token) for streaming requests instead of total stream duration
-          // so latency/ping metrics measure actual API response time rather than 20-60s generation length.
-          await this.logRequest({
-            userId: auth.userId,
-            apiKeyId: auth.apiKeyId,
-            protocol,
-            requestedModel: req.model,
-            resolvedModel,
-            provider: account.provider,
-            accountId: account.id,
-            accountLabel: account.label,
-            proxyId,
-            proxyName,
-            statusCode: 200,
-            latencyMs: firstTokenLatencyMs ?? (Date.now() - attemptStarted),
-            usage,
-            retries,
-          })
+          // Record sticky pin, usage accounting, and TTFT telemetry concurrently so post-done overhead is 1 parallel batch.
+          await Promise.allSettled([
+            routeRef?.proxy
+              ? this.maybePinStickyProxy(account, routeRef.proxy, attemptStarted)
+              : Promise.resolve(),
+            this.accounts.recordUsage(
+              account.id,
+              usage.inputTokens + usage.outputTokens,
+              resolvedModel,
+              streamCost.costUsd,
+              rateLimit,
+              streamCost.costNative,
+              streamCost.costCurrency
+            ),
+            this.logRequest({
+              userId: auth.userId,
+              apiKeyId: auth.apiKeyId,
+              protocol,
+              requestedModel: req.model,
+              resolvedModel,
+              provider: account.provider,
+              accountId: account.id,
+              accountLabel: account.label,
+              proxyId,
+              proxyName,
+              statusCode: 200,
+              latencyMs: ttftMs,
+              usage,
+              retries,
+            }),
+          ])
           return
         } catch (err) {
           lastError = err instanceof Error ? err : new Error(String(err))

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import type { ProxyManager, ResolvedRoute } from "../network/proxy-manager.js"
 import { generateId } from "../security/crypto.js"
 import {
@@ -1069,6 +1070,9 @@ export function buildOpenAIBody(
   if (provider === "custom_openai" && isLocalOrLanUrl(baseUrl)) {
     body.cache_prompt = true
   }
+  if (provider === "openai" && typeof req.sessionId === "string" && req.sessionId.trim()) {
+    body.prompt_cache_key = req.sessionId.trim().slice(0, 64)
+  }
 
   // OpenAI o1/o3/o4 reasoning models reject non-default temperature/top_p and require max_completion_tokens
   const isStrictOSeries = /(?:^|\/)(?:o1|o3|o4)/i.test(lowerModel)
@@ -1762,7 +1766,8 @@ export function sanitizeSystemInstructionForCloudCode(raw: string): string {
  */
 export function buildOpenAIResponsesBody(
   req: CanonicalChatRequest,
-  upstreamModel: string
+  upstreamModel: string,
+  promptCacheKey?: string
 ): Record<string, unknown> {
   const normId = createToolIdNormalizer(64)
   const knownCallIds = new Set<string>()
@@ -1860,12 +1865,17 @@ export function buildOpenAIResponsesBody(
   }
 
   const instructions = instructionParts.join("\n\n").trim() || "You are a helpful assistant."
+  const rawCacheKey =
+    (typeof promptCacheKey === "string" && promptCacheKey.trim()) ||
+    (typeof req.sessionId === "string" && req.sessionId.trim()) ||
+    `lg_${createHash("sha256").update(`${upstreamModel}:${instructions}`).digest("hex").slice(0, 24)}`
   const body: Record<string, unknown> = {
     model: upstreamModel,
     instructions,
     input,
     store: false,
     stream: true,
+    prompt_cache_key: rawCacheKey.slice(0, 64),
   }
 
   const isTinyMaxTokens = req.maxTokens !== undefined && req.maxTokens <= 64
@@ -1875,7 +1885,7 @@ export function buildOpenAIResponsesBody(
   if (req.reasoningEffort && !isTinyMaxTokens) {
     const mappedEffort = req.reasoningEffort === "minimal" ? "low" : req.reasoningEffort
     body.reasoning = { effort: mappedEffort, summary: "auto" }
-  } else if (!isTinyMaxTokens) {
+  } else if (!isTinyMaxTokens && req.thinkingMode !== "disabled") {
     body.reasoning = { summary: "auto" }
   }
 
@@ -1981,6 +1991,18 @@ export function buildUpstreamRequest(
       addBeta("oauth-2025-04-20")
       if (modelSupportsThinking && !isTinyMaxTokens && req.thinkingMode !== "disabled") {
         addBeta("interleaved-thinking-2025-05-14")
+      }
+    }
+
+    if (
+      !isNonAnthropicRelay &&
+      !isTinyMaxTokens &&
+      (account.provider === "anthropic" || account.provider === "claude")
+    ) {
+      addBeta("extended-cache-ttl-2025-04-11")
+      addBeta("fine-grained-tool-streaming-2025-05-14")
+      if (req.tools && req.tools.length > 0) {
+        addBeta("token-efficient-tools-2025-02-19")
       }
     }
 
@@ -2138,15 +2160,20 @@ export function buildUpstreamRequest(
     const token = account.credentials.accessToken || account.credentials.apiKey || ""
     if (token) headers.Authorization = `Bearer ${token}`
     if (account.credentials.accountId) headers["ChatGPT-Account-Id"] = account.credentials.accountId
+    const rawRespKey =
+      (typeof req.sessionId === "string" && req.sessionId.trim()) ||
+      `lg_${createHash("sha256").update(`${account.id}:${upstreamModel}`).digest("hex").slice(0, 24)}`
+    const promptCacheKey = rawRespKey.slice(0, 64)
     headers["User-Agent"] = "codex-cli/99.0.0"
     headers.originator = "codex_cli_rs"
+    headers.session_id = promptCacheKey
     headers.Accept = "text/event-stream"
     headers["Accept-Encoding"] = "identity"
     const url = baseUrl.endsWith("/responses") ? baseUrl : `${baseUrl}/responses`
     return {
       url,
       headers,
-      body: JSON.stringify(buildOpenAIResponsesBody(req, upstreamModel)),
+      body: JSON.stringify(buildOpenAIResponsesBody(req, upstreamModel, promptCacheKey)),
       family,
     }
   }
@@ -2211,6 +2238,8 @@ interface UpstreamChatCallParams {
   blockedExitIps?: string[]
   blockDirectForSameService?: boolean
   excludeProxyIds?: string[]
+  preResolvedRoute?: ResolvedRoute
+  preResolvedRouteHolder?: { route?: ResolvedRoute }
   signal?: AbortSignal
   onRouteProgress?: (info: { phase: string; message: string; proxyName?: string; attempt: number; total?: number }) => void
   transformBuiltRequest?: (built: {
@@ -2272,6 +2301,7 @@ async function prepareAndFetchUpstream(
       blockDirectForSameService: directLoopback ? false : params.blockDirectForSameService,
       ownerUserId: params.account.ownerUserId,
       excludeProxyIds: directLoopback ? [] : params.excludeProxyIds,
+      preResolvedRoute: directLoopback ? undefined : (params.preResolvedRoute ?? params.preResolvedRouteHolder?.route),
       onProgress: params.onRouteProgress,
     })
   } catch (err) {

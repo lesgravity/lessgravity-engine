@@ -906,7 +906,7 @@ function hasEscapingParentTraversal(cmd: string, currentSubdirDepth: number): bo
 export function validateSandboxCommand(
   command: string,
   workspaceDir: string,
-  opts?: { currentSubdirDepth?: number }
+  opts?: { currentSubdirDepth?: number; insideBwrap?: boolean }
 ): { allowed: boolean; reason?: string } {
   const cmd = String(command || "")
   if (!cmd.trim()) return { allowed: true }
@@ -949,6 +949,22 @@ export function validateSandboxCommand(
       continue
     }
     if (SAFE_SYSTEM_PATH_PREFIXES.some((p) => pathToken === p || pathToken.startsWith(p))) {
+      continue
+    }
+    if (
+      opts?.insideBwrap &&
+      (pathToken === "/tmp" || pathToken.startsWith("/tmp/")) &&
+      !/^\/tmp\/host(?:\/|$)/i.test(pathToken)
+    ) {
+      // Inside Linux bubblewrap mountns `--tmpfs /tmp`, `/tmp` is private & ephemeral to the sandbox container,
+      // but `cd /tmp` must still stay blocked so working-dir jail invariants hold uniformly.
+      if (/(?:^|[\s;&|(])(?:cd|pushd)\s+(?:["']\/tmp(?:\/["']|["'])|\/tmp(?:\s|$|[;&|)]))/i.test(strippedUrls)) {
+        return {
+          allowed: false,
+          reason:
+            "Sandbox isolation blocked changing directory to '/tmp' outside sandbox workspace.",
+        }
+      }
       continue
     }
     // Block unknown host filesystem paths such as `/Users/...`, `/Applications/...`, `/home/...`, `/var/...`, `/tmp/host...`, `/etc/...`
@@ -1126,9 +1142,13 @@ export function buildSandboxCommandPlan(
   const workspaceReal = realpathSync(workspaceDir)
   const strict = opts?.strictIsolation !== false
   const extraEnv = opts?.extraEnv
+  const uidGid = strict ? prepareWorkspaceJailPermissions(workspaceReal) : null
+  const probe = strict ? probeBubblewrap() : null
 
   if (strict) {
-    const check = validateSandboxCommand(command, workspaceReal)
+    const check = validateSandboxCommand(command, workspaceReal, {
+      insideBwrap: Boolean(probe?.available),
+    })
     if (!check.allowed) {
       throw new Error(check.reason || "Command blocked by sandbox isolation")
     }
@@ -1144,9 +1164,6 @@ export function buildSandboxCommandPlan(
       visibleWorkspaceDir: workspaceReal,
     }
   }
-
-  const uidGid = strict ? prepareWorkspaceJailPermissions(workspaceReal) : null
-  const probe = strict ? probeBubblewrap() : null
 
   if (strict && probe?.available) {
     const bwrapArgs = [

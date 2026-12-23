@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type ChildProcess } from "node:child_process"
+import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process"
 import { existsSync, mkdirSync, realpathSync } from "node:fs"
 import { resolve } from "node:path"
 import type { EngineDatabase } from "../db/database.js"
@@ -146,7 +146,7 @@ export class TerminalManager {
       }
       return true
     })
-    return list.find((t) => t.status === "idle") || list[0] || null
+    return list.find((t) => t.status === "idle") || null
   }
 
   listForSession(sessionId: string): TerminalInfo[] {
@@ -779,6 +779,7 @@ export class TerminalManager {
       const currentDepth = computeSandboxSubdirDepth(sb.visibleRoot, sb.info.cwd)
       const check = validateSandboxCommand(params.command, sb.workspaceReal, {
         currentSubdirDepth: currentDepth,
+        insideBwrap: sb.visibleRoot === "/workspace",
       })
       if (!check.allowed) {
         const reason = check.reason || "Command blocked by sandbox isolation"
@@ -1163,6 +1164,7 @@ export class TerminalManager {
         const currentDepth = computeSandboxSubdirDepth(sb.visibleRoot, sb.info.cwd)
         const check = validateSandboxCommand(params.input, sb.workspaceReal, {
           currentSubdirDepth: currentDepth,
+          insideBwrap: sb.visibleRoot === "/workspace",
         })
         if (!check.allowed) {
           throw new Error(check.reason || "Input blocked by sandbox isolation")
@@ -1242,12 +1244,17 @@ export class TerminalManager {
     if (!child) return
     try {
       if (process.platform !== "win32" && typeof child.pid === "number") {
-        // Prefer interrupting child processes of the shell so the persistent bash itself stays alive
-        // even without a PTY; fall back to process group SIGINT if pkill is unavailable or found none.
-        const res = spawnSync("pkill", ["-INT", "-P", String(child.pid)], { stdio: "ignore", timeout: 1000 })
-        if (res.status !== 0) {
-          process.kill(-child.pid, "SIGINT")
-        }
+        const pid = child.pid
+        // Non-blocking child-tree interrupt so busy event loops never stall on pkill
+        execFile("pkill", ["-INT", "-P", String(pid)], { timeout: 1000 }, (err) => {
+          if (err) {
+            try {
+              process.kill(-pid, "SIGINT")
+            } catch {
+              // ignore
+            }
+          }
+        })
       } else {
         child.kill("SIGINT")
       }

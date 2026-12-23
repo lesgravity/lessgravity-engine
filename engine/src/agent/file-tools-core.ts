@@ -1,5 +1,6 @@
 import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs"
 import { extname } from "node:path"
+import { StringDecoder } from "node:string_decoder"
 
 export const MAX_SMART_READ_BYTES = 64 * 1024 * 1024 // 64 MB streaming support!
 const DIRECT_READ_THRESHOLD_BYTES = 4 * 1024 * 1024 // <= 4 MB read directly, > 4 MB stream in chunks
@@ -178,6 +179,7 @@ function streamLinesSync(
   const CHUNK_SIZE = 256 * 1024
   const fd = openSync(fullPath, "r")
   const buf = Buffer.allocUnsafe(CHUNK_SIZE)
+  const decoder = new StringDecoder("utf8")
   let offset = 0
   let carry = ""
   let lineNo = 0
@@ -190,7 +192,8 @@ function streamLinesSync(
       if (bytesRead <= 0) break
       offset += bytesRead
 
-      const text = carry + buf.toString("utf8", 0, bytesRead)
+      const decoded = decoder.write(buf.subarray(0, bytesRead))
+      const text = carry + decoded
       let start = 0
       while (true) {
         const nl = text.indexOf("\n", start)
@@ -216,6 +219,9 @@ function streamLinesSync(
         }
         carry = ""
       }
+    }
+    if (!stopped) {
+      carry += decoder.end()
     }
     if (!stopped && (carry.length > 0 || lineNo === 0)) {
       let last = carry
@@ -345,7 +351,7 @@ export function smartReadFileOnDisk(
   }
 
   const numbered = opts?.numbered !== false
-  const maxChars = Math.max(2_000, Math.min(36_000, Number(opts?.maxChars || 20_000)))
+  const maxChars = Math.max(2_000, Math.min(36_000, Number(opts?.maxChars || 24_000)))
   const maxLineChars = Math.max(80, Math.min(4_000, Number(opts?.maxLineChars || (opts?.colStart !== undefined ? 2_000 : 500))))
   const pattern = typeof opts?.pattern === "string" ? opts.pattern.trim() : ""
 
@@ -604,11 +610,11 @@ export function smartReadFileOnDisk(
   const isHead = typeof opts?.headLines === "number" && opts.headLines > 0
   const startLine = isHead ? 1 : Math.max(1, Math.floor(Number(opts?.startLine || 1)))
   const requestedEnd = isHead
-    ? Math.max(1, Math.min(400, Math.floor(opts!.headLines!)))
+    ? Math.max(1, Math.min(1500, Math.floor(opts!.headLines!)))
     : opts?.endLine !== undefined
       ? Math.max(startLine, Math.floor(Number(opts.endLine)))
-      : startLine + 219
-  const cappedEnd = Math.min(requestedEnd, startLine + 499)
+      : startLine + 599
+  const cappedEnd = Math.min(requestedEnd, startLine + 1499)
 
   if (st.size > DIRECT_READ_THRESHOLD_BYTES) {
     const outLines: string[] = []
@@ -1116,7 +1122,10 @@ export function applyFlexibleTextEdit(
         `Ambiguous regex in ${relPath}: matched ${matches.length} occurrences. Narrow the pattern or pass replace_all: true.`
       )
     }
-    const updatedNorm = normSource.replace(re, normNew)
+    const usesCaptureBackref = /\$[1-9]/.test(normNew) && /\((?!\?)/.test(oldText)
+    const updatedNorm = usesCaptureBackref
+      ? normSource.replace(re, normNew)
+      : normSource.replace(re, () => normNew)
     return {
       updated: hasCrlf ? updatedNorm.replace(/\n/g, "\r\n") : updatedNorm,
       replaced: opts.replaceAll ? matches.length : 1,
@@ -1173,8 +1182,10 @@ export function applyFlexibleTextEdit(
     })
   }
 
-  if (oldLines.length >= 2) {
-    const trimmedOld = oldLines.map((l) => l.trim())
+  const trimmedOld = oldLines.map((l) => l.trim())
+  const allowTrimmed =
+    oldLines.length >= 2 || (oldLines.length === 1 && trimmedOld[0].length >= 6)
+  if (allowTrimmed) {
     const matches: number[] = []
     for (let i = 0; i <= srcLines.length - oldLines.length; i++) {
       let ok = true
@@ -1356,9 +1367,35 @@ export function applyPatchHunksToText(
       current = current ? `${current}${current.endsWith("\n") ? "" : eol}${addText}` : addText
       continue
     }
+    const oldSnippet = hunk.oldLines.join("\n")
+    const newSnippet = hunk.newLines.join("\n")
+    const cleanHeader = (hunk.header || "").trim()
+    if (cleanHeader && !cleanHeader.startsWith("-")) {
+      const eol = current.includes("\r\n") ? "\r\n" : "\n"
+      const lines = current.replace(/\r\n/g, "\n").split("\n")
+      const headerMatches: number[] = []
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].includes(cleanHeader)) headerMatches.push(i)
+      }
+      if (headerMatches.length === 1) {
+        const anchorLine = headerMatches[0]
+        const prefix = lines.slice(0, anchorLine).join(eol)
+        const scoped = lines.slice(anchorLine).join(eol)
+        try {
+          const res = applyFlexibleTextEdit(scoped, relPath, {
+            oldText: oldSnippet,
+            newText: newSnippet,
+          })
+          current = prefix ? `${prefix}${eol}${res.updated}` : res.updated
+          continue
+        } catch {
+          // Fall back to whole-file match below
+        }
+      }
+    }
     const res = applyFlexibleTextEdit(current, relPath, {
-      oldText: hunk.oldLines.join("\n"),
-      newText: hunk.newLines.join("\n"),
+      oldText: oldSnippet,
+      newText: newSnippet,
     })
     current = res.updated
   }

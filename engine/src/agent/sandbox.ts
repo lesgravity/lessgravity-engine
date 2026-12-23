@@ -1,4 +1,4 @@
-import { execFileSync, spawn, spawnSync } from "node:child_process"
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
   copyFileSync,
@@ -9,13 +9,27 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmdirSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs"
+import {
+  constants as fsConstants,
+  copyFile as copyFileAsync,
+  mkdir as mkdirAsync,
+  readdir as readdirAsync,
+  readFile as readFileAsync,
+  rm as rmAsync,
+  stat as statAsync,
+  writeFile as writeFileAsync,
+} from "node:fs/promises"
 import { dirname, extname, relative, resolve, sep } from "node:path"
+import { promisify } from "node:util"
 import type { EngineEnv } from "../config/env.js"
 import type { EngineDatabase } from "../db/database.js"
+
+const execFileAsync = promisify(execFile)
 import {
   applyFlexibleTextEdit,
   applyPatchHunksToText,
@@ -62,9 +76,32 @@ const SKIP_SEARCH_DIRS = new Set([
   ".cache",
 ])
 const CHECKPOINT_SKIP_DIRS = new Set([
-  ...SKIP_SEARCH_DIRS,
-  "release",
+  ".git",
+  "node_modules",
+  ".lessgravity-checkpoints",
+  ".lg_sandbox_marker",
+  ".lg_tmp",
+  ".venv",
+  "venv",
+  "target",
+  "__pycache__",
+  ".turbo",
+  ".cache",
+  ".next",
+  ".nuxt",
 ])
+
+export interface SandboxFileChange {
+  path: string
+  action: "created" | "modified" | "deleted"
+  addedLines: number
+  removedLines: number
+  isBinary?: boolean
+}
+
+const CHECKPOINT_SINGLE_FILE_LIMIT = 10 * 1024 * 1024
+const CHECKPOINT_TOTAL_COPY_BUDGET = 150 * 1024 * 1024
+const TEXT_DIFF_MAX_BYTES = 2 * 1024 * 1024
 const MULTIMODAL_READ_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf"])
 
 /**
@@ -88,9 +125,109 @@ export function buildCompactUnifiedDiff(
     endA--
     endB--
   }
-  const ctxStart = Math.max(0, start - 2)
-  const ctxEndA = Math.min(a.length - 1, endA + 2)
-  const ctxEndB = Math.min(b.length - 1, endB + 2)
+
+  const midA = a.slice(start, endA + 1)
+  const midB = b.slice(start, endB + 1)
+  const CONTEXT = 2
+
+  // Compute multi-hunk unified diff when the modified span fits cleanly in DP LCS budget
+  if (midA.length * midB.length <= 200_000) {
+    const m = midA.length
+    const n = midB.length
+    const dp = new Int32Array((m + 1) * (n + 1))
+    for (let i = m - 1; i >= 0; i--) {
+      const row = i * (n + 1)
+      const nextRow = (i + 1) * (n + 1)
+      for (let j = n - 1; j >= 0; j--) {
+        dp[row + j] =
+          midA[i] === midB[j]
+            ? dp[nextRow + j + 1] + 1
+            : Math.max(dp[nextRow + j], dp[row + j + 1])
+      }
+    }
+
+    type DiffOp = { kind: "=" | "-" | "+"; text: string; lineA: number; lineB: number }
+    const ops: DiffOp[] = []
+    for (let i = Math.max(0, start - CONTEXT); i < start; i++) {
+      ops.push({ kind: "=", text: a[i], lineA: i, lineB: i })
+    }
+    let i = 0
+    let j = 0
+    while (i < m && j < n) {
+      if (midA[i] === midB[j]) {
+        ops.push({ kind: "=", text: midA[i], lineA: start + i, lineB: start + j })
+        i++
+        j++
+      } else if (dp[(i + 1) * (n + 1) + j] >= dp[i * (n + 1) + j + 1]) {
+        ops.push({ kind: "-", text: midA[i], lineA: start + i, lineB: start + j })
+        i++
+      } else {
+        ops.push({ kind: "+", text: midB[j], lineA: start + i, lineB: start + j })
+        j++
+      }
+    }
+    while (i < m) {
+      ops.push({ kind: "-", text: midA[i], lineA: start + i, lineB: start + j })
+      i++
+    }
+    while (j < n) {
+      ops.push({ kind: "+", text: midB[j], lineA: start + i, lineB: start + j })
+      j++
+    }
+    const tailCtxEnd = Math.min(a.length - 1, endA + CONTEXT)
+    for (let k = endA + 1; k <= tailCtxEnd; k++) {
+      const bIdx = endB + 1 + (k - (endA + 1))
+      ops.push({ kind: "=", text: a[k], lineA: k, lineB: bIdx })
+    }
+
+    // Group changes separated by > 4 unchanged lines into distinct unified hunks
+    const changeIndices: number[] = []
+    for (let idx = 0; idx < ops.length; idx++) {
+      if (ops[idx].kind !== "=") changeIndices.push(idx)
+    }
+    if (changeIndices.length > 0) {
+      const out: string[] = [`--- a/${filePath}`, `+++ b/${filePath}`]
+      let grpStart = Math.max(0, changeIndices[0] - CONTEXT)
+      let grpEnd = Math.min(ops.length - 1, changeIndices[0] + CONTEXT)
+
+      const flushGroup = (sIdx: number, eIdx: number) => {
+        const slice = ops.slice(sIdx, eIdx + 1)
+        const aStart = slice[0].lineA + 1
+        const bStart = slice[0].lineB + 1
+        let aCount = 0
+        let bCount = 0
+        for (const op of slice) {
+          if (op.kind === "=" || op.kind === "-") aCount++
+          if (op.kind === "=" || op.kind === "+") bCount++
+        }
+        out.push(`@@ -${aStart},${aCount} +${bStart},${bCount} @@`)
+        for (const op of slice) {
+          out.push(`${op.kind === "=" ? " " : op.kind}${op.text}`)
+        }
+      }
+
+      for (let c = 1; c < changeIndices.length; c++) {
+        const nextIdx = changeIndices[c]
+        if (nextIdx - CONTEXT <= grpEnd + 1) {
+          grpEnd = Math.min(ops.length - 1, nextIdx + CONTEXT)
+        } else {
+          flushGroup(grpStart, grpEnd)
+          grpStart = Math.max(0, nextIdx - CONTEXT)
+          grpEnd = Math.min(ops.length - 1, nextIdx + CONTEXT)
+        }
+      }
+      flushGroup(grpStart, grpEnd)
+
+      if (out.length > maxLines) {
+        return `${out.slice(0, maxLines).join("\n")}\n... (+${out.length - maxLines} diff lines)`
+      }
+      return out.join("\n")
+    }
+  }
+
+  const ctxStart = Math.max(0, start - CONTEXT)
+  const ctxEndA = Math.min(a.length - 1, endA + CONTEXT)
+  const ctxEndB = Math.min(b.length - 1, endB + CONTEXT)
 
   const out: string[] = [
     `--- a/${filePath}`,
@@ -152,16 +289,26 @@ function globPatternToRegex(pattern: string): RegExp {
   return new RegExp(out, "i")
 }
 
+const countTextLines = (text: string): number => {
+  if (!text) return 0
+  const trimmed = text.endsWith("\r\n")
+    ? text.slice(0, -2)
+    : text.endsWith("\n")
+      ? text.slice(0, -1)
+      : text
+  return trimmed ? trimmed.split(/\r?\n/).length : 0
+}
+
 export function computeLineDiffStats(
   before: string | null,
   after: string | null
 ): { addedLines: number; removedLines: number } {
   if (before === null && after === null) return { addedLines: 0, removedLines: 0 }
   if (before === null) {
-    return { addedLines: after ? after.split(/\r?\n/).length : 0, removedLines: 0 }
+    return { addedLines: countTextLines(after || ""), removedLines: 0 }
   }
   if (after === null) {
-    return { addedLines: 0, removedLines: before ? before.split(/\r?\n/).length : 0 }
+    return { addedLines: 0, removedLines: countTextLines(before) }
   }
   if (before === after) return { addedLines: 0, removedLines: 0 }
 
@@ -1616,11 +1763,7 @@ export class SandboxManager {
     }
   }
 
-  /**
-   * Ripgrep-backed code search with pure-Node RegExp fallback (no 400-file cap!).
-   * Supports regex, glob filter, case-insensitive, context lines, and `content`/`files`/`count` modes.
-   */
-  grepFiles(
+  private prepareGrepExecution(
     workspaceDir: string,
     opts: {
       pattern: string
@@ -1636,20 +1779,14 @@ export class SandboxManager {
       offset?: number
       multiline?: boolean
     }
-  ): {
-    engine: "rg" | "node"
-    outputMode: "content" | "files" | "count"
-    matches: Array<{ path: string; line?: number; text?: string; count?: number }>
-    truncated: boolean
-  } {
+  ) {
     const pattern = String(opts.pattern || "")
-    if (!pattern) return { engine: "node", outputMode: opts.outputMode || "content", matches: [], truncated: false }
+    const outputMode = opts.outputMode || "content"
+    if (!pattern) return null
     const root = this.canonicalRoot(workspaceDir)
     const targetPath = this.resolveSafePath(root, opts.path || ".")
-    if (!existsSync(targetPath)) {
-      return { engine: "node", outputMode: opts.outputMode || "content", matches: [], truncated: false }
-    }
-    const outputMode = opts.outputMode || "content"
+    if (!existsSync(targetPath)) return null
+
     const maxResults = Math.max(1, Math.min(300, Number(opts.maxResults || 120)))
     const offset = Math.max(0, Math.min(5000, Math.floor(Number(opts.offset || 0))))
     const collectCap = offset + maxResults
@@ -1661,7 +1798,6 @@ export class SandboxManager {
       fixedStrings: Boolean(opts.fixedStrings),
       caseInsensitive: Boolean(opts.caseInsensitive),
     })
-
     const formatLineSnippet = (rawLine: string): string => {
       if (rawLine.length <= maxLineChars) return rawLine
       const m = matchRe.exec(rawLine)
@@ -1669,7 +1805,6 @@ export class SandboxManager {
       return `${rawLine.slice(0, maxLineChars)}… [+${rawLine.length - maxLineChars} chars]`
     }
 
-    // 1. Try ripgrep (`rg`) when installed on the host/container
     const rgArgs: string[] = [
       "--no-heading",
       "--color=never",
@@ -1708,14 +1843,8 @@ export class SandboxManager {
     }
     rgArgs.push("--", pattern, targetPath)
 
-    const rg = spawnSync("rg", rgArgs, {
-      cwd: root,
-      encoding: "utf8",
-      timeout: 10_000,
-      maxBuffer: 4 * 1024 * 1024,
-    })
-    if (!rg.error && (rg.status === 0 || rg.status === 1)) {
-      const rawLines = (rg.stdout || "").split(/\r?\n/).filter(Boolean)
+    const parseRgStdout = (stdout: string) => {
+      const rawLines = (stdout || "").split(/\r?\n/).filter(Boolean)
       const allMatches: Array<{ path: string; line?: number; text?: string; count?: number }> = []
       for (const line of rawLines) {
         if (allMatches.length >= collectCap + 1) break
@@ -1749,123 +1878,202 @@ export class SandboxManager {
         }
       }
       return {
-        engine: "rg",
+        engine: "rg" as const,
         outputMode,
         matches: allMatches.slice(offset, offset + maxResults),
         truncated: allMatches.length > collectCap || rawLines.length > collectCap,
       }
     }
 
-    // 2. Fast pure-Node fallback (no 400-file cap!)
-    const regex = opts.multiline
-      ? new RegExp(
-          opts.fixedStrings ? pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : pattern,
-          `gs${opts.caseInsensitive ? "i" : ""}`
-        )
-      : matchRe
-    const globRe = opts.glob ? globPatternToRegex(opts.glob) : null
-    const excludeRe = opts.excludeGlob ? globPatternToRegex(opts.excludeGlob.replace(/^!/, "")) : null
-    const matches: Array<{ path: string; line?: number; text?: string; count?: number }> = []
-    let truncated = false
-
-    const filesToScan: string[] = []
-    if (isSingleFile) {
-      filesToScan.push(targetPath)
-    } else {
-      const walk = (dir: string, depth: number) => {
-        if (depth > 16 || filesToScan.length >= 15_000) return
-        let items
-        try {
-          items = readdirSync(dir, { withFileTypes: true })
-        } catch {
-          return
-        }
-        for (const item of items) {
-          if (SKIP_SEARCH_DIRS.has(item.name)) {
-            continue
+    const collectFilesForNodeFallback = () => {
+      const globRe = opts.glob ? globPatternToRegex(opts.glob) : null
+      const excludeRe = opts.excludeGlob ? globPatternToRegex(opts.excludeGlob.replace(/^!/, "")) : null
+      const filesToScan: string[] = []
+      if (isSingleFile) {
+        filesToScan.push(targetPath)
+      } else {
+        const walk = (dir: string, depth: number) => {
+          if (depth > 16 || filesToScan.length >= 15_000) return
+          let items
+          try {
+            items = readdirSync(dir, { withFileTypes: true })
+          } catch {
+            return
           }
-          const full = resolve(dir, item.name)
-          if (item.isSymbolicLink() && isEscapingSymlink(root, full)) continue
-          if (item.isDirectory()) {
-            walk(full, depth + 1)
-          } else {
-            const rel = relative(root, full).replace(/\\/g, "/")
-            if (globRe && !globRe.test(rel) && !globRe.test(item.name)) continue
-            if (excludeRe && (excludeRe.test(rel) || excludeRe.test(item.name))) continue
-            filesToScan.push(full)
+          for (const item of items) {
+            if (SKIP_SEARCH_DIRS.has(item.name)) continue
+            const full = resolve(dir, item.name)
+            if (item.isSymbolicLink() && isEscapingSymlink(root, full)) continue
+            if (item.isDirectory()) {
+              walk(full, depth + 1)
+            } else {
+              const rel = relative(root, full).replace(/\\/g, "/")
+              if (globRe && !globRe.test(rel) && !globRe.test(item.name)) continue
+              if (excludeRe && (excludeRe.test(rel) || excludeRe.test(item.name))) continue
+              filesToScan.push(full)
+            }
           }
         }
+        walk(targetPath, 0)
       }
-      walk(targetPath, 0)
+      return filesToScan
     }
 
-    const maxFileSizeBytes = isSingleFile ? 16 * 1024 * 1024 : 2 * 1024 * 1024
+    const scanBufferIntoMatches = (
+      full: string,
+      buf: Buffer,
+      matches: Array<{ path: string; line?: number; text?: string; count?: number }>
+    ): boolean => {
+      if (buf.subarray(0, 2048).includes(0)) return false
+      const regex = opts.multiline
+        ? new RegExp(
+            opts.fixedStrings ? pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : pattern,
+            `gs${opts.caseInsensitive ? "i" : ""}`
+          )
+        : matchRe
+      const text = buf.toString("utf8")
+      const rel = relative(root, full).replace(/\\/g, "/")
+      if (opts.multiline) {
+        regex.lastIndex = 0
+        if (outputMode === "files") {
+          if (regex.test(text)) matches.push({ path: rel })
+        } else if (outputMode === "count") {
+          let count = 0
+          while (regex.exec(text) !== null) {
+            count++
+            if (count > 5000) break
+          }
+          if (count > 0) matches.push({ path: rel, count })
+        } else {
+          let m: RegExpExecArray | null
+          while ((m = regex.exec(text)) !== null) {
+            const lineNum = text.slice(0, m.index).split(/\r?\n/).length
+            matches.push({ path: rel, line: lineNum, text: m[0].slice(0, maxLineChars) })
+            if (m[0].length === 0) regex.lastIndex++
+            if (matches.length >= collectCap + 1) return true
+          }
+        }
+        return matches.length >= collectCap + 1
+      }
+      const lines = text.split(/\r?\n/)
+      if (outputMode === "files") {
+        if (lines.some((l) => regex.test(l))) matches.push({ path: rel })
+      } else if (outputMode === "count") {
+        let count = 0
+        for (const l of lines) if (regex.test(l)) count++
+        if (count > 0) matches.push({ path: rel, count })
+      } else {
+        for (let i = 0; i < lines.length; i++) {
+          if (!regex.test(lines[i])) continue
+          if (ctxLines > 0) {
+            const from = Math.max(0, i - ctxLines)
+            const to = Math.min(lines.length - 1, i + ctxLines)
+            const block = lines
+              .slice(from, to + 1)
+              .map((l, off) => `${from + off + 1}${from + off === i ? ":" : "-"} ${formatLineSnippet(l)}`)
+              .join("\n")
+            matches.push({ path: rel, line: i + 1, text: block })
+          } else {
+            matches.push({ path: rel, line: i + 1, text: formatLineSnippet(lines[i]) })
+          }
+          if (matches.length >= collectCap + 1) return true
+        }
+      }
+      return matches.length >= collectCap + 1
+    }
+
+    return {
+      root,
+      outputMode,
+      maxResults,
+      offset,
+      collectCap,
+      isSingleFile,
+      rgArgs,
+      parseRgStdout,
+      collectFilesForNodeFallback,
+      scanBufferIntoMatches,
+    }
+  }
+
+  /**
+   * Non-blocking async ripgrep-backed code search with async Node RegExp fallback so parallel
+   * `sandbox_grep` tool calls never freeze the Node.js event loop.
+   */
+  async grepFilesAsync(
+    workspaceDir: string,
+    opts: {
+      pattern: string
+      path?: string
+      glob?: string
+      excludeGlob?: string
+      caseInsensitive?: boolean
+      fixedStrings?: boolean
+      contextLines?: number
+      outputMode?: "content" | "files" | "count"
+      maxResults?: number
+      maxLineChars?: number
+      offset?: number
+      multiline?: boolean
+    }
+  ): Promise<{
+    engine: "rg" | "node"
+    outputMode: "content" | "files" | "count"
+    matches: Array<{ path: string; line?: number; text?: string; count?: number }>
+    truncated: boolean
+  }> {
+    const ctx = this.prepareGrepExecution(workspaceDir, opts)
+    if (!ctx) return { engine: "node", outputMode: opts.outputMode || "content", matches: [], truncated: false }
+
+    const rgResult = await new Promise<ReturnType<typeof ctx.parseRgStdout> | null>((resolveRg) => {
+      let stdout = ""
+      let settled = false
+      const child = spawn("rg", ctx.rgArgs, { cwd: ctx.root, stdio: ["ignore", "pipe", "ignore"] })
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        try {
+          child.kill("SIGKILL")
+        } catch {
+          // ignore
+        }
+        resolveRg(null)
+      }, 10_000)
+      child.stdout?.on("data", (d: Buffer) => {
+        if (stdout.length < 4 * 1024 * 1024) stdout += d.toString("utf8")
+      })
+      child.on("error", () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolveRg(null)
+      })
+      child.on("close", (code) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (code === 0 || code === 1) resolveRg(ctx.parseRgStdout(stdout))
+        else resolveRg(null)
+      })
+    })
+    if (rgResult) return rgResult
+
+    const filesToScan = ctx.collectFilesForNodeFallback()
+    const matches: Array<{ path: string; line?: number; text?: string; count?: number }> = []
+    let truncated = false
+    const maxFileSizeBytes = ctx.isSingleFile ? 16 * 1024 * 1024 : 2 * 1024 * 1024
     for (const full of filesToScan) {
-      if (matches.length >= collectCap + 1) {
+      if (matches.length >= ctx.collectCap + 1) {
         truncated = true
         break
       }
       try {
-        const st = statSync(full)
+        const st = await statAsync(full)
         if (st.size > maxFileSizeBytes) continue
-        const buf = readFileSync(full)
-        // Skip binary files quickly (check NUL byte in first 2KB)
-        if (buf.subarray(0, 2048).includes(0)) continue
-        const text = buf.toString("utf8")
-        const rel = relative(root, full).replace(/\\/g, "/")
-        if (opts.multiline) {
-          regex.lastIndex = 0
-          if (outputMode === "files") {
-            if (regex.test(text)) matches.push({ path: rel })
-          } else if (outputMode === "count") {
-            let count = 0
-            while (regex.exec(text) !== null) {
-              count++
-              if (count > 5000) break
-            }
-            if (count > 0) matches.push({ path: rel, count })
-          } else {
-            let m: RegExpExecArray | null
-            while ((m = regex.exec(text)) !== null) {
-              const lineNum = text.slice(0, m.index).split(/\r?\n/).length
-              matches.push({ path: rel, line: lineNum, text: m[0].slice(0, maxLineChars) })
-              if (m[0].length === 0) regex.lastIndex++
-              if (matches.length >= collectCap + 1) {
-                truncated = true
-                break
-              }
-            }
-          }
-          continue
-        }
-        const lines = text.split(/\r?\n/)
-        if (outputMode === "files") {
-          if (lines.some((l) => regex.test(l))) {
-            matches.push({ path: rel })
-          }
-        } else if (outputMode === "count") {
-          let count = 0
-          for (const l of lines) if (regex.test(l)) count++
-          if (count > 0) matches.push({ path: rel, count })
-        } else {
-          for (let i = 0; i < lines.length; i++) {
-            if (!regex.test(lines[i])) continue
-            if (ctxLines > 0) {
-              const from = Math.max(0, i - ctxLines)
-              const to = Math.min(lines.length - 1, i + ctxLines)
-              const block = lines
-                .slice(from, to + 1)
-                .map((l, off) => `${from + off + 1}${from + off === i ? ":" : "-"} ${formatLineSnippet(l)}`)
-                .join("\n")
-              matches.push({ path: rel, line: i + 1, text: block })
-            } else {
-              matches.push({ path: rel, line: i + 1, text: formatLineSnippet(lines[i]) })
-            }
-            if (matches.length >= collectCap + 1) {
-              truncated = true
-              break
-            }
-          }
+        const buf = await readFileAsync(full)
+        if (ctx.scanBufferIntoMatches(full, buf, matches)) {
+          truncated = true
+          break
         }
       } catch {
         // skip unreadable
@@ -1873,9 +2081,74 @@ export class SandboxManager {
     }
     return {
       engine: "node",
-      outputMode,
-      matches: matches.slice(offset, offset + maxResults),
-      truncated: truncated || matches.length > collectCap,
+      outputMode: ctx.outputMode,
+      matches: matches.slice(ctx.offset, ctx.offset + ctx.maxResults),
+      truncated: truncated || matches.length > ctx.collectCap,
+    }
+  }
+
+  /** Synchronous `grepFiles` preserved for any synchronous test/caller compatibility. */
+  grepFiles(
+    workspaceDir: string,
+    opts: {
+      pattern: string
+      path?: string
+      glob?: string
+      excludeGlob?: string
+      caseInsensitive?: boolean
+      fixedStrings?: boolean
+      contextLines?: number
+      outputMode?: "content" | "files" | "count"
+      maxResults?: number
+      maxLineChars?: number
+      offset?: number
+      multiline?: boolean
+    }
+  ): {
+    engine: "rg" | "node"
+    outputMode: "content" | "files" | "count"
+    matches: Array<{ path: string; line?: number; text?: string; count?: number }>
+    truncated: boolean
+  } {
+    const ctx = this.prepareGrepExecution(workspaceDir, opts)
+    if (!ctx) return { engine: "node", outputMode: opts.outputMode || "content", matches: [], truncated: false }
+
+    const rg = spawnSync("rg", ctx.rgArgs, {
+      cwd: ctx.root,
+      encoding: "utf8",
+      timeout: 10_000,
+      maxBuffer: 4 * 1024 * 1024,
+    })
+    if (!rg.error && (rg.status === 0 || rg.status === 1)) {
+      return ctx.parseRgStdout(rg.stdout || "")
+    }
+
+    const filesToScan = ctx.collectFilesForNodeFallback()
+    const matches: Array<{ path: string; line?: number; text?: string; count?: number }> = []
+    let truncated = false
+    const maxFileSizeBytes = ctx.isSingleFile ? 16 * 1024 * 1024 : 2 * 1024 * 1024
+    for (const full of filesToScan) {
+      if (matches.length >= ctx.collectCap + 1) {
+        truncated = true
+        break
+      }
+      try {
+        const st = statSync(full)
+        if (st.size > maxFileSizeBytes) continue
+        const buf = readFileSync(full)
+        if (ctx.scanBufferIntoMatches(full, buf, matches)) {
+          truncated = true
+          break
+        }
+      } catch {
+        // skip unreadable
+      }
+    }
+    return {
+      engine: "node",
+      outputMode: ctx.outputMode,
+      matches: matches.slice(ctx.offset, ctx.offset + ctx.maxResults),
+      truncated: truncated || matches.length > ctx.collectCap,
     }
   }
 
@@ -2166,19 +2439,253 @@ export class SandboxManager {
     }
   }
 
+  private async isInsideGitWorkTreeAsync(repoDir: string): Promise<boolean> {
+    if (!existsSync(repoDir)) return false
+    if (existsSync(resolve(repoDir, ".git"))) return true
+    try {
+      const { stdout } = await execFileAsync("git", ["rev-parse", "--is-inside-work-tree"], {
+        cwd: repoDir,
+        encoding: "utf8",
+        timeout: 3000,
+      })
+      return stdout.trim() === "true"
+    } catch {
+      return false
+    }
+  }
+
+  async getGitStatusAsync(
+    workspaceDir: string,
+    repoPath?: string
+  ): Promise<{ isGitRepo: boolean; branch: string; status: string; remoteUrl?: string }> {
+    const repoDir = this.resolveGitRepoDir(workspaceDir, repoPath)
+    if (!(await this.isInsideGitWorkTreeAsync(repoDir))) {
+      return { isGitRepo: false, branch: "", status: "" }
+    }
+    try {
+      const [branchRes, statusRes, remoteRes] = await Promise.all([
+        execFileAsync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: repoDir, encoding: "utf8", timeout: 5000 }),
+        execFileAsync("git", ["status", "--short"], { cwd: repoDir, encoding: "utf8", timeout: 5000 }),
+        execFileAsync("git", ["remote", "get-url", "origin"], { cwd: repoDir, encoding: "utf8", timeout: 3000 }).catch(
+          () => ({ stdout: "" })
+        ),
+      ])
+      const branch = branchRes.stdout.trim()
+      const status = statusRes.stdout
+      const remoteUrl = remoteRes.stdout.trim().replace(/^(https?:\/\/)[^/@\s]+@/i, "$1")
+      return { isGitRepo: true, branch, status, ...(remoteUrl ? { remoteUrl } : {}) }
+    } catch {
+      return { isGitRepo: true, branch: "", status: "" }
+    }
+  }
+
+  async getGitDiffAsync(
+    workspaceDir: string,
+    opts?: { repoPath?: string; path?: string; staged?: boolean }
+  ): Promise<{ isGitRepo: boolean; status: string; diff: string }> {
+    const repoDir = this.resolveGitRepoDir(workspaceDir, opts?.repoPath)
+    if (!(await this.isInsideGitWorkTreeAsync(repoDir))) {
+      return { isGitRepo: false, status: "", diff: "" }
+    }
+    try {
+      const diffArgs = ["diff", "--stat", "-p"]
+      if (opts?.staged) diffArgs.splice(1, 0, "--cached")
+      if (opts?.path) {
+        const safe = this.resolveSafePath(repoDir, opts.path)
+        diffArgs.push("--", relative(this.canonicalRoot(repoDir), safe))
+      }
+      const [statusRes, diffRes] = await Promise.all([
+        execFileAsync("git", ["status", "--short"], { cwd: repoDir, encoding: "utf8", timeout: 5000 }),
+        execFileAsync("git", diffArgs, { cwd: repoDir, encoding: "utf8", timeout: 5000, maxBuffer: 4 * 1024 * 1024 }),
+      ])
+      return { isGitRepo: true, status: statusRes.stdout, diff: diffRes.stdout.slice(0, 128_000) }
+    } catch {
+      return { isGitRepo: true, status: "", diff: "" }
+    }
+  }
+
+  async getGitLogAsync(
+    workspaceDir: string,
+    opts?: { repoPath?: string; path?: string; limit?: number }
+  ): Promise<{ isGitRepo: boolean; branch: string; log: string }> {
+    const repoDir = this.resolveGitRepoDir(workspaceDir, opts?.repoPath)
+    if (!(await this.isInsideGitWorkTreeAsync(repoDir))) {
+      return { isGitRepo: false, branch: "", log: "" }
+    }
+    try {
+      const limit = Math.max(1, Math.min(100, Math.floor(Number(opts?.limit || 15))))
+      const args = ["log", `-${limit}`, "--date=short", "--pretty=format:%h %ad %an | %s"]
+      if (opts?.path) {
+        const safe = this.resolveSafePath(repoDir, opts.path)
+        args.push("--", relative(this.canonicalRoot(repoDir), safe))
+      }
+      const [branchRes, logRes] = await Promise.all([
+        execFileAsync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: repoDir, encoding: "utf8", timeout: 3000 }),
+        execFileAsync("git", args, { cwd: repoDir, encoding: "utf8", timeout: 5000 }),
+      ])
+      return { isGitRepo: true, branch: branchRes.stdout.trim(), log: logRes.stdout.slice(0, 64_000) }
+    } catch {
+      return { isGitRepo: true, branch: "", log: "" }
+    }
+  }
+
   private getExternalCheckpointsRoot(workspaceDir: string): string {
     const root = this.canonicalRoot(workspaceDir)
     const scopeHash = createHash("sha1").update(root).digest("hex").slice(0, 16)
     return resolve(this.env.sandboxRoot, ".checkpoints", scopeHash)
   }
 
-  private walkCheckpointFiles(workspaceDir: string, maxFiles = 5000): { files: string[]; truncated: boolean } {
+  private resolveCheckpointDir(
+    workspaceDir: string,
+    checkpointId: string
+  ): { safeId: string; targetDir: string; manifestPath: string } | null {
+    const safeId = checkpointId.replace(/[^a-zA-Z0-9_-]/g, "_")
+    if (!safeId) return null
+    const extTarget = resolve(this.getExternalCheckpointsRoot(workspaceDir), safeId)
+    const legacyTarget = resolve(workspaceDir, ".lessgravity-checkpoints", safeId)
+    const extManifest = resolve(extTarget, "manifest.json")
+    const legacyManifest = resolve(legacyTarget, "manifest.json")
+    if (existsSync(extManifest)) {
+      return { safeId, targetDir: extTarget, manifestPath: extManifest }
+    }
+    if (existsSync(legacyManifest)) {
+      return { safeId, targetDir: legacyTarget, manifestPath: legacyManifest }
+    }
+    return null
+  }
+
+  hasCheckpoint(workspaceDir: string, checkpointId: string): boolean {
+    return this.resolveCheckpointDir(workspaceDir, checkpointId) !== null
+  }
+
+  private readonly lastCheckpointCache = new Map<string, { fingerprint: string; checkpointId: string }>()
+
+  async createCheckpointAsync(workspaceDir: string, checkpointId: string): Promise<{ fileCount: number }> {
+    const safeId = checkpointId.replace(/[^a-zA-Z0-9_-]/g, "_")
+    const root = this.canonicalRoot(workspaceDir)
+    const checkpointsRoot = this.getExternalCheckpointsRoot(workspaceDir)
+    const targetDir = resolve(checkpointsRoot, safeId)
+    await mkdirAsync(targetDir, { recursive: true })
+
+    const { files, oversized, dirs, truncated } = this.walkCheckpointFiles(workspaceDir, 10_000)
+    if (files.length === 0) {
+      await writeFileAsync(
+        resolve(targetDir, "manifest.json"),
+        JSON.stringify({
+          id: safeId,
+          createdAt: new Date().toISOString(),
+          files: [],
+          oversized,
+          dirs,
+          truncated,
+        }),
+        "utf8"
+      )
+      return { fileCount: oversized.length }
+    }
+
+    const digest = createHash("sha1")
+    for (const relPath of [...files].sort()) {
+      try {
+        const st = statSync(this.resolveSafePath(workspaceDir, relPath))
+        digest.update(`F:${relPath}:${st.size}:${Math.trunc(st.mtimeMs)}\n`)
+      } catch {
+        digest.update(`M:${relPath}\n`)
+      }
+    }
+    for (const entry of [...oversized].sort((a, b) => a.path.localeCompare(b.path))) {
+      digest.update(`O:${entry.path}:${entry.size}:${Math.trunc(entry.mtimeMs)}\n`)
+    }
+    digest.update(`T:${truncated ? 1 : 0}`)
+    const fingerprint = digest.digest("hex")
+    const prev = this.lastCheckpointCache.get(root)
+    const manifest: string[] = []
+
+    const copyFromDir =
+      prev && prev.fingerprint === fingerprint && existsSync(resolve(checkpointsRoot, prev.checkpointId, "manifest.json"))
+        ? resolve(checkpointsRoot, prev.checkpointId, "files")
+        : null
+
+    const CONCURRENCY = 16
+    for (let i = 0; i < files.length; i += CONCURRENCY) {
+      const batch = files.slice(i, i + CONCURRENCY)
+      await Promise.all(
+        batch.map(async (relPath) => {
+          try {
+            const src = copyFromDir
+              ? resolve(copyFromDir, relPath)
+              : this.resolveSafePath(workspaceDir, relPath)
+            const dst = resolve(targetDir, "files", relPath)
+            await mkdirAsync(dirname(dst), { recursive: true })
+            await copyFileAsync(src, dst, fsConstants.COPYFILE_FICLONE)
+            manifest.push(relPath)
+          } catch {
+            // ignore transient unreadable files
+          }
+        })
+      )
+    }
+
+    await writeFileAsync(
+      resolve(targetDir, "manifest.json"),
+      JSON.stringify({
+        id: safeId,
+        createdAt: new Date().toISOString(),
+        files: manifest,
+        oversized,
+        dirs,
+        truncated,
+      }),
+      "utf8"
+    )
+    this.lastCheckpointCache.set(root, { fingerprint, checkpointId: safeId })
+
+    // Keep at most 25 checkpoints per workspace asynchronously
+    readdirAsync(checkpointsRoot)
+      .then(async (names) => {
+        const entries = await Promise.all(
+          names.map(async (name) => {
+            try {
+              const st = await statAsync(resolve(checkpointsRoot, name))
+              return { name, mtime: st.mtimeMs }
+            } catch {
+              return null
+            }
+          })
+        )
+        const sorted = entries
+          .filter((e): e is { name: string; mtime: number } => Boolean(e))
+          .sort((a, b) => b.mtime - a.mtime)
+        for (const old of sorted.slice(25)) {
+          await rmAsync(resolve(checkpointsRoot, old.name), { recursive: true, force: true }).catch(() => {})
+        }
+      })
+      .catch(() => {})
+
+    return { fileCount: manifest.length + oversized.length }
+  }
+
+  private walkCheckpointFiles(
+    workspaceDir: string,
+    maxFiles = 10_000,
+    maxCopyBytes = CHECKPOINT_TOTAL_COPY_BUDGET
+  ): {
+    files: string[]
+    oversized: Array<{ path: string; size: number; mtimeMs: number }>
+    dirs: string[]
+    truncated: boolean
+  } {
     const root = this.canonicalRoot(workspaceDir)
     const files: string[] = []
+    const oversized: Array<{ path: string; size: number; mtimeMs: number }> = []
+    const dirs: string[] = []
+    let copiedBytes = 0
     let truncated = false
+    const totalCount = () => files.length + oversized.length
+
     const walk = (dir: string, depth: number) => {
-      if (depth > 14 || files.length >= maxFiles) {
-        if (files.length >= maxFiles) truncated = true
+      if (depth > 14 || totalCount() >= maxFiles) {
+        if (totalCount() >= maxFiles) truncated = true
         return
       }
       let items
@@ -2191,17 +2698,23 @@ export class SandboxManager {
         if (CHECKPOINT_SKIP_DIRS.has(item.name)) continue
         const full = resolve(dir, item.name)
         if (item.isSymbolicLink() && isEscapingSymlink(root, full)) continue
+        const rel = relative(root, full).replace(/\\/g, "/")
         if (item.isDirectory()) {
+          if (rel) dirs.push(rel)
           walk(full, depth + 1)
         } else {
           try {
             const st = statSync(full)
-            if (st.size > 2 * 1024 * 1024) continue
+            if (st.size <= CHECKPOINT_SINGLE_FILE_LIMIT && copiedBytes + st.size <= maxCopyBytes) {
+              files.push(rel)
+              copiedBytes += st.size
+            } else {
+              oversized.push({ path: rel, size: st.size, mtimeMs: Math.trunc(st.mtimeMs) })
+            }
           } catch {
             continue
           }
-          files.push(relative(root, full).replace(/\\/g, "/"))
-          if (files.length >= maxFiles) {
+          if (totalCount() >= maxFiles) {
             truncated = true
             break
           }
@@ -2209,7 +2722,7 @@ export class SandboxManager {
       }
     }
     walk(root, 0)
-    return { files, truncated }
+    return { files, oversized, dirs, truncated }
   }
 
   /**
@@ -2218,11 +2731,12 @@ export class SandboxManager {
    */
   createCheckpoint(workspaceDir: string, checkpointId: string): { fileCount: number } {
     const safeId = checkpointId.replace(/[^a-zA-Z0-9_-]/g, "_")
+    const root = this.canonicalRoot(workspaceDir)
     const checkpointsRoot = this.getExternalCheckpointsRoot(workspaceDir)
     const targetDir = resolve(checkpointsRoot, safeId)
     mkdirSync(targetDir, { recursive: true })
 
-    const { files, truncated } = this.walkCheckpointFiles(workspaceDir, 5000)
+    const { files, oversized, dirs, truncated } = this.walkCheckpointFiles(workspaceDir, 10_000)
     const manifest: string[] = []
     for (const relPath of files) {
       try {
@@ -2237,23 +2751,182 @@ export class SandboxManager {
     }
     writeFileSync(
       resolve(targetDir, "manifest.json"),
-      JSON.stringify({ id: safeId, createdAt: new Date().toISOString(), files: manifest, truncated }),
+      JSON.stringify({
+        id: safeId,
+        createdAt: new Date().toISOString(),
+        files: manifest,
+        oversized,
+        dirs,
+        truncated,
+      }),
       "utf8"
     )
+    this.lastCheckpointCache.delete(root)
 
     // Keep at most 25 checkpoints per workspace
     try {
-      const dirs = readdirSync(checkpointsRoot)
+      const oldDirs = readdirSync(checkpointsRoot)
         .map((name) => ({ name, mtime: statSync(resolve(checkpointsRoot, name)).mtimeMs }))
         .sort((a, b) => b.mtime - a.mtime)
-      for (const old of dirs.slice(25)) {
+      for (const old of oldDirs.slice(25)) {
         rmSync(resolve(checkpointsRoot, old.name), { recursive: true, force: true })
       }
     } catch {
       // ignore cleanup error
     }
 
-    return { fileCount: manifest.length }
+    return { fileCount: manifest.length + oversized.length }
+  }
+
+  /**
+   * Computes an authoritative diff between the pre-turn checkpoint and the current workspace
+   * across ALL text/binary files, multi-file patches, shell commands, scripts, and subagents.
+   */
+  async diffWorkspaceAgainstCheckpointAsync(
+    workspaceDir: string,
+    checkpointId: string
+  ): Promise<{
+    available: boolean
+    changes: SandboxFileChange[]
+    totalChanged: number
+    truncated: boolean
+  }> {
+    const resolved = this.resolveCheckpointDir(workspaceDir, checkpointId)
+    if (!resolved) {
+      return { available: false, changes: [], totalChanged: 0, truncated: false }
+    }
+    let manifest: {
+      files?: string[]
+      oversized?: Array<{ path: string; size?: number; mtimeMs?: number }>
+      truncated?: boolean
+    }
+    try {
+      manifest = JSON.parse(await readFileAsync(resolved.manifestPath, "utf8"))
+    } catch {
+      return { available: false, changes: [], totalChanged: 0, truncated: false }
+    }
+
+    const savedFiles = Array.isArray(manifest.files) ? manifest.files : []
+    const savedOversized = Array.isArray(manifest.oversized) ? manifest.oversized : []
+    const savedFileSet = new Set(savedFiles)
+    const savedOversizedMap = new Map(savedOversized.map((o) => [o.path, o]))
+
+    const current = this.walkCheckpointFiles(workspaceDir, 15_000)
+    const currentFileSet = new Set(current.files)
+    const currentOversizedMap = new Map(current.oversized.map((o) => [o.path, o]))
+
+    const allPaths = Array.from(
+      new Set([
+        ...savedFiles,
+        ...savedOversizedMap.keys(),
+        ...current.files,
+        ...currentOversizedMap.keys(),
+      ])
+    ).sort((a, b) => a.localeCompare(b))
+
+    const isBinaryBuffer = (buf: Buffer): boolean =>
+      buf.length > TEXT_DIFF_MAX_BYTES || buf.subarray(0, 4096).includes(0)
+
+    const changes: SandboxFileChange[] = []
+    const CONCURRENCY = 16
+    for (let i = 0; i < allPaths.length; i += CONCURRENCY) {
+      const batch = allPaths.slice(i, i + CONCURRENCY)
+      const batchRes = await Promise.all(
+        batch.map(async (relPath): Promise<SandboxFileChange | null> => {
+          const inBefore = savedFileSet.has(relPath) || savedOversizedMap.has(relPath)
+          const inAfter = currentFileSet.has(relPath) || currentOversizedMap.has(relPath)
+
+          if (!inBefore && inAfter) {
+            if (currentOversizedMap.has(relPath)) {
+              return { path: relPath, action: "created", addedLines: 0, removedLines: 0, isBinary: true }
+            }
+            try {
+              const afterBuf = await readFileAsync(this.resolveSafePath(workspaceDir, relPath))
+              if (isBinaryBuffer(afterBuf)) {
+                return { path: relPath, action: "created", addedLines: 0, removedLines: 0, isBinary: true }
+              }
+              const stats = computeLineDiffStats(null, afterBuf.toString("utf8"))
+              return { path: relPath, action: "created", ...stats }
+            } catch {
+              return null
+            }
+          }
+
+          if (inBefore && !inAfter) {
+            if (savedOversizedMap.has(relPath)) {
+              return { path: relPath, action: "deleted", addedLines: 0, removedLines: 0, isBinary: true }
+            }
+            const snapPath = resolve(resolved.targetDir, "files", relPath)
+            if (!existsSync(snapPath)) {
+              return { path: relPath, action: "deleted", addedLines: 0, removedLines: 0 }
+            }
+            try {
+              const beforeBuf = await readFileAsync(snapPath)
+              if (isBinaryBuffer(beforeBuf)) {
+                return { path: relPath, action: "deleted", addedLines: 0, removedLines: 0, isBinary: true }
+              }
+              const stats = computeLineDiffStats(beforeBuf.toString("utf8"), null)
+              return { path: relPath, action: "deleted", ...stats }
+            } catch {
+              return null
+            }
+          }
+
+          // Present both before and after
+          const beforeOver = savedOversizedMap.get(relPath)
+          const afterOver = currentOversizedMap.get(relPath)
+          if (beforeOver || afterOver) {
+            try {
+              const beforeMeta = beforeOver
+                ? { size: Number(beforeOver.size || 0), mtimeMs: Math.trunc(Number(beforeOver.mtimeMs || 0)) }
+                : (() => {
+                    const st = statSync(resolve(resolved.targetDir, "files", relPath))
+                    return { size: st.size, mtimeMs: Math.trunc(st.mtimeMs) }
+                  })()
+              const afterMeta = afterOver
+                ? { size: Number(afterOver.size || 0), mtimeMs: Math.trunc(Number(afterOver.mtimeMs || 0)) }
+                : (() => {
+                    const st = statSync(this.resolveSafePath(workspaceDir, relPath))
+                    return { size: st.size, mtimeMs: Math.trunc(st.mtimeMs) }
+                  })()
+              if (beforeMeta.size !== afterMeta.size || beforeMeta.mtimeMs !== afterMeta.mtimeMs) {
+                return { path: relPath, action: "modified", addedLines: 0, removedLines: 0, isBinary: true }
+              }
+            } catch {
+              // ignore unreadable
+            }
+            return null
+          }
+
+          const snapPath = resolve(resolved.targetDir, "files", relPath)
+          if (!existsSync(snapPath)) return null
+          try {
+            const [beforeBuf, afterBuf] = await Promise.all([
+              readFileAsync(snapPath),
+              readFileAsync(this.resolveSafePath(workspaceDir, relPath)),
+            ])
+            if (beforeBuf.equals(afterBuf)) return null
+            if (isBinaryBuffer(beforeBuf) || isBinaryBuffer(afterBuf)) {
+              return { path: relPath, action: "modified", addedLines: 0, removedLines: 0, isBinary: true }
+            }
+            const stats = computeLineDiffStats(beforeBuf.toString("utf8"), afterBuf.toString("utf8"))
+            return { path: relPath, action: "modified", ...stats }
+          } catch {
+            return null
+          }
+        })
+      )
+      for (const item of batchRes) {
+        if (item) changes.push(item)
+      }
+    }
+
+    return {
+      available: true,
+      changes,
+      totalChanged: changes.length,
+      truncated: Boolean(manifest.truncated || current.truncated),
+    }
   }
 
   /**
@@ -2261,24 +2934,31 @@ export class SandboxManager {
    * Preserves excluded build/dependency dirs and never wipes untracked files if a snapshot was truncated.
    */
   restoreCheckpoint(workspaceDir: string, checkpointId: string): { restored: boolean; fileCount: number } {
-    const safeId = checkpointId.replace(/[^a-zA-Z0-9_-]/g, "_")
-    const extTarget = resolve(this.getExternalCheckpointsRoot(workspaceDir), safeId)
-    const legacyTarget = resolve(workspaceDir, ".lessgravity-checkpoints", safeId)
-    const targetDir = existsSync(resolve(extTarget, "manifest.json")) ? extTarget : legacyTarget
-    const manifestPath = resolve(targetDir, "manifest.json")
-    if (!existsSync(manifestPath)) {
+    const resolved = this.resolveCheckpointDir(workspaceDir, checkpointId)
+    if (!resolved) {
       return { restored: false, fileCount: 0 }
     }
+    this.lastCheckpointCache.delete(this.canonicalRoot(workspaceDir))
 
-    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { files?: string[]; truncated?: boolean }
+    const manifest = JSON.parse(readFileSync(resolved.manifestPath, "utf8")) as {
+      files?: string[]
+      oversized?: Array<{ path: string }>
+      dirs?: string[]
+      truncated?: boolean
+    }
     const savedFiles = Array.isArray(manifest.files) ? manifest.files : []
-    const savedSet = new Set(savedFiles)
+    const savedOversized = Array.isArray(manifest.oversized) ? manifest.oversized : []
+    const knownPreTurnSet = new Set([
+      ...savedFiles,
+      ...savedOversized.map((o) => o.path),
+    ])
 
-    // Only delete files created after the checkpoint (skipping preserved dirs and avoiding wiping if truncated!)
+    // Delete ALL files created after the checkpoint (including newly created oversized/binary files)
+    // and clean up newly created empty subdirectories when snapshot wasn't truncated.
     if (!manifest.truncated) {
-      const current = this.walkCheckpointFiles(workspaceDir, 10_000)
-      for (const relPath of current.files) {
-        if (!savedSet.has(relPath)) {
+      const current = this.walkCheckpointFiles(workspaceDir, 20_000)
+      for (const relPath of [...current.files, ...current.oversized.map((o) => o.path)]) {
+        if (!knownPreTurnSet.has(relPath)) {
           try {
             const full = this.resolveSafePath(workspaceDir, relPath)
             rmSync(full, { force: true })
@@ -2287,12 +2967,25 @@ export class SandboxManager {
           }
         }
       }
+      if (Array.isArray(manifest.dirs)) {
+        const savedDirSet = new Set(manifest.dirs)
+        const extraDirs = [...current.dirs]
+          .filter((d) => !savedDirSet.has(d))
+          .sort((a, b) => b.split("/").length - a.split("/").length)
+        for (const relDir of extraDirs) {
+          try {
+            rmdirSync(this.resolveSafePath(workspaceDir, relDir))
+          } catch {
+            // ignore non-empty (e.g. contains CHECKPOINT_SKIP_DIRS or preserved files)
+          }
+        }
+      }
     }
 
     // Copy saved snapshot files back
     let restoredCount = 0
     for (const relPath of savedFiles) {
-      const src = resolve(targetDir, "files", relPath)
+      const src = resolve(resolved.targetDir, "files", relPath)
       if (!existsSync(src)) continue
       try {
         const dst = this.resolveSafePath(workspaceDir, relPath)

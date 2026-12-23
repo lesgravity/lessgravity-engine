@@ -17,9 +17,26 @@ export interface DohLookupResult {
 
 export class DohResolver {
   private readonly cache = new Map<string, CacheEntry>()
+  /** Benches DoH servers that failed or timed out for 10 minutes so requests never pay dead-server stalls. */
+  private readonly failedServers = new Map<string, number>()
+  private static readonly DOH_SERVER_BENCH_MS = 10 * 60_000
 
   clearCache(): void {
     this.cache.clear()
+    this.failedServers.clear()
+  }
+
+  private getEligibleServers(servers: string[]): string[] {
+    const now = Date.now()
+    const eligible: string[] = []
+    for (const s of servers) {
+      const benchedUntil = this.failedServers.get(s)
+      if (!benchedUntil || benchedUntil <= now) {
+        if (benchedUntil) this.failedServers.delete(s)
+        eligible.push(s)
+      }
+    }
+    return eligible.length > 0 ? eligible : servers
   }
 
   async resolve(
@@ -43,53 +60,75 @@ export class DohResolver {
     }
 
     const started = Date.now()
-    const timeoutMs = options.timeoutMs ?? 4000
+    const timeoutMs = options.timeoutMs ?? 1_500
+    const servers = this.getEligibleServers(options.dohServers)
 
-    for (const server of options.dohServers) {
-      try {
-        const url = new URL(server)
-        url.searchParams.set("name", hostname)
-        url.searchParams.set("type", "A")
-
+    if (servers.length > 0) {
+      const controllers: AbortController[] = []
+      const raceTasks = servers.map(async (server) => {
         const controller = new AbortController()
+        controllers.push(controller)
         const timer = setTimeout(() => controller.abort(), timeoutMs)
         try {
+          const url = new URL(server)
+          url.searchParams.set("name", hostname)
+          url.searchParams.set("type", "A")
           const res = await fetch(url.toString(), {
             headers: { Accept: "application/dns-json" },
             signal: controller.signal,
           })
-          if (!res.ok) continue
+          if (!res.ok) {
+            this.failedServers.set(server, Date.now() + DohResolver.DOH_SERVER_BENCH_MS)
+            throw new Error(`DoH HTTP ${res.status}`)
+          }
           const data = (await res.json()) as {
             Status?: number
             Answer?: Array<{ type: number; data: string; TTL?: number }>
           }
-          if (data.Status !== 0 || !Array.isArray(data.Answer)) continue
-
+          if (data.Status !== 0 || !Array.isArray(data.Answer)) {
+            throw new Error("DoH invalid answer")
+          }
           const ips = data.Answer.filter((a) => a.type === 1 && isIP(a.data) === 4).map((a) => a.data)
-          if (ips.length === 0) continue
-
+          if (ips.length === 0) {
+            throw new Error("DoH empty A records")
+          }
           const minTtl = Math.max(
             30,
             Math.min(600, ...data.Answer.map((a) => (typeof a.TTL === "number" ? a.TTL : 120)))
           )
-          this.cache.set(cacheKey, {
-            addresses: ips,
-            expiresAt: Date.now() + minTtl * 1000,
-            resolver: server,
-          })
-
-          return {
-            hostname,
-            addresses: ips,
-            resolver: server,
-            cached: false,
-            latencyMs: Date.now() - started,
-          }
+          this.failedServers.delete(server)
+          return { server, ips, minTtl }
+        } catch (err) {
+          this.failedServers.set(server, Date.now() + DohResolver.DOH_SERVER_BENCH_MS)
+          throw err
         } finally {
           clearTimeout(timer)
         }
+      })
+
+      try {
+        const winner = await Promise.any(raceTasks)
+        for (const ac of controllers) {
+          try {
+            ac.abort()
+          } catch {
+            // ignore
+          }
+        }
+        this.cache.set(cacheKey, {
+          addresses: winner.ips,
+          expiresAt: Date.now() + winner.minTtl * 1000,
+          resolver: winner.server,
+        })
+        return {
+          hostname,
+          addresses: winner.ips,
+          resolver: winner.server,
+          cached: false,
+          latencyMs: Date.now() - started,
+        }
       } catch {
-        // try next server
+        // All DoH servers failed or timed out — fall through to system DNS
       }
     }
 
@@ -116,7 +155,7 @@ export class DohResolver {
 
     this.cache.set(cacheKey, {
       addresses,
-      expiresAt: Date.now() + 60_000,
+      expiresAt: Date.now() + 300_000,
       resolver: "system",
     })
 

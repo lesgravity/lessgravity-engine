@@ -1,4 +1,5 @@
-import { spawn } from "node:child_process"
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
+import { createHash } from "node:crypto"
 import { buildSanitizedSandboxEnv } from "../agent/sandbox-jail.js"
 import type { CanonicalToolDefinition } from "../providers/types.js"
 import type { InstalledPlugin, PluginMcpServer } from "./types.js"
@@ -38,7 +39,8 @@ async function callHttpMcpJsonRpc(
   settingsValues: Record<string, unknown>,
   method: string,
   params: Record<string, unknown>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  timeoutMs = 20_000
 ): Promise<unknown> {
   const url = interpolatePluginSettings(server.url || "", settingsValues).trim()
   if (!url || !/^https?:\/\//i.test(url)) {
@@ -56,7 +58,7 @@ async function callHttpMcpJsonRpc(
     }
   }
 
-  const timeout = AbortSignal.timeout(20_000)
+  const timeout = AbortSignal.timeout(timeoutMs)
   const composite = signal ? AbortSignal.any([signal, timeout]) : timeout
 
   const res = await fetch(url, {
@@ -105,53 +107,124 @@ async function callHttpMcpJsonRpc(
   return payload.result
 }
 
-async function callStdioMcpJsonRpc(
-  server: PluginMcpServer,
-  settingsValues: Record<string, unknown>,
-  workspaceDir: string,
-  method: string,
-  params: Record<string, unknown>,
-  signal?: AbortSignal
-): Promise<unknown> {
-  const command = String(server.command || "").trim()
-  if (!command) throw new Error(`MCP stdio server '${server.name}' has no command`)
-  const args = (server.args || []).map((a) => interpolatePluginSettings(a, settingsValues))
-  const env: Record<string, string> = { ...buildSanitizedSandboxEnv(workspaceDir) }
-  if (server.env) {
-    for (const [k, v] of Object.entries(server.env)) {
-      env[k] = interpolatePluginSettings(v, settingsValues)
+interface PooledStdioWorker {
+  key: string
+  serverName: string
+  child: ChildProcessWithoutNullStreams
+  initialized: boolean
+  initPromise: Promise<void> | null
+  nextId: number
+  lastUsedAt: number
+  idleTimer: ReturnType<typeof setTimeout> | null
+  pending: Map<
+    number,
+    {
+      resolve: (val: unknown) => void
+      reject: (err: Error) => void
+      timer: ReturnType<typeof setTimeout>
+      cleanupAbort?: () => void
+    }
+  >
+}
+
+/**
+ * Persistent stdio MCP JSON-RPC worker pool (5 min idle TTL): initializes each stdio MCP server once
+ * and multiplexes `tools/list` / `tools/call` across calls with automatic respawn on exit/error.
+ */
+class StdioMcpPool {
+  private readonly workers = new Map<string, PooledStdioWorker>()
+  private static readonly IDLE_TTL_MS = 5 * 60_000
+
+  private buildWorkerKey(
+    server: PluginMcpServer,
+    args: string[],
+    env: Record<string, string>,
+    workspaceDir: string
+  ): string {
+    const raw = JSON.stringify({
+      cmd: server.command,
+      args,
+      cwd: workspaceDir,
+      envKeys: Object.entries(server.env || {}).map(([k]) => [k, env[k] || ""]),
+    })
+    return createHash("sha256").update(raw).digest("hex").slice(0, 24)
+  }
+
+  private bumpIdleTimer(w: PooledStdioWorker): void {
+    w.lastUsedAt = Date.now()
+    if (w.idleTimer) clearTimeout(w.idleTimer)
+    w.idleTimer = setTimeout(() => {
+      if (w.pending.size === 0 && Date.now() - w.lastUsedAt >= StdioMcpPool.IDLE_TTL_MS) {
+        this.disposeWorker(w.key, new Error("MCP stdio worker idle timeout"))
+      }
+    }, StdioMcpPool.IDLE_TTL_MS)
+    w.idleTimer.unref?.()
+  }
+
+  private disposeWorker(key: string, err?: Error): void {
+    const w = this.workers.get(key)
+    if (!w) return
+    this.workers.delete(key)
+    if (w.idleTimer) {
+      clearTimeout(w.idleTimer)
+      w.idleTimer = null
+    }
+    for (const [reqId, p] of w.pending) {
+      clearTimeout(p.timer)
+      p.cleanupAbort?.()
+      p.reject(err || new Error(`MCP stdio server '${w.serverName}' closed`))
+      w.pending.delete(reqId)
+    }
+    try {
+      w.child.kill("SIGTERM")
+    } catch {
+      // ignore
     }
   }
 
-  return await new Promise((resolvePromise, rejectPromise) => {
-    let settled = false
-    let stdoutBuf = ""
-    let stderrBuf = ""
+  private getOrSpawnWorker(
+    server: PluginMcpServer,
+    settingsValues: Record<string, unknown>,
+    workspaceDir: string
+  ): PooledStdioWorker {
+    const command = String(server.command || "").trim()
+    if (!command) throw new Error(`MCP stdio server '${server.name}' has no command`)
+    const args = (server.args || []).map((a) => interpolatePluginSettings(a, settingsValues))
+    const env: Record<string, string> = { ...buildSanitizedSandboxEnv(workspaceDir) }
+    if (server.env) {
+      for (const [k, v] of Object.entries(server.env)) {
+        env[k] = interpolatePluginSettings(v, settingsValues)
+      }
+    }
+    const key = this.buildWorkerKey(server, args, env, workspaceDir)
+    const existing = this.workers.get(key)
+    if (existing && !existing.child.killed && existing.child.exitCode === null) {
+      this.bumpIdleTimer(existing)
+      return existing
+    }
+    if (existing) this.disposeWorker(key)
+
     const child = spawn(command, args, {
       cwd: workspaceDir,
       stdio: ["pipe", "pipe", "pipe"],
       env,
     })
 
-    const finish = (err: Error | null, result?: unknown) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      signal?.removeEventListener("abort", onAbort)
-      try {
-        child.kill("SIGTERM")
-      } catch {
-        // ignore
-      }
-      if (err) rejectPromise(err)
-      else resolvePromise(result)
+    const worker: PooledStdioWorker = {
+      key,
+      serverName: server.name,
+      child,
+      initialized: false,
+      initPromise: null,
+      nextId: 2,
+      lastUsedAt: Date.now(),
+      idleTimer: null,
+      pending: new Map(),
     }
 
-    const onAbort = () => finish(new Error("MCP call cancelled"))
-    const timer = setTimeout(() => finish(new Error(`MCP stdio server '${server.name}' timed out (20s)`)), 20_000)
-    if (signal) signal.addEventListener("abort", onAbort, { once: true })
-
-    child.stdout?.on("data", (d: Buffer) => {
+    let stdoutBuf = ""
+    let stderrBuf = ""
+    child.stdout.on("data", (d: Buffer) => {
       stdoutBuf += d.toString("utf8")
       const lines = stdoutBuf.split(/\r?\n/)
       stdoutBuf = lines.pop() || ""
@@ -160,45 +233,120 @@ async function callStdioMcpJsonRpc(
         if (!t.startsWith("{")) continue
         try {
           const msg = JSON.parse(t) as { id?: number; result?: unknown; error?: { message?: string } }
-          if (msg.id === 2) {
-            if (msg.error) finish(new Error(msg.error.message || "MCP stdio error"))
-            else finish(null, msg.result)
+          if (typeof msg.id === "number") {
+            const p = worker.pending.get(msg.id)
+            if (p) {
+              worker.pending.delete(msg.id)
+              clearTimeout(p.timer)
+              p.cleanupAbort?.()
+              if (msg.error) p.reject(new Error(msg.error.message || "MCP stdio error"))
+              else p.resolve(msg.result)
+            }
           }
         } catch {
           // ignore non-json log lines
         }
       }
     })
-    child.stderr?.on("data", (d: Buffer) => {
+    child.stderr.on("data", (d: Buffer) => {
       if (stderrBuf.length < 2048) stderrBuf += d.toString("utf8")
     })
-    child.on("error", (err) => finish(err))
-    // Server may exit before reading our JSON-RPC lines: swallow async EPIPE instead of crashing the engine
-    child.stdin?.on("error", () => {})
+    child.stdin.on("error", () => {})
+    child.on("error", (err) => this.disposeWorker(key, err))
     child.on("close", () => {
-      if (!settled) {
-        finish(new Error(`MCP stdio server '${server.name}' exited before replying${stderrBuf ? `: ${stderrBuf.trim()}` : ""}`))
-      }
+      this.disposeWorker(
+        key,
+        new Error(
+          `MCP stdio server '${server.name}' exited before replying${stderrBuf ? `: ${stderrBuf.trim()}` : ""}`
+        )
+      )
     })
 
-    try {
-      const initReq = JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: {
-          protocolVersion: "2024-11-05",
-          capabilities: {},
-          clientInfo: { name: "lessgravity-engine", version: "2.5" },
-        },
-      })
-      const callReq = JSON.stringify({ jsonrpc: "2.0", id: 2, method, params })
-      child.stdin?.write(`${initReq}\n${callReq}\n`)
-    } catch (err) {
-      finish(err instanceof Error ? err : new Error(String(err)))
+    this.workers.set(key, worker)
+    this.bumpIdleTimer(worker)
+    return worker
+  }
+
+  private sendRequest(
+    worker: PooledStdioWorker,
+    id: number,
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number,
+    signal?: AbortSignal
+  ): Promise<unknown> {
+    return new Promise((resolvePromise, rejectPromise) => {
+      if (signal?.aborted) {
+        rejectPromise(new Error("MCP call cancelled"))
+        return
+      }
+      const cleanupAbort = () => signal?.removeEventListener("abort", onAbort)
+      const onAbort = () => {
+        worker.pending.delete(id)
+        clearTimeout(timer)
+        cleanupAbort()
+        rejectPromise(new Error("MCP call cancelled"))
+      }
+      const timer = setTimeout(() => {
+        worker.pending.delete(id)
+        cleanupAbort()
+        rejectPromise(new Error(`MCP stdio server '${worker.serverName}' timed out (${Math.round(timeoutMs / 1000)}s)`))
+      }, timeoutMs)
+      if (signal) signal.addEventListener("abort", onAbort, { once: true })
+
+      worker.pending.set(id, { resolve: resolvePromise, reject: rejectPromise, timer, cleanupAbort })
+      try {
+        const line = JSON.stringify({ jsonrpc: "2.0", id, method, params })
+        worker.child.stdin.write(`${line}\n`)
+      } catch (err) {
+        worker.pending.delete(id)
+        clearTimeout(timer)
+        cleanupAbort()
+        rejectPromise(err instanceof Error ? err : new Error(String(err)))
+      }
+    })
+  }
+
+  async call(
+    server: PluginMcpServer,
+    settingsValues: Record<string, unknown>,
+    workspaceDir: string,
+    method: string,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+    timeoutMs = 20_000
+  ): Promise<unknown> {
+    const worker = this.getOrSpawnWorker(server, settingsValues, workspaceDir)
+    if (!worker.initialized) {
+      if (!worker.initPromise) {
+        worker.initPromise = this.sendRequest(
+          worker,
+          1,
+          "initialize",
+          {
+            protocolVersion: "2024-11-05",
+            capabilities: {},
+            clientInfo: { name: "lessgravity-engine", version: "2.5" },
+          },
+          Math.min(timeoutMs, 10_000)
+        )
+          .then(() => {
+            worker.initialized = true
+          })
+          .catch((err) => {
+            this.disposeWorker(worker.key, err instanceof Error ? err : new Error(String(err)))
+            throw err
+          })
+      }
+      await worker.initPromise
     }
-  })
+    const reqId = worker.nextId++
+    this.bumpIdleTimer(worker)
+    return await this.sendRequest(worker, reqId, method, params, timeoutMs, signal)
+  }
 }
+
+const stdioPool = new StdioMcpPool()
 
 async function rpcCall(
   server: PluginMcpServer,
@@ -206,20 +354,59 @@ async function rpcCall(
   workspaceDir: string,
   method: string,
   params: Record<string, unknown>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  timeoutMs = 20_000
 ): Promise<unknown> {
   if (server.url) {
-    return await callHttpMcpJsonRpc(server, settingsValues, method, params, signal)
+    return await callHttpMcpJsonRpc(server, settingsValues, method, params, signal, timeoutMs)
   }
-  return await callStdioMcpJsonRpc(server, settingsValues, workspaceDir, method, params, signal)
+  return await stdioPool.call(server, settingsValues, workspaceDir, method, params, signal, timeoutMs)
 }
 
 /**
  * Runtime MCP client for plugin-declared `.mcp.json` servers (Streamable HTTP & Stdio JSON-RPC 2.0).
- * Caches `tools/list` per server for 60s and exposes discovered tools under `mcp__<server>__<tool>`.
+ * Uses stale-while-revalidate `tools/list` caching (300s TTL, 3s cold discovery cap) + persistent stdio workers.
  */
 export class PluginMcpRuntime {
   private readonly listCache = new Map<string, { at: number; tools: McpDiscoveredTool[] }>()
+  private readonly refreshInflight = new Set<string>()
+  private static readonly CACHE_TTL_MS = 300_000
+  private static readonly DISCOVER_TIMEOUT_MS = 3_000
+
+  private mapDiscoveredTools(
+    plugin: InstalledPlugin,
+    srv: PluginMcpServer,
+    res: unknown
+  ): McpDiscoveredTool[] {
+    const rawTools = Array.isArray((res as { tools?: unknown[] })?.tools)
+      ? ((res as { tools: Array<Record<string, unknown>> }).tools)
+      : []
+    const discovered: McpDiscoveredTool[] = []
+    for (const t of rawTools.slice(0, 24)) {
+      const rawName = String(t.name || "").trim()
+      if (!rawName) continue
+      const qName = `mcp__${slugPart(srv.name)}__${slugPart(rawName)}`
+      const inputSchema =
+        t.inputSchema && typeof t.inputSchema === "object"
+          ? (t.inputSchema as Record<string, unknown>)
+          : { type: "object", properties: {} }
+      discovered.push({
+        qualifiedName: qName,
+        pluginSlug: plugin.slug,
+        pluginName: plugin.name,
+        serverName: srv.name,
+        toolName: rawName,
+        server: srv,
+        settingsValues: plugin.settingsValues || {},
+        definition: {
+          name: qName,
+          description: `[MCP ${plugin.name}/${srv.name}] ${String(t.description || rawName)}`.slice(0, 500),
+          parameters: inputSchema,
+        },
+      })
+    }
+    return discovered
+  }
 
   async discoverTools(
     activePlugins: InstalledPlugin[],
@@ -239,40 +426,43 @@ export class PluginMcpRuntime {
         if (!srv || (!srv.url && !srv.command)) continue
         const cacheKey = `${plugin.id}:${srv.name}:${srv.url || srv.command}:${JSON.stringify(plugin.settingsValues || {})}`
         const cached = this.listCache.get(cacheKey)
-        if (cached && Date.now() - cached.at < 60_000) {
+        if (cached) {
+          if (Date.now() - cached.at >= PluginMcpRuntime.CACHE_TTL_MS && !this.refreshInflight.has(cacheKey)) {
+            // Stale-while-revalidate: serve instantly and refresh in background!
+            this.refreshInflight.add(cacheKey)
+            rpcCall(
+              srv,
+              plugin.settingsValues || {},
+              workspaceDir,
+              "tools/list",
+              {},
+              undefined,
+              PluginMcpRuntime.DISCOVER_TIMEOUT_MS
+            )
+              .then((res) => {
+                this.listCache.set(cacheKey, {
+                  at: Date.now(),
+                  tools: this.mapDiscoveredTools(plugin, srv, res),
+                })
+              })
+              .catch(() => {})
+              .finally(() => this.refreshInflight.delete(cacheKey))
+          }
           tasks.push(Promise.resolve(cached.tools))
           continue
         }
         tasks.push(
-          rpcCall(srv, plugin.settingsValues || {}, workspaceDir, "tools/list", {}, signal)
+          rpcCall(
+            srv,
+            plugin.settingsValues || {},
+            workspaceDir,
+            "tools/list",
+            {},
+            signal,
+            PluginMcpRuntime.DISCOVER_TIMEOUT_MS
+          )
             .then((res) => {
-              const rawTools = Array.isArray((res as { tools?: unknown[] })?.tools)
-                ? ((res as { tools: Array<Record<string, unknown>> }).tools)
-                : []
-              const discovered: McpDiscoveredTool[] = []
-              for (const t of rawTools.slice(0, 24)) {
-                const rawName = String(t.name || "").trim()
-                if (!rawName) continue
-                const qName = `mcp__${slugPart(srv.name)}__${slugPart(rawName)}`
-                const inputSchema =
-                  t.inputSchema && typeof t.inputSchema === "object"
-                    ? (t.inputSchema as Record<string, unknown>)
-                    : { type: "object", properties: {} }
-                discovered.push({
-                  qualifiedName: qName,
-                  pluginSlug: plugin.slug,
-                  pluginName: plugin.name,
-                  serverName: srv.name,
-                  toolName: rawName,
-                  server: srv,
-                  settingsValues: plugin.settingsValues || {},
-                  definition: {
-                    name: qName,
-                    description: `[MCP ${plugin.name}/${srv.name}] ${String(t.description || rawName)}`.slice(0, 500),
-                    parameters: inputSchema,
-                  },
-                })
-              }
+              const discovered = this.mapDiscoveredTools(plugin, srv, res)
               this.listCache.set(cacheKey, { at: Date.now(), tools: discovered })
               return discovered
             })
@@ -304,7 +494,8 @@ export class PluginMcpRuntime {
       workspaceDir,
       "tools/call",
       { name: tool.toolName, arguments: args || {} },
-      signal
+      signal,
+      20_000
     )
     return res
   }

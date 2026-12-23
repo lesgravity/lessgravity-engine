@@ -23,6 +23,7 @@ import type {
   AgentQuestionAnswer,
   AgentQuestionItem,
   AgentQuestionPrompt,
+  CanonicalChatRequest,
   CanonicalMessage,
   CanonicalToolCall,
   CanonicalToolDefinition,
@@ -85,7 +86,7 @@ import {
 import type { SmartReadOptions } from "./file-tools-core.js"
 import type { PcBridgeHub, PcPermissionMode } from "./pc-bridge.js"
 import { getVisibleSandboxWorkspace, runJailedHarnessProcess } from "./sandbox-jail.js"
-import type { SandboxFileEntry, SandboxManager } from "./sandbox.js"
+import type { SandboxFileChange, SandboxFileEntry, SandboxManager } from "./sandbox.js"
 import type { TerminalManager } from "./terminal-manager.js"
 import {
   compactToolDefinitionsForLocalModel,
@@ -366,6 +367,106 @@ export class AgentSessionRunner {
   private gitAuth: GitAuthService | null = null
   /** Short TTL cache of whether a candidate project root directory actually exists on a specific PC Bridge client. */
   private readonly pcRootExistsCache = new Map<string, { exists: boolean; expiresAt: number }>()
+  private readonly pcRootRefreshInFlight = new Set<string>()
+  /** sessionId -> background CoW checkpoint creation promise so revert/diff never races with Step 0. */
+  private readonly pendingCheckpoints = new Map<string, Promise<void>>()
+
+  private isParallelSafeTool(toolName: string, permMode: PcPermissionMode): boolean {
+    if (
+      toolName === "sandbox_read_file" ||
+      toolName === "sandbox_read_files" ||
+      toolName === "sandbox_file_outline" ||
+      toolName === "sandbox_list_files" ||
+      toolName === "sandbox_search_files" ||
+      toolName === "sandbox_grep" ||
+      toolName === "sandbox_glob" ||
+      toolName === "sandbox_git_status" ||
+      toolName === "sandbox_git_diff" ||
+      toolName === "sandbox_git_log" ||
+      toolName === "session_temp_read" ||
+      toolName === "session_temp_list" ||
+      toolName === "followg_project_inspect" ||
+      toolName === "skill_load" ||
+      toolName === "terminal_list" ||
+      toolName === "terminal_read" ||
+      toolName === "subagent_list" ||
+      toolName === "subagent_read_chat" ||
+      toolName === "subagent_read_messages" ||
+      toolName === "web_search" ||
+      toolName === "web_fetch"
+    ) {
+      return true
+    }
+    if (
+      permMode !== "ask_always" &&
+      (toolName === "pc_read_file" ||
+        toolName === "pc_read_files" ||
+        toolName === "pc_file_outline" ||
+        toolName === "pc_list_dir" ||
+        toolName === "pc_grep" ||
+        toolName === "pc_glob")
+    ) {
+      return true
+    }
+    return false
+  }
+
+  private scheduleCheckpointInBackground(
+    sessionId: string,
+    sandboxPath: string,
+    checkpointId: string
+  ): void {
+    const p = this.sandbox
+      .createCheckpointAsync(sandboxPath, checkpointId)
+      .then(() => {})
+      .catch(() => {})
+      .finally(() => {
+        if (this.pendingCheckpoints.get(sessionId) === p) {
+          this.pendingCheckpoints.delete(sessionId)
+        }
+      })
+    this.pendingCheckpoints.set(sessionId, p)
+  }
+
+  private async awaitPendingCheckpoint(sessionId: string): Promise<void> {
+    const pending = this.pendingCheckpoints.get(sessionId)
+    if (pending) {
+      await pending.catch(() => {})
+    }
+  }
+
+  private async ensureTurnCheckpointReady(
+    session: SessionRecord,
+    checkpointId: string | undefined
+  ): Promise<void> {
+    await this.awaitPendingCheckpoint(session.id)
+    if (checkpointId && !this.sandbox.hasCheckpoint(session.sandboxPath, checkpointId)) {
+      await this.sandbox.createCheckpointAsync(session.sandboxPath, checkpointId).catch(() => {})
+    }
+  }
+
+  private async computeTurnFileChanges(
+    session: SessionRecord,
+    checkpointId: string | undefined
+  ): Promise<{
+    fileChanges: SandboxFileChange[]
+    totalChangedFiles: number
+    fileChangesTruncated?: boolean
+  } | null> {
+    if (!checkpointId) return null
+    await this.awaitPendingCheckpoint(session.id)
+    const diff = await this.sandbox
+      .diffWorkspaceAgainstCheckpointAsync(session.sandboxPath, checkpointId)
+      .catch(() => null)
+    if (!diff || !diff.available) return null
+    const MAX_STORED_FILE_CHANGES = 400
+    const truncated = diff.truncated || diff.changes.length > MAX_STORED_FILE_CHANGES
+    return {
+      fileChanges: diff.changes.slice(0, MAX_STORED_FILE_CHANGES),
+      totalChangedFiles: diff.totalChanged,
+      ...(truncated ? { fileChangesTruncated: true } : {}),
+    }
+  }
 
   constructor(
     private readonly database: EngineDatabase,
@@ -1391,8 +1492,9 @@ export class AgentSessionRunner {
       return { exists: false, clientId: client.clientId, hostname: client.hostname, reason: "incompatible_os_path" }
     }
     const cacheKey = `${client.clientId}::${cleanRoot}`
+    const now = Date.now()
     const cached = this.pcRootExistsCache.get(cacheKey)
-    if (cached && cached.expiresAt > Date.now()) {
+    if (cached && cached.expiresAt > now) {
       return {
         exists: cached.exists,
         clientId: client.clientId,
@@ -1400,26 +1502,47 @@ export class AgentSessionRunner {
         ...(cached.exists ? {} : { reason: "root_missing_on_pc" }),
       }
     }
-    const rpc = await this.pcBridge.requestAndExecutePcTool({
-      userId: session.userId,
-      actorUserId: opts?.actor?.userId,
-      isAdmin: opts?.actor?.isAdmin,
-      targetClientId: client.clientId,
-      sessionId: session.id,
-      runId: session.activeRunId || "sync",
-      toolCallId: generateId("fgroot"),
-      toolName: "followg_stat_read",
-      args: { path: cleanRoot, projectRoot: cleanRoot },
-      reason: `Check project folder existence on ${client.hostname}: ${cleanRoot}`,
-      permissionMode: "full_access",
-      timeoutMs: 10_000,
-    })
-    const data = (rpc.ok && rpc.data && typeof rpc.data === "object" ? rpc.data : null) as {
-      exists?: boolean
-      isDir?: boolean
-    } | null
-    const exists = Boolean(data?.exists && data?.isDir)
-    this.pcRootExistsCache.set(cacheKey, { exists, expiresAt: Date.now() + 20_000 })
+    const fetchAndCacheRoot = async (): Promise<boolean> => {
+      const rpc = await this.pcBridge.requestAndExecutePcTool({
+        userId: session.userId,
+        actorUserId: opts?.actor?.userId,
+        isAdmin: opts?.actor?.isAdmin,
+        targetClientId: client.clientId,
+        sessionId: session.id,
+        runId: session.activeRunId || "sync",
+        toolCallId: generateId("fgroot"),
+        toolName: "followg_stat_read",
+        args: { path: cleanRoot, projectRoot: cleanRoot },
+        reason: `Check project folder existence on ${client.hostname}: ${cleanRoot}`,
+        permissionMode: "full_access",
+        timeoutMs: 2_500,
+      })
+      const data = (rpc.ok && rpc.data && typeof rpc.data === "object" ? rpc.data : null) as {
+        exists?: boolean
+        isDir?: boolean
+      } | null
+      const exists = Boolean(data?.exists && data?.isDir)
+      this.pcRootExistsCache.set(cacheKey, { exists, expiresAt: Date.now() + 120_000 })
+      return exists
+    }
+    // Stale-while-revalidate: serve stale cache for up to 10 minutes and refresh asynchronously
+    if (cached && cached.expiresAt + 8 * 60_000 > now) {
+      if (!this.pcRootRefreshInFlight.has(cacheKey)) {
+        this.pcRootRefreshInFlight.add(cacheKey)
+        fetchAndCacheRoot()
+          .catch(() => {})
+          .finally(() => {
+            this.pcRootRefreshInFlight.delete(cacheKey)
+          })
+      }
+      return {
+        exists: cached.exists,
+        clientId: client.clientId,
+        hostname: client.hostname,
+        ...(cached.exists ? {} : { reason: "root_missing_on_pc" }),
+      }
+    }
+    const exists = await fetchAndCacheRoot()
     return {
       exists,
       clientId: client.clientId,
@@ -3581,6 +3704,10 @@ export class AgentSessionRunner {
       const rawInTok = num("inputTokens")
       const outTok = num("outputTokens")
       const rawCachedTok = num("cachedTokens")
+      // External harness intermediate tool-carrier rows hold zero tokens/latency — skip counting them as LLM steps
+      if (usage.harnessToolCarrier === true && rawInTok === 0 && outTok === 0) {
+        continue
+      }
       const inTok = Math.max(rawInTok, rawCachedTok)
       const cachedTok = Math.min(rawCachedTok, inTok)
       const modelKey = String(row.model || usage.model || session.model || "unknown")
@@ -3596,35 +3723,52 @@ export class AgentSessionRunner {
           usage: { inputTokens: inTok, outputTokens: outTok, cachedTokens: cachedTok },
         }).costUsd
       }
-      const latency = num("latencyMs") || num("turnDurationMs") || num("durationMs")
+      const hasMultiLatency = typeof usage.avgLatencyMs === "number" && usage.avgLatencyMs > 0
+      const stepCount =
+        typeof usage.llmCalls === "number" && Number.isFinite(usage.llmCalls) && usage.llmCalls > 0
+          ? Math.round(usage.llmCalls)
+          : 1
+      const latency = hasMultiLatency
+        ? num("avgLatencyMs")
+        : num("latencyMs") || num("turnDurationMs") || num("durationMs")
       const isSubStep =
         usage.billingMode === "subscription" ||
         (usage.billingMode !== "per_token" && Boolean(importedMeta?.sourceApp))
       if (isSubStep) {
-        subscriptionSteps++
+        subscriptionSteps += stepCount
       } else if (stepCost > 0) {
-        paidSteps++
+        paidSteps += stepCount
       }
-      if (inTok > 0 || outTok > 0 || String(row.model || "")) steps++
+      if (inTok > 0 || outTok > 0 || String(row.model || "")) steps += stepCount
       inputTokens += inTok
       outputTokens += outTok
       cachedTokens += cachedTok
       costUsd += stepCost
-      if (latency > 0) {
+      if (hasMultiLatency) {
+        const samples =
+          typeof usage.latencySamples === "number" && Number.isFinite(usage.latencySamples) && usage.latencySamples > 0
+            ? Math.round(usage.latencySamples)
+            : stepCount
+        const avgMs = num("avgLatencyMs")
+        totalLatency += avgMs * samples
+        latencySamples += samples
+        maxLatency = Math.max(maxLatency, num("maxLatencyMs") || avgMs)
+        lastLatency = num("lastLatencyMs") || avgMs
+      } else if (latency > 0) {
         totalLatency += latency
         latencySamples++
         maxLatency = Math.max(maxLatency, latency)
         lastLatency = latency
       }
       const m = modelAgg.get(modelKey) || { steps: 0, inputTokens: 0, outputTokens: 0, costUsd: 0 }
-      m.steps++
+      m.steps += stepCount
       m.inputTokens += inTok
       m.outputTokens += outTok
       m.costUsd += stepCost
       modelAgg.set(modelKey, m)
 
       const p = providerAgg.get(providerKey) || { steps: 0, costUsd: 0 }
-      p.steps++
+      p.steps += stepCount
       p.costUsd += stepCost
       providerAgg.set(providerKey, p)
 
@@ -3637,7 +3781,7 @@ export class AgentSessionRunner {
           provider: providerKey !== "unknown" ? providerKey : "",
           steps: 0,
         }
-        a.steps++
+        a.steps += stepCount
         if (accountLabel) a.label = accountLabel
         if (providerKey !== "unknown" && !a.provider) a.provider = providerKey
         accountAgg.set(key, a)
@@ -3646,7 +3790,7 @@ export class AgentSessionRunner {
       lastStep = {
         model: modelKey,
         provider: providerKey,
-        latencyMs: latency,
+        latencyMs: hasMultiLatency ? num("lastLatencyMs") || latency : latency,
         inputTokens: inTok,
         outputTokens: outTok,
         cachedTokens: cachedTok,
@@ -3677,8 +3821,8 @@ export class AgentSessionRunner {
       return { accountId: a.accountId, label: a.label, steps: a.steps }
     })
 
-    const isPureSubscription = costUsd <= 0 && subscriptionSteps > 0 && paidSteps === 0
-    const isMixedSubscription = costUsd > 0 && subscriptionSteps > 0
+    const isPureSubscription = subscriptionSteps > 0 && paidSteps === 0
+    const isMixedSubscription = subscriptionSteps > 0 && paidSteps > 0
 
     const first = firstActivityAt ? new Date(firstActivityAt).getTime() : 0
     const last = lastActivityAt ? new Date(lastActivityAt).getTime() : 0
@@ -4205,14 +4349,18 @@ export class AgentSessionRunner {
     }
   ): Promise<{ runId: string; userMessage: SessionMessageRecord }> {
     const sessionId = session.id
+    const sessionPatch: Parameters<AgentSessionRunner["updateSession"]>[1] = {}
     if (params.model && params.model !== session.model) {
-      await this.updateSession(sessionId, { model: params.model })
+      sessionPatch.model = params.model
     }
     if (params.permissionMode) {
-      await this.updateSession(sessionId, { permissionMode: params.permissionMode })
+      sessionPatch.permissionMode = params.permissionMode
     }
     if (params.reasoningEffort) {
-      await this.updateSession(sessionId, { reasoningEffort: params.reasoningEffort })
+      sessionPatch.reasoningEffort = params.reasoningEffort
+    }
+    if (Object.keys(sessionPatch).length > 0) {
+      await this.updateSession(sessionId, sessionPatch)
     }
     if (params.clientContext) {
       await this.recordRequestClientContext(sessionId, params.clientContext)
@@ -4237,12 +4385,8 @@ export class AgentSessionRunner {
       ...(Object.keys(userUsage).length > 0 ? { usage: userUsage } : {}),
     })
 
-    // Capture a pre-turn sandbox checkpoint keyed by userMessage.id so user can revert file changes!
-    try {
-      this.sandbox.createCheckpoint(session.sandboxPath, userMessage.id)
-    } catch {
-      // non-fatal
-    }
+    // Capture a pre-turn CoW sandbox checkpoint asynchronously so Step 0 API dispatch starts with zero I/O blocking!
+    this.scheduleCheckpointInBackground(sessionId, session.sandboxPath, userMessage.id)
 
     await this.patchSessionMetadata(sessionId, { interrupted: null })
 
@@ -4656,6 +4800,13 @@ export class AgentSessionRunner {
         /^(?:Google |Claude Code |Codex |OpenCode |Gemini )/i.test(msg)
           ? msg
           : `Ошибка выполнения: ${msg}`
+      const latestUserForDiff = await this.database
+        .queryOne<{ id: string }>(
+          "SELECT id FROM session_messages WHERE session_id = ? AND role = 'user' ORDER BY seq DESC LIMIT 1",
+          [session.id]
+        )
+        .catch(() => null)
+      const errTurnDiff = await this.computeTurnFileChanges(latestSess, latestUserForDiff?.id).catch(() => null)
       await this.patchSessionMetadata(session.id, {
         interrupted: { reason: "error", error: msg, at: new Date().toISOString() },
       })
@@ -4664,7 +4815,11 @@ export class AgentSessionRunner {
         userId: session.userId,
         role: "assistant",
         content: displayMsg,
-        usage: { isError: true, error: true },
+        usage: {
+          isError: true,
+          error: true,
+          ...(errTurnDiff ? { ...errTurnDiff, checkpointId: latestUserForDiff?.id } : {}),
+        },
       })
       await this.setSessionStatus(session.id, session.userId, "error", null, {
         reason: "error",
@@ -4715,6 +4870,7 @@ export class AgentSessionRunner {
 
     let restoredFiles = 0
     if (params.revertFiles !== false) {
+      await this.awaitPendingCheckpoint(sessionId)
       restoredFiles = this.sandbox.restoreCheckpoint(session.sandboxPath, target.id).fileCount
     }
 
@@ -4752,11 +4908,7 @@ export class AgentSessionRunner {
     await this.syncDerivedStateAfterHistoryMutation(auth, sessionId, target.seq - 1)
 
     // Re-capture checkpoint at the restored state for future edits
-    try {
-      this.sandbox.createCheckpoint(session.sandboxPath, target.id)
-    } catch {
-      // non-fatal
-    }
+    this.scheduleCheckpointInBackground(sessionId, session.sandboxPath, target.id)
 
     this.bus.publish({
       type: "session.updated",
@@ -4802,6 +4954,7 @@ export class AgentSessionRunner {
 
     let restoredFiles = 0
     if (options?.revertFiles !== false && checkpointMsg.role === "user") {
+      await this.awaitPendingCheckpoint(sessionId)
       restoredFiles = this.sandbox.restoreCheckpoint(session.sandboxPath, checkpointMsg.id).fileCount
     }
 
@@ -5003,11 +5156,18 @@ export class AgentSessionRunner {
       ...WEB_TOOLS,
       ...(params.isLocalModel ? [] : DELEGATION_TOOLS),
     ]
-    if (params.auth.quotas.canUseSandbox) tools.push(...SANDBOX_TOOLS, ...TERMINAL_TOOLS)
+    const hasTerminalTools = params.auth.quotas.canUseSandbox || params.pcOnline
+    const filteredSandboxTools = hasTerminalTools
+      ? SANDBOX_TOOLS.filter((t) => t.name !== "sandbox_run_command")
+      : SANDBOX_TOOLS
+    if (params.auth.quotas.canUseSandbox) tools.push(...filteredSandboxTools, ...TERMINAL_TOOLS)
     else if (params.pcOnline) tools.push(...TERMINAL_TOOLS)
     if (params.wantsPcTools) {
       if (params.session.projectId) tools.push(...FOLLOWG_SYNC_TOOLS)
-      tools.push(...PC_BRIDGE_TOOLS)
+      const filteredPcTools = hasTerminalTools
+        ? PC_BRIDGE_TOOLS.filter((t) => t.name !== "pc_run_command")
+        : PC_BRIDGE_TOOLS
+      tools.push(...filteredPcTools)
     }
     if (params.mcpDefinitions && params.mcpDefinitions.length > 0) {
       tools.push(...params.mcpDefinitions)
@@ -5183,12 +5343,12 @@ export class AgentSessionRunner {
     return `<runtime-context>\n${blocks.join("\n\n")}\n</runtime-context>`
   }
 
-  private async buildEnvironmentSystemPrompt(
+  private async buildStructuredSystemPrompt(
     auth: AuthContext,
     session: SessionRecord,
     _orchestratorStage?: OrchestratorStage | null,
     opts?: { compactFastChat?: boolean; isLocalModel?: boolean }
-  ): Promise<string> {
+  ): Promise<{ fullText: string; staticBlock: string; dynamicBlock: string }> {
     const effectiveAgent = await this.database.getEffectiveAgentSettings(session.userId)
     const personalPrefix =
       effectiveAgent.customSystemPromptPrefix &&
@@ -5207,7 +5367,8 @@ export class AgentSessionRunner {
         session.systemPrompt,
         "You are Lessgravity AI assistant. Reply naturally, clearly, and concisely in the user's language.",
       ].filter(Boolean)
-      return fastParts.join("\n\n")
+      const fullText = fastParts.join("\n\n")
+      return { fullText, staticBlock: fullText, dynamicBlock: "" }
     }
 
     const settings = this.database.getSettings()
@@ -5292,7 +5453,7 @@ export class AgentSessionRunner {
         : ""
 
     const memoryContext = this.buildTempMemoryContext(session)
-    const parts = [
+    const staticParts = [
       effectiveAgent.globalSystemPromptPrefix,
       personalPrefix,
       project?.defaultSystemPrompt && project.defaultSystemPrompt !== session.systemPrompt
@@ -5301,16 +5462,32 @@ export class AgentSessionRunner {
       session.systemPrompt,
       "You are an autonomous AI software engineering agent running on Lessgravity Engine.",
       engineeringDiscipline,
-      workspaceInstructions,
-      pluginCtx.promptSection,
       staticWorkflowRules,
       projectSection,
       `SERVER_SANDBOX_WORKSPACE: ${visibleSandboxPath}`,
+    ].filter(Boolean)
+
+    const dynamicParts = [
+      workspaceInstructions,
+      pluginCtx.promptSection,
       staticSubagentModels,
       memoryContext,
     ].filter(Boolean)
 
-    return parts.join("\n\n")
+    const staticBlock = staticParts.join("\n\n")
+    const dynamicBlock = dynamicParts.join("\n\n")
+    const fullText = [staticBlock, dynamicBlock].filter(Boolean).join("\n\n")
+    return { fullText, staticBlock, dynamicBlock }
+  }
+
+  private async buildEnvironmentSystemPrompt(
+    auth: AuthContext,
+    session: SessionRecord,
+    orchestratorStage?: OrchestratorStage | null,
+    opts?: { compactFastChat?: boolean; isLocalModel?: boolean }
+  ): Promise<string> {
+    const structured = await this.buildStructuredSystemPrompt(auth, session, orchestratorStage, opts)
+    return structured.fullText
   }
 
   private publishStage(
@@ -6167,11 +6344,7 @@ export class AgentSessionRunner {
     const defs: CanonicalToolDefinition[] = [
       ...SESSION_TEMP_TOOLS,
       ...DELEGATION_TOOLS,
-      ...WEB_TOOLS,
     ]
-    if (auth.quotas.canUseSandbox || pcOnline) {
-      defs.push(...TERMINAL_TOOLS)
-    }
     if (pcOnline) {
       defs.push(...FOLLOWG_SYNC_TOOLS)
       // When a harness runs inside Engine's isolated Linux sandbox, expose PC_BRIDGE_TOOLS over MCP
@@ -6330,6 +6503,7 @@ export class AgentSessionRunner {
       }
     }
 
+    let projectSyncedDuringRun = false
     if (target === "sandbox") {
       if (!engineInstalled) {
         throw new Error(
@@ -6339,6 +6513,7 @@ export class AgentSessionRunner {
       // Sync linked project files into sandbox workspace before launching sandbox harness
       if (session.projectId && !session.metadata?.projectAutoSynced) {
         await this.maybeAutoSyncProjectSession(sessionId).catch(() => {})
+        projectSyncedDuringRun = true
       }
     } else if (!pcOnline) {
       throw new Error(
@@ -6349,6 +6524,15 @@ export class AgentSessionRunner {
     const msgs = await this.listMessages(sessionId)
     const lastDbMsg = msgs[msgs.length - 1]
     const latestUserMsg = [...msgs].reverse().find((m) => m.role === "user")
+    const turnCheckpointId = latestUserMsg?.id
+    if (target === "sandbox" && turnCheckpointId) {
+      if (projectSyncedDuringRun) {
+        await this.awaitPendingCheckpoint(sessionId)
+        await this.sandbox.createCheckpointAsync(session.sandboxPath, turnCheckpointId).catch(() => {})
+      } else {
+        await this.ensureTurnCheckpointReady(session, turnCheckpointId)
+      }
+    }
     const isResumingAfterAssistantOrTool = Boolean(opts?.isResume && lastDbMsg && lastDbMsg.role !== "user")
     const basePromptText = isResumingAfterAssistantOrTool
       ? "Продолжи выполнение предыдущей незавершённой задачи ровно с того места, где остановился."
@@ -6412,6 +6596,11 @@ export class AgentSessionRunner {
     let gatewayOutTok = 0
     let gatewayCachedTok = 0
     let lastMainInputTokens = 0
+    let gatewayApiCalls = 0
+    let gatewayLatencySumMs = 0
+    let gatewayLatencyMaxMs = 0
+    let gatewayLatencyLastMs = 0
+    let gatewayLatencySamples = 0
 
     let currentStreamPhase = ""
     let hasSeenToolResult = false
@@ -6556,6 +6745,15 @@ export class AgentSessionRunner {
         gatewayInTok += Number(info.usage?.inputTokens || 0)
         gatewayOutTok += Number(info.usage?.outputTokens || 0)
         gatewayCachedTok += Number(info.usage?.cachedTokens || 0)
+        if (!info.isTinyProbe) {
+          gatewayApiCalls++
+          if (typeof info.latencyMs === "number" && info.latencyMs > 0) {
+            gatewayLatencySumMs += info.latencyMs
+            gatewayLatencyMaxMs = Math.max(gatewayLatencyMaxMs, info.latencyMs)
+            gatewayLatencyLastMs = info.latencyMs
+            gatewayLatencySamples++
+          }
+        }
         if (info.costUsd > 0) gatewayCostUsd += info.costUsd
         if (info.costNative > 0) {
           gatewayCostNative += info.costNative
@@ -6819,6 +7017,7 @@ export class AgentSessionRunner {
                     ...(sessionEffort ? { reasoningEffort: sessionEffort } : {}),
                     harnessId,
                     harnessTarget: target,
+                    harnessToolCarrier: true,
                   },
                 })
                 await this.appendMessage({
@@ -6855,11 +7054,25 @@ export class AgentSessionRunner {
         const resolvedModelName = resolvedRoute?.resolvedModel || session.model
         const resolvedAccountId = resolvedRoute?.accountId || ""
         const totalDurationMs = Date.now() - runStartedAt
+        const useGatewayTokens = gatewayInTok > 0 || gatewayOutTok > 0
+        const resolvedInTok = useGatewayTokens
+          ? gatewayInTok
+          : Math.max(result.usage.inputTokens, result.usage.cachedTokens || 0)
+        const resolvedOutTok = useGatewayTokens ? gatewayOutTok : result.usage.outputTokens
+        const resolvedCachedTok = Math.min(
+          useGatewayTokens ? gatewayCachedTok : result.usage.cachedTokens || 0,
+          resolvedInTok
+        )
+        const avgGwLatency =
+          gatewayLatencySamples > 0 ? Math.round(gatewayLatencySumMs / gatewayLatencySamples) : 0
+        const turnDiff =
+          target === "sandbox"
+            ? await this.computeTurnFileChanges(session, turnCheckpointId)
+            : null
         const effectiveUsage = {
-          inputTokens: result.usage.inputTokens > 0 ? result.usage.inputTokens : gatewayInTok,
-          outputTokens: result.usage.outputTokens > 0 ? result.usage.outputTokens : gatewayOutTok,
-          cachedTokens:
-            (result.usage.cachedTokens || 0) > 0 ? result.usage.cachedTokens || 0 : gatewayCachedTok,
+          inputTokens: resolvedInTok,
+          outputTokens: resolvedOutTok,
+          cachedTokens: resolvedCachedTok,
           ...(lastMainInputTokens > 0 ? { contextInputTokens: lastMainInputTokens } : {}),
           ...(resolvedRoute?.provider ? { provider: resolvedRoute.provider } : {}),
           ...(resolvedRoute?.accountLabel ? { accountLabel: resolvedRoute.accountLabel } : {}),
@@ -6869,6 +7082,17 @@ export class AgentSessionRunner {
           ...(gatewayCostNative > 0 ? { costNative: gatewayCostNative, costCurrency: gatewayCostCurrency } : {}),
           ...(gatewayCostSource ? { costSource: gatewayCostSource } : {}),
           ...(gatewayBillingMode ? { billingMode: gatewayBillingMode } : {}),
+          ...(gatewayApiCalls > 0 ? { llmCalls: gatewayApiCalls } : {}),
+          ...(avgGwLatency > 0
+            ? {
+                latencyMs: avgGwLatency,
+                avgLatencyMs: avgGwLatency,
+                maxLatencyMs: gatewayLatencyMaxMs,
+                lastLatencyMs: gatewayLatencyLastMs,
+                latencySamples: gatewayLatencySamples,
+              }
+            : {}),
+          ...(turnDiff ? { ...turnDiff, checkpointId: turnCheckpointId } : {}),
           turnDurationMs: totalDurationMs,
           durationMs: totalDurationMs,
           harnessId,
@@ -6902,6 +7126,7 @@ export class AgentSessionRunner {
               ...(sessionEffort ? { reasoningEffort: sessionEffort } : {}),
               harnessId,
               harnessTarget: target,
+              harnessToolCarrier: true,
             },
           })
           for (const tc of remainingToolCalls) {
@@ -7063,8 +7288,10 @@ export class AgentSessionRunner {
     ;(ctxHeartbeat as unknown as { unref?: () => void }).unref?.()
 
     // If this session is inside a Project and hasn't auto-synced yet, sync clean project context first
+    let projectSyncedDuringRun = false
     if (session.projectId && !session.metadata?.projectAutoSynced) {
       await this.maybeAutoSyncProjectSession(sessionId).catch(() => {})
+      projectSyncedDuringRun = true
     }
 
     const settings = this.database.getSettings()
@@ -7084,6 +7311,10 @@ export class AgentSessionRunner {
     const initialActive = await this.listActiveContextMessages(session)
     const initialMsgs = initialActive.messages
     const latestUserMsg = [...initialMsgs].reverse().find((m) => m.role === "user")
+    const turnCheckpointId = latestUserMsg?.id
+    if (projectSyncedDuringRun && turnCheckpointId) {
+      this.scheduleCheckpointInBackground(sessionId, session.sandboxPath, turnCheckpointId)
+    }
     const isSimpleChat = looksLikeSimpleChat(
       latestUserMsg?.content || "",
       Boolean(latestUserMsg?.attachments && latestUserMsg.attachments.length > 0)
@@ -7147,10 +7378,15 @@ export class AgentSessionRunner {
     }
 
     let consecutiveCompactFailures = 0
-    // Prefix-cache stability: pin `messages[0]` per (orchestratorRole, pcOnline) within a run so
-    // intermediate `session_update_plan` / `terminal_open` / `session_temp_write` mutations never
-    // invalidate DeepSeek / Anthropic / OpenAI KV prompt caches across tool-calling steps.
-    const pinnedSystemPrompts = new Map<string, string>()
+    // Prefix-cache stability: pin `messages[0]` (structured system prompt), `pcOnline`, `wantsPcTools`,
+    // and `<runtime-context>` reminder across steps of the same run so intermediate tool/plan mutations
+    // NEVER bust DeepSeek / Anthropic / OpenAI / Gemini KV prompt caches between req#1 and req#2+!
+    const pinnedSystemPrompts = new Map<string, { fullText: string; staticBlock: string; dynamicBlock: string }>()
+    let pinnedPcOnline: boolean | null = null
+    let pinnedWantsPcTools: boolean | null = null
+    let pinnedRuntimeReminder: string | null = null
+    let lastStageRoleKey = ""
+    let checkpointEnsuredForTurn = false
     // Incremental active-history & context-status cache within this run: seeded directly from
     // `initialActive` so Step 0 never re-reads 500+ PostgreSQL rows a second time!
     const initialCompactionSeq = this.readCompaction(session)?.upToSeq ?? 0
@@ -7164,21 +7400,32 @@ export class AgentSessionRunner {
 
     for (let step = 0; !signal.aborted; step++) {
       if (signal.aborted) break
-      let currentSession = await this.getSession(sessionId)
+      let currentSession = step === 0 ? session : await this.getSession(sessionId)
       if (!currentSession) break
 
       // Auto-compaction: respect user's personal agent & context preferences (falling back to server defaults).
       const effectiveAgent = await this.database.getEffectiveAgentSettings(currentSession.userId)
       if (effectiveAgent.autoCompactEnabled && consecutiveCompactFailures < 2) {
-        const fastThreshold =
-          cachedLimitTokens > 0
-            ? computeAutoCompactThresholdTokens(cachedLimitTokens, effectiveAgent.autoCompactAtPct)
+        if (cachedLimitTokens <= 0) {
+          cachedLimitTokens = await this.resolveSessionContextWindow(auth, currentSession, initialActive.messages)
+        }
+        const fastThreshold = computeAutoCompactThresholdTokens(
+          cachedLimitTokens,
+          effectiveAgent.autoCompactAtPct
+        )
+        const quickStep0Tokens =
+          step === 0 && initialActive.messages.length <= 40 && !initialActive.compactionValid
+            ? estimateMessagesTokens(initialActive.messages, {
+                applyPromptCaps: true,
+                cacheStableToolResultChars: CONTEXT_COMPACT_DEFAULTS.cacheStableToolResultChars,
+              }) + 16_000
             : 0
         const skipRedundantContextScan =
-          step > 0 &&
-          lastReportedInputTokens > 0 &&
-          fastThreshold > 0 &&
-          lastReportedInputTokens < fastThreshold - 32_000
+          (step === 0 && quickStep0Tokens > 0 && quickStep0Tokens < fastThreshold * 0.7) ||
+          (step > 0 &&
+            lastReportedInputTokens > 0 &&
+            fastThreshold > 0 &&
+            lastReportedInputTokens < fastThreshold - 32_000)
         if (!skipRedundantContextScan) {
           const preStatus = await this.getContextStatus(auth, currentSession)
           cachedLimitTokens = preStatus.limitTokens
@@ -7200,6 +7447,9 @@ export class AgentSessionRunner {
               consecutiveCompactFailures = 0
               currentSession = (await this.getSession(sessionId)) || currentSession
               pinnedSystemPrompts.clear()
+              pinnedRuntimeReminder = null
+              pinnedPcOnline = null
+              pinnedWantsPcTools = null
               cachedRunHistory = null
               lastReportedInputTokens = 0
             } else {
@@ -7210,10 +7460,14 @@ export class AgentSessionRunner {
       }
 
       const stepStartedAt = Date.now()
-      const pcOnline =
+      const livePcOnline =
         this.pcBridge.isPcOnlineForUser(currentSession.userId, this.pcActor(auth)) &&
         settings.allowPcBridge &&
         auth.quotas.canUsePcBridge
+      if (pinnedPcOnline === null) {
+        pinnedPcOnline = livePcOnline
+      }
+      const pcOnline = pinnedPcOnline
 
       const hasPlan = Boolean(this.extractSessionPlan(currentSession)?.steps?.length)
       const activeForceRole = inReviewerPhase ? "reviewer" : forceRole
@@ -7288,11 +7542,6 @@ export class AgentSessionRunner {
         )
       }
 
-      // On trivial `fast` conversational turns (e.g. "Привет"), use a compact conversational prompt (~100 tokens)
-      // and ZERO heavy tool schemas so local LLMs (llama.cpp/Ollama/Qwen4) reply in ~0.5-2s instead of 60-120s
-      // and NEVER trigger a `session_set_title` tool call that blows up step 1 into 53 tools (16K+ uncached tokens)!
-      const isTrivialDirectChat = isSimpleChat && !hasPlan && !activeStage
-      const isFastChatTurn = activeStage?.role === "fast" || isTrivialDirectChat
       const targetModelForStep = orchResolved ? orchResolved.stage.model : currentSession.model
       const isLocalModel = await this.isLocalOnlyModel(auth, targetModelForStep)
       const curCompactionSeq = this.readCompaction(currentSession)?.upToSeq ?? 0
@@ -7315,12 +7564,20 @@ export class AgentSessionRunner {
         activeHistory = { messages: fullActive.messages, maxSeq: fullActive.maxSeq }
       }
       const history = activeHistory.messages
-      const wantsPcTools = shouldAttachPcToolsForSession({
-        pcOnline,
-        isLocalModel,
-        hasProjectOrWorkingDir: Boolean(currentSession.projectId || currentSession.metadata?.workingDir),
-        messages: history,
-      })
+      // On trivial `fast` conversational turns (Step 0, single turn), use a compact conversational prompt (~100 tokens)
+      // and ZERO heavy tool schemas so local LLMs (llama.cpp/Ollama/Qwen4) reply in ~0.5-2s instead of 60-120s
+      // and never flip prompts/tools mid-conversation!
+      const isTrivialDirectChat = isSimpleChat && !hasPlan && !activeStage && step === 0 && history.length <= 2
+      const isFastChatTurn = activeStage?.role === "fast" || isTrivialDirectChat
+      if (pinnedWantsPcTools === null) {
+        pinnedWantsPcTools = shouldAttachPcToolsForSession({
+          pcOnline,
+          isLocalModel,
+          hasProjectOrWorkingDir: Boolean(currentSession.projectId || currentSession.metadata?.workingDir),
+          messages: history,
+        })
+      }
+      const wantsPcTools = pinnedWantsPcTools
       const hasPluginSkills = activePlugins.some((p) => p.skills && p.skills.length > 0)
       const tools = this.buildActiveToolsForStep({
         auth,
@@ -7339,43 +7596,72 @@ export class AgentSessionRunner {
 
       const contextView = this.buildContextView(currentSession, history, { maxSeq: activeHistory.maxSeq })
       const promptCacheKey = `${isTrivialDirectChat ? "fast" : isLocalModel ? "local" : "full"}`
-      let systemPromptContent = pinnedSystemPrompts.get(promptCacheKey)
-      if (!systemPromptContent) {
-        systemPromptContent = await this.buildEnvironmentSystemPrompt(auth, currentSession, activeStage, {
+      let structuredSys = pinnedSystemPrompts.get(promptCacheKey)
+      if (!structuredSys) {
+        structuredSys = await this.buildStructuredSystemPrompt(auth, currentSession, activeStage, {
           compactFastChat: isTrivialDirectChat,
           isLocalModel,
         })
-        pinnedSystemPrompts.set(promptCacheKey, systemPromptContent)
+        pinnedSystemPrompts.set(promptCacheKey, structuredSys)
       }
       const historyCanonical = this.toCanonicalHistory(contextView.messages, {
         cacheStableToolResultChars: toolResultCharCap,
       })
-      const runtimeReminder = !isTrivialDirectChat
-        ? await this.buildDynamicRuntimeReminder(auth, currentSession, activeStage, { isLocalModel })
-        : ""
-      // Attach volatile runtime context to the latest user turn (or trailing user block) so `messages[0]`
-      // stays 100% byte-identical across turns and preserves KV prompt caches!
+      // Pin <runtime-context> on Step 0 (or after compaction) and attach it to the LAST `role: "user"` turn
+      // across EVERY step of the run (even after assistant/tool turns!) so the KV prefix stays 100% identical!
+      if (!isTrivialDirectChat && pinnedRuntimeReminder === null) {
+        pinnedRuntimeReminder = await this.buildDynamicRuntimeReminder(auth, currentSession, activeStage, {
+          isLocalModel,
+        })
+        lastStageRoleKey = activeStage ? `${activeStage.role}:${activeStage.roleLabel}` : ""
+      } else if (!isTrivialDirectChat) {
+        const curStageKey = activeStage ? `${activeStage.role}:${activeStage.roleLabel}` : ""
+        if (curStageKey !== lastStageRoleKey && activeStage) {
+          lastStageRoleKey = curStageKey
+          pendingInternalNudges.push(
+            `<runtime-delta>\nORCHESTRATOR_ACTIVE_ROLE: ${activeStage.role.toUpperCase()} (${activeStage.roleLabel})\n${activeStage.instruction}\n</runtime-delta>`
+          )
+        }
+        if (livePcOnline !== pcOnline) {
+          pendingInternalNudges.push(
+            `<runtime-delta>\nUSER_PC_STATUS_CHANGED: ${livePcOnline ? "ONLINE" : "OFFLINE"}\n</runtime-delta>`
+          )
+        }
+      }
+      const runtimeReminder = isTrivialDirectChat ? "" : pinnedRuntimeReminder || ""
       if (runtimeReminder && historyCanonical.length > 0) {
-        const lastIdx = historyCanonical.length - 1
-        const lastMsg = historyCanonical[lastIdx]
-        if (lastMsg.role === "user") {
-          if (typeof lastMsg.content === "string") {
-            historyCanonical[lastIdx] = {
-              ...lastMsg,
-              content: `${lastMsg.content}\n\n${runtimeReminder}`,
+        let lastUserIdx = -1
+        for (let hi = historyCanonical.length - 1; hi >= 0; hi--) {
+          if (historyCanonical[hi].role === "user") {
+            lastUserIdx = hi
+            break
+          }
+        }
+        if (lastUserIdx >= 0) {
+          const targetUserMsg = historyCanonical[lastUserIdx]
+          if (typeof targetUserMsg.content === "string") {
+            historyCanonical[lastUserIdx] = {
+              ...targetUserMsg,
+              content: `${targetUserMsg.content}\n\n${runtimeReminder}`,
             }
-          } else if (Array.isArray(lastMsg.content)) {
-            historyCanonical[lastIdx] = {
-              ...lastMsg,
-              content: [...lastMsg.content, { type: "text", text: `\n\n${runtimeReminder}` }],
+          } else if (Array.isArray(targetUserMsg.content)) {
+            historyCanonical[lastUserIdx] = {
+              ...targetUserMsg,
+              content: [...targetUserMsg.content, { type: "text", text: `\n\n${runtimeReminder}` }],
             }
           }
         }
       }
+      const systemBlocks: NonNullable<CanonicalChatRequest["systemBlocks"]> = [
+        { type: "text", text: structuredSys.staticBlock, cacheControl: { type: "ephemeral", ttl: "1h" } },
+        ...(structuredSys.dynamicBlock
+          ? [{ type: "text" as const, text: structuredSys.dynamicBlock, cacheControl: { type: "ephemeral" as const } }]
+          : []),
+      ]
       const canonicalMessages: CanonicalMessage[] = [
         {
           role: "system",
-          content: systemPromptContent,
+          content: structuredSys.fullText,
         },
         ...(contextView.summaryText ? [{ role: "system" as const, content: contextView.summaryText }] : []),
         ...historyCanonical,
@@ -7453,6 +7739,7 @@ export class AgentSessionRunner {
             {
               model: dispatchModel,
               messages: canonicalMessages,
+              systemBlocks,
               tools: tools.length > 0 ? tools : undefined,
               reasoningEffort: effectiveEffort,
               overrideProvider: dispatchProvider,
@@ -7612,16 +7899,30 @@ export class AgentSessionRunner {
               const refreshedView = this.buildContextView(refreshedSess, refreshedActive.messages, {
                 maxSeq: refreshedActive.maxSeq,
               })
-              const refreshedSysPrompt = await this.buildEnvironmentSystemPrompt(auth, refreshedSess, activeStage, {
-                isLocalModel,
-              })
+              const refreshedSysPrompt = await this.buildStructuredSystemPrompt(
+                auth,
+                refreshedSess,
+                activeStage,
+                {
+                  isLocalModel,
+                }
+              )
               pinnedSystemPrompts.set(promptCacheKey, refreshedSysPrompt)
+              pinnedRuntimeReminder = null
+              systemBlocks.splice(
+                0,
+                systemBlocks.length,
+                { type: "text", text: refreshedSysPrompt.staticBlock, cacheControl: { type: "ephemeral", ttl: "1h" } },
+                ...(refreshedSysPrompt.dynamicBlock
+                  ? [{ type: "text" as const, text: refreshedSysPrompt.dynamicBlock, cacheControl: { type: "ephemeral" as const } }]
+                  : [])
+              )
               canonicalMessages.splice(
                 0,
                 canonicalMessages.length,
                 {
                   role: "system",
-                  content: refreshedSysPrompt,
+                  content: refreshedSysPrompt.fullText,
                 },
                 ...(refreshedView.summaryText
                   ? [{ role: "system" as const, content: refreshedView.summaryText }]
@@ -7712,6 +8013,10 @@ export class AgentSessionRunner {
         !shouldRunReviewerPass &&
         !shouldAutoContinueLength
 
+      const finalTurnDiff = isFinalStepOfRun
+        ? await this.computeTurnFileChanges(currentSession, turnCheckpointId)
+        : null
+
       await this.appendMessage({
         sessionId,
         userId: currentSession.userId,
@@ -7731,6 +8036,7 @@ export class AgentSessionRunner {
               ? "subscription"
               : "per_token",
           ...(isFinalStepOfRun ? { turnDurationMs: Date.now() - runStartedAt } : {}),
+          ...(finalTurnDiff ? { ...finalTurnDiff, checkpointId: turnCheckpointId } : {}),
           ...(shouldRunReviewerPass || shouldAdvanceGraphStage ? { internalDraft: true } : {}),
           ...(thinkingSignatureAcc ? { thinkingSignature: thinkingSignatureAcc } : {}),
           ...(activeStage
@@ -7820,49 +8126,11 @@ export class AgentSessionRunner {
       // Segmented parallel execution: consecutive read-only calls run in parallel via Promise.all,
       // while mutating / approval-gated calls execute sequentially in exact order as barriers.
       const permMode = (currentSession.metadata?.permissionMode as PcPermissionMode | undefined) || "ask_always"
-      const isParallelSafeTool = (toolName: string): boolean => {
-        if (
-          toolName === "sandbox_read_file" ||
-          toolName === "sandbox_read_files" ||
-          toolName === "sandbox_file_outline" ||
-          toolName === "sandbox_list_files" ||
-          toolName === "sandbox_search_files" ||
-          toolName === "sandbox_grep" ||
-          toolName === "sandbox_glob" ||
-          toolName === "sandbox_git_status" ||
-          toolName === "sandbox_git_diff" ||
-          toolName === "session_temp_read" ||
-          toolName === "session_temp_list" ||
-          toolName === "followg_project_inspect" ||
-          toolName === "skill_load" ||
-          toolName === "terminal_list" ||
-          toolName === "terminal_read" ||
-          toolName === "subagent_list" ||
-          toolName === "subagent_read_chat" ||
-          toolName === "subagent_read_messages" ||
-          toolName === "web_search" ||
-          toolName === "web_fetch"
-        ) {
-          return true
-        }
-        if (
-          permMode !== "ask_always" &&
-          (toolName === "pc_read_file" ||
-            toolName === "pc_read_files" ||
-            toolName === "pc_file_outline" ||
-            toolName === "pc_list_dir" ||
-            toolName === "pc_grep" ||
-            toolName === "pc_glob")
-        ) {
-          return true
-        }
-        return false
-      }
 
       type ParsedCallItem = (typeof parsedCalls)[number]
       const segments: Array<{ parallel: boolean; items: ParsedCallItem[] }> = []
       for (const item of parsedCalls) {
-        const canPar = !item.parseError && isParallelSafeTool(item.tc.name)
+        const canPar = !item.parseError && this.isParallelSafeTool(item.tc.name, permMode)
         const lastSeg = segments[segments.length - 1]
         if (canPar && lastSeg && lastSeg.parallel) {
           lastSeg.items.push(item)
@@ -7886,6 +8154,10 @@ export class AgentSessionRunner {
           toolResult = { ok: false, error: parseError }
           hadError = true
         } else {
+          if (!checkpointEnsuredForTurn && !this.isParallelSafeTool(tc.name, permMode)) {
+            await this.ensureTurnCheckpointReady(currentSession, turnCheckpointId)
+            checkpointEnsuredForTurn = true
+          }
           // PreToolUse plugin hooks
           let blockedReason: string | null = null
           if (activePlugins.some((p) => p.hooks && p.hooks.length > 0)) {
@@ -8042,12 +8314,17 @@ export class AgentSessionRunner {
         if (doomLoopNudges >= 3) {
           const stopNote =
             "Обнаружен повторяющийся цикл ошибок при выполнении инструментов — останавливаю попытки, чтобы не тратить квоту. Уточните задачу или исправьте блокер."
+          const stopTurnDiff = await this.computeTurnFileChanges(currentSession, turnCheckpointId)
           await this.appendMessage({
             sessionId,
             userId: currentSession.userId,
             role: "assistant",
             content: stopNote,
             model: resolvedModel,
+            usage: {
+              turnDurationMs: Date.now() - runStartedAt,
+              ...(stopTurnDiff ? { ...stopTurnDiff, checkpointId: turnCheckpointId } : {}),
+            },
           })
           this.bus.publish({
             type: "session.delta",
@@ -9236,7 +9513,7 @@ export class AgentSessionRunner {
           }
           return {
             ok: true,
-            ...this.sandbox.grepFiles(session.sandboxPath, grepOpts),
+            ...(await this.sandbox.grepFilesAsync(session.sandboxPath, grepOpts)),
           }
         }
         case "sandbox_glob":
@@ -9251,28 +9528,28 @@ export class AgentSessionRunner {
         case "sandbox_git_status":
           return {
             ok: true,
-            ...this.sandbox.getGitStatus(
+            ...(await this.sandbox.getGitStatusAsync(
               session.sandboxPath,
               typeof args.repo_path === "string" ? args.repo_path : undefined
-            ),
+            )),
           }
         case "sandbox_git_diff":
           return {
             ok: true,
-            ...this.sandbox.getGitDiff(session.sandboxPath, {
+            ...(await this.sandbox.getGitDiffAsync(session.sandboxPath, {
               repoPath: typeof args.repo_path === "string" ? args.repo_path : undefined,
               path: typeof args.path === "string" ? args.path : undefined,
               staged: Boolean(args.staged),
-            }),
+            })),
           }
         case "sandbox_git_log":
           return {
             ok: true,
-            ...this.sandbox.getGitLog(session.sandboxPath, {
+            ...(await this.sandbox.getGitLogAsync(session.sandboxPath, {
               repoPath: typeof args.repo_path === "string" ? args.repo_path : undefined,
               path: typeof args.path === "string" ? args.path : undefined,
               limit: typeof args.limit === "number" ? args.limit : undefined,
-            }),
+            })),
           }
         case "sandbox_delete_file":
           return await this.deleteFileEverywhere(session, String(args.path || ""), {
@@ -10194,22 +10471,11 @@ export class AgentSessionRunner {
           break
         }
 
-        for (const tc of calls) {
+        const subPermMode = (latestSess.metadata?.permissionMode as PcPermissionMode | undefined) || "ask_always"
+        const runSubCall = async (tc: CanonicalToolCall): Promise<{ tc: CanonicalToolCall; trimmedOut: string }> => {
           const parsedRes = parseToolArgumentsSafely(tc.name, tc.arguments)
           if (!parsedRes.ok) {
-            const errStr = JSON.stringify({ ok: false, error: parsedRes.error })
-            messages.push({
-              role: "tool",
-              toolCallId: tc.id,
-              toolName: tc.name,
-              content: errStr,
-            })
-            emitTranscriptEntry({
-              role: "tool",
-              toolName: tc.name,
-              content: errStr,
-            })
-            continue
+            return { tc, trimmedOut: JSON.stringify({ ok: false, error: parsedRes.error }) }
           }
           const parsedArgs = parsedRes.args
           const allowed = subTools.some((t) => t.name === tc.name)
@@ -10240,18 +10506,46 @@ export class AgentSessionRunner {
             }
           }
           const rawStr = typeof toolOut === "string" ? toolOut : JSON.stringify(toolOut)
-          const trimmedOut = trimToolResultForPrompt(rawStr, 0)
-          messages.push({
-            role: "tool",
-            toolCallId: tc.id,
-            toolName: tc.name,
-            content: trimmedOut,
-          })
-          emitTranscriptEntry({
-            role: "tool",
-            toolName: tc.name,
-            content: trimmedOut,
-          })
+          return { tc, trimmedOut: trimToolResultForPrompt(rawStr, 0) }
+        }
+
+        const subSegments: Array<{ parallel: boolean; calls: CanonicalToolCall[] }> = []
+        for (const tc of calls) {
+          const canPar = this.isParallelSafeTool(tc.name, subPermMode)
+          const lastSeg = subSegments[subSegments.length - 1]
+          if (canPar && lastSeg && lastSeg.parallel) {
+            lastSeg.calls.push(tc)
+          } else {
+            subSegments.push({ parallel: canPar, calls: [tc] })
+          }
+        }
+
+        for (const seg of subSegments) {
+          if (subAbort.signal.aborted) break
+          const results =
+            seg.parallel && seg.calls.length > 1
+              ? await Promise.all(seg.calls.map((tc) => runSubCall(tc)))
+              : await (async () => {
+                  const seqOut: Array<{ tc: CanonicalToolCall; trimmedOut: string }> = []
+                  for (const tc of seg.calls) {
+                    if (subAbort.signal.aborted) break
+                    seqOut.push(await runSubCall(tc))
+                  }
+                  return seqOut
+                })()
+          for (const { tc, trimmedOut } of results) {
+            messages.push({
+              role: "tool",
+              toolCallId: tc.id,
+              toolName: tc.name,
+              content: trimmedOut,
+            })
+            emitTranscriptEntry({
+              role: "tool",
+              toolName: tc.name,
+              content: trimmedOut,
+            })
+          }
         }
       }
     } catch (err) {

@@ -513,11 +513,23 @@ export class AccountManager {
     return { refreshedIds, failedIds }
   }
 
+  private readonly quotaRefreshListeners = new Set<(info: unknown) => void>()
+  /** Memoizes decrypted AccountCredentials by `(id, credentials_enc)` — immune to raw SQL quota updates. */
+  private readonly decryptedCredsCache = new Map<string, AccountCredentials>()
+
   private mapRow(row: Record<string, unknown>): AccountRecord {
-    const credentials = this.vault.decryptJson<AccountCredentials>(
-      String(row.credentials_enc || ""),
-      {}
-    )
+    const id = String(row.id)
+    const credsEnc = String(row.credentials_enc || "")
+    const credCacheKey = `${id}:${credsEnc}`
+    let credentials = this.decryptedCredsCache.get(credCacheKey)
+    if (!credentials) {
+      credentials = this.vault.decryptJson<AccountCredentials>(credsEnc, {})
+      if (this.decryptedCredsCache.size >= 512) {
+        const oldest = this.decryptedCredsCache.keys().next().value
+        if (oldest) this.decryptedCredsCache.delete(oldest)
+      }
+      this.decryptedCredsCache.set(credCacheKey, credentials)
+    }
     const quota = JSON.parse(String(row.quota_json || "{}")) as Partial<AccountQuotaState>
     const models = JSON.parse(String(row.models_json || "[]")) as string[]
     const provider = String(row.provider) as ProviderId
@@ -1048,6 +1060,9 @@ export class AccountManager {
     }
 
     await this.database.execute("DELETE FROM accounts WHERE id = ?", [id])
+    for (const key of Array.from(this.decryptedCredsCache.keys())) {
+      if (key.startsWith(`${id}:`)) this.decryptedCredsCache.delete(key)
+    }
     this.bus.publish({
       type: "account.updated",
       userId: existing.ownerUserId,

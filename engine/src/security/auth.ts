@@ -18,6 +18,7 @@ export interface EphemeralRouteResolvedInfo {
 
 export interface EphemeralRequestCompletedInfo extends EphemeralRouteResolvedInfo {
   usage: CanonicalUsage
+  latencyMs?: number
   costUsd: number
   costNative: number
   costCurrency: string
@@ -145,6 +146,7 @@ declare module "fastify" {
 export class AuthService {
   private readonly rpmBuckets = new Map<string, { windowStart: number; count: number }>()
   private readonly ephemeralTokens = new Map<string, EphemeralGatewayTokenEntry>()
+  private readonly lastUsedWriteAt = new Map<string, number>()
 
   constructor(
     private readonly env: EngineEnv,
@@ -358,10 +360,21 @@ export class AuthService {
     if (!row || row.revoked || !row.enabled) return null
     if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) return null
 
-    await this.database.execute("UPDATE api_keys SET last_used_at = ? WHERE id = ?", [
-      new Date().toISOString(),
-      row.key_id,
-    ])
+    const nowMs = Date.now()
+    const lastWriteMs = this.lastUsedWriteAt.get(row.key_id) || 0
+    if (nowMs - lastWriteMs > 60_000) {
+      this.lastUsedWriteAt.set(row.key_id, nowMs)
+      if (this.lastUsedWriteAt.size > 1024) {
+        const oldest = this.lastUsedWriteAt.keys().next().value
+        if (oldest) this.lastUsedWriteAt.delete(oldest)
+      }
+      this.database
+        .execute("UPDATE api_keys SET last_used_at = ? WHERE id = ?", [
+          new Date(nowMs).toISOString(),
+          row.key_id,
+        ])
+        .catch(() => {})
+    }
 
     let quotas: UserQuotas = { ...DEFAULT_USER_QUOTAS }
     try {

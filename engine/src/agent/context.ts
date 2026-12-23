@@ -38,7 +38,7 @@ export const CONTEXT_COMPACT_DEFAULTS = {
    * Cache-stable per-tool character ceiling used during live agent loops so prior tool results
    * stay BIT-FOR-BIT IDENTICAL across steps (preserving 85-95% KV prefix cache hits on Gemini/Claude/OpenAI!).
    */
-  cacheStableToolResultChars: 16_000,
+  cacheStableToolResultChars: 24_000,
   /** Hard cap for old (>6 steps ago) tool results kept in the prompt (full text stays in DB/temp). */
   maxToolResultChars: 4_000,
   /** Medium recency tier (steps 3..6 ago) tool result char budget. */

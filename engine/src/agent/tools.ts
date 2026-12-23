@@ -3,27 +3,27 @@ import type { CanonicalToolDefinition } from "../providers/types.js"
 export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "sandbox_list_files",
-    description: "List files and directories inside the persistent server-side session sandbox (capped at 400 entries; use sandbox_glob for larger projects).",
+    description: "[SANDBOX /workspace] List files and directories (capped at 400; use sandbox_glob for large trees).",
     parameters: {
       type: "object",
-      properties: { path: { type: "string", description: "Relative subdirectory (default '.')" } },
+      properties: { path: { type: "string", description: "Relative directory (default '.')" } },
     },
   },
   {
     name: "sandbox_read_file",
     description:
-      "Read a file inside the server sandbox (up to 64MB text/minified-safe, or visual image/PDF up to 5MB!). Supports line window (`start_line`/`end_line`, default 1..220), in-file `pattern` search, multi-range (`ranges`), `head_lines`/`tail_lines`, and column slicing (`col_start`/`col_end`).",
+      "[SANDBOX /workspace] Read text/minified files (up to 64MB) or images/PDFs (up to 5MB). Supports `start_line`/`end_line` (default 1..600), `pattern` search, `ranges`, `head_lines`/`tail_lines`, and `col_start`/`col_end`.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Relative file path inside sandbox" },
+        path: { type: "string", description: "Relative path inside sandbox" },
         start_line: { type: "number", description: "1-based start line (default 1)" },
-        end_line: { type: "number", description: "1-based inclusive end line (default start_line + 219)" },
-        head_lines: { type: "number", description: "Read only the first N lines (1–400)" },
-        tail_lines: { type: "number", description: "Read only the last N lines (1–400, fast EOF scan)" },
+        end_line: { type: "number", description: "1-based end line (default start_line + 599)" },
+        head_lines: { type: "number", description: "First N lines (1-400)" },
+        tail_lines: { type: "number", description: "Last N lines (1-400)" },
         ranges: {
           type: "array",
-          description: "Read multiple non-contiguous line ranges in 1 call (up to 10 ranges)",
+          description: "Up to 10 non-contiguous line ranges",
           items: {
             type: "object",
             properties: {
@@ -35,29 +35,28 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
         },
         pattern: {
           type: "string",
-          description: "Regex or literal text to search INSIDE this file (works on huge/minified files up to 64MB!)",
+          description: "Regex or text to search inside this file",
         },
-        case_insensitive: { type: "boolean", description: "Case-insensitive `pattern` search (default false)" },
-        fixed_strings: { type: "boolean", description: "Treat `pattern` as literal text instead of regex" },
-        context_lines: { type: "number", description: "Context lines around each `pattern` match (0–5, default 1)" },
-        max_matches: { type: "number", description: "Max `pattern` matches to return (default 30, max 100)" },
-        col_start: { type: "number", description: "Optional 1-based column start for slicing very long/minified lines" },
-        col_end: { type: "number", description: "Optional 1-based column end for slicing very long/minified lines" },
-        max_line_chars: { type: "number", description: "Max chars per line before clamping (default 500, max 4000)" },
+        case_insensitive: { type: "boolean", description: "Case-insensitive search" },
+        fixed_strings: { type: "boolean", description: "Literal search instead of regex" },
+        context_lines: { type: "number", description: "Context lines around matches (0-5)" },
+        max_matches: { type: "number", description: "Max matches (default 30, max 100)" },
+        col_start: { type: "number", description: "1-based start column" },
+        col_end: { type: "number", description: "1-based end column" },
+        max_line_chars: { type: "number", description: "Max chars per line (default 500)" },
       },
       required: ["path"],
     },
   },
   {
     name: "sandbox_read_files",
-    description:
-      "Batch-read up to 8 sandbox files (with per-file line range, tail_lines, or in-file `pattern`) in ONE tool call to save turns and tokens.",
+    description: "[SANDBOX /workspace] Batch-read up to 8 files in one call.",
     parameters: {
       type: "object",
       properties: {
         files: {
           type: "array",
-          description: "List of up to 8 file read specs",
+          description: "Up to 8 file read specs",
           items: {
             type: "object",
             properties: {
@@ -73,7 +72,7 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
             required: ["path"],
           },
         },
-        max_total_chars: { type: "number", description: "Total char budget across batch (default 24000, max 36000)" },
+        max_total_chars: { type: "number", description: "Total char cap (default 24000, max 36000)" },
       },
       required: ["files"],
     },
@@ -81,24 +80,24 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "sandbox_file_outline",
     description:
-      "Extract a compact structural outline of a file (classes, functions, methods, interfaces, Markdown headings, JSON/YAML keys + line numbers) using ~5% of the tokens of reading the full file. Prefer this BEFORE reading unfamiliar medium/large files!",
+      "[SANDBOX /workspace] Extract structural symbol/heading outline with line numbers before reading full files.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Relative file path inside sandbox" },
-        query: { type: "string", description: "Optional regex/substring filter for symbol names" },
-        max_symbols: { type: "number", description: "Max symbols to return (default 150, max 400)" },
+        path: { type: "string", description: "Relative file path" },
+        query: { type: "string", description: "Optional symbol filter" },
+        max_symbols: { type: "number", description: "Max symbols (default 150, max 400)" },
       },
       required: ["path"],
     },
   },
   {
     name: "sandbox_write_file",
-    description: "Create or overwrite a file inside the server-side session sandbox.",
+    description: "[SANDBOX /workspace] Create or overwrite a file in sandbox.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Relative file path inside sandbox" },
+        path: { type: "string", description: "Relative file path" },
         content: { type: "string", description: "Full file contents" },
       },
       required: ["path", "content"],
@@ -107,21 +106,21 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "sandbox_edit_file",
     description:
-      "Flexible surgical editor for a sandbox file (returns compact unified diff). Supports: (1) unique `old_text` -> `new_text` (exact/CRLF/trimmed fallback, or `regex: true`), (2) `start_line`+`end_line` line-range replacement, (3) `insert_after` / `insert_before` anchor insertion, or (4) `insert_at_line`.",
+      "[SANDBOX /workspace] Surgical edit returning unified diff. Supports `old_text`->`new_text` (or `regex`), `start_line`+`end_line`, `insert_after`/`insert_before`, or `insert_at_line`.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Relative file path inside sandbox" },
-        old_text: { type: "string", description: "Exact snippet (or regex when regex=true) to replace" },
+        path: { type: "string", description: "Relative file path" },
+        old_text: { type: "string", description: "Target snippet (or regex when regex=true)" },
         new_text: { type: "string", description: "Replacement or inserted text" },
-        replace_all: { type: "boolean", description: "Replace every occurrence (default false)" },
-        start_line: { type: "number", description: "1-based start line for line-range replacement (requires end_line)" },
-        end_line: { type: "number", description: "1-based inclusive end line for line-range replacement" },
-        insert_at_line: { type: "number", description: "Insert new_text before this 1-based line number" },
-        insert_after: { type: "string", description: "Insert new_text immediately after this unique anchor snippet" },
-        insert_before: { type: "string", description: "Insert new_text immediately before this unique anchor snippet" },
-        regex: { type: "boolean", description: "Treat old_text as a regular expression (default false)" },
-        case_insensitive: { type: "boolean", description: "Case-insensitive regex replacement (only when regex=true)" },
+        replace_all: { type: "boolean" },
+        start_line: { type: "number" },
+        end_line: { type: "number" },
+        insert_at_line: { type: "number" },
+        insert_after: { type: "string" },
+        insert_before: { type: "string" },
+        regex: { type: "boolean" },
+        case_insensitive: { type: "boolean" },
       },
       required: ["path", "new_text"],
     },
@@ -129,7 +128,7 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "sandbox_apply_patch",
     description:
-      "Atomically apply surgical edits (all-or-nothing, returns unified diff). Supports BOTH: (1) single-file `{ path, edits: [...] }` (`old_text`->`new_text`, `start_line`+`end_line`, `insert_after`/`insert_before`, `insert_at_line`, `regex`), AND (2) Codex-style multi-file `{ patch: '*** Begin Patch\\n*** Update File: a.ts\\n@@\\n-old\\n+new\\n*** Add File: b.ts\\n+hello\\n*** Delete File: c.ts\\n*** End Patch' }` (supports `*** Move to:`).",
+      "[SANDBOX /workspace] Atomic patch returning unified diff: single-file `{ path, edits }` or Codex multi-file `{ patch: '*** Begin Patch ... *** End Patch' }`.",
     parameters: {
       type: "object",
       properties: {
@@ -265,7 +264,7 @@ const RAW_PC_BRIDGE_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "pc_list_devices",
     description:
-      "List all currently ONLINE PCs connected via PC Bridge on this user's account (returns each PC's `pc_id`, `hostname`, `platform`, `arch`, and whether it is the request origin PC). Use when multiple PCs are connected and you want to check or choose which computer to target via `pc_id`.",
+      "[USER PC ONLY — NOT /workspace] List online PCs connected via PC Bridge to choose `pc_id` when multiple PCs exist.",
     parameters: {
       type: "object",
       properties: {},
@@ -273,57 +272,52 @@ const RAW_PC_BRIDGE_TOOLS: CanonicalToolDefinition[] = [
   },
   {
     name: "pc_list_dir",
-    description: "List files in a directory on the user's LOCAL PC. Subject to session PC_ACCESS_POLICY.",
+    description: "[USER PC ONLY — NOT /workspace] List directory contents on the user's LOCAL PC (respects PC_ACCESS_POLICY).",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Directory path on the user's PC (absolute or relative to PROJECT_ROOT_PATH)" },
-        reason: { type: "string", description: "Clear explanation shown to user" },
+        path: { type: "string", description: "Directory path on PC (absolute or relative to PROJECT_ROOT_PATH)" },
+        reason: { type: "string", description: "Optional explanation shown to user" },
       },
-      required: ["path", "reason"],
+      required: ["path"],
     },
   },
   {
     name: "pc_read_file",
     description:
-      "Flexible token-saving file reader on the user's LOCAL PC (up to 64MB, streaming & minified-safe!). Modes: line window (`start_line`/`end_line`), in-file search (`pattern` with match-centered windows on minified/huge files!), multi-range (`ranges`), `head_lines`/`tail_lines`, or column slice (`col_start`/`col_end`). Subject to session PC_ACCESS_POLICY.",
+      "[USER PC ONLY — NOT /workspace] Read a file on the user's LOCAL PC (default 1..600 lines, `pattern`, `ranges`, `head_lines`/`tail_lines`, `col_start`/`col_end`).",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "File path on PC (absolute or relative to PROJECT_ROOT_PATH)" },
+        path: { type: "string", description: "File path on PC" },
         start_line: { type: "number", description: "1-based start line (default 1)" },
-        end_line: { type: "number", description: "1-based inclusive end line (default start_line + 219)" },
-        head_lines: { type: "number", description: "Read only the first N lines (1–400)" },
-        tail_lines: { type: "number", description: "Read only the last N lines (1–400, fast EOF scan)" },
+        end_line: { type: "number", description: "1-based end line (default start_line + 599)" },
+        head_lines: { type: "number" },
+        tail_lines: { type: "number" },
         ranges: {
           type: "array",
-          description: "Read up to 10 non-contiguous line ranges in 1 call",
           items: {
             type: "object",
             properties: { start_line: { type: "number" }, end_line: { type: "number" } },
             required: ["start_line", "end_line"],
           },
         },
-        pattern: {
-          type: "string",
-          description: "Regex or literal text to search INSIDE this file (works on huge/minified files up to 64MB!)",
-        },
+        pattern: { type: "string", description: "Regex or text to search inside this file" },
         case_insensitive: { type: "boolean" },
         fixed_strings: { type: "boolean" },
-        context_lines: { type: "number", description: "Context lines around each match (0–5, default 1)" },
-        max_matches: { type: "number", description: "Max pattern matches (default 30, max 100)" },
-        col_start: { type: "number", description: "1-based column start for long/minified lines" },
-        col_end: { type: "number", description: "1-based column end for long/minified lines" },
-        max_line_chars: { type: "number", description: "Max chars per line before clamping (default 500)" },
-        reason: { type: "string", description: "Clear explanation shown to user" },
+        context_lines: { type: "number" },
+        max_matches: { type: "number" },
+        col_start: { type: "number" },
+        col_end: { type: "number" },
+        max_line_chars: { type: "number" },
+        reason: { type: "string", description: "Optional explanation shown to user" },
       },
-      required: ["path", "reason"],
+      required: ["path"],
     },
   },
   {
     name: "pc_read_files",
-    description:
-      "Batch-read up to 8 files on the user's LOCAL PC (with per-file range, tail_lines, or in-file `pattern`) in ONE tool call. Auto-runs in ask_smart.",
+    description: "[USER PC ONLY — NOT /workspace] Batch-read up to 8 files on the user's LOCAL PC.",
     parameters: {
       type: "object",
       properties: {
@@ -345,128 +339,123 @@ const RAW_PC_BRIDGE_TOOLS: CanonicalToolDefinition[] = [
           },
         },
         max_total_chars: { type: "number" },
-        reason: { type: "string", description: "Clear explanation shown to user" },
+        reason: { type: "string" },
       },
-      required: ["files", "reason"],
+      required: ["files"],
     },
   },
   {
     name: "pc_file_outline",
-    description:
-      "Extract a compact structural outline (classes, functions, methods, headings, JSON/YAML keys + line numbers, or minified bundle hints) of a file on the user's LOCAL PC using ~5% of the tokens of reading the full file. Auto-runs in ask_smart.",
+    description: "[USER PC ONLY — NOT /workspace] Compact symbol/heading outline of a file on the user's LOCAL PC.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "File path on PC (absolute or relative to PROJECT_ROOT_PATH)" },
-        query: { type: "string", description: "Optional regex/substring filter for symbol names" },
-        max_symbols: { type: "number", description: "Max symbols (default 150, max 400)" },
-        reason: { type: "string", description: "Clear explanation shown to user" },
+        path: { type: "string", description: "File path on PC" },
+        query: { type: "string" },
+        max_symbols: { type: "number" },
+        reason: { type: "string" },
       },
-      required: ["path", "reason"],
+      required: ["path"],
     },
   },
   {
     name: "pc_grep",
-    description:
-      "Fast regex/text search inside a directory or file on the user's LOCAL PC (ripgrep when available, Node fallback, match-centered windowing on minified lines!). Subject to session PC_ACCESS_POLICY.",
+    description: "[USER PC ONLY — NOT /workspace] Regex/text search on the user's LOCAL PC.",
     parameters: {
       type: "object",
       properties: {
-        pattern: { type: "string", description: "Regex or literal search pattern" },
-        path: { type: "string", description: "Directory or file path on PC (default PROJECT_ROOT_PATH)" },
-        glob: { type: "string", description: "Optional include glob (e.g. '*.ts')" },
-        exclude_glob: { type: "string", description: "Optional exclude glob (e.g. '*.min.js')" },
+        pattern: { type: "string" },
+        path: { type: "string" },
+        glob: { type: "string" },
+        exclude_glob: { type: "string" },
         case_insensitive: { type: "boolean" },
-        fixed_strings: { type: "boolean", description: "Treat pattern as literal text instead of regex" },
-        context_lines: { type: "number", description: "Surrounding context lines (0–5)" },
+        fixed_strings: { type: "boolean" },
+        context_lines: { type: "number" },
         output_mode: { type: "string", enum: ["content", "files", "count"] },
         max_results: { type: "number" },
-        max_line_chars: { type: "number", description: "Max snippet length per match (default 260)" },
-        reason: { type: "string", description: "Clear explanation shown to user" },
+        max_line_chars: { type: "number" },
+        reason: { type: "string" },
       },
-      required: ["pattern", "reason"],
+      required: ["pattern"],
     },
   },
   {
     name: "pc_glob",
-    description:
-      "Find files matching a glob pattern on the user's LOCAL PC, sorted by most recently modified first. Subject to session PC_ACCESS_POLICY.",
+    description: "[USER PC ONLY — NOT /workspace] Find files matching a glob on the user's LOCAL PC.",
     parameters: {
       type: "object",
       properties: {
-        pattern: { type: "string", description: "Glob pattern (e.g. '**/*.tsx')" },
-        path: { type: "string", description: "Directory path on PC (default PROJECT_ROOT_PATH)" },
+        pattern: { type: "string" },
+        path: { type: "string" },
         max_results: { type: "number" },
-        reason: { type: "string", description: "Clear explanation shown to user" },
+        reason: { type: "string" },
       },
-      required: ["pattern", "reason"],
+      required: ["pattern"],
     },
   },
   {
     name: "pc_run_command",
-    description: "Execute a one-shot shell command on the user's LOCAL PC. Subject to session PC_ACCESS_POLICY.",
+    description: "[USER PC ONLY — NOT /workspace] Run one-shot command on the user's LOCAL PC (prefer terminal_exec(target='pc')).",
     parameters: {
       type: "object",
       properties: {
-        command: { type: "string", description: "Exact shell command to execute on the user's PC" },
-        cwd: { type: "string", description: "Optional working directory on the user's PC" },
-        timeout_sec: { type: "number", description: "Optional timeout in seconds (default 60, max 180)" },
-        reason: { type: "string", description: "Clear explanation shown to user" },
+        command: { type: "string" },
+        cwd: { type: "string" },
+        timeout_sec: { type: "number" },
+        reason: { type: "string" },
       },
-      required: ["command", "reason"],
+      required: ["command"],
     },
   },
   {
     name: "pc_http_probe",
-    description:
-      "Send an HTTP request from the user's LOCAL PC (e.g. to verify a local dev server on localhost). Read-only GET/HEAD to localhost auto-runs in ask_smart; mutating methods or external URLs require approval.",
+    description: "[USER PC ONLY — NOT /workspace] Send HTTP request from the user's LOCAL PC (e.g. localhost health check).",
     parameters: {
       type: "object",
       properties: {
-        url: { type: "string", description: "URL such as http://localhost:3000/health" },
-        method: { type: "string", description: "HTTP method (default GET)" },
-        reason: { type: "string", description: "Clear explanation shown to user" },
+        url: { type: "string" },
+        method: { type: "string" },
+        reason: { type: "string" },
       },
-      required: ["url", "reason"],
+      required: ["url"],
     },
   },
   {
     name: "pc_copy_to_sandbox",
-    description: "Read a file from the user's LOCAL PC and copy it into the server sandbox. Subject to session PC_ACCESS_POLICY.",
+    description: "[USER PC ONLY — NOT /workspace] Copy a file from the user's LOCAL PC into the server sandbox.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "Source file path on the user's PC" },
-        sandbox_dest: { type: "string", description: "Relative destination path inside server sandbox" },
-        reason: { type: "string", description: "Clear explanation shown to user" },
+        path: { type: "string", description: "Source path on PC" },
+        sandbox_dest: { type: "string", description: "Relative destination in sandbox" },
+        reason: { type: "string" },
       },
-      required: ["path", "sandbox_dest", "reason"],
+      required: ["path", "sandbox_dest"],
     },
   },
   {
     name: "pc_write_file",
-    description: "Create or overwrite a file on the user's LOCAL PC. Subject to session PC_ACCESS_POLICY.",
+    description: "[USER PC ONLY — NOT /workspace] Create or overwrite a file on the user's LOCAL PC.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "File path on PC (absolute or relative to PROJECT_ROOT_PATH)" },
-        content: { type: "string", description: "Full file contents to write" },
-        reason: { type: "string", description: "Clear explanation shown to user" },
+        path: { type: "string" },
+        content: { type: "string" },
+        reason: { type: "string" },
       },
-      required: ["path", "content", "reason"],
+      required: ["path", "content"],
     },
   },
   {
     name: "pc_edit_file",
-    description:
-      "Flexible surgical editor for a file on the user's LOCAL PC (returns compact unified diff). Supports `old_text`->`new_text` (exact/CRLF/trimmed or `regex: true`), `start_line`+`end_line`, `insert_after`/`insert_before`, or `insert_at_line`. Subject to session PC_ACCESS_POLICY.",
+    description: "[USER PC ONLY — NOT /workspace] Surgical editor for a file on the user's LOCAL PC (returns unified diff).",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "File path on PC (absolute or relative to PROJECT_ROOT_PATH)" },
-        old_text: { type: "string", description: "Exact snippet (or regex when regex=true) to replace" },
-        new_text: { type: "string", description: "Replacement or inserted text" },
-        replace_all: { type: "boolean", description: "Replace all occurrences (default false)" },
+        path: { type: "string" },
+        old_text: { type: "string" },
+        new_text: { type: "string" },
+        replace_all: { type: "boolean" },
         start_line: { type: "number" },
         end_line: { type: "number" },
         insert_at_line: { type: "number" },
@@ -474,19 +463,18 @@ const RAW_PC_BRIDGE_TOOLS: CanonicalToolDefinition[] = [
         insert_before: { type: "string" },
         regex: { type: "boolean" },
         case_insensitive: { type: "boolean" },
-        reason: { type: "string", description: "Clear explanation shown to user" },
+        reason: { type: "string" },
       },
-      required: ["path", "new_text", "reason"],
+      required: ["path", "new_text"],
     },
   },
   {
     name: "pc_apply_patch",
-    description:
-      "Atomically apply multiple surgical edits to a single file on the user's LOCAL PC (all-or-nothing, returns unified diff). Supports `old_text`->`new_text`, `start_line`+`end_line`, `insert_after`/`insert_before`, `insert_at_line`, or `regex: true`. Subject to session PC_ACCESS_POLICY.",
+    description: "[USER PC ONLY — NOT /workspace] Atomically apply multiple edits to a file on the user's LOCAL PC.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "File path on PC (absolute or relative to PROJECT_ROOT_PATH)" },
+        path: { type: "string" },
         edits: {
           type: "array",
           items: {
@@ -506,22 +494,21 @@ const RAW_PC_BRIDGE_TOOLS: CanonicalToolDefinition[] = [
             required: ["new_text"],
           },
         },
-        reason: { type: "string", description: "Clear explanation shown to user" },
+        reason: { type: "string" },
       },
-      required: ["path", "edits", "reason"],
+      required: ["path", "edits"],
     },
   },
   {
     name: "pc_delete_file",
-    description:
-      "Delete a single file (NOT directories) on the user's LOCAL PC. Subject to session PC_ACCESS_POLICY.",
+    description: "[USER PC ONLY — NOT /workspace] Delete a single file on the user's LOCAL PC.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "File path on PC (absolute or relative to PROJECT_ROOT_PATH)" },
-        reason: { type: "string", description: "Clear explanation shown to user" },
+        path: { type: "string" },
+        reason: { type: "string" },
       },
-      required: ["path", "reason"],
+      required: ["path"],
     },
   },
 ]
@@ -692,53 +679,53 @@ export const TERMINAL_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "terminal_open",
     description:
-      "PREFERRED way to run shell commands. Opens a persistent interactive terminal (preserves cwd, env, venvs, background servers). target='sandbox' (default) runs in the isolated Linux container at '/workspace'; target='pc' runs on the user's actual computer (for '/Applications', '/Users', '~', local apps).",
+      "Open a persistent interactive terminal (preserves cwd, env, background servers). `terminal_exec` can also auto-open/reuse one directly.",
     parameters: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Short label (e.g. 'main', 'tests', 'dev-server', 'pc-inspect')" },
+        name: { type: "string", description: "Short label (e.g. 'main', 'tests')" },
         target: {
           type: "string",
           enum: ["sandbox", "pc"],
-          description: "'sandbox' = isolated Linux server at /workspace (default); 'pc' = user's actual computer",
+          description: "'sandbox' (/workspace, default) or 'pc' (user's PC)",
         },
         cwd: {
           type: "string",
-          description: "Initial working dir: relative or '/workspace' for target='sandbox'; host path like '~', '/Users/...', '/tmp' for target='pc'",
+          description: "Initial cwd (relative for sandbox; host path for pc)",
         },
         pc_id: {
           type: "string",
-          description: "Optional target PC ID or hostname when target='pc' and multiple PCs are connected",
+          description: "Optional PC ID/hostname when target='pc'",
         },
-        reason: { type: "string", description: "Reason shown to user when target='pc'" },
+        reason: { type: "string" },
       },
     },
   },
   {
     name: "terminal_exec",
     description:
-      "PREFERRED shell runner (1-turn!). Runs a command in a persistent terminal and returns compact output (<=12KB), `terminalId`, `commandIndex`, `exitCode`, `durationMs`, and `cwd`. If `terminal_id` is omitted, automatically reuses an idle terminal for `target` ('sandbox' default, or 'pc') or opens one — no need to call `terminal_open` first!",
+      "Run a shell command in a persistent terminal (auto-reuses an idle terminal for `target` or opens one when `terminal_id` is omitted). Returns stdout/stderr, `terminalId`, `commandIndex`, `exitCode`, and `cwd`.",
     parameters: {
       type: "object",
       properties: {
-        terminal_id: { type: "string", description: "Optional existing terminal ID; omit to auto-reuse/open default terminal for `target`" },
+        terminal_id: { type: "string", description: "Optional existing terminal ID" },
         target: {
           type: "string",
           enum: ["sandbox", "pc"],
-          description: "Used when `terminal_id` is omitted: 'sandbox' (default) or 'pc'",
+          description: "Used if terminal_id omitted ('sandbox' default or 'pc')",
         },
-        cwd: { type: "string", description: "Optional initial working directory if auto-opening a new terminal" },
+        cwd: { type: "string", description: "Initial cwd if auto-opening a terminal" },
         pc_id: {
           type: "string",
-          description: "Optional target PC ID or hostname when target='pc' and multiple PCs are connected",
+          description: "Optional PC ID/hostname when target='pc'",
         },
         command: { type: "string" },
-        wait_ms: { type: "number", description: "Wait ms before returning running status (default 15000, max 180000)" },
-        filter_pattern: { type: "string", description: "Optional regex/text filter so ONLY matching output lines are returned" },
-        case_insensitive: { type: "boolean", description: "Case-insensitive filter_pattern (default true)" },
-        head_lines: { type: "number", description: "Return only the first N lines of output" },
-        tail_lines: { type: "number", description: "Return only the last N lines of output" },
-        max_chars: { type: "number", description: "Override return char cap (1000–32000, default 12000)" },
+        wait_ms: { type: "number", description: "Wait ms before returning running status (default 15000)" },
+        filter_pattern: { type: "string", description: "Regex/text filter over output lines" },
+        case_insensitive: { type: "boolean" },
+        head_lines: { type: "number" },
+        tail_lines: { type: "number" },
+        max_chars: { type: "number", description: "Return char cap (1000-32000, default 12000)" },
         reason: { type: "string" },
       },
       required: ["command"],
@@ -747,33 +734,23 @@ export const TERMINAL_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "terminal_read",
     description:
-      "Inspect terminal history by COMMAND INDEX (top-down or bottom-up) OR read new streaming output from a running background process. Supports `command_index` (1=first, -1=latest, -2=previous), `last_commands`, `from_command`/`to_command`, `order` ('asc'|'desc'), PLUS `filter_pattern`, `head_lines`, `tail_lines`, `max_chars` to extract exact lines from large logs!",
+      "Read terminal command history (`command_index` / `last_commands`) or new streaming output (`from_offset`) from a running command.",
     parameters: {
       type: "object",
       properties: {
         terminal_id: { type: "string" },
-        command_index: {
-          type: "number",
-          description: "Specific command by index: positive (1, 2, ...) from top, negative (-1=latest, -2=second latest) from bottom",
-        },
-        last_commands: {
-          type: "number",
-          description: "Read the last N commands with their outputs (1–50)",
-        },
-        from_command: { type: "number", description: "Range start command index (positive or negative)" },
-        to_command: { type: "number", description: "Range end command index (positive or negative)" },
-        order: {
-          type: "string",
-          enum: ["asc", "desc"],
-          description: "Command ordering: 'asc' (top-down #1->#N) or 'desc' (bottom-up #N->#1, newest first)",
-        },
-        filter_pattern: { type: "string", description: "Optional regex/text filter over the selected output" },
-        case_insensitive: { type: "boolean", description: "Case-insensitive filter_pattern (default true)" },
-        head_lines: { type: "number", description: "Return only the first N lines" },
-        tail_lines: { type: "number", description: "Return only the last N lines" },
-        from_offset: { type: "number", description: "Optional raw byte offset for streaming background output" },
-        max_lines: { type: "number", description: "Max output lines per command (default 160)" },
-        max_chars: { type: "number", description: "Max total chars returned (1000–32000, default 14000)" },
+        command_index: { type: "number" },
+        last_commands: { type: "number" },
+        from_command: { type: "number" },
+        to_command: { type: "number" },
+        order: { type: "string", enum: ["asc", "desc"] },
+        filter_pattern: { type: "string" },
+        case_insensitive: { type: "boolean" },
+        head_lines: { type: "number" },
+        tail_lines: { type: "number" },
+        from_offset: { type: "number" },
+        max_lines: { type: "number" },
+        max_chars: { type: "number" },
       },
       required: ["terminal_id"],
     },
@@ -878,60 +855,26 @@ export const WEB_TOOLS: CanonicalToolDefinition[] = [
 export const DELEGATION_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "subagent_create",
-    description:
-      "Create and register a reusable specialized subagent for this session with its own name, role, system prompt, optional model, and tool access preset. Once created, invoke it anytime via `agent_delegate` or `agent_delegate_parallel`.",
+    description: "Register a reusable subagent with a role, prompt, optional model, and tool preset.",
     parameters: {
       type: "object",
       properties: {
-        name: {
-          type: "string",
-          description: "Unique short identifier for this subagent (e.g. 'security-auditor', 'test-writer', 'docs-researcher')",
-        },
-        role: {
-          type: "string",
-          description: "Human-readable role title (e.g. 'Security Auditor', 'Frontend Reviewer')",
-        },
-        system_prompt: {
-          type: "string",
-          description: "Focused instructions, expertise, output format, and constraints for this subagent",
-        },
-        description: {
-          type: "string",
-          description: "Brief 1-sentence summary of when to use this subagent",
-        },
-        model: {
-          type: "string",
-          description:
-            "Optional model ID (or provider:model) from AVAILABLE_MODELS_FOR_SUBAGENTS / subagent_list. Omit to inherit the parent agent's own active model.",
-        },
-        effort: {
-          type: "string",
-          enum: ["minimal", "low", "medium", "high", "xhigh", "max"],
-          description: "Optional reasoning effort level for this subagent",
-        },
-        tool_preset: {
-          type: "string",
-          enum: ["read_only", "research", "coding", "full"],
-          description:
-            "Tool permission preset: 'read_only' (inspect files/git), 'research' (read files + web search/fetch), 'coding' (read/write/edit/run sandbox commands), 'full' (all sandbox + web + temp tools). Default 'research'.",
-        },
-        allowed_tools: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional explicit whitelist of tool names to further restrict this subagent",
-        },
-        max_steps: {
-          type: "number",
-          description: "Default max tool steps for this subagent (1-15, default 10)",
-        },
+        name: { type: "string", description: "Unique short ID" },
+        role: { type: "string", description: "Role title" },
+        system_prompt: { type: "string", description: "Focused subagent instructions" },
+        description: { type: "string" },
+        model: { type: "string", description: "Optional model ID (omit to inherit parent model)" },
+        effort: { type: "string", enum: ["minimal", "low", "medium", "high", "xhigh", "max"] },
+        tool_preset: { type: "string", enum: ["read_only", "research", "coding", "full"] },
+        allowed_tools: { type: "array", items: { type: "string" } },
+        max_steps: { type: "number" },
       },
       required: ["name", "role", "system_prompt"],
     },
   },
   {
     name: "subagent_list",
-    description:
-      "List active & completed subagent runs in this session (with their IDs, roles, models, statuses), custom/plugin subagents, the parent agent's current model, and the live catalog of available models you can assign to subagents.",
+    description: "List session subagent runs, custom/plugin subagents, and available models.",
     parameters: {
       type: "object",
       properties: {},
@@ -939,151 +882,80 @@ export const DELEGATION_TOOLS: CanonicalToolDefinition[] = [
   },
   {
     name: "subagent_read_chat",
-    description:
-      "Read the live or completed chat transcript (task, reasoning/outputs, tool calls, peer messages, and findings) of another subagent in this session. Enables subagents and the parent agent to inspect each other's work directly.",
+    description: "Read transcript/findings of a running or completed subagent in this session.",
     parameters: {
       type: "object",
       properties: {
-        subagent_id: {
-          type: "string",
-          description: "Target subagent ID (e.g. 'srun_...'), agent name, or role from subagent_list / peer roster",
-        },
-        last_messages: {
-          type: "number",
-          description: "Number of most recent transcript entries to return (default 25, max 60)",
-        },
-        offset: {
-          type: "number",
-          description: "Optional 0-based start offset into the transcript instead of reading from the end",
-        },
-        include_tool_outputs: {
-          type: "boolean",
-          description: "Whether to include trimmed tool outputs alongside messages (default true)",
-        },
+        subagent_id: { type: "string", description: "Target subagent ID, name, or role" },
+        last_messages: { type: "number" },
+        offset: { type: "number" },
+        include_tool_outputs: { type: "boolean" },
       },
       required: ["subagent_id"],
     },
   },
   {
     name: "subagent_send_message",
-    description:
-      "Send a real-time collaboration message to another running subagent (by subagent_id or agent name) or broadcast to 'all' teammates in this session. Messages are automatically delivered into the recipient's active context on their next step.",
+    description: "Send a coordination message to another subagent or 'all' teammates.",
     parameters: {
       type: "object",
       properties: {
-        to: {
-          type: "string",
-          description: "Recipient subagent_id, agent name, or 'all' to broadcast to every peer in this session",
-        },
-        message: {
-          type: "string",
-          description: "Concise finding, question, interface contract, or coordination note to share",
-        },
-        wait_for_reply_sec: {
-          type: "number",
-          description: "Optional seconds (1-15) to wait for a live reply from the target peer before continuing",
-        },
+        to: { type: "string", description: "Recipient subagent_id, name, or 'all'" },
+        message: { type: "string" },
+        wait_for_reply_sec: { type: "number" },
       },
       required: ["to", "message"],
     },
   },
   {
     name: "subagent_read_messages",
-    description:
-      "Read collaboration messages exchanged between subagents (and broadcasts) in this session.",
+    description: "Read collaboration messages exchanged between subagents.",
     parameters: {
       type: "object",
       properties: {
-        only_unread: {
-          type: "boolean",
-          description: "If true, return only messages not yet read by this agent (default false)",
-        },
-        limit: {
-          type: "number",
-          description: "Max messages to return (default 25, max 50)",
-        },
+        only_unread: { type: "boolean" },
+        limit: { type: "number" },
       },
     },
   },
   {
     name: "agent_delegate",
     description:
-      "Delegate a focused subtask to a subagent with its own clean context window. You can pick any available model from AVAILABLE_MODELS_FOR_SUBAGENTS / subagent_list (or omit `model` to inherit your own current model). Subagents can inspect each other's chats via `subagent_read_chat` and collaborate via `subagent_send_message`.",
+      "Delegate a subtask to a subagent with its own context window (omit `model` to inherit your current model).",
     parameters: {
       type: "object",
       properties: {
-        task: { type: "string", description: "Clear self-contained task description and expected output format" },
-        agent_name: {
-          type: "string",
-          description: "Optional name of a subagent created via subagent_create or listed in AVAILABLE_PLUGIN_AGENTS",
-        },
-        role: {
-          type: "string",
-          description: "Optional role title when spawning an ad-hoc custom subagent inline (e.g. 'Database Debugger')",
-        },
-        system_prompt: {
-          type: "string",
-          description: "Optional custom system prompt for an inline subagent (overrides default instructions)",
-        },
-        model: {
-          type: "string",
-          description:
-            "Optional model ID (or provider:model) from AVAILABLE_MODELS_FOR_SUBAGENTS. Omit to inherit your own current model.",
-        },
-        effort: {
-          type: "string",
-          enum: ["minimal", "low", "medium", "high", "xhigh", "max"],
-          description: "Optional reasoning effort level",
-        },
-        tool_preset: {
-          type: "string",
-          enum: ["read_only", "research", "coding", "full"],
-          description: "Tool preset ('read_only' | 'research' | 'coding' | 'full'). Overrides `readonly` when provided.",
-        },
-        allowed_tools: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional explicit tool whitelist",
-        },
-        readonly: {
-          type: "boolean",
-          description: "Legacy flag: restrict subagent strictly to read-only inspection/search tools (default true unless tool_preset is 'coding'/'full')",
-        },
-        context_files: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional sandbox file paths the subagent should inspect first",
-        },
-        max_steps: {
-          type: "number",
-          description: "Optional max tool steps for the subagent (omit or 0 for unlimited / server default)",
-        },
+        task: { type: "string", description: "Self-contained subtask prompt" },
+        agent_name: { type: "string" },
+        role: { type: "string" },
+        system_prompt: { type: "string" },
+        model: { type: "string" },
+        effort: { type: "string", enum: ["minimal", "low", "medium", "high", "xhigh", "max"] },
+        tool_preset: { type: "string", enum: ["read_only", "research", "coding", "full"] },
+        allowed_tools: { type: "array", items: { type: "string" } },
+        readonly: { type: "boolean" },
+        context_files: { type: "array", items: { type: "string" } },
+        max_steps: { type: "number" },
       },
       required: ["task"],
     },
   },
   {
     name: "agent_delegate_parallel",
-    description:
-      "Spawn multiple collaborating subagents concurrently (each optionally on a different available model, defaulting to your own current model) and return all reports together. Sibling subagents automatically receive each other's roster and can read each other's chats (`subagent_read_chat`) and coordinate in real time (`subagent_send_message`).",
+    description: "Spawn multiple collaborating subagents concurrently and return all reports.",
     parameters: {
       type: "object",
       properties: {
         tasks: {
           type: "array",
-          description: "Array of subagent task specifications to execute in parallel (they can read each other's chats and exchange messages)",
           items: {
             type: "object",
             properties: {
-              task: { type: "string", description: "Self-contained subtask prompt" },
-              agent_name: { type: "string", description: "Optional saved/plugin subagent name" },
-              role: { type: "string", description: "Optional inline role title" },
-              system_prompt: { type: "string", description: "Optional inline system prompt" },
-              model: {
-                type: "string",
-                description:
-                  "Optional model ID (or provider:model) from AVAILABLE_MODELS_FOR_SUBAGENTS; defaults to parent agent's own model",
-              },
+              task: { type: "string" },
+              agent_name: { type: "string" },
+              role: { type: "string" },
+              system_prompt: { type: "string" },
+              model: { type: "string" },
               effort: { type: "string", enum: ["minimal", "low", "medium", "high", "xhigh", "max"] },
               tool_preset: { type: "string", enum: ["read_only", "research", "coding", "full"] },
               readonly: { type: "boolean" },
@@ -1242,8 +1114,8 @@ const LOCAL_COMPACT_SPECS: Record<
   },
   terminal_exec: {
     description:
-      "Run a command in an open terminal (`terminal_id` from `terminal_open`). Immediately returns output, `exitCode`, and `cwd`. Do NOT call `terminal_read` after unless background command is still running.",
-    keepProps: ["terminal_id", "command", "wait_ms", "filter_pattern", "tail_lines", "reason"],
+      "Run a command in a terminal (auto-reuses idle terminal for `target` or opens one if `terminal_id` is omitted). Returns output, `exitCode`, and `cwd`.",
+    keepProps: ["terminal_id", "target", "cwd", "command", "wait_ms", "filter_pattern", "tail_lines", "reason"],
   },
   terminal_read: {
     description: "Read past command output by `command_index` (1=first, -1=latest) or `last_commands`, or stream running background output.",

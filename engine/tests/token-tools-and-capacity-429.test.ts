@@ -481,11 +481,11 @@ describe("Token-Efficient Tools & Transient Capacity 429 Resilience", () => {
     }
 
     // 4d. Cache-stable tool trimming stays byte-identical across turns and preserves JSON validity
-    const bigToolPayload = JSON.stringify({ ok: true, path: "a.ts", content: "X".repeat(25_000) })
+    const bigToolPayload = JSON.stringify({ ok: true, path: "a.ts", content: "X".repeat(30_000) })
     const pass1 = trimToolResultCacheStable(bigToolPayload)
     const pass2 = trimToolResultCacheStable(bigToolPayload)
     assert.equal(pass1, pass2)
-    assert.ok(pass1.length <= 16_600)
+    assert.ok(pass1.length <= 24_600)
     const parsed = JSON.parse(pass1) as { ok: boolean; _truncatedForContext?: boolean }
     assert.equal(parsed.ok, true)
     assert.equal(parsed._truncatedForContext, true)

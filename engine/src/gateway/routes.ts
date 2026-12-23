@@ -1336,6 +1336,22 @@ function safeParseJsonObject(raw: string): Record<string, unknown> {
   }
 }
 
+function extractGatewaySessionId(
+  req: FastifyRequest,
+  body?: Record<string, unknown>
+): string | undefined {
+  if (req.auth?.ephemeralSessionId) return req.auth.ephemeralSessionId
+  if (typeof body?.prompt_cache_key === "string" && body.prompt_cache_key.trim()) {
+    return body.prompt_cache_key.trim().slice(0, 128)
+  }
+  for (const h of ["x-session-id", "session_id", "x-codex-session-id", "x-conversation-id"]) {
+    const val = req.headers[h]
+    const str = Array.isArray(val) ? val[0] : val
+    if (typeof str === "string" && str.trim()) return str.trim().slice(0, 128)
+  }
+  return undefined
+}
+
 export function registerGatewayRoutes(
   app: FastifyInstance,
   authService: AuthService,
@@ -1384,6 +1400,7 @@ export function registerGatewayRoutes(
         normalizeEffortLevel(body.reasoning_effort),
         model
       ),
+      sessionId: extractGatewaySessionId(req, body),
       signal: ac.signal,
     }
 
@@ -1716,6 +1733,7 @@ export function registerGatewayRoutes(
         model
       ),
       stream: Boolean(body.stream),
+      sessionId: extractGatewaySessionId(req, body),
       signal: ac.signal,
     }
 
@@ -2286,6 +2304,7 @@ export function registerGatewayRoutes(
       thinkingMode,
       reasoningEffort,
       anthropicBeta,
+      sessionId: extractGatewaySessionId(req, body),
       signal: ac.signal,
     }
 
@@ -2777,6 +2796,7 @@ export function registerGatewayRoutes(
         ? undefined
         : resolveGatewayEffectiveEffort(req.auth!, parsedGemini.reasoningEffort, model),
       stream: isStreamAction,
+      sessionId: extractGatewaySessionId(req, body),
       signal: ac.signal,
     }
 

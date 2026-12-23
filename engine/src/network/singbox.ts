@@ -1,6 +1,7 @@
 import { spawn, execFileSync, type ChildProcess } from "node:child_process"
 import { mkdirSync, writeFileSync } from "node:fs"
 import { createConnection } from "node:net"
+import { totalmem } from "node:os"
 import { resolve } from "node:path"
 import type { EngineEnv } from "../config/env.js"
 
@@ -246,7 +247,10 @@ export function parseProxyUri(rawInput: string, fallbackName?: string): ParsedPr
     rawUri.startsWith("socks5h://") ||
     rawUri.startsWith("socks://")
   ) {
-    const normalized = rawUri.replace(/^socks(5h)?:\/\//, "socks5://")
+    // Preserve `socks5h://` so remote DNS resolution over SOCKS5 is never downgraded to local DNS
+    const normalized = rawUri.startsWith("socks5h://")
+      ? rawUri
+      : rawUri.replace(/^socks:\/\//, "socks5://")
     const u = new URL(normalized)
     const name =
       fallbackName || decodeURIComponent(u.hash.slice(1)) || `socks5-${u.hostname}:${u.port || 1080}`
@@ -961,12 +965,13 @@ export class SingboxManager {
       const xrayConfig = buildXrayConfig(xrayNodes)
       writeFileSync(this.xrayConfigPath, JSON.stringify(xrayConfig, null, 2), { mode: 0o600 })
       try {
+        const isLowRamHost = totalmem() < 3 * 1024 * 1024 * 1024
         const child = spawn(this.env.xrayBin, ["run", "-c", this.xrayConfigPath], {
           stdio: ["ignore", "pipe", "pipe"],
           env: {
             ...process.env,
-            GOMEMLIMIT: process.env.XRAY_GOMEMLIMIT || "40MiB",
-            GOGC: process.env.XRAY_GOGC || "50",
+            GOMEMLIMIT: process.env.XRAY_GOMEMLIMIT || (isLowRamHost ? "64MiB" : "128MiB"),
+            GOGC: process.env.XRAY_GOGC || "100",
           },
         })
         this.xrayProc = child
@@ -1034,12 +1039,13 @@ export class SingboxManager {
       }
 
       try {
+        const isLowRamHost = totalmem() < 3 * 1024 * 1024 * 1024
         const child = spawn(this.env.singboxBin, ["run", "-c", this.configPath], {
           stdio: ["ignore", "pipe", "pipe"],
           env: {
             ...process.env,
-            GOMEMLIMIT: process.env.SINGBOX_GOMEMLIMIT || "32MiB",
-            GOGC: process.env.SINGBOX_GOGC || "50",
+            GOMEMLIMIT: process.env.SINGBOX_GOMEMLIMIT || (isLowRamHost ? "48MiB" : "96MiB"),
+            GOGC: process.env.SINGBOX_GOGC || "100",
           },
         })
         this.proc = child
