@@ -22,6 +22,7 @@ import {
 import { PROVIDER_META, TIER_RANK } from "./catalog.js"
 import { isLocalOrLanUrl } from "./local-api-discovery.js"
 import { parseCopilotUserQuota, type CopilotUserResponseRaw } from "./copilot-quota.js"
+import { computeOverallQuotaPct, normalizeAccountQuotaState } from "./quota-utils.js"
 import { pricingRegistry } from "./pricing.js"
 import type {
   AccountBillingState,
@@ -533,7 +534,7 @@ export class AccountManager {
       proxyMode: String(row.proxy_mode || "auto") as AccountRecord["proxyMode"],
       proxyId: row.proxy_id ? String(row.proxy_id) : null,
       models,
-      quota: {
+      quota: normalizeAccountQuotaState({
         overallRemainingPct: quota.overallRemainingPct ?? 100,
         fiveHourRemainingPct: quota.fiveHourRemainingPct ?? quota.overallRemainingPct ?? 100,
         weeklyRemainingPct: quota.weeklyRemainingPct ?? 100,
@@ -555,7 +556,7 @@ export class AccountManager {
         modelEffortGroups: quota.modelEffortGroups,
         lastCheckedAt: quota.lastCheckedAt ?? null,
         source: quota.source ?? "estimated",
-      },
+      }),
       healthStatus: String(row.health_status || "healthy") as AccountHealthStatus,
       cooldownUntil: row.cooldown_until ? String(row.cooldown_until) : null,
       priority: Number(row.priority ?? 50),
@@ -875,9 +876,9 @@ export class AccountManager {
         ? { ...existing.credentials, ...cleanCredPatch }
         : existing.credentials
 
-    const mergedQuota: AccountQuotaState = patch.quota
-      ? { ...existing.quota, ...patch.quota }
-      : { ...existing.quota }
+    const mergedQuota: AccountQuotaState = normalizeAccountQuotaState(
+      patch.quota ? { ...existing.quota, ...patch.quota } : { ...existing.quota }
+    )
 
     // Guard against stale quota-sync snapshots (captured BEFORE an explicit sticky reset)
     // resurrecting pre-reset `stickyProxyId` / `stickyCountry` fields!
@@ -1116,7 +1117,7 @@ export class AccountManager {
           quota_json = ?,
           updated_at = ?
          WHERE id = ?`,
-        [tokensUsed, now, JSON.stringify(quota), now, accountId]
+        [tokensUsed, now, JSON.stringify(normalizeAccountQuotaState(quota)), now, accountId]
       )
     })
   }
@@ -2243,10 +2244,7 @@ export class AccountManager {
           allWeekly.length > 0
             ? Math.round(allWeekly.reduce((s, w) => s + w.remainingPct, 0) / allWeekly.length)
             : acc.quota.weeklyRemainingPct ?? 100
-        const overallPct =
-          allWins.length > 0
-            ? Math.round(allWins.reduce((s, w) => s + w.remainingPct, 0) / allWins.length)
-            : avg5h
+        const overallPct = computeOverallQuotaPct(quotaGroups, avg5h)
 
         // Preserve active per-model rate-limit cooldowns if upstream didn't report a positive >0% quota
         const nowMs = Date.now()
@@ -2545,10 +2543,10 @@ export class AccountManager {
           }
         }
 
-        const overallPct =
-          windows.length > 0
-            ? Math.round(windows.reduce((s, w) => s + w.remainingPct, 0) / windows.length)
-            : 100
+        const overallPct = computeOverallQuotaPct(
+          windows.length > 0 ? [{ id: "zcode", displayName: subscriptionName, windows }] : [],
+          100
+        )
 
         const freshZAcc = (await this.getById(acc.id)) || acc
         const zBanned = this.isTosBanned(freshZAcc)
@@ -2997,8 +2995,7 @@ export class AccountManager {
             }
             if (groups.length > 0) {
               extraQuotaPatch.groups = groups
-              const allW = groups.flatMap((g) => g.windows)
-              extraQuotaPatch.overallRemainingPct = Math.round(allW.reduce((s, w) => s + w.remainingPct, 0) / allW.length)
+              extraQuotaPatch.overallRemainingPct = computeOverallQuotaPct(groups, 100)
               extraQuotaPatch.source = "live_api"
             }
           }
@@ -3068,7 +3065,10 @@ export class AccountManager {
             pushWin(w.rate_limit?.primary_window)
             if (windows.length > 0) {
               extraQuotaPatch.groups = [{ id: "codex", displayName: "ChatGPT / Codex", windows }]
-              extraQuotaPatch.overallRemainingPct = Math.round(windows.reduce((s, x) => s + x.remainingPct, 0) / windows.length)
+              extraQuotaPatch.overallRemainingPct = computeOverallQuotaPct(
+                [{ id: "codex", displayName: "ChatGPT / Codex", windows }],
+                100
+              )
               extraQuotaPatch.source = "live_api"
             }
           }
@@ -3623,8 +3623,7 @@ export class AccountManager {
         allWeekly.length > 0
           ? Math.round(allWeekly.reduce((s, w) => s + w.remainingPct, 0) / allWeekly.length)
           : acc.quota.weeklyRemainingPct ?? 100
-      const overallPct =
-        allWins.length > 0 ? Math.round(allWins.reduce((s, w) => s + w.remainingPct, 0) / allWins.length) : avg5h
+      const overallPct = computeOverallQuotaPct(quotaGroups, avg5h)
 
       const freshAcc = (await this.getById(acc.id)) || acc
       const nextEmail = body.authStatus?.email?.trim() || freshAcc.email

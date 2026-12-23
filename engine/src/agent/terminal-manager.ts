@@ -42,6 +42,8 @@ export interface TerminalInfo {
   cwd: string
   status: TerminalStatus
   isolationMode: SandboxIsolationMode | "pc_bridge"
+  pcClientId?: string
+  pcHostname?: string
   lastCommand: string
   lastExitCode: number | null
   commandCount: number
@@ -81,6 +83,8 @@ interface PcTerminalRecord {
   userId: string
   actorUserId?: string
   isAdmin?: boolean
+  pcClientId?: string
+  pcHostname?: string
   remoteTerminalId: string
   lastReadCursor: number
   cachedOutput: string
@@ -127,8 +131,21 @@ export class TerminalManager {
     return this.outputRedactor(userId, text)
   }
 
-  findReusableTerminal(sessionId: string, target: TerminalTarget): TerminalInfo | null {
-    const list = this.listForSession(sessionId).filter((t) => t.target === target && t.status !== "closed")
+  findReusableTerminal(
+    sessionId: string,
+    target: TerminalTarget,
+    preferredPcId?: string
+  ): TerminalInfo | null {
+    const cleanPc = (preferredPcId || "").trim().toLowerCase()
+    const list = this.listForSession(sessionId).filter((t) => {
+      if (t.target !== target || t.status === "closed") return false
+      if (target === "pc" && cleanPc) {
+        const idMatch = (t.pcClientId || "").toLowerCase() === cleanPc
+        const hostMatch = (t.pcHostname || "").toLowerCase() === cleanPc
+        return idMatch || hostMatch
+      }
+      return true
+    })
     return list.find((t) => t.status === "idle") || list[0] || null
   }
 
@@ -175,6 +192,8 @@ export class TerminalManager {
     isAdmin?: boolean
     sandboxPath: string
     target: TerminalTarget
+    targetClientId?: string
+    preferredClientId?: string
     name?: string
     cwd?: string
     runId?: string
@@ -205,6 +224,8 @@ export class TerminalManager {
         userId: params.userId,
         actorUserId: params.actorUserId,
         isAdmin: params.isAdmin,
+        targetClientId: params.targetClientId,
+        preferredClientId: params.preferredClientId,
         sessionId: params.sessionId,
         runId: params.runId || "terminal",
         toolCallId: params.toolCallId || generateId("pcterm"),
@@ -230,6 +251,8 @@ export class TerminalManager {
         cwd: String(data.cwd || params.cwd || "~"),
         status: "idle",
         isolationMode: "pc_bridge",
+        ...(rpc.pcClientId ? { pcClientId: rpc.pcClientId } : {}),
+        ...(rpc.pcHostname ? { pcHostname: rpc.pcHostname } : {}),
         lastCommand: "",
         lastExitCode: null,
         commandCount: 0,
@@ -242,6 +265,8 @@ export class TerminalManager {
         userId: params.userId,
         actorUserId: params.actorUserId,
         isAdmin: params.isAdmin,
+        pcClientId: rpc.pcClientId,
+        pcHostname: rpc.pcHostname,
         remoteTerminalId: String(data.terminalId || terminalId),
         lastReadCursor: 0,
         cachedOutput: "",
@@ -645,6 +670,7 @@ export class TerminalManager {
         userId: params.userId,
         actorUserId: params.actorUserId ?? pcTerm.actorUserId,
         isAdmin: params.isAdmin ?? pcTerm.isAdmin,
+        targetClientId: pcTerm.pcClientId,
         sessionId: params.sessionId,
         runId: params.runId || "terminal",
         toolCallId: params.toolCallId || generateId("pcexec"),
@@ -981,6 +1007,7 @@ export class TerminalManager {
         userId: params.userId,
         actorUserId: params.actorUserId ?? pcTerm.actorUserId,
         isAdmin: params.isAdmin ?? pcTerm.isAdmin,
+        targetClientId: pcTerm.pcClientId,
         sessionId: params.sessionId,
         runId: "terminal",
         toolCallId: generateId("pcrd"),
@@ -1084,6 +1111,7 @@ export class TerminalManager {
         userId: params.userId,
         actorUserId: params.actorUserId ?? pcTerm.actorUserId,
         isAdmin: params.isAdmin ?? pcTerm.isAdmin,
+        targetClientId: pcTerm.pcClientId,
         sessionId: params.sessionId,
         runId: "terminal",
         toolCallId: generateId("pcwr"),
@@ -1162,6 +1190,7 @@ export class TerminalManager {
           userId: params.userId,
           actorUserId: params.actorUserId ?? pcTerm.actorUserId,
           isAdmin: params.isAdmin ?? pcTerm.isAdmin,
+          targetClientId: pcTerm.pcClientId,
           sessionId: params.sessionId,
           runId: "terminal",
           toolCallId: generateId("pccl"),

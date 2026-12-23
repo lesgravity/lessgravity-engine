@@ -417,6 +417,7 @@ export function registerSessionAndBridgeRoutes(
       permissionMode?: "ask_always" | "ask_smart" | "full_access"
       reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
       queue?: boolean
+      clientContext?: import("../agent/runner.js").RequestClientContext
     }
     const hasAttachments = Array.isArray(body.attachments) && body.attachments.length > 0
     if (!body.content?.trim() && !hasAttachments) {
@@ -442,6 +443,7 @@ export function registerSessionAndBridgeRoutes(
         permissionMode: body.permissionMode,
         reasoningEffort: body.reasoningEffort,
         queue: body.queue,
+        clientContext: body.clientContext,
       })
       return res
     } catch (err) {
@@ -596,6 +598,7 @@ export function registerSessionAndBridgeRoutes(
       harnessTarget?: HarnessExecutionTarget
       permissionMode?: "ask_always" | "ask_smart" | "full_access"
       reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+      clientContext?: import("../agent/runner.js").RequestClientContext
     }
     try {
       return await sessions.continueSession(req.auth!, id, {
@@ -604,6 +607,7 @@ export function registerSessionAndBridgeRoutes(
         harnessTarget: body.harnessTarget,
         permissionMode: body.permissionMode,
         reasoningEffort: body.reasoningEffort,
+        clientContext: body.clientContext,
       })
     } catch (err) {
       return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
@@ -631,6 +635,7 @@ export function registerSessionAndBridgeRoutes(
         permissionMode?: "ask_always" | "ask_smart" | "full_access"
         reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
         revertFiles?: boolean
+        clientContext?: import("../agent/runner.js").RequestClientContext
       }
       const hasAttachments = Array.isArray(body.attachments) && body.attachments.length > 0
       if (!body.content?.trim() && !hasAttachments) {
@@ -644,6 +649,7 @@ export function registerSessionAndBridgeRoutes(
           permissionMode: body.permissionMode,
           reasoningEffort: body.reasoningEffort,
           revertFiles: body.revertFiles,
+          clientContext: body.clientContext,
         })
       } catch (err) {
         return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
@@ -775,7 +781,17 @@ export function registerSessionAndBridgeRoutes(
     const { id } = req.params as { id: string }
     const session = await requireOwnedSession(req, reply, id)
     if (!session) return
-    return await sessions.syncFollowgForSession(session.id, { manual: true })
+    const body = (req.body || {}) as {
+      clientContext?: import("../agent/runner.js").RequestClientContext
+      pcId?: string
+    }
+    if (body.clientContext) {
+      await sessions.setSessionClientContext(session.id, body.clientContext)
+    }
+    return await sessions.syncFollowgForSession(session.id, {
+      manual: true,
+      targetClientId: body.pcId || body.clientContext?.pcId,
+    })
   })
 
   app.get("/api/sessions/:id/diff", { preHandler: authService.requireAuth }, async (req, reply) => {
@@ -850,7 +866,7 @@ export function registerSessionAndBridgeRoutes(
     const { id } = req.params as { id: string }
     const session = await requireOwnedSession(req, reply, id)
     if (!session) return
-    const body = (req.body || {}) as { name?: string; target?: "sandbox" | "pc"; cwd?: string }
+    const body = (req.body || {}) as { name?: string; target?: "sandbox" | "pc"; cwd?: string; pcId?: string }
     const target = body.target === "pc" ? "pc" : "sandbox"
     const auth = req.auth!
     if (target === "sandbox" && auth.role !== "admin" && !auth.quotas.canUseSandbox) {
@@ -865,7 +881,10 @@ export function registerSessionAndBridgeRoutes(
       }
     }
     try {
-      const { rootPath } = await sessions.getResolvedProjectRoot(session)
+      const { rootPath } = await sessions.getResolvedProjectRoot(session, {
+        targetClientId: body.pcId,
+        actor: { userId: req.auth!.userId, isAdmin: req.auth!.role === "admin" },
+      })
       const terminal = await sessions.terminals.openTerminal({
         sessionId: id,
         userId: session.userId,
@@ -873,6 +892,8 @@ export function registerSessionAndBridgeRoutes(
         isAdmin: req.auth!.role === "admin",
         sandboxPath: session.sandboxPath,
         target,
+        targetClientId: body.pcId,
+        preferredClientId: sessions.getLastClientContext(session)?.pcId,
         name: body.name,
         cwd: body.cwd || (target === "pc" ? rootPath : undefined),
         permissionMode: "full_access", // explicitly triggered by user in UI
@@ -985,29 +1006,34 @@ export function registerSessionAndBridgeRoutes(
     })
   })
 
-  // --- Local PC Bridge Status, Single-PC Binding & Manual Per-Call Approvals ---
+  // --- Multi-PC Bridge Status, Disconnect & Manual Per-Call Approvals ---
   app.get("/api/pc-bridge/status", { preHandler: authService.requireAuth }, async (req) => {
     const userId = req.auth!.userId
     const clients = pcBridge.getClientsForUser(userId)
-    const boundPc = await pcBridge.getBoundPcForUser(userId)
     const allowPcBridge = database ? database.getSettings().allowPcBridge !== false : true
-    return { online: clients.length > 0, clients, boundPc, allowPcBridge }
+    return { online: clients.length > 0, clients, allowPcBridge }
   })
 
   app.delete("/api/pc-bridge/binding", { preHandler: authService.requireAuth }, async (req) => {
     const userId = req.auth!.userId
-    const res = await pcBridge.unbindUserPcBridge(userId)
+    const q = (req.query || {}) as { clientId?: string }
+    const res = await pcBridge.disconnectUserPcBridge(userId, q.clientId)
     if (database && res.previous) {
       await database.addAuditLog({
         actorUserId: userId,
-        action: "pc_bridge.unbind",
+        action: "pc_bridge.disconnect",
         targetType: "user",
         targetId: userId,
-        details: { hostname: res.previous.hostname, machineId: res.previous.machineId },
+        details: {
+          clientId: q.clientId || null,
+          disconnected: res.disconnected,
+          hostname: res.previous.hostname,
+          machineId: res.previous.machineId,
+        },
         ipAddress: req.ip,
       })
     }
-    return { ok: true, unbound: res.unbound, previous: res.previous }
+    return { ok: true, unbound: res.disconnected > 0, disconnected: res.disconnected, previous: res.previous }
   })
 
   app.get("/api/pc-approvals", { preHandler: authService.requireAuth }, async (req) => {

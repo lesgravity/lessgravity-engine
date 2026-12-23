@@ -70,6 +70,7 @@ export interface PcBridgeLocalApiScanResult {
 export type PcPermissionMode = "ask_always" | "ask_smart" | "full_access"
 
 const READONLY_PC_TOOLS = new Set([
+  "pc_list_devices",
   "pc_list_dir",
   "pc_read_file",
   "pc_read_files",
@@ -121,6 +122,7 @@ export interface PcApprovalRecord {
   toolCallId: string
   userId: string
   clientId: string
+  pcHostname?: string
   toolName: string
   args: Record<string, unknown>
   reason: string
@@ -192,47 +194,97 @@ export class PcBridgeHub {
   }
 
   async getBoundPcForUser(userId: string): Promise<BoundPcBridgeInfo | null> {
+    const clients = this.getClientsForUser(userId).filter((c) => c.userId === userId)
+    if (clients.length > 0) {
+      const c = clients[0]
+      return {
+        machineId: c.clientId,
+        hostname: c.hostname,
+        platform: c.platform,
+        arch: c.arch,
+        boundAt: c.connectedAt,
+        lastSeenAt: c.lastHeartbeatAt,
+      }
+    }
     return await this.database.getUserBoundPcBridge(userId)
   }
 
-  async unbindUserPcBridge(
-    userId: string
-  ): Promise<{ unbound: boolean; previous: BoundPcBridgeInfo | null }> {
-    let result: { unbound: boolean; previous: BoundPcBridgeInfo | null } = {
-      unbound: false,
+  /**
+   * Disconnects either a specific PC (`clientId`) or all connected PC Bridge sockets for `userId`.
+   * Multi-PC Bridge allows any number of computers to connect under one account simultaneously,
+   * so disconnecting a PC does NOT block other PCs or prevent future reconnects.
+   */
+  async disconnectUserPcBridge(
+    userId: string,
+    clientId?: string
+  ): Promise<{ disconnected: number; previous: BoundPcBridgeInfo | null }> {
+    let result: { disconnected: number; previous: BoundPcBridgeInfo | null } = {
+      disconnected: 0,
       previous: null,
     }
+    const cleanTarget = (clientId || "").trim()
     await this.withUserRegisterLock(userId, async () => {
-      const previous = await this.database.getUserBoundPcBridge(userId)
-      // Disconnect any live PC Bridge socket(s) belonging to this user
+      let disconnected = 0
+      let previous: BoundPcBridgeInfo | null = null
       for (const [key, client] of Array.from(this.clients.entries())) {
         if (client.userId !== userId) continue
+        if (cleanTarget && client.clientId !== cleanTarget && client.hostname.toLowerCase() !== cleanTarget.toLowerCase()) {
+          continue
+        }
+        if (!previous) {
+          previous = {
+            machineId: client.clientId,
+            hostname: client.hostname,
+            platform: client.platform,
+            arch: client.arch,
+            boundAt: client.connectedAt,
+            lastSeenAt: client.lastHeartbeatAt,
+          }
+        }
         this.clients.delete(key)
+        disconnected++
         try {
           if (client.socket.readyState === 1) {
             client.socket.send(
               JSON.stringify({
                 type: "unbound",
                 code: "PC_BRIDGE_UNBOUND",
-                message: "Этот ПК был отвязан от аккаунта.",
+                message: "Подключение PC Bridge на этом ПК было отключено.",
               })
             )
-            client.socket.close(4410, "PC Bridge unbound")
+            client.socket.close(4410, "PC Bridge disconnected")
           }
         } catch {
           // ignore
         }
       }
-      await this.database.setUserBoundPcBridge(userId, null)
+      if (!cleanTarget) {
+        const storedPrev = await this.database.getUserBoundPcBridge(userId)
+        if (!previous && storedPrev) previous = storedPrev
+        await this.database.setUserBoundPcBridge(userId, null)
+      }
       this.invalidateHarnessCache(userId)
+      const remaining = this.getClientsForUser(userId)
       this.bus.publish({
         type: "pc_bridge.status",
         userId,
-        payload: { online: false, boundPc: null, unbound: true },
+        payload: {
+          online: remaining.length > 0,
+          clients: remaining,
+          disconnectedClientId: cleanTarget || previous?.machineId || null,
+        },
       })
-      result = { unbound: Boolean(previous), previous }
+      result = { disconnected, previous }
     })
     return result
+  }
+
+  async unbindUserPcBridge(
+    userId: string,
+    clientId?: string
+  ): Promise<{ unbound: boolean; disconnected: number; previous: BoundPcBridgeInfo | null }> {
+    const res = await this.disconnectUserPcBridge(userId, clientId)
+    return { unbound: res.disconnected > 0 || Boolean(res.previous), disconnected: res.disconnected, previous: res.previous }
   }
 
   registerConnection(
@@ -284,54 +336,22 @@ export class PcBridgeHub {
           }
 
           const now = new Date().toISOString()
-          const existingBound = this.database.getUserBoundPcBridgeSync(userId)
 
-          // Enforce strict 1-PC-per-user rule synchronously (zero race window):
-          // once a PC binds PC Bridge for this account, no second/different computer may bind PC Bridge
-          // until the user or admin explicitly unbinds the first PC.
-          // (Regular logins without PC Bridge remain completely unlimited!)
-          if (existingBound && existingBound.machineId !== clientId) {
+          // Multi-PC Bridge: any number of distinct computers may connect simultaneously under
+          // the same user account. Reconnecting the SAME `clientId` replaces only its stale socket
+          // without disturbing other online PCs on this account!
+          registeredClientId = clientId
+          registeredClientKey = `${userId}:${clientId}`
+          const existingSamePc = this.clients.get(registeredClientKey)
+          if (existingSamePc && existingSamePc.socket !== socket) {
+            this.clients.delete(registeredClientKey)
             try {
-              socket.send(
-                JSON.stringify({
-                  type: "rejected",
-                  code: "PC_BRIDGE_ALREADY_BOUND",
-                  message: `К этому аккаунту уже привязан ПК «${existingBound.hostname}». С одного аккаунта можно привязать только 1 ПК для PC Bridge (входы без PC Bridge не ограничены).`,
-                  boundPc: existingBound,
-                })
-              )
-              socket.close(4409, "PC Bridge already bound to another computer")
+              existingSamePc.socket.close(4000, "Replaced by newer connection from the same PC")
             } catch {
               // ignore
             }
-            return
           }
 
-          const nextBound: BoundPcBridgeInfo = {
-            machineId: clientId,
-            hostname,
-            platform,
-            arch,
-            boundAt: existingBound?.boundAt || now,
-            lastSeenAt: now,
-          }
-          // Update cache synchronously and persist to PostgreSQL asynchronously
-          void this.database.setUserBoundPcBridgeSync(userId, nextBound)
-
-          // Close any previous lingering socket for this user so strictly 1 live PC Bridge socket exists per user
-          for (const [oldKey, oldClient] of Array.from(this.clients.entries())) {
-            if (oldClient.userId === userId && oldClient.socket !== socket) {
-              this.clients.delete(oldKey)
-              try {
-                oldClient.socket.close(4000, "Replaced by newer connection from the same bound PC")
-              } catch {
-                // ignore
-              }
-            }
-          }
-
-          registeredClientId = clientId
-          registeredClientKey = `${userId}:${clientId}`
           const client: ConnectedPcClient = {
             clientId,
             userId,
@@ -349,6 +369,7 @@ export class PcBridgeHub {
           }
           this.clients.set(registeredClientKey, client)
           this.invalidateHarnessCache(userId)
+          const onlineClients = this.getClientsForUser(userId)
           try {
             if (socket.readyState === 1) {
               socket.send(
@@ -356,7 +377,7 @@ export class PcBridgeHub {
                   type: "registered",
                   clientId,
                   userId,
-                  boundPc: nextBound,
+                  clients: onlineClients,
                   serverTime: now,
                 })
               )
@@ -367,7 +388,11 @@ export class PcBridgeHub {
           this.bus.publish({
             type: "pc_bridge.status",
             userId,
-            payload: { online: true, client: this.serializeClient(client), boundPc: nextBound },
+            payload: {
+              online: onlineClients.length > 0,
+              client: this.serializeClient(client),
+              clients: onlineClients,
+            },
           })
           return
         }
@@ -489,10 +514,15 @@ export class PcBridgeHub {
           this.clients.delete(registeredClientKey)
         }
         this.invalidateHarnessCache(userId)
+        const remaining = this.getClientsForUser(userId)
         this.bus.publish({
           type: "pc_bridge.status",
           userId,
-          payload: { online: this.isPcOnlineForUser(userId), disconnectedClientId: registeredClientId },
+          payload: {
+            online: remaining.length > 0,
+            clients: remaining,
+            disconnectedClientId: registeredClientId,
+          },
         })
       }
     })
@@ -546,59 +576,128 @@ export class PcBridgeHub {
     return this.getClientsForUser(userId, actor).length > 0
   }
 
-  private getActiveClientForUser(
+  private getAccessibleRawClients(
     userId: string,
-    actor?: { userId?: string; isAdmin?: boolean }
-  ): ConnectedPcClient | null {
-    // 1. If an admin is actively operating another user's session, prefer the acting admin's own connected PC
-    if (actor?.isAdmin && actor.userId && actor.userId !== userId) {
-      for (const c of this.clients.values()) {
-        if (c.userId === actor.userId && this.isClientAlive(c)) return c
-      }
-    }
-    // 2. Session owner's own PC
+    actor?: { userId?: string; isAdmin?: boolean },
+    requireCapability?: string
+  ): ConnectedPcClient[] {
+    const actorOwn: ConnectedPcClient[] = []
+    const ownerOwn: ConnectedPcClient[] = []
+    const other: ConnectedPcClient[] = []
+    const allowAdminFallback = userId === "admin" || Boolean(actor?.isAdmin)
     for (const c of this.clients.values()) {
-      if (c.userId === userId && this.isClientAlive(c)) return c
-    }
-    // 3. Admin fallback (Master Admin `.env` or DB admin)
-    if (userId === "admin" || actor?.isAdmin) {
-      for (const c of this.clients.values()) {
-        if (this.isClientAlive(c)) return c
+      if (!this.isClientAlive(c)) continue
+      if (requireCapability && !c.capabilities.includes(requireCapability)) continue
+      if (actor?.userId && c.userId === actor.userId && actor.userId !== userId && actor.isAdmin) {
+        actorOwn.push(c)
+      } else if (c.userId === userId) {
+        ownerOwn.push(c)
+      } else if (allowAdminFallback) {
+        other.push(c)
       }
     }
-    return null
+    const sortRecent = (arr: ConnectedPcClient[]) =>
+      arr.sort((a, b) => (b.lastHeartbeatAt || b.connectedAt).localeCompare(a.lastHeartbeatAt || a.connectedAt))
+    return [...sortRecent(actorOwn), ...sortRecent(ownerOwn), ...sortRecent(other)]
   }
 
-  getEngineOriginForUser(userId: string, actor?: { userId?: string; isAdmin?: boolean }): string | null {
-    const client = this.getActiveClientForUser(userId, actor)
+  private matchClientBySelector(list: ConnectedPcClient[], selector: string): ConnectedPcClient | null {
+    const clean = selector.trim()
+    if (!clean) return null
+    const lower = clean.toLowerCase()
+    return (
+      list.find((c) => c.clientId === clean) ||
+      list.find((c) => c.clientId.toLowerCase() === lower) ||
+      list.find((c) => c.hostname.toLowerCase() === lower) ||
+      list.find((c) => c.hostname.toLowerCase().replace(/\.local$/i, "") === lower.replace(/\.local$/i, "")) ||
+      null
+    )
+  }
+
+  /**
+   * Resolves the target PC Bridge client for a user:
+   * - If `targetClientId` is explicitly specified (by `clientId` or `hostname`), strictly matches
+   *   that PC and returns an actionable error listing online PCs if it is offline (NEVER silently
+   *   executes on the wrong computer!).
+   * - Otherwise prefers `preferredClientId` (e.g. the PC that sent the current prompt) if online,
+   *   falling back to the most recently active online PC for the user.
+   */
+  resolveClientForUser(
+    userId: string,
+    opts?: {
+      actor?: { userId?: string; isAdmin?: boolean }
+      targetClientId?: string
+      preferredClientId?: string
+      requireCapability?: string
+    }
+  ): { client: ConnectedPcClient | null; error?: string } {
+    const candidates = this.getAccessibleRawClients(userId, opts?.actor, opts?.requireCapability)
+    const explicit = (opts?.targetClientId || "").trim()
+    if (explicit) {
+      const matched = this.matchClientBySelector(candidates, explicit)
+      if (matched) return { client: matched }
+      if (candidates.length === 0) {
+        return {
+          client: null,
+          error: `Requested PC '${explicit}' is offline (no PCs are currently connected via PC Bridge). Continue working inside the server sandbox.`,
+        }
+      }
+      const listStr = candidates.map((c) => `${c.hostname} (pc_id="${c.clientId}", ${c.platform}/${c.arch})`).join(", ")
+      return {
+        client: null,
+        error: `Requested PC '${explicit}' is currently OFFLINE or not found. Online PCs available on this account: ${listStr}.`,
+      }
+    }
+
+    const preferred = (opts?.preferredClientId || "").trim()
+    if (preferred) {
+      const prefMatch = this.matchClientBySelector(candidates, preferred)
+      if (prefMatch) return { client: prefMatch }
+    }
+    return { client: candidates[0] || null }
+  }
+
+  getClientSummaryBySelector(
+    userId: string,
+    opts?: {
+      actor?: { userId?: string; isAdmin?: boolean }
+      targetClientId?: string
+      preferredClientId?: string
+    }
+  ) {
+    const { client } = this.resolveClientForUser(userId, opts)
+    return client ? this.serializeClient(client) : null
+  }
+
+  private getActiveClientForUser(
+    userId: string,
+    actor?: { userId?: string; isAdmin?: boolean },
+    targetClientId?: string,
+    preferredClientId?: string
+  ): ConnectedPcClient | null {
+    return this.resolveClientForUser(userId, { actor, targetClientId, preferredClientId }).client
+  }
+
+  getEngineOriginForUser(
+    userId: string,
+    actor?: { userId?: string; isAdmin?: boolean },
+    preferredClientId?: string
+  ): string | null {
+    const client = this.getActiveClientForUser(userId, actor, undefined, preferredClientId)
     if (!client) return null
     return client.serverUrl || client.engineOrigin?.replace(/\/+$/, "") || null
   }
 
   private getHarnessClientForUser(
     userId: string,
-    actor?: { userId?: string; isAdmin?: boolean }
+    actor?: { userId?: string; isAdmin?: boolean },
+    preferredClientId?: string
   ): ConnectedPcClient | null {
-    if (actor?.isAdmin && actor.userId && actor.userId !== userId) {
-      for (const c of this.clients.values()) {
-        if (c.userId === actor.userId && this.isClientAlive(c) && c.capabilities.includes("harness_exec")) {
-          return c
-        }
-      }
-    }
-    for (const c of this.clients.values()) {
-      if (c.userId === userId && this.isClientAlive(c) && c.capabilities.includes("harness_exec")) {
-        return c
-      }
-    }
-    if (userId === "admin" || actor?.isAdmin) {
-      for (const c of this.clients.values()) {
-        if (this.isClientAlive(c) && c.capabilities.includes("harness_exec")) {
-          return c
-        }
-      }
-    }
-    return null
+    return this.resolveClientForUser(userId, {
+      actor,
+      preferredClientId,
+      requireCapability: "harness_exec",
+    }).client
   }
 
   invalidateHarnessCache(userId?: string): void {
@@ -987,13 +1086,17 @@ export class PcBridgeHub {
   }
 
   private mapApprovalRow(row: Record<string, unknown>): PcApprovalRecord {
+    const cid = String(row.client_id || "")
+    const uid = String(row.user_id)
+    const live = cid ? this.clients.get(`${uid}:${cid}`) : undefined
     return {
       id: String(row.id),
       sessionId: String(row.session_id),
       runId: String(row.run_id),
       toolCallId: String(row.tool_call_id),
-      userId: String(row.user_id),
-      clientId: String(row.client_id || ""),
+      userId: uid,
+      clientId: cid,
+      ...(live ? { pcHostname: live.hostname } : {}),
       toolName: String(row.tool_name),
       args: JSON.parse(String(row.args_json || "{}")),
       reason: String(row.reason || ""),
@@ -1064,6 +1167,8 @@ export class PcBridgeHub {
     userId: string
     actorUserId?: string
     isAdmin?: boolean
+    targetClientId?: string
+    preferredClientId?: string
     sessionId: string
     runId: string
     toolCallId: string
@@ -1073,7 +1178,7 @@ export class PcBridgeHub {
     permissionMode?: PcPermissionMode
     signal?: AbortSignal
     timeoutMs?: number
-  }): Promise<{ ok: boolean; status: string; data?: unknown; error?: string }> {
+  }): Promise<{ ok: boolean; status: string; data?: unknown; error?: string; pcClientId?: string; pcHostname?: string }> {
     const settings = this.database.getSettings()
     if (!settings.allowPcBridge) {
       return { ok: false, status: "disabled", error: "Local PC Bridge is disabled in server settings." }
@@ -1082,17 +1187,23 @@ export class PcBridgeHub {
       return { ok: false, status: "cancelled", error: "Cancelled by user (stop) before execution." }
     }
 
-    const client = this.getActiveClientForUser(params.userId, {
-      userId: params.actorUserId,
-      isAdmin: params.isAdmin,
+    const resolvedInitial = this.resolveClientForUser(params.userId, {
+      actor: { userId: params.actorUserId, isAdmin: params.isAdmin },
+      targetClientId: params.targetClientId,
+      preferredClientId: params.preferredClientId,
     })
+    const client = resolvedInitial.client
     if (!client) {
       return {
         ok: false,
         status: "pc_offline",
-        error: "User's PC is currently OFFLINE. Continue working inside the server sandbox without local PC access.",
+        error:
+          resolvedInitial.error ||
+          "User's PC is currently OFFLINE. Continue working inside the server sandbox without local PC access.",
       }
     }
+    const pinnedClientId = client.clientId
+    const pinnedHostname = client.hostname
 
     const mode: PcPermissionMode = params.permissionMode || "ask_always"
     const approvalId = generateId("pcap")
@@ -1234,10 +1345,11 @@ export class PcBridgeHub {
       })
     }
 
-    const activeClient = this.getActiveClientForUser(params.userId, {
-      userId: params.actorUserId,
-      isAdmin: params.isAdmin,
-    })
+    // After manual approval, ALWAYS execute on the EXACT same PC that was approved (`pinnedClientId`)!
+    const activeClient = this.resolveClientForUser(params.userId, {
+      actor: { userId: params.actorUserId, isAdmin: params.isAdmin },
+      targetClientId: pinnedClientId,
+    }).client
     if (!activeClient) {
       await this.database.execute("UPDATE pc_approval_requests SET status = 'offline', resolved_at = ? WHERE id = ?", [
         new Date().toISOString(),
@@ -1246,7 +1358,9 @@ export class PcBridgeHub {
       return {
         ok: false,
         status: "pc_offline",
-        error: "PC disconnected after approval before execution could complete.",
+        pcClientId: pinnedClientId,
+        pcHostname: pinnedHostname,
+        error: `PC '${pinnedHostname}' disconnected after approval before execution could complete.`,
       }
     }
 
@@ -1327,6 +1441,8 @@ export class PcBridgeHub {
       status: rpcResult.ok ? "executed" : "error",
       data: rpcResult.data,
       error: rpcResult.error,
+      pcClientId: pinnedClientId,
+      pcHostname: pinnedHostname,
     }
   }
 

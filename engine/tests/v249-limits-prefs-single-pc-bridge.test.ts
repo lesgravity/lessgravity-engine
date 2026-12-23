@@ -39,9 +39,12 @@ class MockWsSocket extends EventEmitter {
   sent: Array<Record<string, unknown>> = []
   closedCode: number | null = null
   closedReason = ""
+  onSend?: (msg: Record<string, unknown>) => void
   send(data: string): void {
     try {
-      this.sent.push(JSON.parse(data) as Record<string, unknown>)
+      const parsed = JSON.parse(data) as Record<string, unknown>
+      this.sent.push(parsed)
+      this.onSend?.(parsed)
     } catch {
       this.sent.push({ raw: data })
     }
@@ -54,7 +57,7 @@ class MockWsSocket extends EventEmitter {
   }
 }
 
-describe("v2.49: unlimited/0 agent & terminal limits, server-synced user preferences & 1-PC Bridge lock", () => {
+describe("v2.49: unlimited/0 limits, server-synced user prefs, Multi-PC Bridge routing & cross-PC sync fallback", () => {
   const dirsToClean: string[] = []
   let server: EngineServerBundle | null = null
 
@@ -71,9 +74,14 @@ describe("v2.49: unlimited/0 agent & terminal limits, server-synced user prefere
     const db = await EngineDatabase.create(makeTestEnv(dir) as EngineEnv)
     const bus = new EventBus()
     const hub = new PcBridgeHub(db, bus)
+    const nowIso = new Date().toISOString()
+    await db.execute(
+      `INSERT INTO sessions (id, user_id, title, model, runtime, system_prompt, sandbox_path, git_repo_url, git_branch, status, metadata_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ["sess_multi", "admin", "Multi PC Test", "auto", "native", "", dir, "", "", "idle", "{}", nowIso, nowIso]
+    )
     const tm = new TerminalManager(db, hub, bus)
 
-    // Large arbitrary values must NOT be artificially clamped to 5/20/200
     const large = await db.updateSettings({
       maxTerminalsPerSession: 75,
       maxSubagentsPerTurn: 42,
@@ -85,7 +93,6 @@ describe("v2.49: unlimited/0 agent & terminal limits, server-synced user prefere
     assert.equal(large.maxSubagentSteps, 500)
     assert.equal(large.maxConcurrentRunsPerUser, 99)
 
-    // Setting 0 = infinite limit must persist as 0 and NOT reject opening terminals
     const inf = await db.updateSettings({
       maxTerminalsPerSession: 0,
       maxSubagentsPerTurn: 0,
@@ -97,7 +104,6 @@ describe("v2.49: unlimited/0 agent & terminal limits, server-synced user prefere
     assert.equal(inf.maxSubagentSteps, 0)
     assert.equal(inf.maxConcurrentRunsPerUser, 0)
 
-    // Open 3 sandbox terminals under maxTerminalsPerSession = 0 (infinite)
     const sbPath = join(dir, "sb")
     const { mkdirSync } = await import("node:fs")
     mkdirSync(sbPath, { recursive: true })
@@ -106,127 +112,150 @@ describe("v2.49: unlimited/0 agent & terminal limits, server-synced user prefere
     const t3 = await tm.openTerminal({ sessionId: "s1", userId: "admin", sandboxPath: sbPath, target: "sandbox" })
     assert.equal(tm.listForSession("s1").length, 3)
 
-    // Clean up open terminals
     await tm.closeTerminal({ sessionId: "s1", userId: "admin", terminalId: t1.id })
     await tm.closeTerminal({ sessionId: "s1", userId: "admin", terminalId: t2.id })
     await tm.closeTerminal({ sessionId: "s1", userId: "admin", terminalId: t3.id })
     await db.close()
   })
 
-  it("2. Enforces strict 1-PC-per-user PC Bridge binding while allowing reconnects and explicit unbind", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "lg-v249-pc-"))
+  it("2. Supports simultaneous Multi-PC Bridge per user, explicit pc_id routing, origin preference & selective disconnect", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lg-v249-multipc-"))
     dirsToClean.push(dir)
     const db = await EngineDatabase.create(makeTestEnv(dir) as EngineEnv)
     const bus = new EventBus()
     const hub = new PcBridgeHub(db, bus)
+    const nowIso = new Date().toISOString()
+    await db.execute(
+      `INSERT INTO sessions (id, user_id, title, model, runtime, system_prompt, sandbox_path, git_repo_url, git_branch, status, metadata_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ["sess_multi", "admin", "Multi PC Test", "auto", "native", "", dir, "", "", "idle", "{}", nowIso, nowIso]
+    )
 
-    // First PC connects & permanently binds to admin
     const pc1 = new MockWsSocket()
+    const pc2 = new MockWsSocket()
+
+    pc1.onSend = (msg) => {
+      if (msg.type === "execute_tool" && msg.requestId) {
+        pc1.emit(
+          "message",
+          Buffer.from(JSON.stringify({ type: "tool_result", requestId: msg.requestId, ok: true, data: { host: "MacBook-Alpha" } }))
+        )
+      }
+    }
+    pc2.onSend = (msg) => {
+      if (msg.type === "execute_tool" && msg.requestId) {
+        pc2.emit(
+          "message",
+          Buffer.from(JSON.stringify({ type: "tool_result", requestId: msg.requestId, ok: true, data: { host: "Windows-Beta" } }))
+        )
+      }
+    }
+
     hub.registerConnection("admin", pc1 as unknown as import("ws").WebSocket, {
       initialMessages: [
         Buffer.from(
           JSON.stringify({
             type: "register",
-            clientId: "pc_machine_alpha_darwin",
+            clientId: "pc_alpha_mac",
             hostname: "MacBook-Alpha",
             platform: "darwin",
             arch: "arm64",
+            capabilities: ["pc_list_dir", "followg_stat_read"],
           })
         ),
       ],
     })
-    assert.ok(pc1.sent.some((m) => m.type === "registered"), "First PC must bind and register")
-    assert.equal(hub.isPcOnlineForUser("admin"), true)
-    assert.equal((await hub.getBoundPcForUser("admin"))?.machineId, "pc_machine_alpha_darwin")
-
-    // Second DIFFERENT PC tries to connect PC Bridge on the same account -> MUST BE REJECTED with 4409
-    const pc2 = new MockWsSocket()
     hub.registerConnection("admin", pc2 as unknown as import("ws").WebSocket, {
       initialMessages: [
         Buffer.from(
           JSON.stringify({
             type: "register",
-            clientId: "pc_machine_beta_win32",
+            clientId: "pc_beta_win",
             hostname: "Windows-Beta",
             platform: "win32",
             arch: "x64",
+            capabilities: ["pc_list_dir", "followg_stat_read"],
           })
         ),
       ],
     })
-    const rejected = pc2.sent.find((m) => m.type === "rejected")
-    assert.ok(rejected, "Second PC must receive rejected frame")
-    assert.equal(rejected?.code, "PC_BRIDGE_ALREADY_BOUND")
-    assert.equal(pc2.closedCode, 4409)
-    // First PC must remain online and undisturbed
+
+    // Both PCs must stay online simultaneously!
+    assert.ok(pc1.sent.some((m) => m.type === "registered"))
+    assert.ok(pc2.sent.some((m) => m.type === "registered"))
     assert.equal(pc1.readyState, 1)
-    assert.equal(hub.isPcOnlineForUser("admin"), true)
-    assert.equal((await hub.getBoundPcForUser("admin"))?.hostname, "MacBook-Alpha")
+    assert.equal(pc2.readyState, 1)
+    assert.equal(hub.getClientsForUser("admin").length, 2)
 
-    // Same first PC reconnecting (e.g. after sleep) -> ALLOWED
-    const pc1Reconnect = new MockWsSocket()
-    hub.registerConnection("admin", pc1Reconnect as unknown as import("ws").WebSocket, {
-      initialMessages: [
-        Buffer.from(
-          JSON.stringify({
-            type: "register",
-            clientId: "pc_machine_alpha_darwin",
-            hostname: "MacBook-Alpha-Renamed",
-            platform: "darwin",
-            arch: "arm64",
-          })
-        ),
-      ],
+    // Explicit targetClientId by hostname -> routes strictly to Windows-Beta
+    const resWin = await hub.requestAndExecutePcTool({
+      userId: "admin",
+      targetClientId: "Windows-Beta",
+      preferredClientId: "pc_alpha_mac",
+      sessionId: "sess_multi",
+      runId: "run_1",
+      toolCallId: "tc_1",
+      toolName: "pc_list_dir",
+      args: { path: "C:\\Projects" },
+      reason: "List Windows dir",
+      permissionMode: "full_access",
     })
-    assert.ok(pc1Reconnect.sent.some((m) => m.type === "registered"), "Bound PC reconnect must succeed")
-    assert.equal((await hub.getBoundPcForUser("admin"))?.hostname, "MacBook-Alpha-Renamed")
+    assert.equal(resWin.ok, true)
+    assert.equal(resWin.pcClientId, "pc_beta_win")
+    assert.equal(resWin.pcHostname, "Windows-Beta")
+    assert.equal((resWin.data as { host: string }).host, "Windows-Beta")
 
-    // Explicit unbind disconnects PC1 (4410) and clears binding so PC2 can bind
-    const unbindRes = await hub.unbindUserPcBridge("admin")
-    assert.equal(unbindRes.unbound, true)
-    assert.equal(pc1Reconnect.closedCode, 4410)
-    assert.equal(await hub.getBoundPcForUser("admin"), null)
-    assert.equal(hub.isPcOnlineForUser("admin"), false)
-
-    // Now PC2 can bind as the new single PC!
-    const pc2AfterUnbind = new MockWsSocket()
-    hub.registerConnection("admin", pc2AfterUnbind as unknown as import("ws").WebSocket, {
-      initialMessages: [
-        Buffer.from(
-          JSON.stringify({
-            type: "register",
-            clientId: "pc_machine_beta_win32",
-            hostname: "Windows-Beta",
-            platform: "win32",
-            arch: "x64",
-          })
-        ),
-      ],
+    // Default routing with preferredClientId (request origin PC) -> routes to MacBook-Alpha
+    const resOrigin = await hub.requestAndExecutePcTool({
+      userId: "admin",
+      preferredClientId: "pc_alpha_mac",
+      sessionId: "sess_multi",
+      runId: "run_1",
+      toolCallId: "tc_2",
+      toolName: "pc_list_dir",
+      args: { path: "/Users/artem" },
+      reason: "List Mac dir",
+      permissionMode: "full_access",
     })
-    assert.ok(pc2AfterUnbind.sent.some((m) => m.type === "registered"), "PC2 must bind after unbind")
-    assert.equal((await hub.getBoundPcForUser("admin"))?.machineId, "pc_machine_beta_win32")
+    assert.equal(resOrigin.ok, true)
+    assert.equal(resOrigin.pcClientId, "pc_alpha_mac")
+    assert.equal((resOrigin.data as { host: string }).host, "MacBook-Alpha")
 
-    pc2AfterUnbind.close()
+    // Explicitly targeting an OFFLINE PC -> returns error listing online PCs (NEVER silently runs on wrong PC!)
+    const resMissing = await hub.requestAndExecutePcTool({
+      userId: "admin",
+      targetClientId: "Linux-Office",
+      sessionId: "sess_multi",
+      runId: "run_1",
+      toolCallId: "tc_3",
+      toolName: "pc_list_dir",
+      args: { path: "/home" },
+      reason: "Check offline PC",
+      permissionMode: "full_access",
+    })
+    assert.equal(resMissing.ok, false)
+    assert.match(resMissing.error || "", /MacBook-Alpha/)
+    assert.match(resMissing.error || "", /Windows-Beta/)
+
+    // Selective disconnect removes ONLY pc_beta_win while pc_alpha_mac stays online!
+    const disc = await hub.disconnectUserPcBridge("admin", "pc_beta_win")
+    assert.equal(disc.disconnected, 1)
+    assert.equal(pc2.closedCode, 4410)
+    assert.equal(pc1.readyState, 1)
+    assert.equal(hub.getClientsForUser("admin").length, 1)
+    assert.equal(hub.getClientsForUser("admin")[0].clientId, "pc_alpha_mac")
+
+    pc1.close()
     await db.close()
   })
 
-  it("3. Syncs full user preferences (including chatWidth compact/standard/wide/full & displayCurrency) and protects boundPcBridge", async () => {
+  it("3. Syncs full user preferences and falls back safely to session sandbox when path is missing on another PC", async () => {
     const dir = mkdtempSync(join(tmpdir(), "lg-v249-srv-"))
     dirsToClean.push(dir)
     server = await createEngineServer(makeTestEnv(dir))
     const headers = { Authorization: "Bearer test-v249-admin-key" }
 
-    // Bind a PC directly via DB
-    await server.database.setUserBoundPcBridge("admin", {
-      machineId: "pc_real_123",
-      hostname: "Real-Mac",
-      platform: "darwin",
-      arch: "arm64",
-      boundAt: new Date().toISOString(),
-      lastSeenAt: new Date().toISOString(),
-    })
-
-    // PATCH user preferences (including spoofed boundPcBridge attempt — must be ignored!)
+    // PATCH user preferences
     const patchRes = await server.app.inject({
       method: "PATCH",
       url: "/api/user/preferences",
@@ -239,13 +268,11 @@ describe("v2.49: unlimited/0 agent & terminal limits, server-synced user prefere
         sendOnEnter: false,
         defaultReasoningEffort: "xhigh",
         defaultPermissionMode: "",
-        boundPcBridge: null,
       },
     })
     assert.equal(patchRes.statusCode, 200)
     const body = patchRes.json() as {
       preferences: Record<string, unknown>
-      effective: Record<string, unknown>
     }
     assert.equal(body.preferences.chatWidth, "wide")
     assert.equal(body.preferences.displayCurrency, "RUB")
@@ -253,20 +280,89 @@ describe("v2.49: unlimited/0 agent & terminal limits, server-synced user prefere
     assert.equal(body.preferences.sendOnEnter, false)
     assert.equal(body.preferences.defaultReasoningEffort, "xhigh")
     assert.equal(body.preferences.defaultPermissionMode, "")
-    assert.equal("boundPcBridge" in body.preferences, false)
 
-    // Verify /api/auth/me exposes boundPcBridge cleanly and unlimited non-bridge auth calls work
-    const me1 = await server.app.inject({ method: "GET", url: "/api/auth/me", headers })
-    const me2 = await server.app.inject({ method: "GET", url: "/api/auth/me", headers })
-    assert.equal(me1.statusCode, 200)
-    assert.equal(me2.statusCode, 200)
-    const meJson = me1.json() as { user: { boundPcBridge?: { machineId: string } | null } }
-    assert.equal(meJson.user.boundPcBridge?.machineId, "pc_real_123")
+    // Connect a Windows PC that does NOT have a macOS project folder
+    const winPc = new MockWsSocket()
+    winPc.onSend = (msg) => {
+      if (msg.type === "execute_tool" && msg.toolName === "followg_stat_read" && msg.requestId) {
+        winPc.emit(
+          "message",
+          Buffer.from(JSON.stringify({ type: "tool_result", requestId: msg.requestId, ok: true, data: { exists: false, isDir: false } }))
+        )
+      }
+    }
+    server.pcBridge.registerConnection("admin", winPc as unknown as import("ws").WebSocket, {
+      initialMessages: [
+        Buffer.from(
+          JSON.stringify({
+            type: "register",
+            clientId: "pc_win_other",
+            hostname: "Other-Windows-PC",
+            platform: "win32",
+            arch: "x64",
+            capabilities: ["followg_stat_read", "pc_list_dir"],
+          })
+        ),
+      ],
+    })
 
-    // Unbind via DELETE /api/pc-bridge/binding
-    const delRes = await server.app.inject({ method: "DELETE", url: "/api/pc-bridge/binding", headers })
-    assert.equal(delRes.statusCode, 200)
-    const me3 = await server.app.inject({ method: "GET", url: "/api/auth/me", headers })
-    assert.equal((me3.json() as { user: { boundPcBridge?: unknown } }).user.boundPcBridge, null)
+    // Create session with a sandbox file + legacy macOS workingDir, then sync from Other-Windows-PC with empty local folder
+    const sessRes = await server.app.inject({
+      method: "POST",
+      url: "/api/sessions",
+      headers,
+      payload: { title: "Cross-PC Session", workingDir: "/Users/artem/MacOnlyProject" },
+    })
+    assert.equal(sessRes.statusCode, 200)
+    const { session } = sessRes.json() as { session: { id: string } }
+
+    // Write a file into session sandbox
+    const putFile = await server.app.inject({
+      method: "PUT",
+      url: `/api/sessions/${session.id}/files`,
+      headers,
+      payload: { path: "notes.txt", content: "must survive cross-PC sync" },
+    })
+    assert.equal(putFile.statusCode, 200)
+
+    // Manual sync from Other-Windows-PC where localWorkingDir is "" (app personal memory)
+    const syncRes = await server.app.inject({
+      method: "POST",
+      url: `/api/sessions/${session.id}/followg/sync`,
+      headers,
+      payload: {
+        clientContext: {
+          clientType: "desktop",
+          pcId: "pc_win_other",
+          pcHostname: "Other-Windows-PC",
+          pcPlatform: "win32",
+          pcArch: "x64",
+          localWorkingDir: "",
+        },
+      },
+    })
+    assert.equal(syncRes.statusCode, 200)
+    const syncBody = syncRes.json() as { ok: boolean; deletedEverywhere: string[]; skipped: Array<{ reason: string }> }
+    assert.equal(syncBody.ok, true)
+    assert.equal(syncBody.deletedEverywhere.length, 0)
+    assert.ok(syncBody.skipped.some((s) => s.reason.includes("session")))
+
+    // Sandbox file MUST remain completely intact inside session folder!
+    const readBack = await server.app.inject({
+      method: "GET",
+      url: `/api/sessions/${session.id}/files?path=notes.txt`,
+      headers,
+    })
+    assert.equal(readBack.statusCode, 200)
+    assert.equal((readBack.json() as { content: string }).content, "must survive cross-PC sync")
+
+    // Verify /api/auth/me exposes onlinePcs array
+    const me = await server.app.inject({ method: "GET", url: "/api/auth/me", headers })
+    assert.equal(me.statusCode, 200)
+    const meJson = me.json() as { user: { onlinePcs?: Array<{ clientId: string; hostname: string }> } }
+    assert.equal(meJson.user.onlinePcs?.length, 1)
+    assert.equal(meJson.user.onlinePcs?.[0].hostname, "Other-Windows-PC")
+
+    winPc.close()
   })
 })

@@ -163,6 +163,55 @@ export function shouldAttachPcToolsForSession(params: {
   return false
 }
 
+export interface RequestClientContext {
+  clientType: "desktop" | "web" | "mobile_web" | "api"
+  pcId?: string
+  pcHostname?: string
+  pcPlatform?: string
+  pcArch?: string
+  /** Per-PC local folder setting for this session/project (`""` = app personal memory / session sandbox). */
+  localWorkingDir?: string
+  sentAt?: string
+}
+
+export function normalizeRequestClientContext(raw: unknown): RequestClientContext | undefined {
+  if (!raw || typeof raw !== "object") return undefined
+  const r = raw as Record<string, unknown>
+  const rawType = String(r.clientType || "").trim()
+  const clientType: RequestClientContext["clientType"] =
+    rawType === "desktop" || rawType === "web" || rawType === "mobile_web" || rawType === "api"
+      ? rawType
+      : "web"
+  const pcId = typeof r.pcId === "string" && r.pcId.trim() ? r.pcId.trim().slice(0, 120) : undefined
+  const pcHostname =
+    typeof r.pcHostname === "string" && r.pcHostname.trim() ? r.pcHostname.trim().slice(0, 160) : undefined
+  const pcPlatform =
+    typeof r.pcPlatform === "string" && r.pcPlatform.trim() ? r.pcPlatform.trim().slice(0, 40) : undefined
+  const pcArch = typeof r.pcArch === "string" && r.pcArch.trim() ? r.pcArch.trim().slice(0, 40) : undefined
+  const localWorkingDir =
+    typeof r.localWorkingDir === "string" ? r.localWorkingDir.trim().slice(0, 1024) : undefined
+  return {
+    clientType,
+    ...(pcId ? { pcId } : {}),
+    ...(pcHostname ? { pcHostname } : {}),
+    ...(pcPlatform ? { pcPlatform } : {}),
+    ...(pcArch ? { pcArch } : {}),
+    ...(localWorkingDir !== undefined ? { localWorkingDir } : {}),
+    sentAt: typeof r.sentAt === "string" && r.sentAt.trim() ? r.sentAt : new Date().toISOString(),
+  }
+}
+
+function isPathCompatibleWithPlatform(rootPath: string, platform?: string): boolean {
+  const clean = (rootPath || "").trim()
+  if (!clean) return false
+  const plat = (platform || "").toLowerCase()
+  if (!plat) return true
+  const isWindowsPath = /^[a-zA-Z]:[\\/]/.test(clean) || clean.startsWith("\\\\")
+  const isPosixPath = clean.startsWith("/")
+  if (plat === "win32") return !isPosixPath
+  return !isWindowsPath
+}
+
 export interface ProjectRecord {
   id: string
   userId: string
@@ -315,6 +364,8 @@ export class AgentSessionRunner {
   } | null = null
   /** Optional encrypted Git PAT broker wired at server boot. */
   private gitAuth: GitAuthService | null = null
+  /** Short TTL cache of whether a candidate project root directory actually exists on a specific PC Bridge client. */
+  private readonly pcRootExistsCache = new Map<string, { exists: boolean; expiresAt: number }>()
 
   constructor(
     private readonly database: EngineDatabase,
@@ -327,9 +378,13 @@ export class AgentSessionRunner {
   ) {
     // Automatically sync tracked .followg files (and pending deletions) and prune stale PC temp dirs on reconnect!
     this.bus.subscribe((event) => {
-      if (event.type === "pc_bridge.status" && event.payload?.online === true && event.userId) {
-        this.syncFollowgForUser(event.userId).catch(() => {})
-        this.prunePcOrphanTempForUser(event.userId).catch(() => {})
+      if (event.type === "pc_bridge.status") {
+        // Invalidate cached root checks on PC connect/disconnect so cross-PC fallback stays instant & fresh
+        this.pcRootExistsCache.clear()
+        if (event.payload?.online === true && event.userId) {
+          this.syncFollowgForUser(event.userId).catch(() => {})
+          this.prunePcOrphanTempForUser(event.userId).catch(() => {})
+        }
       }
     })
 
@@ -1217,12 +1272,159 @@ export class AgentSessionRunner {
     }
   }
 
-  async getResolvedProjectRoot(session: SessionRecord): Promise<{ project: ProjectRecord | null; rootPath: string }> {
+  getLastClientContext(session: SessionRecord): RequestClientContext | null {
+    const raw = session.metadata?.lastClientContext
+    return normalizeRequestClientContext(raw) || null
+  }
+
+  async setSessionClientContext(sessionId: string, rawCtx: RequestClientContext): Promise<void> {
+    const clean = normalizeRequestClientContext(rawCtx)
+    if (clean) {
+      await this.recordRequestClientContext(sessionId, clean)
+    }
+  }
+
+  private async recordRequestClientContext(
+    sessionId: string,
+    clientContext?: RequestClientContext
+  ): Promise<void> {
+    if (!clientContext) return
+    const sess = await this.getSession(sessionId)
+    if (!sess) return
+    const patch: Record<string, unknown> = {
+      lastClientContext: {
+        ...clientContext,
+        sentAt: new Date().toISOString(),
+      },
+    }
+    // Remember each PC's own local working directory separately (never overwrites another PC's path!)
+    if (clientContext.pcId && clientContext.localWorkingDir !== undefined) {
+      const prevMap =
+        sess.metadata?.pcLocalDirs &&
+        typeof sess.metadata.pcLocalDirs === "object" &&
+        !Array.isArray(sess.metadata.pcLocalDirs)
+          ? { ...(sess.metadata.pcLocalDirs as Record<string, string>) }
+          : {}
+      prevMap[clientContext.pcId] = clientContext.localWorkingDir.trim()
+      patch.pcLocalDirs = prevMap
+    }
+    await this.patchSessionMetadata(sessionId, patch)
+  }
+
+  async getResolvedProjectRoot(
+    session: SessionRecord,
+    opts?: { targetClientId?: string; actor?: { userId?: string; isAdmin?: boolean } }
+  ): Promise<{ project: ProjectRecord | null; rootPath: string; targetClientId?: string; pcHostname?: string }> {
     const project = session.projectId ? await this.getProject(session.projectId) : null
+    const lastCtx = this.getLastClientContext(session)
+    const resolvedClient = this.pcBridge.getClientSummaryBySelector(session.userId, {
+      actor: opts?.actor,
+      targetClientId: opts?.targetClientId,
+      preferredClientId: lastCtx?.pcId,
+    })
+
+    const pcLocalDirs =
+      session.metadata?.pcLocalDirs &&
+      typeof session.metadata.pcLocalDirs === "object" &&
+      !Array.isArray(session.metadata.pcLocalDirs)
+        ? (session.metadata.pcLocalDirs as Record<string, string>)
+        : null
+
+    if (resolvedClient) {
+      // 1. Strict per-PC local folder setting (empty string "" explicitly means app personal memory / session folder!)
+      if (pcLocalDirs && Object.prototype.hasOwnProperty.call(pcLocalDirs, resolvedClient.clientId)) {
+        return {
+          project,
+          rootPath: String(pcLocalDirs[resolvedClient.clientId] || "").trim(),
+          targetClientId: resolvedClient.clientId,
+          pcHostname: resolvedClient.hostname,
+        }
+      }
+      if (lastCtx?.pcId === resolvedClient.clientId && lastCtx.localWorkingDir !== undefined) {
+        return {
+          project,
+          rootPath: lastCtx.localWorkingDir.trim(),
+          targetClientId: resolvedClient.clientId,
+          pcHostname: resolvedClient.hostname,
+        }
+      }
+      // 2. Backwards-compatible fallback to legacy session.workingDir / project.rootPath ONLY if OS-compatible
+      const legacyDir =
+        (typeof session.metadata?.workingDir === "string" ? session.metadata.workingDir.trim() : "") ||
+        project?.rootPath ||
+        ""
+      return {
+        project,
+        rootPath: legacyDir && isPathCompatibleWithPlatform(legacyDir, resolvedClient.platform) ? legacyDir : "",
+        targetClientId: resolvedClient.clientId,
+        pcHostname: resolvedClient.hostname,
+      }
+    }
+
     const customDir = typeof session.metadata?.workingDir === "string" ? session.metadata.workingDir.trim() : ""
     return {
       project,
       rootPath: customDir || project?.rootPath || "",
+    }
+  }
+
+  /**
+   * Verifies (with a 20s cache) whether `rootPath` actually exists as a directory on the target PC.
+   * If the path does NOT exist on another PC, callers gracefully stay inside the session's own
+   * sandbox folder instead of failing or deleting synced sandbox files!
+   */
+  private async verifyRootExistsOnPc(
+    session: SessionRecord,
+    rootPath: string,
+    opts?: { targetClientId?: string; preferredClientId?: string; actor?: { userId?: string; isAdmin?: boolean } }
+  ): Promise<{ exists: boolean; clientId?: string; hostname?: string; reason?: string }> {
+    const cleanRoot = (rootPath || "").trim()
+    if (!cleanRoot) return { exists: false, reason: "no_local_folder" }
+    const lastCtx = this.getLastClientContext(session)
+    const client = this.pcBridge.getClientSummaryBySelector(session.userId, {
+      actor: opts?.actor,
+      targetClientId: opts?.targetClientId,
+      preferredClientId: opts?.preferredClientId || lastCtx?.pcId,
+    })
+    if (!client) return { exists: false, reason: "pc_offline" }
+    if (!isPathCompatibleWithPlatform(cleanRoot, client.platform)) {
+      return { exists: false, clientId: client.clientId, hostname: client.hostname, reason: "incompatible_os_path" }
+    }
+    const cacheKey = `${client.clientId}::${cleanRoot}`
+    const cached = this.pcRootExistsCache.get(cacheKey)
+    if (cached && cached.expiresAt > Date.now()) {
+      return {
+        exists: cached.exists,
+        clientId: client.clientId,
+        hostname: client.hostname,
+        ...(cached.exists ? {} : { reason: "root_missing_on_pc" }),
+      }
+    }
+    const rpc = await this.pcBridge.requestAndExecutePcTool({
+      userId: session.userId,
+      actorUserId: opts?.actor?.userId,
+      isAdmin: opts?.actor?.isAdmin,
+      targetClientId: client.clientId,
+      sessionId: session.id,
+      runId: session.activeRunId || "sync",
+      toolCallId: generateId("fgroot"),
+      toolName: "followg_stat_read",
+      args: { path: cleanRoot, projectRoot: cleanRoot },
+      reason: `Check project folder existence on ${client.hostname}: ${cleanRoot}`,
+      permissionMode: "full_access",
+      timeoutMs: 10_000,
+    })
+    const data = (rpc.ok && rpc.data && typeof rpc.data === "object" ? rpc.data : null) as {
+      exists?: boolean
+      isDir?: boolean
+    } | null
+    const exists = Boolean(data?.exists && data?.isDir)
+    this.pcRootExistsCache.set(cacheKey, { exists, expiresAt: Date.now() + 20_000 })
+    return {
+      exists,
+      clientId: client.clientId,
+      hostname: client.hostname,
+      ...(exists ? {} : { reason: "root_missing_on_pc" }),
     }
   }
 
@@ -1248,9 +1450,13 @@ export class AgentSessionRunner {
     args: Record<string, unknown>,
     reason: string,
     idPrefix = "pcsync",
-    opts?: { initiatedBy?: "user" | "agent"; signal?: AbortSignal }
+    opts?: { initiatedBy?: "user" | "agent"; signal?: AbortSignal; targetClientId?: string; preferredClientId?: string }
   ) {
-    const { rootPath } = await this.getResolvedProjectRoot(session)
+    const lastCtx = this.getLastClientContext(session)
+    const preferredClientId = opts?.preferredClientId || lastCtx?.pcId
+    const { rootPath } = await this.getResolvedProjectRoot(session, {
+      targetClientId: opts?.targetClientId,
+    })
     const isFollowgTool = toolName.startsWith("followg_")
     const isFollowgMutation = toolName === "followg_write_file" || toolName === "followg_delete_file"
 
@@ -1283,6 +1489,8 @@ export class AgentSessionRunner {
 
     return this.pcBridge.requestAndExecutePcTool({
       userId: session.userId,
+      targetClientId: opts?.targetClientId,
+      preferredClientId,
       sessionId: session.id,
       runId: session.activeRunId || "sync",
       toolCallId: generateId(idPrefix),
@@ -1740,6 +1948,14 @@ export class AgentSessionRunner {
         await this.patchSessionMetadata(session.id, { followgState: state })
         return
       }
+      // Cross-PC safety: if the target PC does not have this project folder, work inside session sandbox cleanly!
+      const { rootPath } = await this.getResolvedProjectRoot(session)
+      if (rootPath) {
+        const rootCheck = await this.verifyRootExistsOnPc(session, rootPath)
+        if (!rootCheck.exists) return
+      } else {
+        return
+      }
       const wr = await this.callPcSyncTool(
         session,
         "followg_write_file",
@@ -2179,7 +2395,7 @@ export class AgentSessionRunner {
    */
   async syncFollowgForSession(
     sessionId: string,
-    opts?: { manual?: boolean; initiatedBy?: "user" | "agent"; signal?: AbortSignal }
+    opts?: { manual?: boolean; initiatedBy?: "user" | "agent"; signal?: AbortSignal; targetClientId?: string }
   ): Promise<FollowgSyncSummary> {
     const emptySummary: FollowgSyncSummary = {
       ok: true,
@@ -2199,7 +2415,34 @@ export class AgentSessionRunner {
     let emittedStart = false
     try {
       const pcOnline = this.canUsePcCapability(session, "followg_stat_read")
-      const { rootPath } = await this.getResolvedProjectRoot(session)
+      const { rootPath, targetClientId } = await this.getResolvedProjectRoot(session, {
+        targetClientId: opts?.targetClientId,
+      })
+
+      // Cross-PC missing-path safety: if the active PC has NO local folder configured (empty = app personal memory)
+      // OR the configured root path does NOT exist on that PC, NEVER treat sandbox files as deleted on PC!
+      // Stay cleanly inside the session's own folder (sandbox + session temp).
+      if (pcOnline) {
+        if (!rootPath) {
+          return {
+            ...emptySummary,
+            ok: true,
+            pcOnline: true,
+            skipped: [{ line: "(session-folder)", reason: "no_local_folder_using_session_memory" }],
+          }
+        }
+        const rootCheck = await this.verifyRootExistsOnPc(session, rootPath, {
+          targetClientId: opts?.targetClientId || targetClientId,
+        })
+        if (!rootCheck.exists) {
+          return {
+            ...emptySummary,
+            ok: true,
+            pcOnline: true,
+            skipped: [{ line: rootPath, reason: "root_missing_on_pc_using_session_folder" }],
+          }
+        }
+      }
       const state = this.getFollowgState(session)
       const ignoreg = await this.getIgnoregMatcher(session)
       const sandboxIntact = await this.verifyOrStampSandboxMarker(session)
@@ -3958,6 +4201,7 @@ export class AgentSessionRunner {
       model?: string
       permissionMode?: PcPermissionMode
       reasoningEffort?: EffortLevel
+      clientContext?: RequestClientContext
     }
   ): Promise<{ runId: string; userMessage: SessionMessageRecord }> {
     const sessionId = session.id
@@ -3970,6 +4214,19 @@ export class AgentSessionRunner {
     if (params.reasoningEffort) {
       await this.updateSession(sessionId, { reasoningEffort: params.reasoningEffort })
     }
+    if (params.clientContext) {
+      await this.recordRequestClientContext(sessionId, params.clientContext)
+    }
+
+    const userUsage: Record<string, unknown> = {}
+    if (params.clientContext) {
+      userUsage.requestOrigin = {
+        clientType: params.clientContext.clientType,
+        ...(params.clientContext.pcId ? { pcId: params.clientContext.pcId } : {}),
+        ...(params.clientContext.pcHostname ? { pcHostname: params.clientContext.pcHostname } : {}),
+        ...(params.clientContext.pcPlatform ? { pcPlatform: params.clientContext.pcPlatform } : {}),
+      }
+    }
 
     const userMessage = await this.appendMessage({
       sessionId,
@@ -3977,6 +4234,7 @@ export class AgentSessionRunner {
       role: "user",
       content: params.content,
       attachments: params.storedAttachments || [],
+      ...(Object.keys(userUsage).length > 0 ? { usage: userUsage } : {}),
     })
 
     // Capture a pre-turn sandbox checkpoint keyed by userMessage.id so user can revert file changes!
@@ -4009,6 +4267,7 @@ export class AgentSessionRunner {
       permissionMode?: PcPermissionMode
       reasoningEffort?: EffortLevel
       queue?: boolean
+      clientContext?: RequestClientContext
     }
   ): Promise<{
     queued: boolean
@@ -4021,6 +4280,10 @@ export class AgentSessionRunner {
     if (!session) throw new Error("Session not found")
     if (session.userId !== auth.userId && auth.role !== "admin") {
       throw new Error("Forbidden: session belongs to another user")
+    }
+    const cleanClientCtx = normalizeRequestClientContext(params.clientContext)
+    if (cleanClientCtx) {
+      await this.recordRequestClientContext(sessionId, cleanClientCtx)
     }
 
     const storedAttachments = await this.persistUploadedAttachments(session, params.attachments)
@@ -4045,12 +4308,13 @@ export class AgentSessionRunner {
       return { queued: true, queuedMessage, queue: nextQueue }
     }
 
-    const { runId, userMessage } = await this.dispatchPromptImmediately(auth, session, {
+    const { runId, userMessage } = await this.dispatchPromptImmediately(auth, (await this.getSession(sessionId)) || session, {
       content: params.content,
       storedAttachments,
       model: params.model,
       permissionMode: params.permissionMode,
       reasoningEffort: params.reasoningEffort,
+      clientContext: cleanClientCtx,
     })
 
     return { queued: false, runId, userMessage, queue: await this.getQueuedMessages(sessionId) }
@@ -4214,12 +4478,17 @@ export class AgentSessionRunner {
       harnessTarget?: HarnessExecutionTarget
       permissionMode?: PcPermissionMode
       reasoningEffort?: EffortLevel
+      clientContext?: RequestClientContext
     }
   ): Promise<{ runId: string; removedErrorMessages: number }> {
     const session = await this.getSession(sessionId)
     if (!session) throw new Error("Session not found")
     if (session.userId !== auth.userId && auth.role !== "admin") {
       throw new Error("Forbidden: session belongs to another user")
+    }
+    const cleanClientCtx = normalizeRequestClientContext(params?.clientContext)
+    if (cleanClientCtx) {
+      await this.recordRequestClientContext(sessionId, cleanClientCtx)
     }
 
     const sessionPatch: Parameters<AgentSessionRunner["updateSession"]>[1] = {}
@@ -4421,12 +4690,17 @@ export class AgentSessionRunner {
       permissionMode?: PcPermissionMode
       reasoningEffort?: EffortLevel
       revertFiles?: boolean
+      clientContext?: RequestClientContext
     }
   ): Promise<{ runId: string; restoredFiles: number }> {
     const session = await this.getSession(sessionId)
     if (!session) throw new Error("Session not found")
     if (session.userId !== auth.userId && auth.role !== "admin") {
       throw new Error("Forbidden")
+    }
+    const cleanClientCtx = normalizeRequestClientContext(params.clientContext)
+    if (cleanClientCtx) {
+      await this.recordRequestClientContext(sessionId, cleanClientCtx)
     }
     const msgs = await this.listMessages(sessionId)
     const target = msgs.find((m) => m.id === messageId)
@@ -4798,9 +5072,81 @@ export class AgentSessionRunner {
         : permMode === "ask_smart"
           ? "SMART APPROVAL (reads auto-run; writes/commands ask)"
           : "ALWAYS ASK"
+    const lastCtx = this.getLastClientContext(session)
+    const pcLocalDirs =
+      session.metadata?.pcLocalDirs &&
+      typeof session.metadata.pcLocalDirs === "object" &&
+      !Array.isArray(session.metadata.pcLocalDirs)
+        ? (session.metadata.pcLocalDirs as Record<string, string>)
+        : {}
+
+    const originLine = (() => {
+      if (!lastCtx) return ""
+      if (lastCtx.clientType === "desktop" && (lastCtx.pcHostname || lastCtx.pcId)) {
+        const originOnline = Boolean(lastCtx.pcId && clients.some((c) => c.clientId === lastCtx.pcId))
+        const dirInfo = lastCtx.localWorkingDir
+          ? `local_folder="${lastCtx.localWorkingDir}"`
+          : "local_folder=(none · app personal memory / session sandbox)"
+        return `REQUEST_ORIGIN: Desktop PC "${lastCtx.pcHostname || lastCtx.pcId}"${lastCtx.pcId ? ` (pc_id="${lastCtx.pcId}")` : ""}${lastCtx.pcPlatform ? ` [${lastCtx.pcPlatform}/${lastCtx.pcArch || ""}]` : ""} · pc_bridge=${originOnline ? "ONLINE" : "OFFLINE"} · ${dirInfo}`
+      }
+      if (lastCtx.clientType === "mobile_web") {
+        return "REQUEST_ORIGIN: Mobile Web Browser (no local PC on sender device)"
+      }
+      if (lastCtx.clientType === "web") {
+        return "REQUEST_ORIGIN: Web Browser (no local PC on sender device)"
+      }
+      return ""
+    })()
+
+    const { rootPath: activePcRoot, targetClientId: defaultPcId } = await this.getResolvedProjectRoot(session, {
+      actor,
+    })
+    let activePcRootExists = false
+    if (pcOnline && activePcRoot) {
+      const check = await this.verifyRootExistsOnPc(session, activePcRoot, {
+        targetClientId: defaultPcId,
+        actor,
+      })
+      activePcRootExists = check.exists
+    }
+
     const pcLine = pcOnline
-      ? `USER_PC: ONLINE (${clients.map((c) => `${c.hostname} [${c.platform}/${c.arch}]`).join(", ")}) · policy=${permDesc}`
-      : "USER_PC: OFFLINE (use server sandbox)"
+      ? [
+          `USER_PCS: ${clients.length} ONLINE · policy=${permDesc}`,
+          ...clients.map((c) => {
+            const isOrigin = Boolean(lastCtx?.pcId && c.clientId === lastCtx.pcId)
+            const isDefault = c.clientId === defaultPcId
+            const localDir =
+              Object.prototype.hasOwnProperty.call(pcLocalDirs, c.clientId)
+                ? pcLocalDirs[c.clientId]
+                : isOrigin && lastCtx?.localWorkingDir !== undefined
+                  ? lastCtx.localWorkingDir
+                  : undefined
+            const folderTag =
+              localDir === ""
+                ? "folder=session_memory"
+                : localDir
+                  ? `folder="${localDir}"`
+                  : ""
+            const flags = [
+              isOrigin ? "REQUEST_ORIGIN" : "",
+              isDefault ? "default" : "",
+              folderTag,
+            ]
+              .filter(Boolean)
+              .join(", ")
+            return `  - pc_id="${c.clientId}" · "${c.hostname}" (${c.platform}/${c.arch})${flags ? ` [${flags}]` : ""}`
+          }),
+          clients.length > 1
+            ? "MULTI_PC_ROUTING: Pass `pc_id` (ID or hostname) to any `pc_*` tool or `terminal_open`/`terminal_exec(target='pc')` to choose a specific PC; omit `pc_id` to target the default/origin PC. Use `pc_list_devices` to refresh online PCs."
+            : "",
+          activePcRoot && activePcRootExists
+            ? `ACTIVE_PC_PROJECT_DIR: ${activePcRoot}`
+            : "ACTIVE_PC_PROJECT_DIR: (none on this PC — work inside the session's own folder `/workspace` & `temp/` unless the user asks for a specific PC path)",
+        ]
+          .filter(Boolean)
+          .join("\n")
+      : "USER_PC: OFFLINE (use server sandbox `/workspace` & `temp/`)"
 
     const activePlan = this.extractSessionPlan(session)
     const activeTerminals = this.terminals.listForSession(session.id).filter((t) => t.status !== "closed")
@@ -4810,6 +5156,7 @@ export class AgentSessionRunner {
       .slice(0, 8)
 
     const blocks = [
+      originLine,
       pcLine,
       !opts?.isLocalModel && activePlan ? `CURRENT_EXECUTION_PLAN:\n${this.formatPlanMarkdown(activePlan).trim()}` : "",
       recentSubagentRuns.length > 0
@@ -4824,7 +5171,7 @@ export class AgentSessionRunner {
         : "",
       !opts?.isLocalModel && activeTerminals.length > 0
         ? `ACTIVE_TERMINALS:\n${activeTerminals
-            .map((t) => `  - ${t.id} ("${t.name}", target=${t.target}, status=${t.status}, cwd=${t.cwd})`)
+            .map((t) => `  - ${t.id} ("${t.name}", target=${t.target}${t.pcHostname ? `, pc="${t.pcHostname}"` : ""}, status=${t.status}, cwd=${t.cwd})`)
             .join("\n")}`
         : "",
       orchestratorStage
@@ -8345,6 +8692,8 @@ export class AgentSessionRunner {
           return { ok: true, terminals: this.terminals.listForSession(session.id) }
         case "terminal_open": {
           const target = args.target === "pc" ? "pc" : "sandbox"
+          const explicitPcId = typeof args.pc_id === "string" && args.pc_id.trim() ? args.pc_id.trim() : undefined
+          const lastCtx = this.getLastClientContext(session)
           if (target === "sandbox" && !auth.quotas.canUseSandbox) {
             return { ok: false, error: "Sandbox execution is disabled for your user API key." }
           }
@@ -8361,10 +8710,21 @@ export class AgentSessionRunner {
                 activeTerminals: listActiveTerminalsSummary(),
               }
             }
-            const { rootPath } = await this.getResolvedProjectRoot(session)
-            if (!resolvedCwd || resolvedCwd === ".") resolvedCwd = rootPath
-            else if (rootPath && !resolvedCwd.startsWith("/") && !/^[a-zA-Z]:[\\/]/.test(resolvedCwd) && !resolvedCwd.startsWith("~")) {
-              resolvedCwd = join(rootPath, resolvedCwd)
+            const { rootPath } = await this.getResolvedProjectRoot(session, {
+              targetClientId: explicitPcId,
+              actor: this.pcActor(auth),
+            })
+            const rootCheck = rootPath
+              ? await this.verifyRootExistsOnPc(session, rootPath, {
+                  targetClientId: explicitPcId,
+                  preferredClientId: lastCtx?.pcId,
+                  actor: this.pcActor(auth),
+                })
+              : { exists: false }
+            const usableRoot = rootCheck.exists ? rootPath : ""
+            if (!resolvedCwd || resolvedCwd === ".") resolvedCwd = usableRoot
+            else if (usableRoot && !resolvedCwd.startsWith("/") && !/^[a-zA-Z]:[\\/]/.test(resolvedCwd) && !resolvedCwd.startsWith("~")) {
+              resolvedCwd = join(usableRoot, resolvedCwd)
             }
           } else if (
             resolvedCwd &&
@@ -8389,6 +8749,8 @@ export class AgentSessionRunner {
               isAdmin: auth.role === "admin",
               sandboxPath: session.sandboxPath,
               target,
+              targetClientId: explicitPcId,
+              preferredClientId: lastCtx?.pcId,
               name: typeof args.name === "string" ? args.name : undefined,
               cwd: resolvedCwd || undefined,
               runId,
@@ -8407,6 +8769,8 @@ export class AgentSessionRunner {
         case "terminal_exec": {
           let terminalId = String(args.terminal_id || "").trim()
           const command = String(args.command || "")
+          const explicitPcId = typeof args.pc_id === "string" && args.pc_id.trim() ? args.pc_id.trim() : undefined
+          const lastCtx = this.getLastClientContext(session)
           if (!command.trim()) {
             return { ok: false, error: "command is required" }
           }
@@ -8421,15 +8785,31 @@ export class AgentSessionRunner {
             if (desiredTarget === "pc" && !auth.quotas.canUsePcBridge) {
               return { ok: false, error: "PC Bridge access is disabled for your user API key." }
             }
-            const reusable = !args.cwd ? this.terminals.findReusableTerminal(session.id, desiredTarget) : null
+            const reusable = !args.cwd
+              ? this.terminals.findReusableTerminal(
+                  session.id,
+                  desiredTarget,
+                  desiredTarget === "pc" ? explicitPcId || lastCtx?.pcId : undefined
+                )
+              : null
             if (reusable) {
               terminalId = reusable.id
               info = reusable
             } else {
               let autoCwd = typeof args.cwd === "string" ? args.cwd.trim() : ""
               if (desiredTarget === "pc") {
-                const { rootPath } = await this.getResolvedProjectRoot(session)
-                if (!autoCwd || autoCwd === ".") autoCwd = rootPath
+                const { rootPath } = await this.getResolvedProjectRoot(session, {
+                  targetClientId: explicitPcId,
+                  actor: this.pcActor(auth),
+                })
+                const rootCheck = rootPath
+                  ? await this.verifyRootExistsOnPc(session, rootPath, {
+                      targetClientId: explicitPcId,
+                      preferredClientId: lastCtx?.pcId,
+                      actor: this.pcActor(auth),
+                    })
+                  : { exists: false }
+                if (!autoCwd || autoCwd === ".") autoCwd = rootCheck.exists ? rootPath : ""
               }
               if (desiredTarget === "pc" && permMode !== "full_access") {
                 await this.setSessionStatus(session.id, session.userId, "awaiting_pc_approval", runId)
@@ -8441,6 +8821,8 @@ export class AgentSessionRunner {
                 isAdmin: auth.role === "admin",
                 sandboxPath: session.sandboxPath,
                 target: desiredTarget,
+                targetClientId: explicitPcId,
+                preferredClientId: lastCtx?.pcId,
                 name: desiredTarget === "pc" ? "pc-main" : "main",
                 cwd: autoCwd || undefined,
                 runId,
@@ -8922,14 +9304,58 @@ export class AgentSessionRunner {
       }
     }
 
-    // 2. Local PC Bridge Tools — respects session permissionMode (ask_always / ask_smart / full_access)
+    // 2. Local PC Bridge Tools — supports multi-PC routing via `pc_id` & respects session permissionMode
+    if (name === "pc_list_devices") {
+      if (!auth.quotas.canUsePcBridge) {
+        return { ok: false, error: "PC Bridge access is disabled for your user API key." }
+      }
+      const lastCtx = this.getLastClientContext(session)
+      const pcLocalDirs =
+        session.metadata?.pcLocalDirs &&
+        typeof session.metadata.pcLocalDirs === "object" &&
+        !Array.isArray(session.metadata.pcLocalDirs)
+          ? (session.metadata.pcLocalDirs as Record<string, string>)
+          : {}
+      const clients = this.pcBridge.getClientsForUser(session.userId, this.pcActor(auth))
+      return {
+        ok: true,
+        requestOrigin: lastCtx || null,
+        onlineCount: clients.length,
+        devices: clients.map((c) => ({
+          pc_id: c.clientId,
+          hostname: c.hostname,
+          platform: c.platform,
+          arch: c.arch,
+          isRequestOrigin: Boolean(lastCtx?.pcId && c.clientId === lastCtx.pcId),
+          localWorkingDir: Object.prototype.hasOwnProperty.call(pcLocalDirs, c.clientId)
+            ? pcLocalDirs[c.clientId]
+            : null,
+          connectedAt: c.connectedAt,
+        })),
+      }
+    }
+
     if (name.startsWith("pc_")) {
       if (!auth.quotas.canUsePcBridge) {
         return { ok: false, error: "PC Bridge access is disabled for your user API key." }
       }
-      // Resolve relative paths / empty cwd cleanly against the session's Project Root folder!
-      const { rootPath } = await this.getResolvedProjectRoot(session)
+      const explicitPcId = typeof args.pc_id === "string" && args.pc_id.trim() ? args.pc_id.trim() : undefined
+      const lastCtx = this.getLastClientContext(session)
+      // Resolve relative paths / empty cwd cleanly against the target PC's own local project folder!
+      const { rootPath: candidateRoot } = await this.getResolvedProjectRoot(session, {
+        targetClientId: explicitPcId,
+        actor: this.pcActor(auth),
+      })
+      const rootCheck = candidateRoot
+        ? await this.verifyRootExistsOnPc(session, candidateRoot, {
+            targetClientId: explicitPcId,
+            preferredClientId: lastCtx?.pcId,
+            actor: this.pcActor(auth),
+          })
+        : { exists: false }
+      const rootPath = rootCheck.exists ? candidateRoot : ""
       const effectiveArgs: Record<string, unknown> = { ...args }
+      delete effectiveArgs.pc_id
       // Catch accidental `/workspace` sandbox path passed to a PC tool immediately with an actionable redirect!
       const isSandboxWorkspacePath = (v: unknown): string | null => {
         if (typeof v !== "string") return null
@@ -9012,6 +9438,8 @@ export class AgentSessionRunner {
           userId: session.userId,
           actorUserId: auth.userId,
           isAdmin: auth.role === "admin",
+          targetClientId: explicitPcId,
+          preferredClientId: lastCtx?.pcId,
           sessionId: session.id,
           runId,
           toolCallId,

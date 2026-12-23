@@ -261,7 +261,16 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
   },
 ]
 
-export const PC_BRIDGE_TOOLS: CanonicalToolDefinition[] = [
+const RAW_PC_BRIDGE_TOOLS: CanonicalToolDefinition[] = [
+  {
+    name: "pc_list_devices",
+    description:
+      "List all currently ONLINE PCs connected via PC Bridge on this user's account (returns each PC's `pc_id`, `hostname`, `platform`, `arch`, and whether it is the request origin PC). Use when multiple PCs are connected and you want to check or choose which computer to target via `pc_id`.",
+    parameters: {
+      type: "object",
+      properties: {},
+    },
+  },
   {
     name: "pc_list_dir",
     description: "List files in a directory on the user's LOCAL PC. Subject to session PC_ACCESS_POLICY.",
@@ -517,6 +526,28 @@ export const PC_BRIDGE_TOOLS: CanonicalToolDefinition[] = [
   },
 ]
 
+export const PC_BRIDGE_TOOLS: CanonicalToolDefinition[] = RAW_PC_BRIDGE_TOOLS.map((tool) => {
+  if (tool.name === "pc_list_devices") return tool
+  const props =
+    tool.parameters && typeof tool.parameters === "object" && tool.parameters.properties && typeof tool.parameters.properties === "object"
+      ? (tool.parameters.properties as Record<string, unknown>)
+      : {}
+  return {
+    ...tool,
+    parameters: {
+      ...tool.parameters,
+      properties: {
+        ...props,
+        pc_id: {
+          type: "string",
+          description:
+            "Optional target PC ID or hostname when multiple PCs are connected via PC Bridge (defaults to the request origin PC).",
+        },
+      },
+    },
+  }
+})
+
 export const SESSION_TEMP_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "session_temp_write",
@@ -675,6 +706,10 @@ export const TERMINAL_TOOLS: CanonicalToolDefinition[] = [
           type: "string",
           description: "Initial working dir: relative or '/workspace' for target='sandbox'; host path like '~', '/Users/...', '/tmp' for target='pc'",
         },
+        pc_id: {
+          type: "string",
+          description: "Optional target PC ID or hostname when target='pc' and multiple PCs are connected",
+        },
         reason: { type: "string", description: "Reason shown to user when target='pc'" },
       },
     },
@@ -693,6 +728,10 @@ export const TERMINAL_TOOLS: CanonicalToolDefinition[] = [
           description: "Used when `terminal_id` is omitted: 'sandbox' (default) or 'pc'",
         },
         cwd: { type: "string", description: "Optional initial working directory if auto-opening a new terminal" },
+        pc_id: {
+          type: "string",
+          description: "Optional target PC ID or hostname when target='pc' and multiple PCs are connected",
+        },
         command: { type: "string" },
         wait_ms: { type: "number", description: "Wait ms before returning running status (default 15000, max 180000)" },
         filter_pattern: { type: "string", description: "Optional regex/text filter so ONLY matching output lines are returned" },
