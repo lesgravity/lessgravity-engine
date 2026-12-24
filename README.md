@@ -7,8 +7,13 @@
 <h1 align="center">Lessgravity Engine</h1>
 
 <p align="center">
-  Самодостаточное серверное ядро экосистемы Lessgravity на PostgreSQL: единый мультипротокольный AI-шлюз,<br>
-  агентный движок <strong>Vanilla</strong> + платформа харнессов (<strong>Claude Code · Codex · OpenCode · Gemini CLI</strong>), <code>bwrap</code>-песочница и прокси-роутер.
+  <a href="./README.md"><img src="https://img.shields.io/badge/Language-English-7C3AED?style=for-the-badge" alt="English" /></a>
+  <a href="./README.ru.md"><img src="https://img.shields.io/badge/Язык-Русский-1F2937?style=for-the-badge" alt="Русский" /></a>
+</p>
+
+<p align="center">
+  Self-contained PostgreSQL-backed server core for the Lessgravity ecosystem: unified multi-protocol AI gateway,<br>
+  <strong>Vanilla</strong> agent engine + harness platform (<strong>Claude Code · Codex · OpenCode · Gemini CLI</strong>), <code>bwrap</code> sandbox, and proxy router.
 </p>
 
 <p align="center">
@@ -22,51 +27,51 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/lesgravity/Lessgravity">Клиент (Electron + Web)</a> ·
-  <a href="#возможности">Возможности</a> ·
-  <a href="#быстрый-старт">Быстрый старт</a> ·
-  <a href="#конфигурация">Конфигурация</a> ·
+  <a href="https://github.com/lesgravity/Lessgravity">Client (Electron + Web)</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#configuration">Configuration</a> ·
   <a href="#api">API</a> ·
-  <a href="#архитектура">Архитектура</a> ·
-  <a href="./CONTRIBUTING.md">Участие</a> ·
-  <a href="#лицензия">Лицензия</a>
+  <a href="#architecture">Architecture</a> ·
+  <a href="./CONTRIBUTING.md">Contributing</a> ·
+  <a href="#license">License</a>
 </p>
 
 ---
 
-**Lessgravity Engine** — автономный бэкенд и агентный сервер на Node.js 22+ (`Fastify` + **PostgreSQL**: внешний `PostgreSQL 17` через `DATABASE_URL` или встроенный `PGlite`). Он объединяет все ваши подписки, API-ключи и локальные LLM в единый мультипротокольный шлюз, выполняет задачи 24/7 (через встроенный **Vanilla** или внешние харнессы), изолирует песочницы на уровне ядра Linux и хранит всю историю на сервере.
+**Lessgravity Engine** is a standalone Node.js 22+ backend and agent server (`Fastify` + **PostgreSQL**: external `PostgreSQL 17` via `DATABASE_URL` or embedded `PGlite`). It unifies all your subscriptions, API keys, and local LLMs behind a single multi-protocol gateway, runs agent tasks 24/7 (via the built-in **Vanilla** engine or external harnesses), enforces Linux kernel-level sandbox isolation, and keeps your full session history on the server.
 
-## Возможности
+## Features
 
-- **Единый мультипротокольный AI-шлюз:** `/v1/models` (единый каталог моделей и оркестраторов), `/v1/messages` + `/v1/messages/count_tokens` (Anthropic / Claude Code), `/v1/responses` (OpenAI Responses / Codex), `/v1/chat/completions` (OpenAI / OpenCode) и `/v1beta/models/:action` (Gemini CLI) — с единым роутингом, прокси, квотами и авто-переключением аккаунтов.
-- **Платформа харнессов (`Vanilla` + внешние CLI):** встроенный нативный движок **Vanilla** по умолчанию плюс установка/обновление по желанию **Claude Code**, **OpenAI Codex**, **OpenCode** и **Gemini CLI** со своими нативными плагинами. В управляемых сессиях движок выдаёт одноразовый токен `lg_gw_*` (`gateway_only`, без доступа к `/api/*`) и принудительно маршрутизирует все запросы харнесса через выбранную модель сессии.
-- **Строгая изоляция песочницы (`bwrap` + UID jail + Fail-Closed):** в Linux Docker процессы песочницы и харнессов запускаются под уникальным непривилегированным UID на каждую сессию в изолированном mount/PID/IPC/UTS namespace (`bubblewrap` с `--cap-drop ALL`, `/workspace`, `/tmp`, строгим фильтром `env` и защитой от симлинков); диагностика изоляции видна прямо в `GET /health`.
-- **Мульти-терминалы и токен-эффективные инструменты:** постоянные терминалы на сессию (`sandbox` и `pc`), чтение вывода по индексации команд (прямой и обратный порядок), моментальный возврат ответа, компактное сжатие ANSI/прогресс-баров/длинных строк и гибкие файловые инструменты (`outline`, диапазоны, патч, поиск по шаблону).
-- **Субагенты с совместной работой:** выбор модели для субагентов (или наследование модели родителя), параллельное делегирование, обмен сообщениями и чтение чатов соседних субагентов (`SubagentCollaborationHub`).
-- **Обязательные плагины:** манифест может содержать `"required": true` и `riskWarning`. Движок сам ставит `antigravity-fix` при первом запуске (старый `lessgravity-antigravity-fix` переносится на месте), а отключение или удаление такого плагина через API требует `confirmRisk` — иначе ответ `409 PLUGIN_REQUIRED_CONFIRM`.
-- **Несколько ПК через PC Bridge:** к одному аккаунту можно подключить любое число компьютеров; агент выбирает ПК параметром `pc_id` (`pc_list_devices`), видит источник запроса, а локальные папки проектов хранятся по каждому ПК отдельно (если пути нет — работа идёт в папке сессии).
-- **Нативные плагины Lessgravity (Platform v2):** формат `lessgravity-plugin.json` с 24/7-сервисами, провайдерными хуками (`provider.beforeRequest`), кастомными HTTP-маршрутами, MCP, правилами, скиллами, `settingsSchema`, автообновлением и автоподгрузкой иконок с GitHub.
-- **Прокси, `sing-box` / `xray` и изоляция «1 IP на провайдера»:** HTTP/SOCKS5, VLESS Reality (`finalmask`), VMess, Shadowsocks, Trojan, Hysteria2, подписки с поддержкой `x-hwid` и фильтрацией заглушек; строгий запрет использовать один выходной IP одновременно для двух аккаунтов одного сервиса (при разрешении разных провайдеров на одном IP), fallback по стране и DoH.
-- **Локальные LLM и пулы подписок:** автообнаружение локальных API (`Ollama`, `LM Studio`, `vLLM`, `llama.cpp`) на хосте движка и на ПК пользователя, плюс Antigravity, Claude, Codex, GitHub Copilot (точный парсер AI-кредитов), Gemini, GLM, Kimi, ZCode, DeepSeek, OpenRouter, xAI.
-- **Автономное самообновление сервера и автосборка Web UI:** встроенный цикл фонового обновления (при политике `always`) и ручное обновление через Docker Engine API с автоматической очисткой старых контейнеров/образов и откатом при ошибке.
-- **PostgreSQL + безопасность:** AES-256-GCM vault для секретов, мастер-ключ `LESSGRAVITY_ADMIN_KEY` только из `.env`, пользовательские ключи `lg_usr_...` с персональными квотами, аудит-логи и SSRF-защита.
+- **Unified Multi-Protocol AI Gateway:** `/v1/models` (unified catalog of models and orchestrators), `/v1/messages` + `/v1/messages/count_tokens` (Anthropic / Claude Code), `/v1/responses` (OpenAI Responses / Codex), `/v1/chat/completions` (OpenAI / OpenCode), and `/v1beta/models/:action` (Gemini CLI) — all backed by unified routing, proxies, quotas, and automatic account failover.
+- **Harness Platform (`Vanilla` + External CLIs):** Built-in native **Vanilla** engine by default, plus on-demand installation and updates for **Claude Code**, **OpenAI Codex**, **OpenCode**, and **Gemini CLI** along with their native plugins. In managed sessions, the engine issues ephemeral `lg_gw_*` tokens (`gateway_only`, with no access to `/api/*`) and routes all harness traffic through the session's selected model.
+- **Strict Sandbox Isolation (`bwrap` + UID Jail + Fail-Closed):** In Linux Docker, sandbox and harness processes run under a unique unprivileged UID per session inside isolated mount/PID/IPC/UTS namespaces (`bubblewrap` with `--cap-drop ALL`, `/workspace`, `/tmp`, strict `env` filtering, and symlink guards); live isolation diagnostics are exposed via `GET /health`.
+- **Multi-Terminals & Token-Efficient Tools:** Persistent per-session terminals (`sandbox` and `pc`), command-indexed output reading (forward and reverse order), immediate responses, compact compression of ANSI sequences / progress bars / long lines, and flexible file tools (`outline`, line ranges, patch, pattern search).
+- **Collaborative Subagents:** Per-subagent model selection (or parent model inheritance), parallel delegation, inter-agent messaging, and reading peer subagent chats (`SubagentCollaborationHub`).
+- **Required Plugins:** Plugin manifests can declare `"required": true` and `riskWarning`. The engine automatically installs `antigravity-fix` on first startup (migrating the legacy `lessgravity-antigravity-fix` in place), and disabling or removing a required plugin via API requires `confirmRisk` — otherwise returning `409 PLUGIN_REQUIRED_CONFIRM`.
+- **Multi-PC Support via PC Bridge:** Connect any number of computers to a single account; the agent selects targets via `pc_id` (`pc_list_devices`) and sees which machine originated a request, while local project directories are stored per PC (falling back to the session folder when unset).
+- **Native Lessgravity Plugins (Platform v2):** `lessgravity-plugin.json` format supporting 24/7 services, provider hooks (`provider.beforeRequest`), custom HTTP routes, MCP servers, rules, skills, `settingsSchema`, auto-updates, and automatic GitHub icon fetching.
+- **Proxies, `sing-box` / `xray` & "1 IP per Provider" Isolation:** HTTP/SOCKS5, VLESS Reality (`finalmask`), VMess, Shadowsocks, Trojan, Hysteria2, subscriptions with `x-hwid` support and placeholder filtering; strictly prevents two accounts of the same provider from sharing an egress IP simultaneously (while allowing different providers on the same IP), with country fallback and DoH.
+- **Local LLMs & Subscription Pools:** Auto-discovery of local APIs (`Ollama`, `LM Studio`, `vLLM`, `llama.cpp`) on both the Engine host and the user's PC, plus Antigravity, Claude, Codex, GitHub Copilot (exact AI credit parser), Gemini, GLM, Kimi, ZCode, DeepSeek, OpenRouter, and xAI.
+- **Autonomous Server Self-Updates & Web UI Builds:** Built-in background update loop (under the `always` policy) and manual updates through the Docker Engine API with automatic cleanup of old containers/images and automatic rollback on failure.
+- **PostgreSQL + Security:** AES-256-GCM vault for secrets, host-only `LESSGRAVITY_ADMIN_KEY` master key via `.env`, per-user `lg_usr_...` API keys with individual quotas, audit logs, and SSRF protection.
 
-## Быстрый старт
+## Quick Start
 
-### Docker Compose (рекомендуется)
+### Docker Compose (Recommended)
 
-Поднимает `lessgravity-engine` вместе с `postgres:17-alpine`, `bubblewrap` и поддержкой самообновления:
+Brings up `lessgravity-engine` alongside `postgres:17-alpine`, `bubblewrap`, and self-update support:
 
 ```bash
 git clone https://github.com/lesgravity/lessgravity-engine.git
 cd lessgravity-engine
 
 cp .env.example .env
-# обязательно задайте сильный LESSGRAVITY_ADMIN_KEY
+# be sure to set a strong LESSGRAVITY_ADMIN_KEY
 docker compose up -d
 ```
 
-### Готовый образ из GHCR
+### Prebuilt Image from GHCR
 
 ```bash
 docker run -d --name lessgravity-engine \
@@ -78,106 +83,106 @@ docker run -d --name lessgravity-engine \
   ghcr.io/lesgravity/lessgravity-engine:latest
 ```
 
-> Монтирование `/var/run/docker.sock` опционально: оно позволяет серверу обновлять себя из админки/настроек с автооткатом (песочница агента к нему доступа не имеет).
+> Mounting `/var/run/docker.sock` is optional: it allows the server to self-update with automatic rollback from the Admin/Settings UI (agent sandboxes never have access to it).
 
-### Локально, без Docker (Node.js ≥ 22.13)
+### Locally Without Docker (Node.js ≥ 22.13)
 
 ```bash
 npm ci --prefix engine
 npm run build
-npm start            # http://127.0.0.1:8787 (встроенный PostgreSQL PGlite)
+npm start            # http://127.0.0.1:8787 (embedded PostgreSQL via PGlite)
 ```
 
-### Проверка
+### Verification
 
 ```bash
 curl -s http://127.0.0.1:8787/health
 curl -s -H "Authorization: Bearer $LESSGRAVITY_ADMIN_KEY" http://127.0.0.1:8787/api/dashboard/overview
 ```
 
-## Конфигурация
+## Configuration
 
-Все параметры читаются из `.env` (шаблон — [`.env.example`](./.env.example)); большинство настроек меняется на лету через админку.
+All settings are read from `.env` (see [`.env.example`](./.env.example)); most runtime parameters can also be changed live in the Admin panel.
 
-| Переменная | По умолчанию | Назначение |
+| Variable | Default | Purpose |
 | --- | --- | --- |
-| `LESSGRAVITY_ADMIN_KEY` | — | Мастер-ключ с полными правами (задаётся **только** в `.env` на хосте) |
-| `LESSGRAVITY_ENCRYPTION_SECRET` | авто | Секрет AES-256-GCM хранилища OAuth-токенов, API-ключей и прокси |
-| `DATABASE_URL` | пусто (`PGlite`) | Строка подключения к PostgreSQL (`postgres:17-alpine` в `docker-compose.yml`) |
-| `LESSGRAVITY_IMAGE_TAG` | `latest` | Тег Docker-образа (`latest`, `2.30`…) для управления версией |
-| `HOST` / `PORT` / `PUBLIC_URL` | `0.0.0.0` / `8787` / — | HTTP + WebSocket листенер и внешний адрес для OAuth-редиректов |
-| `DATA_DIR` | `./data` | Каталог данных (`pgdata/`, `harnesses/`, `plugins/`, vault) |
-| `SANDBOX_ROOT` | `./data/workspaces` | Изолированные рабочие папки проектов, `temp/` и сессий агента |
-| `SINGBOX_BIN` / `SINGBOX_BASE_PORT` | `sing-box` / `20100` | Бинарь `sing-box` и базовый порт локальных туннелей |
-| `DEFAULT_DOH_SERVERS` / `FORCE_IPV4` | Cloudflare/Google/Quad9 / `true` | Антиблок-резолвинг DNS-over-HTTPS и IPv4 |
-| `MAX_BODY_MB` / `LOG_LEVEL` | `100` / `info` | Лимит тела (мультимодальные вложения) и уровень логирования |
-| `GOOGLE_OAUTH_CLIENT_ID` / `_SECRET` | — | Свой OAuth-клиент для входа в Antigravity / Gemini |
+| `LESSGRAVITY_ADMIN_KEY` | — | Full-access master key (configured **only** in the host `.env`) |
+| `LESSGRAVITY_ENCRYPTION_SECRET` | auto | Secret for the AES-256-GCM vault storing OAuth tokens, API keys, and proxies |
+| `DATABASE_URL` | empty (`PGlite`) | PostgreSQL connection string (`postgres:17-alpine` in `docker-compose.yml`) |
+| `LESSGRAVITY_IMAGE_TAG` | `latest` | Docker image tag (`latest`, `2.30`…) for version pinning |
+| `HOST` / `PORT` / `PUBLIC_URL` | `0.0.0.0` / `8787` / — | HTTP + WebSocket listener and external URL for OAuth redirects |
+| `DATA_DIR` | `./data` | Data directory (`pgdata/`, `harnesses/`, `plugins/`, vault) |
+| `SANDBOX_ROOT` | `./data/workspaces` | Isolated project workspaces, `temp/`, and agent session directories |
+| `SINGBOX_BIN` / `SINGBOX_BASE_PORT` | `sing-box` / `20100` | `sing-box` binary path and base port for local tunnels |
+| `DEFAULT_DOH_SERVERS` / `FORCE_IPV4` | Cloudflare/Google/Quad9 / `true` | Anti-block DNS-over-HTTPS resolution and IPv4 enforcement |
+| `MAX_BODY_MB` / `LOG_LEVEL` | `100` / `info` | Request body size limit (multimodal attachments) and log verbosity |
+| `GOOGLE_OAUTH_CLIENT_ID` / `_SECRET` | — | Custom OAuth client credentials for Antigravity / Gemini sign-in |
 
 ## API
 
-| Группа | Эндпоинты |
+| Group | Endpoints |
 | --- | --- |
-| Шлюз | `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /v1beta/models/:action`, `GET /v1/models` |
-| Харнессы и их плагины | `GET /api/harnesses`, `POST /api/harnesses/check-updates`, `POST /api/harnesses/:id/{install,update}`, `DELETE /api/harnesses/:id`, `GET /api/harnesses/:id/plugins/search`, `POST /api/harnesses/:id/plugins/import-github`, `GET /api/harnesses/:id/plugins/:pid/details`, `PATCH /api/harnesses/:id/plugins/:pid{/config}` |
-| Плагины Lessgravity | `GET/POST /api/plugins`, `POST /api/plugins/import-github`, `GET /api/plugins/github-search`, `POST /api/plugins/{check-updates,update-all}`, `PATCH/DELETE /api/plugins/:id` (для обязательных плагинов — `confirmRisk`) |
-| Аккаунты, локальные API, квоты | `GET/POST /api/accounts`, `POST /api/accounts/discover-local`, `GET /api/accounts/stats`, `GET /api/pricing/fx`, `POST /api/accounts/refresh-all`, `/api/accounts/oauth/*` |
-| Прокси и обход | `/api/proxies`, `/api/proxies/:id/probe`, `/api/proxies/canary-sweep`, `/api/proxy-subscriptions`, `/api/bypass-rules`, `POST /api/singbox/reload`, `POST /api/doh/test` |
-| Проекты, сессии и очередь | `/api/projects`, `/api/sessions`, `/api/import/sessions`, `/api/sessions/:id/messages`, `/api/sessions/:id/queue(+/:itemId,/reorder,/run-next)`, `/api/sessions/:id/questions/:qId/answer`, `/api/sessions/:id/{stop,continue}` |
-| Терминалы, превью, контекст | `/api/sessions/:id/terminals(+/:tid/{exec,output,write})`, `GET /api/sessions/:id/files/raw`, `GET /api/sessions/:id/context`, `POST /api/sessions/:id/context/compact`, `/api/sessions/:id/followg(+/sync)` |
-| Версии и самообновление | `GET /api/updates/status`, `GET /api/updates/server-progress`, `POST /api/updates/apply-server`, `PATCH /api/updates/config` |
-| PC Bridge | `GET /api/pc-bridge/status` (все ПК аккаунта), `DELETE /api/pc-bridge/binding?clientId=` (отключить ПК), `GET /api/pc-approvals`, `POST /api/pc-approvals/:id/decision`, `WS /ws/pc-bridge` |
-| Админ и события | `/api/users`, `/api/admin/settings`, `/api/model-routes`, `/api/dashboard/overview`, `/api/stats/tokens`, `/api/logs/{requests,audit}`, `GET /health`, `WS /ws/events` |
+| Gateway | `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /v1beta/models/:action`, `GET /v1/models` |
+| Harnesses & Native Plugins | `GET /api/harnesses`, `POST /api/harnesses/check-updates`, `POST /api/harnesses/:id/{install,update}`, `DELETE /api/harnesses/:id`, `GET /api/harnesses/:id/plugins/search`, `POST /api/harnesses/:id/plugins/import-github`, `GET /api/harnesses/:id/plugins/:pid/details`, `PATCH /api/harnesses/:id/plugins/:pid{/config}` |
+| Lessgravity Plugins | `GET/POST /api/plugins`, `POST /api/plugins/import-github`, `GET /api/plugins/github-search`, `POST /api/plugins/{check-updates,update-all}`, `PATCH/DELETE /api/plugins/:id` (`confirmRisk` required for required plugins) |
+| Accounts, Local APIs & Quotas | `GET/POST /api/accounts`, `POST /api/accounts/discover-local`, `GET /api/accounts/stats`, `GET /api/pricing/fx`, `POST /api/accounts/refresh-all`, `/api/accounts/oauth/*` |
+| Proxies & Bypass | `/api/proxies`, `/api/proxies/:id/probe`, `/api/proxies/canary-sweep`, `/api/proxy-subscriptions`, `/api/bypass-rules`, `POST /api/singbox/reload`, `POST /api/doh/test` |
+| Projects, Sessions & Queue | `/api/projects`, `/api/sessions`, `/api/import/sessions`, `/api/sessions/:id/messages`, `/api/sessions/:id/queue(+/:itemId,/reorder,/run-next)`, `/api/sessions/:id/questions/:qId/answer`, `/api/sessions/:id/{stop,continue}` |
+| Terminals, Previews & Context | `/api/sessions/:id/terminals(+/:tid/{exec,output,write})`, `GET /api/sessions/:id/files/raw`, `GET /api/sessions/:id/context`, `POST /api/sessions/:id/context/compact`, `/api/sessions/:id/followg(+/sync)` |
+| Versions & Self-Update | `GET /api/updates/status`, `GET /api/updates/server-progress`, `POST /api/updates/apply-server`, `PATCH /api/updates/config` |
+| PC Bridge | `GET /api/pc-bridge/status` (all PCs for the account), `DELETE /api/pc-bridge/binding?clientId=` (disconnect a PC), `GET /api/pc-approvals`, `POST /api/pc-approvals/:id/decision`, `WS /ws/pc-bridge` |
+| Admin & Events | `/api/users`, `/api/admin/settings`, `/api/model-routes`, `/api/dashboard/overview`, `/api/stats/tokens`, `/api/logs/{requests,audit}`, `GET /health`, `WS /ws/events` |
 
-## Архитектура
+## Architecture
 
 ```text
 engine/
 ├── src/
-│   ├── index.ts                 # bootstrap Fastify: CORS, WS, статика, роуты
-│   ├── config/                  # типизированный .env и 2-значные версии (version.ts)
-│   ├── db/                      # PostgreSQL-драйвер (pg + PGlite) и миграции
-│   ├── security/                # RBAC, эфемерные gateway_only токены (auth.ts), AES-256-GCM vault
-│   ├── harnesses/               # каталог, менеджер, нативные плагины и CLI-адаптеры харнессов
-│   ├── plugins/                 # нативные плагины Lessgravity (lessgravity-plugin.json), GitHub-мета/иконки, 24/7 runtime
-│   ├── updater/                 # автономное и ручное самообновление Docker-контейнера с откатом
-│   ├── gateway/routes.ts        # OpenAI / Anthropic / Responses / Gemini единый шлюз
+│   ├── index.ts                 # Fastify bootstrap: CORS, WS, static assets, route registration
+│   ├── config/                  # Typed .env config and two-part versions (version.ts)
+│   ├── db/                      # PostgreSQL driver (pg + PGlite) and schema migrations
+│   ├── security/                # RBAC, ephemeral gateway_only tokens (auth.ts), AES-256-GCM vault
+│   ├── harnesses/               # Harness catalog, manager, native plugins, and CLI adapters
+│   ├── plugins/                 # Native Lessgravity plugins (lessgravity-plugin.json), GitHub metadata/icons, 24/7 runtime
+│   ├── updater/                 # Autonomous and manual Docker self-updater with rollback
+│   ├── gateway/routes.ts        # Unified OpenAI / Anthropic / Responses / Gemini gateway
 │   ├── providers/               # catalog, pricing, copilot-quota, accounts, oauth, router, adapters, orchestrator, local-api-scanner
-│   ├── network/                 # proxy-manager (1-IP изоляция), sing-box / xray, DoH
+│   ├── network/                 # proxy-manager (1-IP isolation), sing-box / xray, DoH
 │   ├── agent/
-│   │   ├── runner.ts            # агентный цикл Vanilla + slim-обёртка внешних харнессов + коллаборация субагентов
-│   │   ├── sandbox.ts           # workspace проекта/сессии, diffStats, temp, .followg / .ignoreg
-│   │   ├── sandbox-jail.ts      # bwrap + unique-UID изоляция + fail-closed + symlink guard
-│   │   ├── terminal-manager.ts  # мульти-терминалы с индексацией команд и сжатием вывода
-│   │   ├── tools.ts             # схемы инструментов агента
-│   │   ├── context.ts           # оценка токенов, скользящая и mid-turn суммаризация
-│   │   └── pc-bridge.ts         # Local PC Bridge + запуск харнессов и локального сканера на ПК
+│   │   ├── runner.ts            # Vanilla agent loop + slim external harness wrapper + subagent collaboration
+│   │   ├── sandbox.ts           # Project/session workspaces, diffStats, temp, .followg / .ignoreg
+│   │   ├── sandbox-jail.ts      # bwrap + unique-UID isolation + fail-closed + symlink guard
+│   │   ├── terminal-manager.ts  # Multi-terminals with command indexing and output compression
+│   │   ├── tools.ts             # Agent tool schemas
+│   │   ├── context.ts           # Token estimation, sliding-window and mid-turn compaction
+│   │   └── pc-bridge.ts         # Local PC Bridge + remote harness launcher and local API scanner
 │   ├── api/                     # admin-routes, session-routes, plugin-routes, harness-routes, update-routes
-│   └── events/bus.ts            # pub/sub для WebSocket-событий
-├── tests/                       # 142+ E2E и юнит-тестов (node:test + tsx на PostgreSQL)
-└── web-dist/                    # встроенный Web UI (собирается в Docker из lesgravity/Lessgravity)
+│   └── events/bus.ts            # Pub/sub bus for WebSocket events
+├── tests/                       # 142+ E2E and unit tests (node:test + tsx on PostgreSQL)
+└── web-dist/                    # Embedded Web UI (built inside Docker from lesgravity/Lessgravity)
 ```
 
-## Разработка и тесты
+## Development & Tests
 
 ```bash
 cd engine
 npm ci
 npm run typecheck  # tsc --noEmit
 npm run build      # tsc -> engine/dist
-npm test           # node:test (180+ E2E и юнит-тестов)
+npm test           # node:test (180+ E2E and unit tests)
 ```
 
-Сборка multi-arch образа (`linux/amd64`, `linux/arm64`) выполняется автоматически в `.github/workflows/docker-publish.yml` после прохождения всех Linux-тестов.
+Multi-arch images (`linux/amd64`, `linux/arm64`) are built and published automatically via `.github/workflows/docker-publish.yml` after all Linux tests pass.
 
-## Ссылки и сообщество
+## Links & Community
 
-- **Клиент (Desktop & Web):** [lesgravity/Lessgravity](https://github.com/lesgravity/Lessgravity)
-- **Плагин интеграции для харнессов:** [lesgravity/lessgravity-harness-plugin](https://github.com/lesgravity/lessgravity-harness-plugin)
-- **Обязательный плагин Antigravity (ставится автоматически):** [lesgravity/antigravity-fix](https://github.com/lesgravity/antigravity-fix)
-- **Telegram-бот (плагин сервера):** [lesgravity/lessgravity-tg-bot](https://github.com/lesgravity/lessgravity-tg-bot)
-- **Скиллы для создания плагинов:** [lesgravity/lessgravity-plugin-skills](https://github.com/lesgravity/lessgravity-plugin-skills)
-- **Участие и правила:** [CONTRIBUTING.md](./CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) · [Security Policy](https://github.com/lesgravity/.github/blob/main/SECURITY.md)
+- **Client (Desktop & Web):** [lesgravity/Lessgravity](https://github.com/lesgravity/Lessgravity)
+- **Multi-Harness Integration Plugin:** [lesgravity/lessgravity-harness-plugin](https://github.com/lesgravity/lessgravity-harness-plugin)
+- **Required Antigravity Plugin (auto-installed):** [lesgravity/antigravity-fix](https://github.com/lesgravity/antigravity-fix)
+- **Telegram Bot (Server Plugin):** [lesgravity/lessgravity-tg-bot](https://github.com/lesgravity/lessgravity-tg-bot)
+- **Plugin Authoring Skills:** [lesgravity/lessgravity-plugin-skills](https://github.com/lesgravity/lessgravity-plugin-skills)
+- **Contributing & Policies:** [CONTRIBUTING.md](./CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) · [Security Policy](https://github.com/lesgravity/.github/blob/main/SECURITY.md)
 
-## Лицензия
+## License
 
 [MIT](./LICENSE).
