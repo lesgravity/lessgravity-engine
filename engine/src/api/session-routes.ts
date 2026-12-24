@@ -700,6 +700,21 @@ export function registerSessionAndBridgeRoutes(
     }
   )
 
+  app.delete(
+    "/api/sessions/:id/messages/:msgId",
+    { preHandler: authService.requireAuth },
+    async (req, reply) => {
+      const { id, msgId } = req.params as { id: string; msgId: string }
+      const q = (req.query || {}) as { scope?: string }
+      const scope = q.scope === "single" ? "single" : "turn"
+      try {
+        return await sessions.deleteMessage(req.auth!, id, msgId, { scope })
+      } catch (err) {
+        return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+      }
+    }
+  )
+
   app.post(
     "/api/sessions/:id/messages/:msgId/revert",
     { preHandler: authService.requireAuth },

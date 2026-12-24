@@ -5616,6 +5616,111 @@ export class AgentSessionRunner {
   }
 
   /**
+   * Delete ONLY a single message (for user messages: strictly that 1 row;
+   * for assistant replies with scope="turn": only that single assistant turn's assistant/tool rows)
+   * WITHOUT touching preceding/following messages and WITHOUT reverting sandbox files.
+   */
+  async deleteMessage(
+    auth: AuthContext,
+    sessionId: string,
+    messageId: string,
+    options?: { scope?: "single" | "turn" }
+  ): Promise<{ ok: true; removedMessages: number; removedIds: string[] }> {
+    const session = await this.getSession(sessionId)
+    if (!session) throw new Error("Session not found")
+    if (session.userId !== auth.userId && auth.role !== "admin") {
+      throw new Error("Forbidden")
+    }
+    const msgs = await this.listMessages(sessionId)
+    const idx = msgs.findIndex((m) => m.id === messageId)
+    if (idx < 0) throw new Error("Message not found")
+
+    if (this.isSessionRunning(sessionId)) {
+      await this.stopRun(sessionId)
+    }
+
+    const target = msgs[idx]
+    const scope = options?.scope === "single" ? "single" : "turn"
+    const toRemove = new Set<string>()
+    toRemove.add(target.id)
+
+    if (target.role === "user") {
+      // Strictly remove ONLY this single user message
+    } else if (scope === "turn" && (target.role === "assistant" || target.role === "tool")) {
+      // Find the boundaries of THIS single assistant turn only (stop at user messages or at a prior completed assistant reply)
+      const isTurnTerminalAssistant = (m: (typeof msgs)[number]): boolean =>
+        m.role === "assistant" && (!m.toolCalls || m.toolCalls.length === 0) && Boolean(m.content?.trim())
+
+      let start = idx
+      while (start > 0) {
+        const prev = msgs[start - 1]
+        if (prev.role === "user" || prev.role === "system") break
+        if (isTurnTerminalAssistant(prev) && msgs[start]?.role !== "tool") break
+        start -= 1
+      }
+      let end = idx
+      while (end < msgs.length - 1) {
+        const cur = msgs[end]
+        const next = msgs[end + 1]
+        if (next.role === "user" || next.role === "system") break
+        if (isTurnTerminalAssistant(cur) && next.role !== "tool") break
+        end += 1
+      }
+      for (let i = start; i <= end; i++) {
+        toRemove.add(msgs[i].id)
+      }
+    } else if (target.role === "assistant" && target.toolCalls && target.toolCalls.length > 0) {
+      // Single-row assistant delete: also drop orphaned tool results referencing this assistant's toolCalls
+      const tcIds = new Set(target.toolCalls.map((tc) => tc.id).filter(Boolean))
+      for (const m of msgs) {
+        if (m.role === "tool" && m.toolCallId && tcIds.has(m.toolCallId)) {
+          toRemove.add(m.id)
+        }
+      }
+    }
+
+    const removedIds = Array.from(toRemove)
+    const placeholders = removedIds.map(() => "?").join(", ")
+    const del = await this.database.execute(
+      `DELETE FROM session_messages WHERE session_id = ? AND id IN (${placeholders})`,
+      [sessionId, ...removedIds]
+    )
+
+    const remaining = await this.listMessages(sessionId)
+    const maxRemainingSeq = remaining.reduce((mx, m) => Math.max(mx, m.seq), 0)
+    const minRemovedSeq = msgs
+      .filter((m) => toRemove.has(m.id))
+      .reduce((mn, m) => Math.min(mn, m.seq), target.seq)
+    const rawCompaction = (session.metadata?.compaction || null) as { upToSeq?: number } | null
+    const compactedUpTo = typeof rawCompaction?.upToSeq === "number" ? rawCompaction.upToSeq : 0
+    const boundSeq = compactedUpTo > 0 && minRemovedSeq <= compactedUpTo ? Math.max(0, minRemovedSeq - 1) : maxRemainingSeq
+
+    await this.syncDerivedStateAfterHistoryMutation(auth, sessionId, boundSeq)
+    await this.database.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", [
+      new Date().toISOString(),
+      sessionId,
+    ])
+
+    this.bus.publish({
+      type: "session.updated",
+      userId: session.userId,
+      sessionId,
+      payload: {
+        action: "deleted",
+        messageId,
+        removedIds,
+        removedMessages: Number(del.changes || removedIds.length),
+      },
+    })
+
+    return {
+      ok: true,
+      removedMessages: Number(del.changes || removedIds.length),
+      removedIds,
+    }
+  }
+
+  /**
    * Regenerate an assistant response from its preceding user prompt (reverting sandbox edits first!).
    */
   async regenerateFromMessage(

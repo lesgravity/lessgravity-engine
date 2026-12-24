@@ -353,6 +353,71 @@ describe("v2.54: Global Search, Session Fork, Serverless Multi-Repo Git, Event T
         headers,
       })
       assert.equal(tplDelRes.statusCode, 200)
+
+      // --- G. Single-message delete (without deleting paired reply, subsequent messages, or files) ---
+      const delSessRes = await bundle.app.inject({
+        method: "POST",
+        url: "/api/sessions",
+        headers,
+        payload: { title: "Delete Single Msg Test", model: "auto" },
+      })
+      assert.equal(delSessRes.statusCode, 200)
+      const delSess = (delSessRes.json() as { session: { id: string; sandboxPath: string } }).session
+      writeFileSync(join(delSess.sandboxPath, "keep.txt"), "do-not-revert", "utf8")
+
+      const u1 = await bundle.sessions.appendMessage({ sessionId: delSess.id, role: "user", content: "Prompt one" })
+      const a1 = await bundle.sessions.appendMessage({ sessionId: delSess.id, role: "assistant", content: "Answer one" })
+      const u2 = await bundle.sessions.appendMessage({ sessionId: delSess.id, role: "user", content: "Prompt two" })
+      const a2Tool = await bundle.sessions.appendMessage({
+        sessionId: delSess.id,
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: "tc_1", name: "read_file", arguments: "{}" }],
+      })
+      const a2Res = await bundle.sessions.appendMessage({
+        sessionId: delSess.id,
+        role: "tool",
+        toolCallId: "tc_1",
+        toolName: "read_file",
+        content: "ok",
+      })
+      const a2Final = await bundle.sessions.appendMessage({ sessionId: delSess.id, role: "assistant", content: "Answer two" })
+      const u3 = await bundle.sessions.appendMessage({ sessionId: delSess.id, role: "user", content: "Prompt three" })
+
+      // 1) Delete ONLY user message u1 — Answer one and everything after MUST survive!
+      const delUserRes = await bundle.app.inject({
+        method: "DELETE",
+        url: `/api/sessions/${delSess.id}/messages/${u1.id}?scope=single`,
+        headers,
+      })
+      assert.equal(delUserRes.statusCode, 200)
+      const delUserBody = delUserRes.json() as { ok: boolean; removedMessages: number; removedIds: string[] }
+      assert.equal(delUserBody.ok, true)
+      assert.deepEqual(delUserBody.removedIds, [u1.id])
+
+      const afterUserDel = await bundle.sessions.listMessages(delSess.id)
+      assert.deepEqual(
+        afterUserDel.map((m) => m.id),
+        [a1.id, u2.id, a2Tool.id, a2Res.id, a2Final.id, u3.id]
+      )
+      assert.equal(readFileSync(join(delSess.sandboxPath, "keep.txt"), "utf8"), "do-not-revert")
+
+      // 2) Delete ONLY assistant turn #2 (via a2Final, scope=turn) — u2, a1, and u3 MUST survive!
+      const delTurnRes = await bundle.app.inject({
+        method: "DELETE",
+        url: `/api/sessions/${delSess.id}/messages/${a2Final.id}?scope=turn`,
+        headers,
+      })
+      assert.equal(delTurnRes.statusCode, 200)
+      const delTurnBody = delTurnRes.json() as { ok: boolean; removedIds: string[] }
+      assert.equal(delTurnBody.ok, true)
+      assert.deepEqual(new Set(delTurnBody.removedIds), new Set([a2Tool.id, a2Res.id, a2Final.id]))
+
+      const afterTurnDel = await bundle.sessions.listMessages(delSess.id)
+      assert.deepEqual(
+        afterTurnDel.map((m) => m.id),
+        [a1.id, u2.id, u3.id]
+      )
     } finally {
       await bundle.close()
     }
