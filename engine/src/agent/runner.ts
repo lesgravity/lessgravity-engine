@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import type { EngineDatabase } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
 import { executeHarnessTurn } from "../harnesses/adapter.js"
@@ -3132,10 +3132,115 @@ export class AgentSessionRunner {
     return { files: out, followg }
   }
 
+  private async tryReadFileFromPcBridge(
+    session: SessionRecord,
+    rawPath: string,
+    auth?: AuthContext
+  ): Promise<{ path: string; content: string; size: number; source: "pc"; pcPath: string } | null> {
+    const settings = this.database.getSettings()
+    if (!settings.allowPcBridge) return null
+    if (auth && auth.quotas && !auth.quotas.canUsePcBridge) return null
+    const actor = (auth ? this.pcActor(auth) : undefined) ?? { userId: session.userId, isAdmin: false }
+    if (!this.pcBridge.isPcOnlineForUser(session.userId, actor)) return null
+
+    const cleanRaw = String(rawPath || "")
+      .trim()
+      .replace(/^file:\/\//i, "")
+      .replace(/#L\d+(?:-L?\d+)?$/i, "")
+      .replace(/\\/g, "/")
+    const cleanRel = cleanRaw.replace(/^\/workspace\//, "").replace(/^\/+/, "")
+    const { rootPath, targetClientId } = await this.getResolvedProjectRoot(session, { actor })
+    const trackedMap = this.getFollowgState(session)
+
+    const candidates: Array<{ path: string; projectRoot: string }> = []
+    const seen = new Set<string>()
+    const addCand = (candPath: string, projRoot: string) => {
+      const p = candPath.trim()
+      if (!p || seen.has(p) || detectSensitivePcPath(p)) return
+      seen.add(p)
+      candidates.push({ path: p, projectRoot: projRoot })
+    }
+
+    const tracked = trackedMap[cleanRel]
+    if (tracked?.pcPath) {
+      addCand(tracked.pcPath, rootPath || dirname(tracked.pcPath))
+    }
+
+    // Restore leading slash if a Unix host path arrived with leading `/` stripped (e.g. "Users/artem/...")
+    const maybeUnixHost =
+      !cleanRaw.startsWith("/") &&
+      /^(?:Users|home|Applications|Volumes|private|opt|var|tmp)\//.test(cleanRaw)
+        ? `/${cleanRaw}`
+        : cleanRaw
+    const isHostAbs =
+      (maybeUnixHost.startsWith("/") && !maybeUnixHost.startsWith("/workspace/")) ||
+      /^[a-zA-Z]:\//.test(maybeUnixHost)
+
+    const parentRoot = rootPath ? dirname(rootPath.replace(/[\\/]+$/, "")) : ""
+    const hasUsableParent =
+      Boolean(parentRoot) && parentRoot !== rootPath && parentRoot !== "/" && parentRoot.length > 3
+
+    if (isHostAbs) {
+      if (rootPath && isPcPathWithinRoot(maybeUnixHost, rootPath)) {
+        addCand(maybeUnixHost, rootPath)
+      } else if (hasUsableParent && isPcPathWithinRoot(maybeUnixHost, parentRoot)) {
+        addCand(maybeUnixHost, parentRoot)
+      } else {
+        addCand(maybeUnixHost, dirname(maybeUnixHost))
+      }
+    }
+
+    if (rootPath && cleanRel && !cleanRel.startsWith("temp/")) {
+      addCand(join(rootPath, cleanRel), rootPath)
+      if (hasUsableParent) {
+        addCand(join(parentRoot, cleanRel), parentRoot)
+      }
+    }
+
+    for (const cand of candidates.slice(0, 4)) {
+      try {
+        const rpc = await this.pcBridge.requestAndExecutePcTool({
+          userId: session.userId,
+          actorUserId: actor.userId,
+          isAdmin: actor.isAdmin,
+          targetClientId,
+          sessionId: session.id,
+          runId: session.activeRunId || "ui_preview",
+          toolCallId: generateId("uipc"),
+          toolName: "followg_stat_read",
+          args: { path: cand.path, projectRoot: cand.projectRoot },
+          reason: `Preview file from PC: ${cand.path}`,
+          permissionMode: "full_access",
+          timeoutMs: 6_000,
+        })
+        const data = (rpc.ok && rpc.data && typeof rpc.data === "object" ? rpc.data : null) as {
+          exists?: boolean
+          isDir?: boolean
+          path?: string
+          content?: string
+          size?: number
+        } | null
+        if (data?.exists && !data.isDir && typeof data.content === "string") {
+          return {
+            path: cleanRel || cand.path,
+            content: data.content,
+            size: Number(data.size ?? Buffer.byteLength(data.content, "utf8")),
+            source: "pc",
+            pcPath: String(data.path || cand.path),
+          }
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+    return null
+  }
+
   async readSandboxOrTempFile(
     session: SessionRecord,
-    rawPath: string
-  ): Promise<{ path: string; content: string; size: number; source: "sandbox" | "temp" }> {
+    rawPath: string,
+    auth?: AuthContext
+  ): Promise<{ path: string; content: string; size: number; source: "sandbox" | "temp" | "pc"; pcPath?: string }> {
     const clean = rawPath.replace(/\\/g, "/").replace(/^\/+/, "")
     const physical = this.physicalSandboxPath(clean)
     if (physical) {
@@ -3146,8 +3251,14 @@ export class AgentSessionRunner {
       const res = await this.readTempFileUnified(session, clean.slice(5), { rootRelative: true })
       return { path: `temp/${res.path}`, content: res.content, size: res.size, source: "temp" }
     }
-    const res = this.sandbox.readFile(session.sandboxPath, clean)
-    return { ...res, source: "sandbox" }
+    try {
+      const res = this.sandbox.readFile(session.sandboxPath, clean)
+      return { ...res, source: "sandbox" }
+    } catch (sbErr) {
+      const pcHit = await this.tryReadFileFromPcBridge(session, rawPath, auth).catch(() => null)
+      if (pcHit) return pcHit
+      throw sbErr
+    }
   }
 
   async readSandboxOrTempRawFile(
@@ -3363,21 +3474,24 @@ export class AgentSessionRunner {
 
     let rows: Array<Record<string, unknown>>
     if (downToSeq !== null) {
-      rows = beforeSeq
+      // Fetch newest rows first down toward `downToSeq`, then reverse so the loaded slice is ALWAYS
+      // 100% contiguous with `beforeSeq` (never leaving an unreachable middle gap in huge sessions!).
+      const descRows = beforeSeq
         ? await this.database.query<Record<string, unknown>>(
             `SELECT * FROM session_messages
              WHERE session_id = ? AND seq >= ? AND seq < ?
-             ORDER BY seq ASC
+             ORDER BY seq DESC
              LIMIT 2000`,
             [sessionId, downToSeq, beforeSeq]
           )
         : await this.database.query<Record<string, unknown>>(
             `SELECT * FROM session_messages
              WHERE session_id = ? AND seq >= ?
-             ORDER BY seq ASC
+             ORDER BY seq DESC
              LIMIT 2000`,
             [sessionId, downToSeq]
           )
+      rows = descRows.reverse()
     } else if (requestedTurns !== null) {
       // Find the seq of the Nth most recent user prompt below `beforeSeq`
       const userSeqRows = beforeSeq

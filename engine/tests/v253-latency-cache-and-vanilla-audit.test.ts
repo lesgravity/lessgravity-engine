@@ -375,6 +375,31 @@ describe("v2.53: Latency, Prompt Cache, Checkpoints, Authoritative Diff & Stats 
       assert.equal(usage.latency.lastMs, 800)
       assert.equal(usage.models[0].steps, 3)
       assert.equal(usage.accounts[0].steps, 3)
+
+      // 11. listMessagesPage(downToSeq) returns contiguous rows immediately preceding beforeSeq in ascending order
+      const pageSessRes = await bundle.app.inject({
+        method: "POST",
+        url: "/api/sessions",
+        headers,
+        payload: { title: "v253 pagination check", model: "gemini-helium-low" },
+      })
+      const pageSid = (pageSessRes.json() as { session: { id: string } }).session.id
+      for (let i = 1; i <= 12; i++) {
+        await bundle.sessions.appendMessage({
+          sessionId: pageSid,
+          userId: "admin",
+          role: i % 2 === 1 ? "user" : "assistant",
+          content: `msg_${i}`,
+        })
+      }
+      const page = await bundle.sessions.listMessagesPage(pageSid, { beforeSeq: 10, downToSeq: 3 })
+      assert.deepEqual(
+        page.messages.map((m) => m.seq),
+        [3, 4, 5, 6, 7, 8, 9],
+        "downToSeq page must return contiguous ascending seqs up to beforeSeq - 1"
+      )
+      assert.equal(page.oldestSeq, 3)
+      assert.equal(page.hasMoreMessages, true)
     } finally {
       await bundle.close()
     }

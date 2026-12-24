@@ -731,7 +731,7 @@ export function registerSessionAndBridgeRoutes(
     const q = req.query as { path?: string }
     if (q.path) {
       try {
-        return await sessions.readSandboxOrTempFile(session, q.path)
+        return await sessions.readSandboxOrTempFile(session, q.path, req.auth)
       } catch (err) {
         const fErr = formatFileRouteError(err)
         return reply.code(fErr.code).send({ error: { message: fErr.message } })
