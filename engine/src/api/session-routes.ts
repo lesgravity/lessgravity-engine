@@ -189,6 +189,46 @@ export function registerSessionAndBridgeRoutes(
     }
   })
 
+  // --- Global Full-Text Search across all visible sessions (⌘⇧F) ---
+  app.get("/api/sessions/search", { preHandler: authService.requireAuth }, async (req) => {
+    const q = (req.query || {}) as {
+      q?: string
+      sessionId?: string
+      projectId?: string
+      role?: "user" | "assistant" | "tool" | "all"
+      limit?: string
+    }
+    return await sessions.searchAllSessions(req.auth!, {
+      query: String(q.q || ""),
+      sessionId: q.sessionId,
+      projectId: q.projectId,
+      role: q.role,
+      limit: q.limit !== undefined ? Number(q.limit) : undefined,
+    })
+  })
+
+  // --- Global Active Scheduled & Event-Triggered Automations ---
+  app.get("/api/automations", { preHandler: authService.requireAuth }, async (req) => {
+    return { automations: await sessions.listActiveAutomations(req.auth!) }
+  })
+
+  // --- Fork / Branch a session from any message seq ---
+  app.post("/api/sessions/:id/fork", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = (req.body || {}) as { upToSeq?: number; title?: string }
+    try {
+      return await sessions.forkSession(req.auth!, id, {
+        upToSeq: body.upToSeq,
+        title: body.title,
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return reply
+        .code(msg.includes("Forbidden") ? 403 : msg.includes("not found") ? 404 : 400)
+        .send({ error: { message: msg } })
+    }
+  })
+
   app.get("/api/sessions/:id", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
     const session = await requireOwnedSession(req, reply, id)
@@ -417,6 +457,7 @@ export function registerSessionAndBridgeRoutes(
       permissionMode?: "ask_always" | "ask_smart" | "full_access"
       reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
       queue?: boolean
+      trigger?: import("../providers/types.js").QueueMessageTrigger | null
       clientContext?: import("../agent/runner.js").RequestClientContext
     }
     const hasAttachments = Array.isArray(body.attachments) && body.attachments.length > 0
@@ -431,7 +472,7 @@ export function registerSessionAndBridgeRoutes(
       if (body.harnessTarget === "pc" || body.harnessTarget === "sandbox") {
         patch.harnessTarget = body.harnessTarget
       }
-      if (Object.keys(patch).length > 0 && existing.status !== "running" && body.queue !== true) {
+      if (Object.keys(patch).length > 0 && existing.status !== "running" && body.queue !== true && !body.trigger) {
         await sessions.updateSession(id, patch)
       }
     }
@@ -443,6 +484,7 @@ export function registerSessionAndBridgeRoutes(
         permissionMode: body.permissionMode,
         reasoningEffort: body.reasoningEffort,
         queue: body.queue,
+        trigger: body.trigger,
         clientContext: body.clientContext,
       })
       return res
@@ -466,6 +508,7 @@ export function registerSessionAndBridgeRoutes(
       model?: string
       permissionMode?: "ask_always" | "ask_smart" | "full_access"
       reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+      trigger?: import("../providers/types.js").QueueMessageTrigger | null
     }
     try {
       return await sessions.editQueuedMessage(req.auth!, id, itemId, body)

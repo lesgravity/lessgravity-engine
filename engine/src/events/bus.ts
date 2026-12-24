@@ -13,6 +13,8 @@ export interface EngineEvent {
     | "session.stage"
     | "session.plan"
     | "session.queue"
+    | "session.git"
+    | "automation.triggered"
     | "session.question"
     | "session.question_resolved"
     | "session.status"

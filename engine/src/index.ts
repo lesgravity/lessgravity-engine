@@ -5,7 +5,9 @@ import Fastify, { type FastifyInstance } from "fastify"
 import { existsSync } from "node:fs"
 import { join } from "node:path"
 import { PcBridgeHub } from "./agent/pc-bridge.js"
+import { QueueTriggerScheduler } from "./agent/queue-scheduler.js"
 import { AgentSessionRunner } from "./agent/runner.js"
+import { SessionGitManager } from "./agent/session-git.js"
 import { SandboxManager } from "./agent/sandbox.js"
 import { getSandboxIsolationDiagnostics, hardenServerSandboxHost } from "./agent/sandbox-jail.js"
 import { TerminalManager } from "./agent/terminal-manager.js"
@@ -14,6 +16,7 @@ import { registerGitRoutes } from "./api/git-routes.js"
 import { registerHarnessRoutes } from "./api/harness-routes.js"
 import { registerPluginRoutes } from "./api/plugin-routes.js"
 import { registerSessionAndBridgeRoutes } from "./api/session-routes.js"
+import { registerTemplateRoutes } from "./api/template-routes.js"
 import { registerUpdateRoutes } from "./api/update-routes.js"
 import { loadEnv, type EngineEnv } from "./config/env.js"
 import { ENGINE_VERSION } from "./config/version.js"
@@ -46,6 +49,8 @@ export interface EngineServerBundle {
   pluginRuntime: PluginRuntimeHost
   harnesses: HarnessManager
   gitAuth: GitAuthService
+  sessionGit: SessionGitManager
+  queueScheduler: QueueTriggerScheduler
   sessions: AgentSessionRunner
   close: () => Promise<void>
 }
@@ -99,6 +104,9 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     enginePort: env.port,
     dataDir: env.dataDir,
   })
+  const sessionGit = new SessionGitManager(sessions, gitAuth, router, bus)
+  const queueScheduler = new QueueTriggerScheduler(database, bus, sessions, accounts, pcBridge, authService)
+  sessions.setQueueScheduler(queueScheduler)
   const pluginRuntime = new PluginRuntimeHost({
     env,
     database,
@@ -218,6 +226,8 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     }
   })
 
+  await queueScheduler.start(env.logLevel === "silent" ? 0 : 15_000)
+
   const app = Fastify({
     logger: env.logLevel === "silent" ? false : { level: env.logLevel },
     bodyLimit: env.maxBodyMb * 1024 * 1024,
@@ -281,6 +291,12 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     authService,
     gitAuth,
     database,
+    sessions,
+    sessionGit,
+  })
+  registerTemplateRoutes(app, {
+    authService,
+    database,
   })
   const updateRoutes = registerUpdateRoutes(app, {
     env,
@@ -318,8 +334,11 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     pluginRuntime,
     harnesses,
     gitAuth,
+    sessionGit,
+    queueScheduler,
     sessions,
     close: async () => {
+      queueScheduler.stop()
       updateRoutes.stopAutoUpdateLoop()
       plugins.stopAutoUpdateLoop()
       await pluginRuntime.shutdownAll()

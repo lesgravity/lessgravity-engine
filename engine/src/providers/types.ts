@@ -132,6 +132,38 @@ export interface SessionPlan {
   updatedAt: string
 }
 
+export type QueueTriggerKind = "delay" | "cron" | "quota_reset" | "pc_online" | "session_idle"
+
+export interface QueueMessageTrigger {
+  kind: QueueTriggerKind
+  label?: string
+  paused?: boolean
+  /** ISO UTC timestamp for next scheduled execution (`delay` or computed next `cron` tick). */
+  fireAt?: string | null
+  /** Standard 5-field cron expression (`min hour dom month dow`) for recurring schedules. */
+  cronExpr?: string
+  /** For `quota_reset`: specific accountId (null/empty = any enabled account for model). */
+  accountId?: string | null
+  accountName?: string | null
+  /** Minimum remaining quota % required to fire (default 15). */
+  minQuotaPct?: number
+  /** Wait for an actual quota increase or resetAt passage when armed. */
+  waitForReset?: boolean
+  /** Captured at enqueue time to detect actual quota refresh/recovery. */
+  armedAt?: string
+  baselineQuotaPct?: number | null
+  baselineResetAt?: string | null
+  /** For `pc_online`: optional specific pcId (null = any online PC for user). */
+  pcId?: string | null
+  pcName?: string | null
+  /** For `session_idle`: wait until targetSessionId becomes idle. */
+  targetSessionId?: string | null
+  targetSessionTitle?: string | null
+  lastFiredAt?: string | null
+  fireCount?: number
+  notifyOnFire?: boolean
+}
+
 export interface QueuedSessionMessage {
   id: string
   content: string
@@ -139,8 +171,43 @@ export interface QueuedSessionMessage {
   model?: string
   permissionMode?: "ask_always" | "ask_smart" | "full_access"
   reasoningEffort?: EffortLevel
+  trigger?: QueueMessageTrigger | null
   createdAt: string
   updatedAt?: string
+}
+
+export interface SessionGitRepoBinding {
+  id: string
+  url: string
+  name: string
+  mountPath: string
+  branch?: string
+  credentialId?: string | null
+  lastSyncedAt?: string | null
+  lastCommitHash?: string | null
+  addedAt: string
+}
+
+export interface SessionForkMeta {
+  sessionId: string
+  sessionTitle: string
+  upToSeq: number
+  forkedAt: string
+}
+
+export interface PromptTemplateRecord {
+  id: string
+  userId: string | null
+  slug: string
+  title: string
+  description: string
+  content: string
+  category: string
+  isShared: boolean
+  isBuiltin?: boolean
+  usageCount: number
+  createdAt: string
+  updatedAt: string
 }
 
 export interface AgentQuestionOption {

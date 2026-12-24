@@ -2,6 +2,7 @@ import { execFile, execFileSync, spawn, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
   copyFileSync,
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -2556,6 +2557,21 @@ export class SandboxManager {
 
   hasCheckpoint(workspaceDir: string, checkpointId: string): boolean {
     return this.resolveCheckpointDir(workspaceDir, checkpointId) !== null
+  }
+
+  /** Copies a checkpoint from `sourceWorkspaceDir` and restores it into `targetWorkspaceDir` (used by session fork). */
+  restoreCheckpointFromSource(
+    sourceWorkspaceDir: string,
+    checkpointId: string,
+    targetWorkspaceDir: string
+  ): { restored: boolean; fileCount: number } {
+    const resolved = this.resolveCheckpointDir(sourceWorkspaceDir, checkpointId)
+    if (!resolved) return { restored: false, fileCount: 0 }
+    const targetCpRoot = this.getExternalCheckpointsRoot(targetWorkspaceDir)
+    const targetCpDir = resolve(targetCpRoot, resolved.safeId)
+    mkdirSync(targetCpRoot, { recursive: true })
+    cpSync(resolved.targetDir, targetCpDir, { recursive: true, force: true })
+    return this.restoreCheckpoint(targetWorkspaceDir, resolved.safeId)
   }
 
   private readonly lastCheckpointCache = new Map<string, { fingerprint: string; checkpointId: string }>()

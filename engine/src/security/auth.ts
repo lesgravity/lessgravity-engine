@@ -402,6 +402,53 @@ export class AuthService {
     }
   }
 
+  /** Synthesizes an AuthContext for internal server-side scheduled/event triggers owned by `userId`. */
+  async buildInternalAuthContextForUser(userId: string): Promise<AuthContext | null> {
+    const row = await this.database.queryOne<{
+      id: string
+      username: string
+      display_name: string
+      role: string
+      enabled: number
+      quotas_json: string
+    }>(
+      "SELECT id, username, display_name, role, enabled, quotas_json FROM users WHERE id = ?",
+      [userId]
+    )
+    if (!row) {
+      if (userId === "admin") {
+        return {
+          userId: "admin",
+          username: "admin",
+          displayName: "Server Administrator",
+          role: "admin",
+          isMasterAdmin: true,
+          apiKeyId: "internal_scheduler",
+          scopes: ["*"],
+          quotas: { ...DEFAULT_USER_QUOTAS },
+        }
+      }
+      return null
+    }
+    if (!row.enabled) return null
+    let quotas: UserQuotas = { ...DEFAULT_USER_QUOTAS }
+    try {
+      quotas = { ...DEFAULT_USER_QUOTAS, ...JSON.parse(row.quotas_json || "{}") }
+    } catch {
+      // default quotas
+    }
+    return {
+      userId: row.id,
+      username: row.username,
+      displayName: row.display_name || row.username,
+      role: row.role === "admin" ? "admin" : "user",
+      isMasterAdmin: row.id === "admin",
+      apiKeyId: "internal_scheduler",
+      scopes: ["*"],
+      quotas,
+    }
+  }
+
   requireAuth = async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
     const token = this.extractToken(req)
     const auth = await this.authenticateToken(token)

@@ -62,6 +62,7 @@ interface EphemeralGitTicket {
   ticket: string
   userId: string
   isAdmin: boolean
+  preferredCredentialId?: string
   expiresAt: number
 }
 
@@ -517,6 +518,7 @@ export class GitAuthService {
     userId: string
     isAdmin: boolean
     canUseGitAuth?: boolean
+    preferredCredentialId?: string | null
     port?: number
   }): Record<string, string> {
     const settings = this.database.getSettings()
@@ -530,10 +532,12 @@ export class GitAuthService {
 
     this.pruneExpiredTickets()
     const ticket = `lggit_${randomBytes(24).toString("hex")}`
+    const prefId = params.preferredCredentialId?.trim() || undefined
     this.tickets.set(ticket, {
       ticket,
       userId: params.userId,
       isAdmin: params.isAdmin,
+      ...(prefId ? { preferredCredentialId: prefId } : {}),
       expiresAt: Date.now() + TICKET_TTL_MS,
     })
 
@@ -546,7 +550,10 @@ export class GitAuthService {
       LG_GIT_AUTH_URL: `http://127.0.0.1:${port}/internal/git-auth`,
     }
 
-    const primaryWithAuthor = creds.find((c) => c.authorName || c.authorEmail)
+    const preferredCred = prefId ? creds.find((c) => c.id === prefId) : undefined
+    const primaryWithAuthor =
+      (preferredCred && (preferredCred.authorName || preferredCred.authorEmail) ? preferredCred : undefined) ||
+      creds.find((c) => c.authorName || c.authorEmail)
     if (primaryWithAuthor?.authorName) {
       envOut.GIT_AUTHOR_NAME = primaryWithAuthor.authorName
       envOut.GIT_COMMITTER_NAME = primaryWithAuthor.authorName
@@ -592,7 +599,10 @@ export class GitAuthService {
     if (!requestedHost) return { ok: false, value: "" }
 
     const creds = this.getAccessibleCachedCreds(matched.userId, matched.isAdmin)
-    const cred = creds.find((c) => c.host === requestedHost)
+    const cred =
+      (matched.preferredCredentialId
+        ? creds.find((c) => c.id === matched.preferredCredentialId && c.host === requestedHost)
+        : undefined) || creds.find((c) => c.host === requestedHost)
     if (!cred) return { ok: false, value: "" }
 
     const promptLower = String(params.prompt || "").toLowerCase()

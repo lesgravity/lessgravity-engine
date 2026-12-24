@@ -639,6 +639,22 @@ export class EngineDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_git_creds_owner ON git_credentials(owner_user_id, enabled);
 
+      CREATE TABLE IF NOT EXISTS prompt_templates (
+        id TEXT PRIMARY KEY,
+        user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+        slug TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        content TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'general',
+        is_shared INTEGER NOT NULL DEFAULT 0,
+        usage_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_prompt_templates_user ON prompt_templates(user_id, updated_at DESC);
+
       ${HARNESS_TABLES_DDL}
     `)
 

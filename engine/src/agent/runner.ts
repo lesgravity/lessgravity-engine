@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import type { EngineDatabase } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
@@ -33,6 +33,9 @@ import type {
   OrchestratorRoleId,
   ProviderId,
   QueuedSessionMessage,
+  QueueMessageTrigger,
+  SessionForkMeta,
+  SessionGitRepoBinding,
   SessionPlan,
   SessionPlanStep,
   SessionPlanStepStatus,
@@ -85,6 +88,7 @@ import {
 } from "./ignoreg.js"
 import type { SmartReadOptions } from "./file-tools-core.js"
 import type { PcBridgeHub, PcPermissionMode } from "./pc-bridge.js"
+import { computeNextCronDate, type QueueTriggerScheduler } from "./queue-scheduler.js"
 import { getVisibleSandboxWorkspace, runJailedHarnessProcess } from "./sandbox-jail.js"
 import type { SandboxFileChange, SandboxFileEntry, SandboxManager } from "./sandbox.js"
 import type { TerminalManager } from "./terminal-manager.js"
@@ -365,6 +369,7 @@ export class AgentSessionRunner {
   } | null = null
   /** Optional encrypted Git PAT broker wired at server boot. */
   private gitAuth: GitAuthService | null = null
+  private queueScheduler: QueueTriggerScheduler | null = null
   /** Short TTL cache of whether a candidate project root directory actually exists on a specific PC Bridge client. */
   private readonly pcRootExistsCache = new Map<string, { exists: boolean; expiresAt: number }>()
   private readonly pcRootRefreshInFlight = new Set<string>()
@@ -498,6 +503,14 @@ export class AgentSessionRunner {
 
   setGitAuth(gitAuth: GitAuthService): void {
     this.gitAuth = gitAuth
+  }
+
+  setQueueScheduler(scheduler: QueueTriggerScheduler): void {
+    this.queueScheduler = scheduler
+  }
+
+  isSessionRunning(sessionId: string): boolean {
+    return this.activeRunIds.has(sessionId)
   }
 
   private pcActor(auth?: AuthContext): { userId?: string; isAdmin?: boolean } | undefined {
@@ -1983,7 +1996,7 @@ export class AgentSessionRunner {
     return new IgnoregMatcher([tempRaw || DEFAULT_IGNOREG_CONTENT, extraRaw])
   }
 
-  private async patchSessionMetadata(sessionId: string, patch: Record<string, unknown>): Promise<void> {
+  async patchSessionMetadata(sessionId: string, patch: Record<string, unknown>): Promise<void> {
     const sess = await this.getSession(sessionId)
     if (!sess) return
     const nextMeta = { ...sess.metadata, ...patch }
@@ -4441,6 +4454,7 @@ export class AgentSessionRunner {
     if (!sess) return []
     const normalized = queue.slice(0, 50)
     await this.patchSessionMetadata(sessionId, { queuedMessages: normalized })
+    this.queueScheduler?.notifySessionQueueUpdated(sessionId, normalized)
     this.bus.publish({
       type: "session.queue",
       userId: sess.userId,
@@ -4448,6 +4462,65 @@ export class AgentSessionRunner {
       payload: { queue: normalized },
     })
     return normalized
+  }
+
+  private normalizeQueueTrigger(raw: QueueMessageTrigger | null | undefined): QueueMessageTrigger | null {
+    if (!raw || typeof raw !== "object") return null
+    const kind = raw.kind
+    if (
+      kind !== "delay" &&
+      kind !== "cron" &&
+      kind !== "quota_reset" &&
+      kind !== "pc_online" &&
+      kind !== "session_idle"
+    ) {
+      throw new Error(`Unsupported queue trigger kind: "${String(kind)}"`)
+    }
+    const nowIso = new Date().toISOString()
+    const base: QueueMessageTrigger = {
+      kind,
+      ...(raw.label ? { label: String(raw.label).trim().slice(0, 120) } : {}),
+      paused: Boolean(raw.paused),
+      armedAt: raw.armedAt || nowIso,
+      lastFiredAt: raw.lastFiredAt ?? null,
+      fireCount: Number(raw.fireCount || 0),
+      notifyOnFire: raw.notifyOnFire !== false,
+    }
+
+    if (kind === "delay") {
+      const fireTs = raw.fireAt ? Date.parse(raw.fireAt) : NaN
+      if (!Number.isFinite(fireTs)) {
+        throw new Error("Scheduled delay trigger requires a valid fireAt timestamp")
+      }
+      base.fireAt = new Date(fireTs).toISOString()
+    } else if (kind === "cron") {
+      const expr = String(raw.cronExpr || "").trim()
+      const nextDate = computeNextCronDate(expr, new Date())
+      if (!nextDate) {
+        throw new Error(`Cron expression "${expr}" has no upcoming execution within 1 year`)
+      }
+      base.cronExpr = expr
+      base.fireAt = nextDate.toISOString()
+    } else if (kind === "quota_reset") {
+      base.accountId = raw.accountId ? String(raw.accountId).trim() : null
+      base.accountName = raw.accountName ? String(raw.accountName).trim().slice(0, 120) : null
+      base.minQuotaPct = Math.max(1, Math.min(100, Math.round(Number(raw.minQuotaPct ?? 15))))
+      base.waitForReset = Boolean(raw.waitForReset)
+      base.baselineQuotaPct =
+        typeof raw.baselineQuotaPct === "number" && Number.isFinite(raw.baselineQuotaPct)
+          ? raw.baselineQuotaPct
+          : null
+      base.baselineResetAt = raw.baselineResetAt ? String(raw.baselineResetAt) : null
+    } else if (kind === "pc_online") {
+      base.pcId = raw.pcId ? String(raw.pcId).trim() : null
+      base.pcName = raw.pcName ? String(raw.pcName).trim().slice(0, 120) : null
+    } else if (kind === "session_idle") {
+      const targetSid = String(raw.targetSessionId || "").trim()
+      if (!targetSid) throw new Error("session_idle trigger requires targetSessionId")
+      base.targetSessionId = targetSid
+      base.targetSessionTitle = raw.targetSessionTitle ? String(raw.targetSessionTitle).trim().slice(0, 120) : null
+    }
+    return base
   }
 
   private async dispatchPromptImmediately(
@@ -4525,6 +4598,7 @@ export class AgentSessionRunner {
       permissionMode?: PcPermissionMode
       reasoningEffort?: EffortLevel
       queue?: boolean
+      trigger?: QueueMessageTrigger | null
       clientContext?: RequestClientContext
     }
   ): Promise<{
@@ -4545,9 +4619,10 @@ export class AgentSessionRunner {
     }
 
     const storedAttachments = await this.persistUploadedAttachments(session, params.attachments)
+    const normalizedTrigger = this.normalizeQueueTrigger(params.trigger)
     const isBusy = this.activeRunIds.has(sessionId)
 
-    if (isBusy || params.queue === true) {
+    if (isBusy || params.queue === true || normalizedTrigger !== null) {
       const now = new Date().toISOString()
       const queuedMessage: QueuedSessionMessage = {
         id: generateId("qmsg"),
@@ -4556,6 +4631,7 @@ export class AgentSessionRunner {
         ...(params.model ? { model: params.model } : {}),
         ...(params.permissionMode ? { permissionMode: params.permissionMode } : {}),
         ...(params.reasoningEffort ? { reasoningEffort: params.reasoningEffort } : {}),
+        ...(normalizedTrigger ? { trigger: normalizedTrigger } : {}),
         createdAt: now,
         updatedAt: now,
       }
@@ -4587,6 +4663,7 @@ export class AgentSessionRunner {
       model?: string
       permissionMode?: PcPermissionMode
       reasoningEffort?: EffortLevel
+      trigger?: QueueMessageTrigger | null
     }
   ): Promise<{ item: QueuedSessionMessage; queue: QueuedSessionMessage[] }> {
     const session = await this.getSession(sessionId)
@@ -4603,14 +4680,22 @@ export class AgentSessionRunner {
     if (!nextContent.trim() && !(current.attachments && current.attachments.length > 0)) {
       throw new Error("Queued message content cannot be empty")
     }
+    const nextTrigger =
+      patch.trigger === undefined
+        ? current.trigger
+        : patch.trigger === null
+          ? null
+          : this.normalizeQueueTrigger(patch.trigger)
     const updated: QueuedSessionMessage = {
       ...current,
       content: nextContent,
       model: patch.model !== undefined ? patch.model : current.model,
       permissionMode: patch.permissionMode !== undefined ? patch.permissionMode : current.permissionMode,
       reasoningEffort: patch.reasoningEffort !== undefined ? patch.reasoningEffort : current.reasoningEffort,
+      ...(nextTrigger ? { trigger: nextTrigger } : { trigger: undefined }),
       updatedAt: new Date().toISOString(),
     }
+    if (!nextTrigger) delete updated.trigger
     const nextQueue = [...queue]
     nextQueue[idx] = updated
     const saved = await this.saveQueuedMessages(sessionId, nextQueue)
@@ -4668,7 +4753,7 @@ export class AgentSessionRunner {
   async runNextQueuedMessage(
     auth: AuthContext,
     sessionId: string,
-    opts?: { itemId?: string; interruptCurrent?: boolean }
+    opts?: { itemId?: string; interruptCurrent?: boolean; consume?: boolean }
   ): Promise<{ runId: string; userMessage: SessionMessageRecord; queue: QueuedSessionMessage[] }> {
     const session = await this.getSession(sessionId)
     if (!session) throw new Error("Session not found")
@@ -4685,8 +4770,29 @@ export class AgentSessionRunner {
     const targetIdx = opts?.itemId ? queue.findIndex((q) => q.id === opts.itemId) : 0
     if (targetIdx < 0) throw new Error("Queued message not found")
     const target = queue[targetIdx]
-    const rest = queue.filter((_, idx) => idx !== targetIdx)
-    const savedQueue = await this.saveQueuedMessages(sessionId, rest)
+
+    let nextQueue: QueuedSessionMessage[]
+    if (target.trigger?.kind === "cron" && target.trigger.cronExpr && !opts?.consume) {
+      const now = new Date()
+      const nextFire = computeNextCronDate(target.trigger.cronExpr, now)
+      nextQueue = queue.map((item, idx) =>
+        idx !== targetIdx
+          ? item
+          : {
+              ...item,
+              trigger: {
+                ...target.trigger!,
+                lastFiredAt: now.toISOString(),
+                fireCount: Number(target.trigger!.fireCount || 0) + 1,
+                fireAt: nextFire ? nextFire.toISOString() : null,
+              },
+              updatedAt: now.toISOString(),
+            }
+      )
+    } else {
+      nextQueue = queue.filter((_, idx) => idx !== targetIdx)
+    }
+    const savedQueue = await this.saveQueuedMessages(sessionId, nextQueue)
 
     const { runId, userMessage } = await this.dispatchPromptImmediately(auth, (await this.getSession(sessionId)) || session, {
       content: target.content,
@@ -4696,6 +4802,420 @@ export class AgentSessionRunner {
       reasoningEffort: target.reasoningEffort,
     })
     return { runId, userMessage, queue: savedQueue }
+  }
+
+  /** Fires a queued item whose time/event trigger has satisfied its condition. */
+  async fireTriggeredQueueItem(
+    auth: AuthContext,
+    sessionId: string,
+    itemId: string
+  ): Promise<{ runId: string; userMessage: SessionMessageRecord; queue: QueuedSessionMessage[] }> {
+    const session = await this.getSession(sessionId)
+    if (!session) throw new Error("Session not found")
+    const queue = await this.getQueuedMessages(sessionId)
+    const target = queue.find((q) => q.id === itemId)
+    if (!target) throw new Error("Queued trigger item not found")
+
+    const res = await this.runNextQueuedMessage(auth, sessionId, { itemId, consume: false })
+    this.bus.publish({
+      type: "automation.triggered",
+      userId: session.userId,
+      sessionId,
+      payload: {
+        sessionId,
+        sessionTitle: session.title,
+        itemId: target.id,
+        triggerKind: target.trigger?.kind || "delay",
+        triggerLabel: target.trigger?.label || "",
+        promptPreview: target.content.replace(/\s+/g, " ").trim().slice(0, 140),
+        runId: res.runId,
+      },
+    })
+    return res
+  }
+
+  /** Lists all scheduled & event-triggered queued items across sessions visible to `auth`. */
+  async listActiveAutomations(auth: AuthContext): Promise<
+    Array<{
+      sessionId: string
+      sessionTitle: string
+      projectId: string | null
+      item: QueuedSessionMessage
+    }>
+  > {
+    const sessions = await this.listSessions(auth, 500)
+    const out: Array<{
+      sessionId: string
+      sessionTitle: string
+      projectId: string | null
+      item: QueuedSessionMessage
+    }> = []
+    for (const s of sessions) {
+      const q = s.metadata?.queuedMessages
+      if (!Array.isArray(q)) continue
+      for (const item of q as QueuedSessionMessage[]) {
+        if (item?.trigger) {
+          out.push({
+            sessionId: s.id,
+            sessionTitle: s.title,
+            projectId: s.projectId,
+            item,
+          })
+        }
+      }
+    }
+    return out
+  }
+
+  /** Full-text case-insensitive search across all sessions & messages visible to `auth` (⌘⇧F). */
+  async searchAllSessions(
+    auth: AuthContext,
+    opts: {
+      query: string
+      sessionId?: string
+      projectId?: string
+      role?: "user" | "assistant" | "tool" | "all"
+      limit?: number
+    }
+  ): Promise<{
+    results: Array<{
+      sessionId: string
+      sessionTitle: string
+      projectId: string | null
+      projectName: string | null
+      messageId: string | null
+      seq: number | null
+      role: "session" | "user" | "assistant" | "tool"
+      toolName: string | null
+      snippet: string
+      matchStart: number
+      matchLength: number
+      createdAt: string
+    }>
+    total: number
+  }> {
+    const rawQuery = String(opts.query || "").trim()
+    if (!rawQuery) return { results: [], total: 0 }
+    const tokens = rawQuery
+      .split(/\s+/)
+      .map((t) => t.trim())
+      .filter(Boolean)
+      .slice(0, 6)
+    if (tokens.length === 0) return { results: [], total: 0 }
+
+    const limit = Math.max(1, Math.min(80, Math.floor(Number(opts.limit) || 40)))
+    const escapeLike = (s: string) => s.replace(/[%_\\]/g, "\\$&")
+
+    const projects = await this.listProjects(auth)
+    const projNameById = new Map(projects.map((p) => [p.id, p.name]))
+
+    const buildSnippet = (haystack: string): { snippet: string; matchStart: number; matchLength: number } => {
+      const clean = haystack.replace(/\s+/g, " ").trim()
+      const lower = clean.toLowerCase()
+      const firstTok = tokens[0].toLowerCase()
+      const idx = lower.indexOf(firstTok)
+      if (idx < 0) {
+        return { snippet: clean.slice(0, 180), matchStart: -1, matchLength: 0 }
+      }
+      const start = Math.max(0, idx - 60)
+      const end = Math.min(clean.length, idx + firstTok.length + 110)
+      const prefix = start > 0 ? "…" : ""
+      const suffix = end < clean.length ? "…" : ""
+      return {
+        snippet: `${prefix}${clean.slice(start, end)}${suffix}`,
+        matchStart: prefix.length + (idx - start),
+        matchLength: firstTok.length,
+      }
+    }
+
+    const results: Array<{
+      sessionId: string
+      sessionTitle: string
+      projectId: string | null
+      projectName: string | null
+      messageId: string | null
+      seq: number | null
+      role: "session" | "user" | "assistant" | "tool"
+      toolName: string | null
+      snippet: string
+      matchStart: number
+      matchLength: number
+      createdAt: string
+    }> = []
+
+    // 1. Search matching session titles first (when role === "all" or unset)
+    if ((!opts.role || opts.role === "all") && !opts.sessionId) {
+      const whereParts: string[] = []
+      const params: unknown[] = []
+      if (auth.role !== "admin") {
+        whereParts.push("user_id = ?")
+        params.push(auth.userId)
+      }
+      if (opts.projectId) {
+        whereParts.push("project_id = ?")
+        params.push(opts.projectId)
+      }
+      for (const tok of tokens) {
+        whereParts.push("LOWER(title) LIKE LOWER(?) ESCAPE '\\'")
+        params.push(`%${escapeLike(tok)}%`)
+      }
+      const titleRows = await this.database.query<{
+        id: string
+        title: string
+        project_id: string | null
+        updated_at: string
+      }>(
+        `SELECT id, title, project_id, updated_at FROM sessions
+         WHERE ${whereParts.join(" AND ")}
+         ORDER BY updated_at DESC LIMIT 8`,
+        params
+      )
+      for (const r of titleRows) {
+        const sn = buildSnippet(r.title)
+        results.push({
+          sessionId: r.id,
+          sessionTitle: r.title,
+          projectId: r.project_id,
+          projectName: r.project_id ? projNameById.get(r.project_id) || null : null,
+          messageId: null,
+          seq: null,
+          role: "session",
+          toolName: null,
+          snippet: sn.snippet,
+          matchStart: sn.matchStart,
+          matchLength: sn.matchLength,
+          createdAt: r.updated_at,
+        })
+      }
+    }
+
+    // 2. Search across session_messages (content, tool_name, tool_calls_json)
+    const msgWhere: string[] = ["m.role IN ('user', 'assistant', 'tool')"]
+    const msgParams: unknown[] = []
+    if (auth.role !== "admin") {
+      msgWhere.push("s.user_id = ?")
+      msgParams.push(auth.userId)
+    }
+    if (opts.sessionId) {
+      msgWhere.push("m.session_id = ?")
+      msgParams.push(opts.sessionId)
+    }
+    if (opts.projectId) {
+      msgWhere.push("s.project_id = ?")
+      msgParams.push(opts.projectId)
+    }
+    if (opts.role && opts.role !== "all") {
+      msgWhere.push("m.role = ?")
+      msgParams.push(opts.role)
+    }
+    for (const tok of tokens) {
+      const pattern = `%${escapeLike(tok)}%`
+      msgWhere.push(
+        "(LOWER(m.content) LIKE LOWER(?) ESCAPE '\\' OR LOWER(COALESCE(m.tool_name, '')) LIKE LOWER(?) ESCAPE '\\' OR LOWER(COALESCE(m.tool_calls_json, '')) LIKE LOWER(?) ESCAPE '\\')"
+      )
+      msgParams.push(pattern, pattern, pattern)
+    }
+
+    const remainingLimit = Math.max(1, limit - results.length)
+    const msgRows = await this.database.query<{
+      id: string
+      session_id: string
+      seq: number
+      role: string
+      content: string
+      tool_name: string | null
+      tool_calls_json: string | null
+      created_at: string
+      session_title: string
+      project_id: string | null
+    }>(
+      `SELECT m.id, m.session_id, m.seq, m.role, m.content, m.tool_name, m.tool_calls_json, m.created_at,
+              s.title AS session_title, s.project_id
+       FROM session_messages m
+       JOIN sessions s ON s.id = m.session_id
+       WHERE ${msgWhere.join(" AND ")}
+       ORDER BY m.created_at DESC, m.seq DESC
+       LIMIT ${remainingLimit}`,
+      msgParams
+    )
+
+    for (const r of msgRows) {
+      const primaryText = r.content || ""
+      const lowerTok = tokens[0].toLowerCase()
+      const hay = primaryText.toLowerCase().includes(lowerTok)
+        ? primaryText
+        : [r.tool_name || "", r.tool_calls_json || "", primaryText].filter(Boolean).join(" ")
+      const sn = buildSnippet(hay)
+      results.push({
+        sessionId: r.session_id,
+        sessionTitle: r.session_title,
+        projectId: r.project_id,
+        projectName: r.project_id ? projNameById.get(r.project_id) || null : null,
+        messageId: r.id,
+        seq: Number(r.seq),
+        role: (r.role === "user" || r.role === "assistant" || r.role === "tool" ? r.role : "assistant"),
+        toolName: r.tool_name || null,
+        snippet: sn.snippet,
+        matchStart: sn.matchStart,
+        matchLength: sn.matchLength,
+        createdAt: r.created_at,
+      })
+    }
+
+    return { results, total: results.length }
+  }
+
+  /**
+   * Forks an existing session from any message (`upToSeq`) into a brand-new independent session
+   * with an isolated copy of the workspace (restored from checkpoint if available) and copied history.
+   */
+  async forkSession(
+    auth: AuthContext,
+    sourceSessionId: string,
+    opts?: { upToSeq?: number; title?: string }
+  ): Promise<{ session: SessionRecord; copiedMessages: number; checkpointRestored: boolean }> {
+    const source = await this.getSession(sourceSessionId)
+    if (!source) throw new Error("Session not found")
+    if (source.userId !== auth.userId && auth.role !== "admin") {
+      throw new Error("Forbidden: session belongs to another user")
+    }
+
+    const allSourceMsgs = await this.listMessages(sourceSessionId)
+    const maxSeq = allSourceMsgs.length > 0 ? allSourceMsgs[allSourceMsgs.length - 1].seq : 0
+    const targetUpToSeq =
+      typeof opts?.upToSeq === "number" && Number.isFinite(opts.upToSeq) && opts.upToSeq > 0
+        ? Math.min(Math.floor(opts.upToSeq), maxSeq)
+        : maxSeq
+
+    const keptMsgs = allSourceMsgs.filter((m) => m.seq <= targetUpToSeq)
+    const afterMsgs = allSourceMsgs.filter((m) => m.seq > targetUpToSeq)
+
+    const newId = generateId("sess")
+    const now = new Date().toISOString()
+    // Fork always gets its own isolated workspace so diverging branches never overwrite each other's files
+    this.sandbox.setSessionScope(newId, null)
+    const newSandboxPath = this.sandbox.ensureSessionWorkspace(newId)
+
+    let checkpointRestored = false
+    try {
+      if (existsSync(source.sandboxPath)) {
+        cpSync(source.sandboxPath, newSandboxPath, {
+          recursive: true,
+          force: true,
+          filter: (src) => !src.includes(".lg_checkpoints") && !src.endsWith(".lg_sandbox_marker"),
+        })
+      }
+      // If forking from an earlier turn, restore from the pre-turn external checkpoint of the next user message!
+      const nextUserAfterCut = afterMsgs.find((m) => m.role === "user")
+      if (nextUserAfterCut && this.sandbox.hasCheckpoint(source.sandboxPath, nextUserAfterCut.id)) {
+        const restored = this.sandbox.restoreCheckpointFromSource(
+          source.sandboxPath,
+          nextUserAfterCut.id,
+          newSandboxPath
+        )
+        checkpointRestored = Boolean(restored.restored)
+      }
+    } catch {
+      // non-fatal; fork still proceeds cleanly with whatever copied
+    }
+
+    const sandboxInstanceId = generateId("sbx")
+    try {
+      writeFileSync(join(newSandboxPath, ".lg_sandbox_marker"), sandboxInstanceId, "utf8")
+    } catch {
+      // non-fatal
+    }
+
+    const forkedFrom: SessionForkMeta = {
+      sessionId: source.id,
+      sessionTitle: source.title,
+      upToSeq: targetUpToSeq,
+      forkedAt: now,
+    }
+
+    const forkMeta: Record<string, unknown> = {
+      sandboxInstanceId,
+      forkedFrom,
+    }
+    for (const k of ["permissionMode", "reasoningEffort", "harnessTarget", "workingDir", "attachedRepos"] as const) {
+      if (source.metadata?.[k] !== undefined) {
+        forkMeta[k] = source.metadata[k]
+      }
+    }
+
+    const defaultForkTitle = `${source.title} (fork)`
+    const finalTitle = (opts?.title?.trim() || defaultForkTitle).slice(0, 140)
+
+    await this.database.execute(
+      `INSERT INTO sessions (
+        id, user_id, project_id, title, model, runtime, system_prompt, sandbox_path,
+        git_repo_url, git_branch, status, metadata_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?)`,
+      [
+        newId,
+        source.userId,
+        source.projectId,
+        finalTitle,
+        source.model,
+        source.runtime,
+        source.systemPrompt,
+        newSandboxPath,
+        source.gitRepoUrl || "",
+        source.gitBranch || "",
+        JSON.stringify(forkMeta),
+        now,
+        now,
+      ]
+    )
+
+    // Copy messages up to targetUpToSeq preserving exact order & payloads
+    let seqCounter = 0
+    for (const m of keptMsgs) {
+      seqCounter++
+      await this.database.execute(
+        `INSERT INTO session_messages (
+          id, session_id, seq, role, content, thinking, tool_calls_json,
+          tool_call_id, tool_name, model, account_id, usage_json, attachments_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          generateId("msg"),
+          newId,
+          seqCounter,
+          m.role,
+          m.content || "",
+          m.thinking || "",
+          m.toolCalls ? JSON.stringify(m.toolCalls) : null,
+          m.toolCallId || null,
+          m.toolName || null,
+          m.model || "",
+          m.accountId || "",
+          JSON.stringify(m.usage || {}),
+          JSON.stringify(m.attachments || []),
+          m.createdAt || now,
+        ]
+      )
+    }
+
+    // Copy personal session temp notes (MEMORY.md / PLAN.md) if present
+    try {
+      const srcTemp = this.sandbox.getSessionPersonalTempDir(source.id)
+      const dstTemp = this.sandbox.getSessionPersonalTempDir(newId)
+      if (existsSync(srcTemp)) {
+        cpSync(srcTemp, dstTemp, { recursive: true, force: true })
+      }
+    } catch {
+      // non-fatal
+    }
+
+    const created = (await this.getSession(newId))!
+    this.bus.publish({
+      type: "session.updated",
+      userId: created.userId,
+      sessionId: created.id,
+      payload: { session: created },
+    })
+
+    return { session: created, copiedMessages: seqCounter, checkpointRestored }
   }
 
   /**
@@ -5536,9 +6056,21 @@ export class AgentSessionRunner {
           auth.quotas?.canUseGitAuth !== false
         )
       : []
+    const attachedReposRaw = Array.isArray(session.metadata?.attachedRepos)
+      ? (session.metadata.attachedRepos as SessionGitRepoBinding[])
+      : []
+    const attachedReposLine =
+      attachedReposRaw.length > 0
+        ? `ATTACHED_GIT_REPOS (in /workspace): ${attachedReposRaw
+            .map((r) => `${r.mountPath === "." ? "/workspace" : `/workspace/${r.mountPath}`} (${r.name}${r.branch ? `@${r.branch}` : ""})`)
+            .join(", ")}`
+        : ""
 
     const staticWorkflowRules = opts?.isLocalModel
-      ? [`SESSION_TEMP_DIR: ${tempInfo.path} (personal notes in temp/).`].join("\n")
+      ? [
+          `SESSION_TEMP_DIR: ${tempInfo.path} (personal notes in temp/).`,
+          ...(attachedReposLine ? [attachedReposLine] : []),
+        ].join("\n")
       : [
           "PLAN & QUESTIONS: For multi-step tasks (3+ steps), use `session_update_plan` to track progress; skip it for trivial 1–2 step tasks. Use `session_ask_user` only for genuine ambiguity.",
           "STRICT SANDBOX ISOLATION: Server tools access only your session workspace and `temp/`. Host `/data`, `/app`, `/etc`, `/root`, and other sessions are inaccessible.",
@@ -5546,6 +6078,7 @@ export class AgentSessionRunner {
           ...(configuredGitHosts.length > 0
             ? [`SANDBOX_GIT_AUTH_HOSTS: ${configuredGitHosts.join(", ")} (HTTPS git credentials configured in sandbox)`]
             : []),
+          ...(attachedReposLine ? [attachedReposLine] : []),
         ].join("\n")
 
     const workspaceInstructions = this.readWorkspaceInstructionFiles(session.sandboxPath)
@@ -7321,9 +7854,12 @@ export class AgentSessionRunner {
       } else if (finishedNaturally) {
         await this.patchSessionMetadata(sessionId, { interrupted: null })
         const pendingQueue = await this.getQueuedMessages(sessionId)
-        if (pendingQueue.length > 0) {
-          nextQueuedItem = pendingQueue[0]
-          await this.saveQueuedMessages(sessionId, pendingQueue.slice(1))
+        // ONLY auto-drain plain (non-triggered) queued messages; event/schedule triggers stay armed until their trigger fires.
+        const plainIdx = pendingQueue.findIndex((q) => !q.trigger)
+        if (plainIdx >= 0) {
+          nextQueuedItem = pendingQueue[plainIdx]
+          const remaining = pendingQueue.filter((_, i) => i !== plainIdx)
+          await this.saveQueuedMessages(sessionId, remaining)
         }
       }
       if (!nextQueuedItem) {

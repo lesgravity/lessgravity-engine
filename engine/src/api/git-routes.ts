@@ -1,4 +1,6 @@
-import type { FastifyInstance } from "fastify"
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
+import type { AgentSessionRunner } from "../agent/runner.js"
+import type { SessionGitManager } from "../agent/session-git.js"
 import type { EngineDatabase } from "../db/database.js"
 import type { AuthService } from "../security/auth.js"
 import type { GitAuthService } from "../security/git-auth.js"
@@ -14,9 +16,11 @@ export function registerGitRoutes(
     authService: AuthService
     gitAuth: GitAuthService
     database: EngineDatabase
+    sessions?: AgentSessionRunner
+    sessionGit?: SessionGitManager
   }
 ): void {
-  const { authService, gitAuth, database } = deps
+  const { authService, gitAuth, database, sessions, sessionGit } = deps
 
   // Loopback-only internal Git askpass broker (called by /usr/local/bin/lg-git-askpass inside sandbox)
   app.post("/internal/git-auth", async (req, reply) => {
@@ -159,4 +163,207 @@ export function registerGitRoutes(
       return reply.code(msg.includes("Forbidden") ? 403 : msg.includes("not found") ? 404 : 400).send({ error: msg })
     }
   })
+
+  // --- Serverless Multi-Repo Session Git Workspace & Diff Review API (works with or without PC Bridge!) ---
+  if (sessions && sessionGit) {
+    const requireSession = async (req: FastifyRequest, reply: FastifyReply, id: string) => {
+      const sess = await sessions.getSession(id)
+      if (!sess) {
+        reply.code(404).send({ error: { message: "Session not found" } })
+        return null
+      }
+      if (sess.userId !== req.auth!.userId && req.auth!.role !== "admin") {
+        reply.code(403).send({ error: { message: "Forbidden" } })
+        return null
+      }
+      return sess
+    }
+
+    app.get("/api/sessions/:id/git/repos", { preHandler: authService.requireAuth }, async (req, reply) => {
+      const { id } = req.params as { id: string }
+      const sess = await requireSession(req, reply, id)
+      if (!sess) return
+      try {
+        const repos = await sessionGit.listRepos(sess, req.auth!)
+        return { repos }
+      } catch (err) {
+        return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+      }
+    })
+
+    app.post("/api/sessions/:id/git/repos", { preHandler: authService.requireAuth }, async (req, reply) => {
+      const { id } = req.params as { id: string }
+      const sess = await requireSession(req, reply, id)
+      if (!sess) return
+      const body = (req.body || {}) as {
+        url?: string
+        name?: string
+        mountPath?: string
+        branch?: string
+        credentialId?: string | null
+      }
+      try {
+        return await sessionGit.attachRepo(sess, req.auth!, {
+          url: String(body.url || ""),
+          name: body.name,
+          mountPath: body.mountPath,
+          branch: body.branch,
+          credentialId: body.credentialId,
+        })
+      } catch (err) {
+        return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+      }
+    })
+
+    app.delete("/api/sessions/:id/git/repos/:repoId", { preHandler: authService.requireAuth }, async (req, reply) => {
+      const { id, repoId } = req.params as { id: string; repoId: string }
+      const sess = await requireSession(req, reply, id)
+      if (!sess) return
+      const q = (req.query || {}) as { deleteFiles?: string }
+      try {
+        return await sessionGit.detachRepo(sess, req.auth!, decodeURIComponent(repoId), q.deleteFiles === "1" || q.deleteFiles === "true")
+      } catch (err) {
+        return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+      }
+    })
+
+    app.get("/api/sessions/:id/git/status", { preHandler: authService.requireAuth }, async (req, reply) => {
+      const { id } = req.params as { id: string }
+      const sess = await requireSession(req, reply, id)
+      if (!sess) return
+      const q = (req.query || {}) as { repo?: string }
+      try {
+        return await sessionGit.getStatus(sess, req.auth!, q.repo || ".")
+      } catch (err) {
+        return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+      }
+    })
+
+    app.get("/api/sessions/:id/git/diff", { preHandler: authService.requireAuth }, async (req, reply) => {
+      const { id } = req.params as { id: string }
+      const sess = await requireSession(req, reply, id)
+      if (!sess) return
+      const q = (req.query || {}) as { repo?: string; path?: string; staged?: string }
+      if (!q.path) return reply.code(400).send({ error: { message: "path query parameter is required" } })
+      try {
+        return await sessionGit.getDiff(sess, req.auth!, {
+          mountPath: q.repo || ".",
+          filePath: q.path,
+          staged: q.staged === "1" || q.staged === "true",
+        })
+      } catch (err) {
+        return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+      }
+    })
+
+    app.post("/api/sessions/:id/git/stage", { preHandler: authService.requireAuth }, async (req, reply) => {
+      const { id } = req.params as { id: string }
+      const sess = await requireSession(req, reply, id)
+      if (!sess) return
+      const body = (req.body || {}) as { repo?: string; paths?: string[]; all?: boolean }
+      try {
+        return await sessionGit.stageFiles(sess, req.auth!, {
+          mountPath: body.repo || ".",
+          paths: body.paths,
+          all: body.all,
+        })
+      } catch (err) {
+        return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+      }
+    })
+
+    app.post("/api/sessions/:id/git/unstage", { preHandler: authService.requireAuth }, async (req, reply) => {
+      const { id } = req.params as { id: string }
+      const sess = await requireSession(req, reply, id)
+      if (!sess) return
+      const body = (req.body || {}) as { repo?: string; paths?: string[]; all?: boolean }
+      try {
+        return await sessionGit.unstageFiles(sess, req.auth!, {
+          mountPath: body.repo || ".",
+          paths: body.paths,
+          all: body.all,
+        })
+      } catch (err) {
+        return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+      }
+    })
+
+    app.post("/api/sessions/:id/git/discard", { preHandler: authService.requireAuth }, async (req, reply) => {
+      const { id } = req.params as { id: string }
+      const sess = await requireSession(req, reply, id)
+      if (!sess) return
+      const body = (req.body || {}) as { repo?: string; paths?: string[] }
+      try {
+        return await sessionGit.discardFiles(sess, req.auth!, {
+          mountPath: body.repo || ".",
+          paths: Array.isArray(body.paths) ? body.paths : [],
+        })
+      } catch (err) {
+        return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+      }
+    })
+
+    app.post("/api/sessions/:id/git/commit", { preHandler: authService.requireAuth }, async (req, reply) => {
+      const { id } = req.params as { id: string }
+      const sess = await requireSession(req, reply, id)
+      if (!sess) return
+      const body = (req.body || {}) as { repo?: string; message?: string; stageAll?: boolean; amend?: boolean }
+      try {
+        return await sessionGit.commit(sess, req.auth!, {
+          mountPath: body.repo || ".",
+          message: String(body.message || ""),
+          stageAll: body.stageAll,
+          amend: body.amend,
+        })
+      } catch (err) {
+        return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+      }
+    })
+
+    app.post("/api/sessions/:id/git/sync", { preHandler: authService.requireAuth }, async (req, reply) => {
+      const { id } = req.params as { id: string }
+      const sess = await requireSession(req, reply, id)
+      if (!sess) return
+      const body = (req.body || {}) as { repo?: string; action?: "fetch" | "pull" | "push" | "sync" }
+      const action = body.action === "fetch" || body.action === "pull" || body.action === "push" ? body.action : "sync"
+      try {
+        return await sessionGit.syncRepo(sess, req.auth!, {
+          mountPath: body.repo || ".",
+          action,
+        })
+      } catch (err) {
+        return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+      }
+    })
+
+    app.post("/api/sessions/:id/git/checkout", { preHandler: authService.requireAuth }, async (req, reply) => {
+      const { id } = req.params as { id: string }
+      const sess = await requireSession(req, reply, id)
+      if (!sess) return
+      const body = (req.body || {}) as { repo?: string; branch?: string; create?: boolean }
+      try {
+        return await sessionGit.checkoutBranch(sess, req.auth!, {
+          mountPath: body.repo || ".",
+          branch: String(body.branch || ""),
+          create: body.create,
+        })
+      } catch (err) {
+        return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+      }
+    })
+
+    app.post("/api/sessions/:id/git/generate-commit-message", { preHandler: authService.requireAuth }, async (req, reply) => {
+      const { id } = req.params as { id: string }
+      const sess = await requireSession(req, reply, id)
+      if (!sess) return
+      const body = (req.body || {}) as { repo?: string }
+      try {
+        return await sessionGit.generateCommitMessage(sess, req.auth!, {
+          mountPath: body.repo || ".",
+        })
+      } catch (err) {
+        return reply.code(400).send({ error: { message: err instanceof Error ? err.message : String(err) } })
+      }
+    })
+  }
 }
