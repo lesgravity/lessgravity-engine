@@ -1619,6 +1619,7 @@ export class ProxyManager {
         cooldownUntil: null,
       }
     }
+    const prevHealth = fresh.healthStatus
     // NEVER overwrite an auto-router's empty country with a transient runtime trace country
     const autoRouter = isAutoRouterProxy(fresh)
     const nextCountry = autoRouter ? "" : fresh.country || (/^[A-Z]{2}$/.test(country) ? country : "")
@@ -1630,6 +1631,20 @@ export class ProxyManager {
       [nextCountry, latencyMs || fresh.latencyMs, JSON.stringify(verified), nowIso, nowIso, proxy.id]
     )
     this.invalidateProxyCache()
+    if (prevHealth !== "healthy") {
+      const updated = await this.getProxyById(proxy.id)
+      if (updated) {
+        this.bus.publish({
+          type: "proxy.updated",
+          userId: updated.ownerUserId,
+          payload: {
+            action: "health_changed",
+            previousStatus: prevHealth,
+            proxy: this.sanitizeProxy(updated),
+          },
+        })
+      }
+    }
   }
 
   async syncSingbox(): Promise<void> {
@@ -2385,6 +2400,20 @@ export class ProxyManager {
       ]
     )
     this.invalidateProxyCache()
+    if (healthStatus !== proxy.healthStatus) {
+      const updated = await this.getProxyById(proxyId)
+      if (updated) {
+        this.bus.publish({
+          type: "proxy.updated",
+          userId: updated.ownerUserId,
+          payload: {
+            action: "health_changed",
+            previousStatus: proxy.healthStatus,
+            proxy: this.sanitizeProxy(updated),
+          },
+        })
+      }
+    }
   }
 
   /**
@@ -2431,6 +2460,7 @@ export class ProxyManager {
       verified[GOOGLE_CLOUDCODE_HOST] = entry
       verified[GOOGLE_CLOUDCODE_ALT_HOST] = entry
     }
+    const prevHealth = proxy.healthStatus
     await this.database.execute(
       `UPDATE proxies SET
         health_status = 'healthy', latency_ms = ?, verified_domains_json = ?,
@@ -2439,6 +2469,20 @@ export class ProxyManager {
       [latencyMs || proxy.latencyMs, JSON.stringify(verified), nowIso, nowIso, proxyId]
     )
     this.invalidateProxyCache()
+    if (prevHealth !== "healthy") {
+      const updated = await this.getProxyById(proxyId)
+      if (updated) {
+        this.bus.publish({
+          type: "proxy.updated",
+          userId: updated.ownerUserId,
+          payload: {
+            action: "health_changed",
+            previousStatus: prevHealth,
+            proxy: this.sanitizeProxy(updated),
+          },
+        })
+      }
+    }
   }
 
   /**

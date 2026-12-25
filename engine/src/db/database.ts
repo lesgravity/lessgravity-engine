@@ -160,6 +160,8 @@ export interface UserAgentPreferences {
   soundEffects?: boolean
   subagentLiveStream?: boolean
   displayCurrency?: "USD" | "EUR" | "RUB" | "CNY"
+  /** Rich per-event app notification settings (synced across Desktop & Web). */
+  notificationPrefs?: Record<string, unknown>
 }
 
 export interface EffectiveAgentSettings {
@@ -190,6 +192,7 @@ export interface EffectiveAgentSettings {
   soundEffects: boolean
   subagentLiveStream: boolean
   displayCurrency: "USD" | "EUR" | "RUB" | "CNY"
+  notificationPrefs?: Record<string, unknown>
 }
 
 export interface UserQuotas {
@@ -1045,6 +1048,41 @@ export class EngineDatabase {
     if (patch.displayCurrency && ["USD", "EUR", "RUB", "CNY"].includes(patch.displayCurrency)) {
       next.displayCurrency = patch.displayCurrency
     }
+    if (patch.notificationPrefs && typeof patch.notificationPrefs === "object" && !Array.isArray(patch.notificationPrefs)) {
+      const rawNp = patch.notificationPrefs as Record<string, unknown>
+      const prevNp =
+        next.notificationPrefs && typeof next.notificationPrefs === "object"
+          ? (next.notificationPrefs as Record<string, unknown>)
+          : {}
+      const mergedNp: Record<string, unknown> = { ...prevNp }
+      for (const bKey of ["inAppToasts", "osNotifications", "osOnlyWhenUnfocused", "quietMode"]) {
+        if (typeof rawNp[bKey] === "boolean") mergedNp[bKey] = rawNp[bKey]
+      }
+      if (typeof rawNp.quotaLowThresholdPct === "number" && Number.isFinite(rawNp.quotaLowThresholdPct)) {
+        mergedNp.quotaLowThresholdPct = Math.max(1, Math.min(90, Math.round(rawNp.quotaLowThresholdPct)))
+      }
+      if (typeof rawNp.quotaDeltaPct === "number" && Number.isFinite(rawNp.quotaDeltaPct)) {
+        mergedNp.quotaDeltaPct = Math.max(1, Math.min(50, Math.round(rawNp.quotaDeltaPct)))
+      }
+      if (typeof rawNp.balanceLowThresholdUsd === "number" && Number.isFinite(rawNp.balanceLowThresholdUsd)) {
+        mergedNp.balanceLowThresholdUsd = Math.max(0, Math.min(10_000, Number(rawNp.balanceLowThresholdUsd.toFixed(2))))
+      }
+      if (rawNp.events && typeof rawNp.events === "object" && !Array.isArray(rawNp.events)) {
+        const prevEvents =
+          prevNp.events && typeof prevNp.events === "object"
+            ? (prevNp.events as Record<string, unknown>)
+            : {}
+        const cleanEvents: Record<string, boolean> = {}
+        for (const [k, v] of Object.entries(prevEvents)) {
+          if (typeof v === "boolean") cleanEvents[k.slice(0, 64)] = v
+        }
+        for (const [k, v] of Object.entries(rawNp.events as Record<string, unknown>)) {
+          if (typeof v === "boolean") cleanEvents[k.slice(0, 64)] = v
+        }
+        mergedNp.events = cleanEvents
+      }
+      next.notificationPrefs = mergedNp
+    }
 
     await this.execute("UPDATE users SET preferences_json = ?, updated_at = ? WHERE id = ?", [
       JSON.stringify(next),
@@ -1095,6 +1133,7 @@ export class EngineDatabase {
       soundEffects: prefs.soundEffects ?? false,
       subagentLiveStream: prefs.subagentLiveStream ?? true,
       displayCurrency: prefs.displayCurrency || "USD",
+      ...(prefs.notificationPrefs ? { notificationPrefs: prefs.notificationPrefs } : {}),
     }
   }
 

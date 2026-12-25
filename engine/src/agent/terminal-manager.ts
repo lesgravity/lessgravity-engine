@@ -987,6 +987,59 @@ export class TerminalManager {
 
     const pcTerm = this.pcTerminals.get(params.terminalId)
     if (pcTerm && pcTerm.info.sessionId === params.sessionId) {
+      const lastCmd = pcTerm.commands.length > 0 ? pcTerm.commands[pcTerm.commands.length - 1] : null
+      const shouldPollPcLive = !useCommandIndexMode || pcTerm.info.status === "running" || lastCmd?.status === "running"
+      let rawOut = ""
+
+      if (shouldPollPcLive) {
+        const fromOffset = useCommandIndexMode
+          ? pcTerm.lastReadCursor
+          : params.fromOffset !== undefined
+            ? Math.max(0, params.fromOffset)
+            : pcTerm.lastReadCursor
+        const rpc = await this.pcBridge.requestAndExecutePcTool({
+          userId: params.userId,
+          actorUserId: params.actorUserId ?? pcTerm.actorUserId,
+          isAdmin: params.isAdmin ?? pcTerm.isAdmin,
+          targetClientId: pcTerm.pcClientId,
+          sessionId: params.sessionId,
+          runId: "terminal",
+          toolCallId: generateId("pcrd"),
+          toolName: "pc_terminal_read",
+          args: { terminalId: pcTerm.remoteTerminalId, fromOffset },
+          reason: `Read output from PC terminal '${pcTerm.info.name}'`,
+          permissionMode: params.permissionMode || "ask_smart",
+          signal: params.signal,
+        })
+        if (!rpc.ok) {
+          if (!useCommandIndexMode) {
+            throw new Error(rpc.error || "Failed to read PC terminal output")
+          }
+        } else {
+          const d = (rpc.data || {}) as {
+            status?: TerminalStatus
+            cwd?: string
+            output?: string
+            offset?: number
+          }
+          rawOut = String(d.output || "")
+          if (d.status) pcTerm.info.status = d.status
+          if (d.cwd) pcTerm.info.cwd = d.cwd
+          if (typeof d.offset === "number") pcTerm.lastReadCursor = d.offset
+          if (lastCmd && lastCmd.status === "running") {
+            if (rawOut) {
+              lastCmd.rawOutput = `${lastCmd.rawOutput}${rawOut}`.slice(-MAX_COMMAND_RAW_CHARS)
+              lastCmd.output = compact ? compactTerminalOutput(lastCmd.rawOutput, { maxLines }) : lastCmd.rawOutput
+            }
+            if (d.status && d.status !== "running") {
+              lastCmd.status = d.status === "closed" ? "error" : "done"
+              lastCmd.finishedAt = new Date().toISOString()
+              lastCmd.cwdAfter = pcTerm.info.cwd
+            }
+          }
+        }
+      }
+
       if (useCommandIndexMode) {
         const selected = this.selectCommands(pcTerm.commands, params)
         return {
@@ -1003,39 +1056,6 @@ export class TerminalManager {
         }
       }
 
-      const fromOffset = params.fromOffset !== undefined ? Math.max(0, params.fromOffset) : pcTerm.lastReadCursor
-      const rpc = await this.pcBridge.requestAndExecutePcTool({
-        userId: params.userId,
-        actorUserId: params.actorUserId ?? pcTerm.actorUserId,
-        isAdmin: params.isAdmin ?? pcTerm.isAdmin,
-        targetClientId: pcTerm.pcClientId,
-        sessionId: params.sessionId,
-        runId: "terminal",
-        toolCallId: generateId("pcrd"),
-        toolName: "pc_terminal_read",
-        args: { terminalId: pcTerm.remoteTerminalId, fromOffset },
-        reason: `Read output from PC terminal '${pcTerm.info.name}'`,
-        permissionMode: params.permissionMode || "ask_smart",
-        signal: params.signal,
-      })
-      if (!rpc.ok) {
-        throw new Error(rpc.error || "Failed to read PC terminal output")
-      }
-      const d = (rpc.data || {}) as {
-        status?: TerminalStatus
-        cwd?: string
-        output?: string
-        offset?: number
-      }
-      const rawOut = String(d.output || "")
-      if (d.status) pcTerm.info.status = d.status
-      if (d.cwd) pcTerm.info.cwd = d.cwd
-      if (typeof d.offset === "number") pcTerm.lastReadCursor = d.offset
-      if (rawOut && pcTerm.commands.length > 0 && pcTerm.commands[pcTerm.commands.length - 1].status === "running") {
-        const lastCmd = pcTerm.commands[pcTerm.commands.length - 1]
-        lastCmd.rawOutput = `${lastCmd.rawOutput}${rawOut}`.slice(-MAX_COMMAND_RAW_CHARS)
-        lastCmd.output = compact ? compactTerminalOutput(lastCmd.rawOutput, { maxLines }) : lastCmd.rawOutput
-      }
       return {
         ok: true,
         terminalId: params.terminalId,
@@ -1050,7 +1070,11 @@ export class TerminalManager {
         offset: pcTerm.lastReadCursor,
         hasMore: false,
         totalCommands: pcTerm.info.commandCount,
-        commands: this.serializeCommands(pcTerm.commands, { includeRaw: params.includeRaw }),
+        // Avoid dumping entire command history (70KB+) on incremental `from_offset` streaming reads
+        commands:
+          params.fromOffset !== undefined
+            ? []
+            : this.serializeCommands(pcTerm.commands.slice(-5), { includeRaw: params.includeRaw }),
       }
     }
 

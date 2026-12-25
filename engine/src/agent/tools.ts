@@ -975,6 +975,108 @@ export const SUBAGENT_COLLAB_TOOLS: CanonicalToolDefinition[] = DELEGATION_TOOLS
   ["subagent_list", "subagent_read_chat", "subagent_send_message", "subagent_read_messages"].includes(t.name)
 )
 
+/**
+ * Cross-session collaboration tools: allow an agent to inspect other chats, converse with them,
+ * send prompts/questions into them, and create new chat sessions — strictly WITHOUT any delete capability.
+ */
+export const CROSS_SESSION_TOOLS: CanonicalToolDefinition[] = [
+  {
+    name: "sessions_list",
+    description:
+      "List other chat sessions visible to the user (with id, title, project, status, model, runtime, and latest message preview). Cannot delete sessions.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Optional case-insensitive filter by session title or ID" },
+        project_id: {
+          type: "string",
+          description: "Optional project ID filter, or 'current' for this session's project",
+        },
+        status: {
+          type: "string",
+          enum: ["all", "idle", "running", "error", "awaiting_user_input", "awaiting_pc_approval"],
+          description: "Optional status filter (default 'all')",
+        },
+        limit: { type: "number", description: "Max sessions to return (default 25, max 80)" },
+      },
+    },
+  },
+  {
+    name: "sessions_read",
+    description:
+      "Read messages and metadata of another chat session by session ID or title. Use to inspect context, progress, or replies from another chat.",
+    parameters: {
+      type: "object",
+      properties: {
+        session_id: {
+          type: "string",
+          description: "Target session ID (e.g. 'sess_...') or exact/partial session title",
+        },
+        limit: { type: "number", description: "Max messages to return (default 20, max 60)" },
+        before_seq: { type: "number", description: "Optional pagination: return messages with seq < before_seq" },
+        after_seq: { type: "number", description: "Optional pagination: return messages with seq > after_seq" },
+        include_tools: {
+          type: "boolean",
+          description: "Include tool call summaries and truncated tool outputs (default false)",
+        },
+      },
+      required: ["session_id"],
+    },
+  },
+  {
+    name: "sessions_create",
+    description:
+      "Create a new chat session (optionally sending an initial_message and waiting for its reply). Cannot delete sessions.",
+    parameters: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Concise title for the new chat session" },
+        project_id: {
+          type: "string",
+          description: "Optional project ID, or 'current' to attach to the current session's project",
+        },
+        model: { type: "string", description: "Optional model ID (defaults to current session/project model)" },
+        runtime: {
+          type: "string",
+          enum: ["vanilla", "claude-code", "codex", "opencode", "gemini-cli"],
+          description: "Optional harness runtime (default 'vanilla')",
+        },
+        system_prompt: { type: "string", description: "Optional custom system prompt for the new session" },
+        initial_message: {
+          type: "string",
+          description: "Optional first message to send immediately and start the new session",
+        },
+        wait_for_reply_sec: {
+          type: "number",
+          description: "If initial_message is set, optionally wait up to N seconds (max 120) for the reply",
+        },
+      },
+      required: ["title"],
+    },
+  },
+  {
+    name: "sessions_send_message",
+    description:
+      "Send a message to another chat session to collaborate, ask questions, or delegate work (enqueues if busy, starts run if idle; optionally waits for reply). Cannot delete sessions or messages.",
+    parameters: {
+      type: "object",
+      properties: {
+        session_id: {
+          type: "string",
+          description: "Target session ID or exact/partial title (must be a different session)",
+        },
+        message: { type: "string", description: "Message text to send to the target session" },
+        model: { type: "string", description: "Optional model override for this message" },
+        wait_for_reply_sec: {
+          type: "number",
+          description: "Optional seconds (0-120) to wait for the target chat to finish replying and return its answer",
+        },
+      },
+      required: ["session_id", "message"],
+    },
+  },
+]
+
 const TOOL_STAGE_LABELS: Record<string, { label: string; detailKey?: string }> = {
   pc_run_command: { label: "Выполняется команда на ПК...", detailKey: "command" },
   sandbox_run_command: { label: "Выполняется команда в песочнице...", detailKey: "command" },
@@ -1029,6 +1131,10 @@ const TOOL_STAGE_LABELS: Record<string, { label: string; detailKey?: string }> =
   subagent_read_messages: { label: "Чтение сообщений субагентов..." },
   agent_delegate: { label: "Запуск субагента...", detailKey: "agent_name" },
   agent_delegate_parallel: { label: "Параллельный запуск субагентов..." },
+  sessions_list: { label: "Список других чатов...", detailKey: "query" },
+  sessions_read: { label: "Чтение другого чата...", detailKey: "session_id" },
+  sessions_create: { label: "Создание нового чата...", detailKey: "title" },
+  sessions_send_message: { label: "Отправка сообщения в чат...", detailKey: "session_id" },
 }
 
 export function describeToolStage(
@@ -1221,6 +1327,22 @@ const LOCAL_COMPACT_SPECS: Record<
   web_fetch: {
     description: "Fetch a public HTTP/HTTPS web page as readable text.",
     keepProps: ["url", "max_chars"],
+  },
+  sessions_list: {
+    description: "List other chat sessions visible to the user.",
+    keepProps: ["query", "project_id", "status", "limit"],
+  },
+  sessions_read: {
+    description: "Read messages from another chat session by ID or title.",
+    keepProps: ["session_id", "limit", "include_tools"],
+  },
+  sessions_create: {
+    description: "Create a new chat session (optionally with initial_message).",
+    keepProps: ["title", "project_id", "model", "initial_message", "wait_for_reply_sec"],
+  },
+  sessions_send_message: {
+    description: "Send a message to another chat session and optionally wait for its reply.",
+    keepProps: ["session_id", "message", "wait_for_reply_sec"],
   },
 }
 

@@ -367,27 +367,77 @@ function parseOpenAIMessages(rawMessages: unknown[]): CanonicalMessage[] {
   return out
 }
 
-function parseOpenAITools(rawTools: unknown): CanonicalToolDefinition[] | undefined {
+interface ParsedNamespaceToolInfo {
+  namespace: string
+  name: string
+  isCustom?: boolean
+}
+
+function parseOpenAITools(
+  rawTools: unknown,
+  outMeta?: {
+    customToolNames?: Set<string>
+    namespaceToolMap?: Map<string, ParsedNamespaceToolInfo>
+    shortNameNamespaceMap?: Map<string, ParsedNamespaceToolInfo | null>
+  }
+): CanonicalToolDefinition[] | undefined {
   if (!Array.isArray(rawTools)) return undefined
   const defs: CanonicalToolDefinition[] = []
-  for (const raw of rawTools as Array<Record<string, unknown>>) {
-    if (!raw || typeof raw !== "object") continue
+  const topLevelNames = new Set<string>()
+
+  const pushSingleTool = (
+    raw: Record<string, unknown>,
+    namespacePrefix?: string
+  ): void => {
+    const qualify = (rawName: string): { canonicalName: string; shortName: string } => {
+      const clean = rawName.trim()
+      if (!namespacePrefix) {
+        topLevelNames.add(clean)
+        return { canonicalName: clean, shortName: clean }
+      }
+      const canonicalName = clean.startsWith(`${namespacePrefix}__`)
+        ? clean
+        : `${namespacePrefix}__${clean}`
+      return { canonicalName, shortName: clean }
+    }
+
+    const recordNamespace = (canonicalName: string, shortName: string, isCustom = false) => {
+      if (!namespacePrefix) return
+      const info: ParsedNamespaceToolInfo = { namespace: namespacePrefix, name: shortName, isCustom }
+      outMeta?.namespaceToolMap?.set(canonicalName, info)
+      if (outMeta?.shortNameNamespaceMap) {
+        if (outMeta.shortNameNamespaceMap.has(shortName)) {
+          // Ambiguous short name across multiple namespaces — disable unqualified fallback
+          outMeta.shortNameNamespaceMap.set(shortName, null)
+        } else {
+          outMeta.shortNameNamespaceMap.set(shortName, info)
+        }
+      }
+    }
+
     if (raw.function && typeof raw.function === "object") {
       const fn = raw.function as Record<string, unknown>
-      const name = String(fn.name || "")
-      if (!name) continue
+      const rawName = String(fn.name || "")
+      if (!rawName.trim()) return
+      const { canonicalName, shortName } = qualify(rawName)
+      recordNamespace(canonicalName, shortName, false)
       defs.push({
-        name,
+        name: canonicalName,
         description: fn.description ? String(fn.description) : undefined,
         parameters: (fn.parameters as Record<string, unknown>) || { type: "object", properties: {} },
       })
-    } else if (raw.type === "function" && typeof raw.name === "string" && raw.name) {
+    } else if (raw.type === "function" && typeof raw.name === "string" && raw.name.trim()) {
+      const { canonicalName, shortName } = qualify(raw.name)
+      recordNamespace(canonicalName, shortName, false)
       defs.push({
-        name: raw.name,
+        name: canonicalName,
         description: raw.description ? String(raw.description) : undefined,
         parameters: (raw.parameters as Record<string, unknown>) || { type: "object", properties: {} },
       })
-    } else if (raw.type === "custom" && typeof raw.name === "string" && raw.name) {
+    } else if (raw.type === "custom" && typeof raw.name === "string" && raw.name.trim()) {
+      const { canonicalName, shortName } = qualify(raw.name)
+      outMeta?.customToolNames?.add(canonicalName)
+      recordNamespace(canonicalName, shortName, true)
       const format = raw.format && typeof raw.format === "object" ? (raw.format as Record<string, unknown>) : undefined
       const rawParams =
         raw.parameters && typeof raw.parameters === "object" && !Array.isArray(raw.parameters)
@@ -409,12 +459,33 @@ function parseOpenAITools(rawTools: unknown): CanonicalToolDefinition[] | undefi
         description = `Custom tool (${String(format.syntax || format.type || "text")}):\n${format.definition.slice(0, 1500)}`
       }
       defs.push({
-        name: raw.name,
+        name: canonicalName,
         description: description || undefined,
         parameters: rawParams,
       })
     }
   }
+
+  for (const raw of rawTools as Array<Record<string, unknown>>) {
+    if (!raw || typeof raw !== "object") continue
+    if (raw.type === "namespace" && typeof raw.name === "string" && raw.name.trim() && Array.isArray(raw.tools)) {
+      const ns = raw.name.trim()
+      for (const sub of raw.tools as Array<Record<string, unknown>>) {
+        if (!sub || typeof sub !== "object") continue
+        pushSingleTool(sub, ns)
+      }
+      continue
+    }
+    pushSingleTool(raw)
+  }
+
+  // Never let short-name fallback shadow an explicit top-level tool name
+  if (outMeta?.shortNameNamespaceMap) {
+    for (const top of topLevelNames) {
+      outMeta.shortNameNamespaceMap.delete(top)
+    }
+  }
+
   return defs.length > 0 ? defs : undefined
 }
 
@@ -484,7 +555,9 @@ function parseResponsesInput(rawInput: unknown): CanonicalMessage[] {
 
     if (itemType === "function_call" || itemType === "custom_tool_call") {
       const callId = String(item.call_id || item.id || generateId("call"))
-      const name = String(item.name || "")
+      const rawName = String(item.name || "").trim()
+      const rawNs = typeof item.namespace === "string" ? item.namespace.trim() : ""
+      const name = rawNs && rawName && !rawName.startsWith(`${rawNs}__`) ? `${rawNs}__${rawName}` : rawName
       let args: string
       if (itemType === "custom_tool_call") {
         if (typeof item.input === "string") {
@@ -1710,11 +1783,37 @@ export function registerGatewayRoutes(
     messages.push(...parseResponsesInput(body.input))
 
     const customToolNames = new Set<string>()
-    if (Array.isArray(body.tools)) {
-      for (const rawTool of body.tools as Array<Record<string, unknown>>) {
-        if (rawTool && typeof rawTool === "object" && rawTool.type === "custom" && typeof rawTool.name === "string" && rawTool.name) {
-          customToolNames.add(rawTool.name)
+    const namespaceToolMap = new Map<string, ParsedNamespaceToolInfo>()
+    const shortNameNamespaceMap = new Map<string, ParsedNamespaceToolInfo | null>()
+    const parsedTools = parseOpenAITools(body.tools, {
+      customToolNames,
+      namespaceToolMap,
+      shortNameNamespaceMap,
+    })
+
+    const resolveResponsesToolTarget = (
+      canonicalName: string
+    ): { name: string; namespace?: string; isCustom: boolean } => {
+      const clean = (canonicalName || "").trim()
+      const exactNs = namespaceToolMap.get(clean)
+      if (exactNs) {
+        return {
+          name: exactNs.name,
+          namespace: exactNs.namespace,
+          isCustom: Boolean(exactNs.isCustom) || customToolNames.has(clean),
         }
+      }
+      const fallbackNs = shortNameNamespaceMap.get(clean)
+      if (fallbackNs) {
+        return {
+          name: fallbackNs.name,
+          namespace: fallbackNs.namespace,
+          isCustom: Boolean(fallbackNs.isCustom),
+        }
+      }
+      return {
+        name: clean || "tool",
+        isCustom: customToolNames.has(clean),
       }
     }
 
@@ -1722,7 +1821,7 @@ export function registerGatewayRoutes(
     const canonical: CanonicalChatRequest = {
       model,
       messages,
-      tools: parseOpenAITools(body.tools),
+      tools: parsedTools,
       toolChoice: parseOpenAIToolChoice(body.tool_choice),
       temperature: typeof body.temperature === "number" ? body.temperature : undefined,
       topP: typeof body.top_p === "number" ? body.top_p : undefined,
@@ -1803,6 +1902,7 @@ export function registerGatewayRoutes(
           id: string
           callId: string
           name: string
+          namespace?: string
           nameResolved: boolean
           arguments: string
           outputIndex: number
@@ -1925,6 +2025,7 @@ export function registerGatewayRoutes(
               type: "custom_tool_call",
               call_id: ti.callId,
               name: ti.name,
+              ...(ti.namespace ? { namespace: ti.namespace } : {}),
               input: finalInput,
               status: "completed",
             }
@@ -1947,6 +2048,7 @@ export function registerGatewayRoutes(
             type: "function_call",
             call_id: ti.callId,
             name: ti.name,
+            ...(ti.namespace ? { namespace: ti.namespace } : {}),
             arguments: finalArgs,
             status: "completed",
           }
@@ -2029,19 +2131,31 @@ export function registerGatewayRoutes(
               const outputIndex = nextOutputIndex++
               const callId = chunk.id || generateId("call")
               const nameResolved = Boolean(chunk.name && chunk.name.trim())
-              const name = nameResolved ? chunk.name!.trim() : "tool"
-              const isCustom = customToolNames.has(name)
-              const id = generateId(isCustom ? "ctc" : "fc")
-              ti = { id, callId, name, nameResolved, arguments: "", outputIndex, closed: false, isCustom }
+              const target = nameResolved
+                ? resolveResponsesToolTarget(chunk.name!.trim())
+                : { name: "tool", namespace: undefined, isCustom: false }
+              const id = generateId(target.isCustom ? "ctc" : "fc")
+              ti = {
+                id,
+                callId,
+                name: target.name,
+                namespace: target.namespace,
+                nameResolved,
+                arguments: "",
+                outputIndex,
+                closed: false,
+                isCustom: target.isCustom,
+              }
               toolItems.set(chunk.index, ti)
               writeEvent("response.output_item.added", {
                 output_index: outputIndex,
-                item: isCustom
+                item: target.isCustom
                   ? {
                       id,
                       type: "custom_tool_call",
                       call_id: callId,
-                      name,
+                      name: target.name,
+                      ...(target.namespace ? { namespace: target.namespace } : {}),
                       input: "",
                       status: "in_progress",
                     }
@@ -2049,16 +2163,19 @@ export function registerGatewayRoutes(
                       id,
                       type: "function_call",
                       call_id: callId,
-                      name,
+                      name: target.name,
+                      ...(target.namespace ? { namespace: target.namespace } : {}),
                       arguments: "",
                       status: "in_progress",
                     },
               })
             } else {
               if (chunk.name && chunk.name.trim() && !ti.nameResolved) {
-                ti.name = chunk.name.trim()
+                const target = resolveResponsesToolTarget(chunk.name.trim())
+                ti.name = target.name
+                ti.namespace = target.namespace
                 ti.nameResolved = true
-                ti.isCustom = customToolNames.has(ti.name)
+                ti.isCustom = target.isCustom
               }
               if (chunk.id && !ti.callId) ti.callId = chunk.id
             }
@@ -2160,12 +2277,14 @@ export function registerGatewayRoutes(
         })
       }
       for (const tc of result.toolCalls) {
-        if (customToolNames.has(tc.name)) {
+        const target = resolveResponsesToolTarget(tc.name)
+        if (target.isCustom) {
           output.push({
             id: generateId("ctc"),
             type: "custom_tool_call",
             call_id: tc.id,
-            name: tc.name,
+            name: target.name,
+            ...(target.namespace ? { namespace: target.namespace } : {}),
             input: extractCustomToolInput(tc.arguments),
             status: "completed",
           })
@@ -2174,7 +2293,8 @@ export function registerGatewayRoutes(
             id: generateId("fc"),
             type: "function_call",
             call_id: tc.id,
-            name: tc.name,
+            name: target.name,
+            ...(target.namespace ? { namespace: target.namespace } : {}),
             arguments: tc.arguments || "{}",
             status: "completed",
           })

@@ -1262,6 +1262,7 @@ export class HarnessManager {
       "SELECT * FROM installed_harnesses WHERE install_status = 'installed'"
     )
     let changed = false
+    const newlyFoundUpdates: Array<{ id: string; name: string; currentVersion: string; latestVersion: string }> = []
     const now = new Date().toISOString()
 
     await Promise.all(
@@ -1288,6 +1289,14 @@ export class HarnessManager {
 
           if (latest !== (row.latest_version || "") || updateAvailable !== Boolean(row.update_available)) {
             changed = true
+            if (updateAvailable && (!row.update_available || latest !== (row.latest_version || ""))) {
+              newlyFoundUpdates.push({
+                id: row.id,
+                name: entry.name || row.id,
+                currentVersion: current,
+                latestVersion: latest,
+              })
+            }
             await this.database.execute(
               `UPDATE installed_harnesses
                SET latest_version = ?, update_available = ?, updated_at = ?
@@ -1302,7 +1311,7 @@ export class HarnessManager {
     )
 
     if (changed) {
-      this.emitUpdated({ action: "updates_checked" })
+      this.emitUpdated({ action: "updates_checked", updatesAvailable: newlyFoundUpdates })
     }
     return this.listHarnesses()
   }
