@@ -509,6 +509,7 @@ export function registerSessionAndBridgeRoutes(
       permissionMode?: "ask_always" | "ask_smart" | "full_access"
       reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
       trigger?: import("../providers/types.js").QueueMessageTrigger | null
+      paused?: boolean
     }
     try {
       return await sessions.editQueuedMessage(req.auth!, id, itemId, body)

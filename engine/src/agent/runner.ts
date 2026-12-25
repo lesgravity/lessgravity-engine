@@ -4669,6 +4669,7 @@ export class AgentSessionRunner {
       permissionMode?: PcPermissionMode
       reasoningEffort?: EffortLevel
       trigger?: QueueMessageTrigger | null
+      paused?: boolean
     }
   ): Promise<{ item: QueuedSessionMessage; queue: QueuedSessionMessage[] }> {
     const session = await this.getSession(sessionId)
@@ -4691,6 +4692,7 @@ export class AgentSessionRunner {
         : patch.trigger === null
           ? null
           : this.normalizeQueueTrigger(patch.trigger)
+    const nextPaused = patch.paused !== undefined ? Boolean(patch.paused) : Boolean(current.paused)
     const updated: QueuedSessionMessage = {
       ...current,
       content: nextContent,
@@ -4698,9 +4700,11 @@ export class AgentSessionRunner {
       permissionMode: patch.permissionMode !== undefined ? patch.permissionMode : current.permissionMode,
       reasoningEffort: patch.reasoningEffort !== undefined ? patch.reasoningEffort : current.reasoningEffort,
       ...(nextTrigger ? { trigger: nextTrigger } : { trigger: undefined }),
+      ...(nextPaused ? { paused: true } : { paused: undefined }),
       updatedAt: new Date().toISOString(),
     }
     if (!nextTrigger) delete updated.trigger
+    if (!nextPaused) delete updated.paused
     const nextQueue = [...queue]
     nextQueue[idx] = updated
     const saved = await this.saveQueuedMessages(sessionId, nextQueue)
@@ -4772,9 +4776,16 @@ export class AgentSessionRunner {
     if (queue.length === 0) {
       throw new Error("Очередь сообщений пуста")
     }
-    const targetIdx = opts?.itemId ? queue.findIndex((q) => q.id === opts.itemId) : 0
-    if (targetIdx < 0) throw new Error("Queued message not found")
+    const targetIdx = opts?.itemId
+      ? queue.findIndex((q) => q.id === opts.itemId)
+      : queue.findIndex((q) => !q.paused && !q.trigger)
+    if (targetIdx < 0) {
+      throw new Error(opts?.itemId ? "Queued message not found" : "Нет активных сообщений в очереди для запуска")
+    }
     const target = queue[targetIdx]
+    if (target.paused) {
+      throw new Error("Сообщение сейчас на паузе / редактируется")
+    }
 
     let nextQueue: QueuedSessionMessage[]
     if (target.trigger?.kind === "cron" && target.trigger.cronExpr && !opts?.consume) {
@@ -7970,8 +7981,8 @@ export class AgentSessionRunner {
       } else if (finishedNaturally) {
         await this.patchSessionMetadata(sessionId, { interrupted: null })
         const pendingQueue = await this.getQueuedMessages(sessionId)
-        // ONLY auto-drain plain (non-triggered) queued messages; event/schedule triggers stay armed until their trigger fires.
-        const plainIdx = pendingQueue.findIndex((q) => !q.trigger)
+        // ONLY auto-drain plain (non-triggered) & non-paused (not being edited) queued messages.
+        const plainIdx = pendingQueue.findIndex((q) => !q.trigger && !q.paused)
         if (plainIdx >= 0) {
           nextQueuedItem = pendingQueue[plainIdx]
           const remaining = pendingQueue.filter((_, i) => i !== plainIdx)
@@ -12175,9 +12186,25 @@ export class AgentSessionRunner {
     let importedMessages = 0
 
     if (Array.isArray(opts.importedFiles) && opts.importedFiles.length > 0) {
+      const blockedImportRootDirs = new Set([
+        ".zcode",
+        ".claude",
+        ".codex",
+        ".cursor",
+        ".antigravity",
+        ".gemini",
+        ".opencode",
+        ".video_agent",
+        ".idea",
+        ".vscode",
+        ".lg_tmp",
+        "__macosx",
+      ])
       for (const f of opts.importedFiles) {
         const cleanRel = this.normalizeSafeRelativeImportPath(f?.path || "")
         if (!cleanRel || typeof f.data !== "string") continue
+        const firstSeg = cleanRel.split("/")[0]?.toLowerCase() || ""
+        if (blockedImportRootDirs.has(firstSeg)) continue
         try {
           const buf =
             f.encoding === "utf8" ? Buffer.from(f.data, "utf8") : Buffer.from(f.data, "base64")

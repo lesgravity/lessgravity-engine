@@ -350,6 +350,92 @@ describe("v2.55: Notification Prefs, Codex Namespace MCP Tools, Search Limit Cla
       assert.equal(respStream.statusCode, 200)
       assert.ok(respStream.body.includes(`"namespace":"mcp__lessgravity"`))
       assert.ok(respStream.body.includes(`"name":"pc_read_file"`))
+
+      // --- E. Queue item paused/editing guard + import filter for hidden AI-app dirs (.zcode/plans) ---
+      const qSessRes = await bundle.app.inject({
+        method: "POST",
+        url: "/api/sessions",
+        headers,
+        payload: { title: "Queue Pause Guard", model: "auto" },
+      })
+      assert.equal(qSessRes.statusCode, 200)
+      const qSess = (qSessRes.json() as { session: { id: string } }).session
+      const qEnq = await bundle.app.inject({
+        method: "POST",
+        url: `/api/sessions/${qSess.id}/messages`,
+        headers,
+        payload: { content: "Draft follow-up", queue: true },
+      })
+      assert.equal(qEnq.statusCode, 200)
+      const qItem = (qEnq.json() as { queuedMessage: { id: string } }).queuedMessage
+      assert.ok(qItem?.id)
+
+      // Hold item out of queue while editing
+      const qPauseRes = await bundle.app.inject({
+        method: "PATCH",
+        url: `/api/sessions/${qSess.id}/queue/${qItem.id}`,
+        headers,
+        payload: { paused: true },
+      })
+      assert.equal(qPauseRes.statusCode, 200)
+      assert.equal((qPauseRes.json() as { item: { paused?: boolean } }).item.paused, true)
+
+      // Attempting run-next while paused MUST be rejected cleanly (409)
+      const qRunBlocked = await bundle.app.inject({
+        method: "POST",
+        url: `/api/sessions/${qSess.id}/queue/run-next`,
+        headers,
+        payload: { itemId: qItem.id },
+      })
+      assert.equal(qRunBlocked.statusCode, 409)
+
+      // Saving edited content with paused=false restores it to active queue
+      const qSaveRes = await bundle.app.inject({
+        method: "PATCH",
+        url: `/api/sessions/${qSess.id}/queue/${qItem.id}`,
+        headers,
+        payload: { content: "Finished follow-up", paused: false },
+      })
+      assert.equal(qSaveRes.statusCode, 200)
+      const savedItem = (qSaveRes.json() as { item: { content: string; paused?: boolean } }).item
+      assert.equal(savedItem.content, "Finished follow-up")
+      assert.equal(savedItem.paused, undefined)
+
+      // Import filter must drop hidden AI-app dirs (.zcode/plans/plan-other.md) while keeping real files
+      const impRes = await bundle.app.inject({
+        method: "POST",
+        url: "/api/import/sessions",
+        headers,
+        payload: {
+          items: [
+            {
+              externalKey: "zcode:sess_import_filter_test",
+              sourceApp: "ZCode",
+              title: "Import Filter Check",
+              importedFiles: [
+                { path: ".zcode/plans/plan-sess_other.md", encoding: "utf8", data: "RoboPostBot secret" },
+                { path: ".video_agent/tmp.txt", encoding: "utf8", data: "junk" },
+                { path: "notes.md", encoding: "utf8", data: "real project note" },
+              ],
+              messages: [{ role: "user", content: "Check notes.md" }],
+            },
+          ],
+        },
+      })
+      assert.equal(impRes.statusCode, 200)
+      const impBody = impRes.json() as { sessionIds: string[]; importedFiles: number }
+      const impId = impBody.sessionIds?.[0]
+      assert.ok(impId)
+      assert.equal(impBody.importedFiles, 1)
+      const impFilesRes = await bundle.app.inject({
+        method: "GET",
+        url: `/api/sessions/${impId}/files`,
+        headers,
+      })
+      assert.equal(impFilesRes.statusCode, 200)
+      const impPaths = (impFilesRes.json() as { files: Array<{ path: string }> }).files.map((f) => f.path)
+      assert.ok(impPaths.includes("notes.md"))
+      assert.ok(!impPaths.some((p) => p.includes(".zcode") || p.includes(".video_agent")))
     } finally {
       await bundle.close()
     }

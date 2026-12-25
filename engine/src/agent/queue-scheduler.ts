@@ -251,7 +251,7 @@ export class QueueTriggerScheduler {
     const nowMs = Date.now()
     for (const item of queue) {
       const trig = item.trigger
-      if (!trig || trig.paused) continue
+      if (!trig || trig.paused || item.paused) continue
       const key = `${sessionId}:${item.id}`
       if (this.firingKeys.has(key)) continue
 

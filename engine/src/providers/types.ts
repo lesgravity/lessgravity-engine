@@ -172,6 +172,8 @@ export interface QueuedSessionMessage {
   permissionMode?: "ask_always" | "ask_smart" | "full_access"
   reasoningEffort?: EffortLevel
   trigger?: QueueMessageTrigger | null
+  /** Held out of active queue dispatch (e.g. while user is editing this message). */
+  paused?: boolean
   createdAt: string
   updatedAt?: string
 }

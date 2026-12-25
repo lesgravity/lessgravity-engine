@@ -666,7 +666,7 @@ export class TerminalManager {
       pcTerm.info.updatedAt = startedAt
       this.emitUpdate(params.userId, params.sessionId, "running", { ...pcTerm.info })
 
-      const rpc = await this.pcBridge.requestAndExecutePcTool({
+      let rpc = await this.pcBridge.requestAndExecutePcTool({
         userId: params.userId,
         actorUserId: params.actorUserId ?? pcTerm.actorUserId,
         isAdmin: params.isAdmin ?? pcTerm.isAdmin,
@@ -686,6 +686,53 @@ export class TerminalManager {
         timeoutMs: Math.max(60_000, waitMs + 15_000),
       })
 
+      // Self-heal stale remote PC terminal (e.g. Desktop app restarted while session kept running):
+      // transparently reopen the remote PTY in the same cwd and retry once; if reopen fails, mark closed!
+      if (!rpc.ok && /not found or closed/i.test(rpc.error || "")) {
+        const reopen = await this.pcBridge.requestAndExecutePcTool({
+          userId: params.userId,
+          actorUserId: params.actorUserId ?? pcTerm.actorUserId,
+          isAdmin: params.isAdmin ?? pcTerm.isAdmin,
+          targetClientId: pcTerm.pcClientId,
+          sessionId: params.sessionId,
+          runId: params.runId || "terminal",
+          toolCallId: generateId("pcreopen"),
+          toolName: "pc_terminal_open",
+          args: { terminalId: pcTerm.remoteTerminalId, cwd: pcTerm.info.cwd || "" },
+          reason: `Reopen PC terminal '${pcTerm.info.name}' after Desktop reconnect`,
+          permissionMode: "full_access",
+          signal: params.signal,
+        })
+        if (reopen.ok) {
+          const reopenData = (reopen.data || {}) as { terminalId?: string; cwd?: string }
+          if (reopenData.terminalId) pcTerm.remoteTerminalId = reopenData.terminalId
+          if (reopenData.cwd) pcTerm.info.cwd = reopenData.cwd
+          pcTerm.lastReadCursor = 0
+          rpc = await this.pcBridge.requestAndExecutePcTool({
+            userId: params.userId,
+            actorUserId: params.actorUserId ?? pcTerm.actorUserId,
+            isAdmin: params.isAdmin ?? pcTerm.isAdmin,
+            targetClientId: pcTerm.pcClientId,
+            sessionId: params.sessionId,
+            runId: params.runId || "terminal",
+            toolCallId: params.toolCallId || generateId("pcexec"),
+            toolName: "pc_terminal_exec",
+            args: {
+              terminalId: pcTerm.remoteTerminalId,
+              command: params.command,
+              waitMs,
+            },
+            reason: params.reason || `Run '${params.command.slice(0, 100)}' in PC terminal '${pcTerm.info.name}'`,
+            permissionMode: params.permissionMode || "ask_always",
+            signal: params.signal,
+            timeoutMs: Math.max(60_000, waitMs + 15_000),
+          })
+        } else {
+          pcTerm.info.status = "closed"
+          this.pcTerminals.delete(params.terminalId)
+        }
+      }
+
       if (!rpc.ok) {
         const finishedAt = new Date().toISOString()
         const errText = rpc.error || "PC terminal command failed"
@@ -694,8 +741,12 @@ export class TerminalManager {
         cmdEntry.status = "error"
         cmdEntry.output = errText
         cmdEntry.rawOutput = errText
-        pcTerm.info.status = "idle"
-        this.emitUpdate(params.userId, params.sessionId, "idle", { ...pcTerm.info })
+        const isDead = /not found or closed/i.test(errText)
+        pcTerm.info.status = isDead ? "closed" : "idle"
+        if (isDead) {
+          this.pcTerminals.delete(params.terminalId)
+        }
+        this.emitUpdate(params.userId, params.sessionId, pcTerm.info.status, { ...pcTerm.info })
         return {
           ok: false,
           terminalId: params.terminalId,
