@@ -1411,7 +1411,7 @@ export class AccountManager {
 
   async pinStickyProxy(
     accountId: string,
-    proxy: { id: string; name: string; country?: string } | null | undefined,
+    proxy: { id: string; name: string; country?: string; latencyMs?: number | null } | null | undefined,
     options?: { provenByModel?: boolean; startedAtMs?: number }
   ): Promise<void> {
     if (!proxy?.id) return
@@ -1478,12 +1478,14 @@ export class AccountManager {
             enabled: number
             country: string | null
             health_status: string
+            latency_ms: number | null
             cooldown_until: string | null
             verified_domains_json: string | null
-          }>("SELECT enabled, country, health_status, cooldown_until, verified_domains_json FROM proxies WHERE id = ?", [
+          }>("SELECT enabled, country, health_status, latency_ms, cooldown_until, verified_domains_json FROM proxies WHERE id = ?", [
             acc.quota.stickyProxyId,
           ])
           const pinnedCountry = (row?.country || "").trim().toUpperCase()
+          const incomingCountryCheck = (proxy.country || "").trim().toUpperCase()
           const restrictedOrigin = Boolean(isWesternGeoAcc && pinnedCountry && restrictedCountries.has(pinnedCountry))
           let domainTransportFailed = false
           if (row?.verified_domains_json) {
@@ -1519,7 +1521,17 @@ export class AccountManager {
             !restrictedOrigin &&
             !domainTransportFailed &&
             !(row.cooldown_until && Date.parse(row.cooldown_until) > Date.now())
-          if (pinnedAlive) {
+          // Allow seamless re-pinning to a faster (lower-ping) healthy proxy STRICTLY within the SAME country!
+          const pinnedLatency = row?.latency_ms != null ? Number(row.latency_ms) : null
+          const incomingLatency =
+            typeof proxy.latencyMs === "number" && Number.isFinite(proxy.latencyMs) && proxy.latencyMs > 0
+              ? proxy.latencyMs
+              : null
+          const sameCountryFaster =
+            Boolean(pinnedCountry && incomingCountryCheck && pinnedCountry === incomingCountryCheck) &&
+            incomingLatency !== null &&
+            (pinnedLatency === null || incomingLatency + 25 < pinnedLatency)
+          if (pinnedAlive && !sameCountryFaster) {
             return
           }
           // Even if the newly pinned proxy had a brief hiccup, never bounce back to the exact proxy the user just reset!

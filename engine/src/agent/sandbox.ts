@@ -59,6 +59,8 @@ const SKIP_SCAN_DIRS = new Set([
   "node_modules",
   ".lessgravity-checkpoints",
   ".lg_sandbox_marker",
+  ".lg_followg_state.json",
+  ".lg_git_repos.json",
   ".lg_tmp",
 ])
 const SKIP_SEARCH_DIRS = new Set([
@@ -81,6 +83,8 @@ const CHECKPOINT_SKIP_DIRS = new Set([
   "node_modules",
   ".lessgravity-checkpoints",
   ".lg_sandbox_marker",
+  ".lg_followg_state.json",
+  ".lg_git_repos.json",
   ".lg_tmp",
   ".venv",
   "venv",

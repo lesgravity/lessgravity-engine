@@ -300,7 +300,7 @@ export function registerSessionAndBridgeRoutes(
       pendingApprovals,
       pendingQuestion: sessions.getPendingQuestion(id),
       queue: await sessions.getQueuedMessages(id),
-      terminals: sessions.terminals.listForSession(id),
+      terminals: sessions.terminals.listForSession(id, session.projectId),
       subagents: sessions.listSessionSubagents(session),
       pcOnline: pcBridge.isPcOnlineForUser(session.userId, {
         userId: req.auth!.userId,
@@ -913,12 +913,12 @@ export function registerSessionAndBridgeRoutes(
     }
   )
 
-  // --- Session Persistent Terminals (sandbox jailed OR PC Bridge) ---
+  // --- Session Persistent Terminals (sandbox jailed OR PC Bridge — shared across project sessions!) ---
   app.get("/api/sessions/:id/terminals", { preHandler: authService.requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string }
     const session = await requireOwnedSession(req, reply, id)
     if (!session) return
-    return { terminals: sessions.terminals.listForSession(id) }
+    return { terminals: sessions.terminals.listForSession(id, session.projectId) }
   })
 
   app.post("/api/sessions/:id/terminals", { preHandler: authService.requireAuth }, async (req, reply) => {
@@ -946,6 +946,7 @@ export function registerSessionAndBridgeRoutes(
       })
       const terminal = await sessions.terminals.openTerminal({
         sessionId: id,
+        projectId: session.projectId,
         userId: session.userId,
         actorUserId: req.auth!.userId,
         isAdmin: req.auth!.role === "admin",
@@ -975,6 +976,7 @@ export function registerSessionAndBridgeRoutes(
     try {
       return await sessions.terminals.execInTerminal({
         sessionId: id,
+        projectId: session.projectId,
         userId: session.userId,
         actorUserId: req.auth!.userId,
         isAdmin: req.auth!.role === "admin",
@@ -1012,6 +1014,7 @@ export function registerSessionAndBridgeRoutes(
       }
       return await sessions.terminals.readTerminal({
         sessionId: id,
+        projectId: session.projectId,
         userId: session.userId,
         actorUserId: req.auth!.userId,
         isAdmin: req.auth!.role === "admin",
@@ -1039,6 +1042,7 @@ export function registerSessionAndBridgeRoutes(
     try {
       return await sessions.terminals.writeTerminal({
         sessionId: id,
+        projectId: session.projectId,
         userId: session.userId,
         actorUserId: req.auth!.userId,
         isAdmin: req.auth!.role === "admin",
@@ -1058,6 +1062,7 @@ export function registerSessionAndBridgeRoutes(
     if (!session) return
     return await sessions.terminals.closeTerminal({
       sessionId: id,
+      projectId: session.projectId,
       userId: session.userId,
       actorUserId: req.auth!.userId,
       isAdmin: req.auth!.role === "admin",

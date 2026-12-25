@@ -1916,7 +1916,17 @@ export class ProxyManager {
       }
     }
 
-    if (options?.preferredProxyMode === "auto" && options.stickyProxyId && !excluded.has(options.stickyProxyId)) {
+    // Note: in `auto` mode, do NOT blindly short-circuit to `stickyProxyId` before comparing ping
+    // against healthier/lower-latency proxies strictly inside the account's bound `stickyCountry`!
+    // Candidate selection below enforces strict country binding + lowest measured ping with a small
+    // hysteresis bonus for `stickyProxyId` so fast same-country nodes always win without flapping.
+    if (
+      options?.preferredProxyMode === "auto" &&
+      options.stickyProxyId &&
+      !stickyCountry &&
+      !excluded.has(options.stickyProxyId) &&
+      !settings.autoProxyEnabled
+    ) {
       const pinned = await this.getProxyById(options.stickyProxyId)
       const pinnedOwnedOrGlobal =
         !pinned || !options.ownerUserId || pinned.ownerUserId === null || pinned.ownerUserId === options.ownerUserId
@@ -1964,6 +1974,7 @@ export class ProxyManager {
 
     const shouldUsePool =
       options?.preferredProxyMode === "pool" ||
+      (options?.preferredProxyMode === "auto" && Boolean(stickyCountry)) ||
       settings.autoProxyEnabled ||
       matchedRule?.strategy === "auto_canary" ||
       matchedRule?.strategy === "proxy_pool"
@@ -2146,73 +2157,62 @@ export class ProxyManager {
       }
 
       if (candidates.length > 0) {
-        candidates.sort((a, b) => {
-          const score = (p: ProxyRecord) => {
-            let s = 0
-            // 1. Sticky per-account affinity: NEVER change proxy while the pinned proxy is healthy!
-            if (options?.stickyProxyId && p.id === options.stickyProxyId) {
-              s += 100_000
-            }
-            // 1a. Softly avoid a proxy the user just explicitly reset (unless it's the sole option left)
-            if (options?.softAvoidProxyId && p.id === options.softAvoidProxyId) {
-              s -= 50_000
-            }
-            // 1b. Model-proven tie-breaker (60m TTL): strongly prioritize 1-hop direct-clean Google nodes
-            //     (+4500, zero Smart-DNS middlebox!) over 2-hop Smart-DNS nodes (+2000).
-            if (isGoogleAiTarget) {
-              const proven = p.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]
-              const provenFresh =
-                proven?.ok &&
-                proven.checkedAt &&
-                now - Date.parse(proven.checkedAt) < GOOGLE_PROVEN_TTL_MS
-              if (provenFresh) {
-                const isTwoHopSmart = Boolean(proven.blockedReason && proven.blockedReason.startsWith("smart_dns:"))
-                s += isTwoHopSmart ? 2_000 : 4_500
-              }
-            }
-            // 2. Same-country failover: if pinned proxy or locked pool died, prefer same country
-            const pCountry = (p.country || detectCountryFromName(p.name)).toUpperCase()
-            if (stickyCountry && pCountry && pCountry === stickyCountry) {
-              s += 5_000
-            } else if (lockedPoolCountries.size > 0 && pCountry && lockedPoolCountries.has(pCountry)) {
-              s += 3_500
-            }
-            // 3. Per-service IP isolation is already hard-enforced above via `poolIpGuard.isBlocked(p)`.
-            // 3b. Heavily penalize auto-routers / undeclared-country nodes when avoidAutoRouterProxies is active
-            if (avoidAutoRouters) {
-              if (isAutoRouterProxy(p)) {
-                s -= 15_000
-              } else if (!pCountry) {
-                s -= 2_000
-              }
-            }
-            // 4. Deprioritize geo-blocked origin countries (RU/BY/CN/HK/IR) for Western AI APIs
-            if (geoRestrictedTarget && pCountry && RESTRICTED_ORIGIN_COUNTRIES.has(pCountry)) {
-              s -= 8_000
-            }
-            // 5. Prefer service-tagged nodes on initial selection (e.g. "Poland | Gemini" for googleapis.com)
-            const lowerName = p.name.toLowerCase()
-            if (hostname.includes("googleapis.com") && lowerName.includes("gemini")) s += 1_200
-            if (hostname.includes("anthropic.com") && lowerName.includes("claude")) s += 450
-            if ((hostname.includes("openai.com") || hostname.includes("chatgpt.com")) && (lowerName.includes("openai") || lowerName.includes("chatgpt"))) s += 450
+        // Strict lowest-ping-first ranking within the account's bound country:
+        // 1) Tier: eligible same-country healthy node > unchecked > degraded > blocked
+        //    (avoiding auto-routers, geo-restricted origins, and recently-reset nodes).
+        // 2) Within the same tier: LOWEST measured ping (`latencyMs`) wins decisively!
+        //    Unmeasured nodes (`latencyMs == null`) get 9999ms so measured low-ping servers
+        //    always beat unmeasured ones. Sticky proxy gets only a tiny 25ms hysteresis tie-breaker
+        //    so a faster same-country server always wins while avoiding jitter flapping.
+        const candidateRank = (p: ProxyRecord): { tier: number; effLatencyMs: number } => {
+          const pCountry = (p.country || detectCountryFromName(p.name)).toUpperCase()
+          let tier = 0
+          // Strictly keep bound-country matches in the top tier
+          if (stickyCountry && pCountry !== stickyCountry) tier += 50
+          else if (lockedPoolCountries.size > 0 && (!pCountry || !lockedPoolCountries.has(pCountry))) tier += 30
+          if (options?.softAvoidProxyId && p.id === options.softAvoidProxyId) tier += 40
+          if (avoidAutoRouters && isAutoRouterProxy(p)) tier += 35
+          if (geoRestrictedTarget && pCountry && RESTRICTED_ORIGIN_COUNTRIES.has(pCountry)) tier += 30
+          if (p.healthStatus === "healthy") tier += 0
+          else if (p.healthStatus === "unchecked") tier += 5
+          else if (p.healthStatus === "degraded") tier += 15
+          else if (p.healthStatus === "blocked") tier += 45
 
-            const dc = p.verifiedDomains[hostname]
-            if (dc?.ok) s += 1_500
-            if (isGoogleAiTarget) {
-              const gGeo = p.verifiedDomains[GOOGLE_GEO_CACHE_KEY]
-              if (gGeo?.ok) s += 1_500
-              else if (gGeo && !gGeo.ok && gGeo.cooldownUntil && Date.parse(gGeo.cooldownUntil) > now) s -= 500
+          const hasMeasuredPing = typeof p.latencyMs === "number" && Number.isFinite(p.latencyMs) && p.latencyMs > 0
+          let effLatencyMs = hasMeasuredPing ? Math.round(p.latencyMs!) : 9_999
+          // Penalize recent transport failures
+          effLatencyMs += p.failCount * 150
+          if (isGoogleAiTarget) {
+            const gGeo = p.verifiedDomains[GOOGLE_GEO_CACHE_KEY]
+            if (gGeo && !gGeo.ok && gGeo.cooldownUntil && Date.parse(gGeo.cooldownUntil) > now) {
+              effLatencyMs += 600
             }
-            if (p.healthStatus === "healthy") s += 400
-            if (p.healthStatus === "unchecked") s += 150
-            if (p.healthStatus === "degraded") s -= 400
-            if (p.healthStatus === "blocked") s -= 1_500
-            s -= p.failCount * 60
-            // Latency-first preference: a 120ms node decisively beats an 850ms node within the same tier
-            s -= Math.min(1_200, Math.round(p.latencyMs ?? 250))
-            return s
+            const proven = p.verifiedDomains[GOOGLE_PROVEN_CACHE_KEY]
+            const provenFresh =
+              proven?.ok &&
+              proven.checkedAt &&
+              now - Date.parse(proven.checkedAt) < GOOGLE_PROVEN_TTL_MS
+            if (provenFresh) {
+              const isTwoHopSmart = Boolean(proven.blockedReason && proven.blockedReason.startsWith("smart_dns:"))
+              // Modest tie-breaker favoring proven 1-hop clean Google nodes without overriding a big ping advantage
+              effLatencyMs -= isTwoHopSmart ? 10 : 35
+            }
           }
-          return score(b) - score(a)
+          // Tiny 25ms hysteresis for already-pinned proxy in the same country so identical pings don't flap
+          if (options?.stickyProxyId && p.id === options.stickyProxyId) {
+            effLatencyMs -= 25
+          }
+          if (avoidAutoRouters && !pCountry) {
+            effLatencyMs += 400
+          }
+          return { tier, effLatencyMs }
+        }
+
+        candidates.sort((a, b) => {
+          const ra = candidateRank(a)
+          const rb = candidateRank(b)
+          if (ra.tier !== rb.tier) return ra.tier - rb.tier
+          return ra.effLatencyMs - rb.effLatencyMs
         })
 
         const chosen = candidates[0]
@@ -2293,6 +2293,8 @@ export class ProxyManager {
       blocked?: boolean
       domainOnly?: boolean
       domainCooldownSec?: number
+      /** When true (model generation requests), never overwrite the proxy's real network ping with LLM TTFT. */
+      preserveNetworkPing?: boolean
     }
   ): Promise<void> {
     const proxy = await this.getProxyById(proxyId)
@@ -2382,6 +2384,12 @@ export class ProxyManager {
               ? "degraded"
               : proxy.healthStatus
 
+    // Keep the proxy's true network ping intact: never let multi-second LLM TTFT overwrite a measured ping!
+    const nextProxyLatencyMs =
+      outcome.preserveNetworkPing && proxy.latencyMs !== null && proxy.latencyMs > 0
+        ? proxy.latencyMs
+        : outcome.latencyMs || proxy.latencyMs
+
     await this.database.execute(
       `UPDATE proxies SET
         health_status = ?, latency_ms = ?, verified_domains_json = ?,
@@ -2389,7 +2397,7 @@ export class ProxyManager {
        WHERE id = ?`,
       [
         healthStatus,
-        outcome.latencyMs || proxy.latencyMs,
+        nextProxyLatencyMs,
         JSON.stringify(verified),
         failCount,
         cooldownUntil,
@@ -2427,6 +2435,7 @@ export class ProxyManager {
     opts?: {
       carrierSni?: string
       smartDnsBypass?: boolean | "proxy_smart" | "proxy_carrier" | "direct_smart" | "direct_carrier"
+      preserveNetworkPing?: boolean
     }
   ): Promise<void> {
     const proxy = await this.getProxyById(proxyId)
@@ -2461,12 +2470,16 @@ export class ProxyManager {
       verified[GOOGLE_CLOUDCODE_ALT_HOST] = entry
     }
     const prevHealth = proxy.healthStatus
+    const nextLatencyMs =
+      opts?.preserveNetworkPing !== false && proxy.latencyMs !== null && proxy.latencyMs > 0
+        ? proxy.latencyMs
+        : latencyMs || proxy.latencyMs
     await this.database.execute(
       `UPDATE proxies SET
         health_status = 'healthy', latency_ms = ?, verified_domains_json = ?,
         fail_count = 0, cooldown_until = NULL, last_checked_at = ?, last_error = '', updated_at = ?
        WHERE id = ?`,
-      [latencyMs || proxy.latencyMs, JSON.stringify(verified), nowIso, nowIso, proxyId]
+      [nextLatencyMs, JSON.stringify(verified), nowIso, nowIso, proxyId]
     )
     this.invalidateProxyCache()
     if (prevHealth !== "healthy") {
@@ -4760,7 +4773,11 @@ export class ProxyManager {
 
       const attemptOpts: RoutedFetchOptions =
         attempt > 0 && route.proxy && route.proxy.healthStatus !== "healthy"
-          ? { ...options, timeoutMs: Math.min(options.timeoutMs ?? 60_000, 6_000) }
+          ? {
+              ...options,
+              connectTimeoutMs: Math.min(options.connectTimeoutMs ?? 5_000, 5_000),
+              timeoutMs: Math.min(options.timeoutMs ?? 60_000, isGenerationCall ? 35_000 : 8_000),
+            }
           : options
 
       // Fast-path: apply learned OR proactive Attempt #1 Smart-DNS/carrier-SNI route so Google Cloud Code
@@ -5384,8 +5401,8 @@ export class ProxyManager {
                 this.evictH2Entry(poolKey)
                 if (route.proxy) this.cutProxyTunnels(route.proxy)
                 benchSmartDnsOnStall()
-                reject(new RoutedTransportError("HTTP/2 tunnel stalled (no PING ACK within 2500ms)", route))
-              }, 2_500)
+                reject(new RoutedTransportError("HTTP/2 tunnel stalled (no PING ACK within 6000ms)", route))
+              }, 6_000)
               try {
                 session.ping((pingErr) => {
                   if (pingAckTimer) {
@@ -5437,7 +5454,7 @@ export class ProxyManager {
             }, delayMs)
           }
           if (timeoutMs > 8_000) {
-            scheduleH2LivenessPing(reused && idleBeforeReqMs > 10_000 ? 1_500 : 10_000)
+            scheduleH2LivenessPing(reused && idleBeforeReqMs > 15_000 ? 2_500 : 12_000)
           }
 
           // Upload-flush deadline: on healthy tunnels 378KB flushes in 200-650ms. If a choked proxy or
@@ -5586,8 +5603,8 @@ export class ProxyManager {
                 idlePingTimer = setTimeout(() => {
                   if (stopped || session.destroyed || session.closed) return
                   idlePingAckTimer = setTimeout(() => {
-                    triggerStall("HTTP/2 stream tunnel dead (no PING ACK within 4000ms)", true)
-                  }, 4_000)
+                    triggerStall("HTTP/2 stream tunnel dead (no PING ACK within 7000ms)", true)
+                  }, 7_000)
                   try {
                     session.ping((pingErr) => {
                       if (idlePingAckTimer) {
@@ -5750,6 +5767,7 @@ export class ProxyManager {
                 ok: true,
                 statusCode: status,
                 latencyMs,
+                preserveNetworkPing: isModelGenerationUrl(parsedUrl.href),
               }).catch(() => {})
             }
             resolvePromise({ response, route, latencyMs })
@@ -6147,6 +6165,7 @@ export class ProxyManager {
             ok: true,
             statusCode: status,
             latencyMs,
+            preserveNetworkPing: isModelGenerationUrl(parsedUrl.href),
           }).catch(() => {})
         }
         resolvePromise({ response, route, latencyMs })
@@ -6183,6 +6202,11 @@ export class ProxyManager {
 
       req.on("socket", (sock) => {
         attachedSocket = sock
+        try {
+          sock.setNoDelay(true)
+        } catch {
+          // ignore
+        }
         try {
           sock.setNoDelay?.(true)
         } catch {

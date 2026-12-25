@@ -1428,6 +1428,58 @@ export class PcBridgeHub {
   }
 
   /**
+   * Executes a session Git RPC (`pc_git_discover` / `pc_git_exec`) directly on the user's connected PC
+   * so the Git inspector and session repo discovery work seamlessly with local multi-repo projects.
+   */
+  async executeSessionGitRpc(
+    userId: string,
+    toolName: "pc_git_discover" | "pc_git_exec",
+    args: Record<string, unknown>,
+    opts?: { actorUserId?: string; isAdmin?: boolean; sessionId?: string; timeoutMs?: number }
+  ): Promise<{ ok: boolean; data?: unknown; error?: string }> {
+    if (!this.database.getSettings().allowPcBridge) {
+      return { ok: false, error: "PC Bridge disabled" }
+    }
+    const client = this.getActiveClientForUser(userId, {
+      userId: opts?.actorUserId,
+      isAdmin: opts?.isAdmin,
+    })
+    if (!client) return { ok: false, error: "PC offline" }
+    const requestId = generateId("pcrpc")
+    const timeoutMs = Math.max(3_000, Math.min(120_000, Number(opts?.timeoutMs || 25_000)))
+    return await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.rpcWaiters.delete(requestId)
+        resolve({ ok: false, error: "PC Git RPC timed out" })
+      }, timeoutMs)
+      this.rpcWaiters.set(requestId, {
+        resolve: (res) => {
+          clearTimeout(timer)
+          resolve({ ok: res.ok, data: res.data, error: res.error })
+        },
+        timer,
+        sessionId: opts?.sessionId || "system",
+        socket: client.socket,
+      })
+      try {
+        client.socket.send(
+          JSON.stringify({
+            type: "execute_tool",
+            requestId,
+            approvalId: "git",
+            toolName,
+            args,
+          })
+        )
+      } catch (err) {
+        clearTimeout(timer)
+        this.rpcWaiters.delete(requestId)
+        resolve({ ok: false, error: err instanceof Error ? err.message : String(err) })
+      }
+    })
+  }
+
+  /**
    * Executes an internal AppData temp maintenance tool (`session_temp_prune_orphans` /
    * `session_temp_delete`) directly on the user's connected PC without writing a
    * `pc_approval_requests` row (avoids foreign-key errors when no live sessionId exists).

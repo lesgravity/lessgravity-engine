@@ -370,6 +370,7 @@ export class AgentSessionRunner {
   } | null = null
   /** Optional encrypted Git PAT broker wired at server boot. */
   private gitAuth: GitAuthService | null = null
+  private sessionGit: import("./session-git.js").SessionGitManager | null = null
   private queueScheduler: QueueTriggerScheduler | null = null
   /** Short TTL cache of whether a candidate project root directory actually exists on a specific PC Bridge client. */
   private readonly pcRootExistsCache = new Map<string, { exists: boolean; expiresAt: number }>()
@@ -388,6 +389,7 @@ export class AgentSessionRunner {
       toolName === "sandbox_search_files" ||
       toolName === "sandbox_grep" ||
       toolName === "sandbox_glob" ||
+      toolName === "session_git_repos" ||
       toolName === "sandbox_git_status" ||
       toolName === "sandbox_git_diff" ||
       toolName === "sandbox_git_log" ||
@@ -508,6 +510,10 @@ export class AgentSessionRunner {
 
   setGitAuth(gitAuth: GitAuthService): void {
     this.gitAuth = gitAuth
+  }
+
+  setSessionGit(sessionGit: import("./session-git.js").SessionGitManager): void {
+    this.sessionGit = sessionGit
   }
 
   setQueueScheduler(scheduler: QueueTriggerScheduler): void {
@@ -694,6 +700,7 @@ export class AgentSessionRunner {
 
   async deleteProject(id: string): Promise<boolean> {
     const existing = await this.getProject(id)
+    await this.terminals.closeAllForProject(id, existing?.userId).catch(() => {})
     const attached = await this.database.query<{ id: string; sandbox_path: string }>(
       "SELECT id, sandbox_path FROM sessions WHERE project_id = ?",
       [id]
@@ -1210,7 +1217,19 @@ export class AgentSessionRunner {
   async deleteSession(id: string): Promise<boolean> {
     const existing = await this.getSession(id)
     await this.stopRun(id)
-    await this.terminals.closeAllForSession(id)
+    // For project sessions, terminals are shared across the entire project sandbox —
+    // only close project terminals when deleting the LAST remaining session in that project!
+    if (!existing?.projectId) {
+      await this.terminals.closeAllForSession(id, existing?.userId)
+    } else {
+      const siblings = await this.database.query<{ cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM sessions WHERE project_id = ? AND id != ?",
+        [existing.projectId, id]
+      )
+      if (Number(siblings[0]?.cnt || 0) === 0) {
+        await this.terminals.closeAllForProject(existing.projectId, existing.userId)
+      }
+    }
     this.subagentHub.clearSession(id)
     this.sandbox.cleanupSessionTemp(id, existing?.projectId)
     if (!existing?.projectId) {
@@ -1643,12 +1662,44 @@ export class AgentSessionRunner {
     })
   }
 
+  private getSharedFollowgStateFile(session: SessionRecord): string | null {
+    if (!session.projectId || !session.sandboxPath) return null
+    return join(session.sandboxPath, ".lg_followg_state.json")
+  }
+
   private getFollowgState(session: SessionRecord): Record<string, FollowgTrackState> {
+    const sharedFile = this.getSharedFollowgStateFile(session)
+    if (sharedFile && existsSync(sharedFile)) {
+      try {
+        const parsed = JSON.parse(readFileSync(sharedFile, "utf8"))
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return { ...(parsed as Record<string, FollowgTrackState>) }
+        }
+      } catch {
+        // fallback to session metadata
+      }
+    }
     const raw = session.metadata?.followgState
     if (raw && typeof raw === "object" && !Array.isArray(raw)) {
       return { ...(raw as Record<string, FollowgTrackState>) }
     }
     return {}
+  }
+
+  private async saveFollowgState(
+    session: SessionRecord,
+    state: Record<string, FollowgTrackState>
+  ): Promise<void> {
+    const sharedFile = this.getSharedFollowgStateFile(session)
+    if (sharedFile) {
+      try {
+        mkdirSync(session.sandboxPath, { recursive: true })
+        writeFileSync(sharedFile, JSON.stringify(state, null, 2), "utf8")
+      } catch {
+        // non-fatal
+      }
+    }
+    await this.patchSessionMetadata(session.id, { followgState: state })
   }
 
   /**
@@ -2078,15 +2129,19 @@ export class AgentSessionRunner {
       const sb = this.sandbox.statAndReadFile(session.sandboxPath, sandboxPath)
       if (!sb.exists || sb.isDir || sb.tooLarge || typeof sb.content !== "string") return
       if (!pcOnline) {
+        // CRITICAL: keep prior synced `lastHash` & `pcMtimeMs` intact and flag `dirtyInSandbox: true`
+        // so that when PC Bridge reconnects, this offline sandbox edit ALWAYS pushes to PC instead of being overwritten!
+        const prev = state[sandboxPath]
         state[sandboxPath] = {
           sandboxPath,
           pcPath,
-          lastHash: sb.sha256 || "",
+          lastHash: prev?.lastHash || "",
           sandboxMtimeMs: sb.mtimeMs || Date.now(),
-          pcMtimeMs: state[sandboxPath]?.pcMtimeMs || 0,
-          syncedAt: now,
+          pcMtimeMs: prev?.pcMtimeMs || 0,
+          syncedAt: prev?.syncedAt || now,
+          dirtyInSandbox: true,
         }
-        await this.patchSessionMetadata(session.id, { followgState: state })
+        await this.saveFollowgState(session, state)
         return
       }
       // Cross-PC safety: if the target PC does not have this project folder, work inside session sandbox cleanly!
@@ -2114,8 +2169,9 @@ export class AgentSessionRunner {
           sandboxMtimeMs: sb.mtimeMs || Date.now(),
           pcMtimeMs: wrData.mtimeMs || Date.now(),
           syncedAt: now,
+          dirtyInSandbox: false,
         }
-        await this.patchSessionMetadata(session.id, { followgState: state })
+        await this.saveFollowgState(session, state)
       }
       return
     }
@@ -2131,8 +2187,9 @@ export class AgentSessionRunner {
         sandboxMtimeMs: afterSb.mtimeMs || Date.now(),
         pcMtimeMs: Date.now(),
         syncedAt: now,
+        dirtyInSandbox: false,
       }
-      await this.patchSessionMetadata(session.id, { followgState: state })
+      await this.saveFollowgState(session, state)
       return
     }
 
@@ -2156,8 +2213,9 @@ export class AgentSessionRunner {
       sandboxMtimeMs: afterSb.mtimeMs || Date.now(),
       pcMtimeMs: pc.mtimeMs || Date.now(),
       syncedAt: now,
+      dirtyInSandbox: false,
     }
-    await this.patchSessionMetadata(session.id, { followgState: state })
+    await this.saveFollowgState(session, state)
   }
 
   async trackFileInFollowg(
@@ -2469,36 +2527,15 @@ export class AgentSessionRunner {
       await this.writeTempFileMirrored(session, IGNOREG_FILENAME, mergedIgnore, { skipAutoSync: true })
     }
 
-    const totalBytes = scan.files.reduce((sum, f) => sum + (f.size || 0), 0)
-    const isCompactProject = !scan.truncated && scan.files.length <= 60 && totalBytes <= 4 * 1024 * 1024
-
-    const ROOT_MANIFEST_RE =
-      /^(readme(\.[a-z]+)?|agents\.md|claude\.md|package\.json|tsconfig(\.[^/]+)?\.json|pyproject\.toml|requirements\.txt|cargo\.toml|go\.mod|dockerfile|docker-compose(\.[^/]+)?\.ya?ml|makefile|vite\.config\.[jt]s|next\.config\.[cm]?[jt]s)$/i
-
-    const filesToAutoIndex = isCompactProject
-      ? scan.files
-      : scan.files.filter((f) => !f.relPath.includes("/") && ROOT_MANIFEST_RE.test(f.relPath)).slice(0, 15)
-
-    let rawFollowg = await this.readFollowgRaw(session)
-    let addedCount = 0
-    for (const f of filesToAutoIndex) {
-      const sbPath = mapPcPathToSandboxPath(f.pcPath, rootPath)
-      const res = addFileToFollowgText(rawFollowg, sbPath, f.pcPath, rootPath)
-      if (res.added) {
-        rawFollowg = res.content
-        addedCount++
-      }
-    }
-    if (addedCount > 0) {
-      await this.writeTempFileMirrored(session, FOLLOWG_FILENAME, rawFollowg, { skipAutoSync: true })
-    }
-
+    // Clean sandbox mode (Option A): NEVER silently mirror PC project files into `/workspace`!
+    // Only seed `temp/.ignoreg` and record a compact folder overview for the AI prompt.
+    // Files enter `/workspace` only when created/edited in sandbox, cloned via Git, or explicitly synced via `followg_sync_paths` / `.followg`.
     const dirSummaryLines = scan.dirs
       .slice(0, 35)
       .map((d) => `  - ${d.relPath}/ (${d.fileCount} files, ${Math.round(d.totalBytes / 1024)} KB)`)
     const projectTreeSummary = [
       `Total eligible files scanned: ${scan.files.length}${scan.truncated ? "+" : ""} (ignored: ${scan.ignoredCount})`,
-      `Auto-synced mode: ${isCompactProject ? "FULL_PROJECT" : "ROOT_MANIFESTS_ONLY (large project — use followg_sync_paths for relevant dirs/files & followg_ignore_add for junk)"}`,
+      "Sandbox sync mode: ON_DEMAND (clean sandbox — edits made in `/workspace` auto-sync to PC when online/reconnected; use `followg_sync_paths` or Git attach for explicit offline copies)",
       ...(dirSummaryLines.length > 0 ? ["Directories:", ...dirSummaryLines] : []),
     ].join("\n")
 
@@ -2506,21 +2543,22 @@ export class AgentSessionRunner {
       projectAutoSynced: true,
       projectTreeSummary,
     })
-
-    if (addedCount > 0) {
-      await this.syncFollowgForSession(session.id)
-    }
   }
 
   async syncFollowgForUser(userId: string): Promise<void> {
     const rows = await this.database.query<Record<string, unknown>>(
-      "SELECT * FROM sessions WHERE user_id = ? ORDER BY updated_at DESC LIMIT 30",
+      "SELECT * FROM sessions WHERE user_id = ? ORDER BY updated_at DESC LIMIT 40",
       [userId]
     )
+    // Deduplicate by shared project scope so a multi-session project syncs once cleanly on reconnect!
+    const seenScopes = new Set<string>()
     for (const row of rows) {
       const sess = this.mapSessionRow(row)
+      const scopeKey = sess.projectId ? `proj:${sess.projectId}` : sess.id
+      if (seenScopes.has(scopeKey)) continue
+      seenScopes.add(scopeKey)
       const state = this.getFollowgState(sess)
-      const hasPending = Object.values(state).some((s) => s.pendingDelete)
+      const hasPending = Object.values(state).some((s) => s.pendingDelete || s.dirtyInSandbox)
       const tempList = this.sandbox.listSessionTempFiles(sess.id)
       const hasFollowg = tempList.files.some((f) => f.path === FOLLOWG_FILENAME)
       if (hasFollowg || hasPending) {
@@ -2757,10 +2795,11 @@ export class AgentSessionRunner {
             }
             activeEntries.push(entry)
           } else {
-            const sbChanged = !prev || sb.sha256 !== prev.lastHash
-            const pcChanged = !prev || pc.sha256 !== prev.lastHash
+            const sbChanged = Boolean(prev?.dirtyInSandbox) || !prev || !prev.lastHash || sb.sha256 !== prev.lastHash
+            const pcChanged = !prev || !prev.lastHash || pc.sha256 !== prev.lastHash
             let pushToPc = false
-            if (sbChanged && !pcChanged) pushToPc = true
+            if (prev?.dirtyInSandbox && (!pcChanged || (sb.mtimeMs || 0) >= (pc.mtimeMs || 0))) pushToPc = true
+            else if (sbChanged && !pcChanged) pushToPc = true
             else if (!sbChanged && pcChanged) pushToPc = false
             else pushToPc = (sb.mtimeMs || 0) >= (pc.mtimeMs || 0)
 
@@ -2782,6 +2821,7 @@ export class AgentSessionRunner {
                   sandboxMtimeMs: sb.mtimeMs || Date.now(),
                   pcMtimeMs: wrData.mtimeMs || Date.now(),
                   syncedAt: now,
+                  dirtyInSandbox: false,
                 }
                 syncedToPc.push(entry.sandboxPath)
               }
@@ -2795,6 +2835,7 @@ export class AgentSessionRunner {
                 sandboxMtimeMs: afterSb.mtimeMs || Date.now(),
                 pcMtimeMs: pc.mtimeMs || Date.now(),
                 syncedAt: now,
+                dirtyInSandbox: false,
               }
               syncedToSandbox.push(entry.sandboxPath)
             }
@@ -2805,7 +2846,7 @@ export class AgentSessionRunner {
 
         // Case B: Exists ONLY in Sandbox
         if (sb.exists && !pc.exists) {
-          if (prev?.lastHash && prev.pcMtimeMs > 0) {
+          if (!prev?.dirtyInSandbox && prev?.lastHash && prev.pcMtimeMs > 0) {
             // Previously existed on PC -> deleted on PC -> DELETE EVERYWHERE!
             try {
               this.sandbox.deleteFile(session.sandboxPath, entry.sandboxPath)
@@ -2820,7 +2861,7 @@ export class AgentSessionRunner {
             }
             deletedEverywhere.push(entry.sandboxPath)
           } else if (typeof sb.content === "string") {
-            // New sandbox file -> push to PC
+            // New (or offline-edited) sandbox file -> push to PC
             const wr = await this.callPcSyncTool(
               session,
               "followg_write_file",
@@ -2838,6 +2879,7 @@ export class AgentSessionRunner {
                 sandboxMtimeMs: sb.mtimeMs || Date.now(),
                 pcMtimeMs: wrData.mtimeMs || Date.now(),
                 syncedAt: now,
+                dirtyInSandbox: false,
               }
               syncedToPc.push(entry.sandboxPath)
             }
@@ -2896,14 +2938,17 @@ export class AgentSessionRunner {
       if (followgDirty) {
         await this.writeTempFileMirrored(session, FOLLOWG_FILENAME, rawFollowg, { skipAutoSync: true })
       }
-      await this.patchSessionMetadata(session.id, { followgState: state })
+      await this.saveFollowgState(session, state)
 
       if (syncedToPc.length > 0 || syncedToSandbox.length > 0 || deletedEverywhere.length > 0) {
         this.bus.publish({
           type: "session.updated",
           userId: session.userId,
           sessionId: session.id,
-          payload: { action: "followg_synced" },
+          payload: {
+            action: "followg_synced",
+            ...(session.projectId ? { projectId: session.projectId } : {}),
+          },
         })
       }
 
@@ -2920,6 +2965,7 @@ export class AgentSessionRunner {
           sessionId: session.id,
           payload: {
             sessionTitle: session.title,
+            ...(session.projectId ? { projectId: session.projectId } : {}),
             pcOnline,
             manual: Boolean(opts?.manual),
             syncedToPc,
@@ -3033,7 +3079,7 @@ export class AgentSessionRunner {
         if (rem.removed) raw = rem.content
       }
       if (children.length > 0) {
-        await this.patchSessionMetadata(session.id, { followgState: state })
+        await this.saveFollowgState(session, state)
         if (raw !== rawFollowg) {
           await this.writeTempFileMirrored(session, FOLLOWG_FILENAME, raw, { skipAutoSync: true })
         }
@@ -3083,7 +3129,7 @@ export class AgentSessionRunner {
         }
         pendingPcDelete = true
       }
-      await this.patchSessionMetadata(session.id, { followgState: state })
+      await this.saveFollowgState(session, state)
     }
 
     if (rawFollowg) {
@@ -6069,7 +6115,9 @@ export class AgentSessionRunner {
       : "USER_PC: OFFLINE (use server sandbox `/workspace` & `temp/`)"
 
     const activePlan = this.extractSessionPlan(session)
-    const activeTerminals = this.terminals.listForSession(session.id).filter((t) => t.status !== "closed")
+    const activeTerminals = this.terminals
+      .listForSession(session.id, session.projectId)
+      .filter((t) => t.status !== "closed")
     const customSubagents = this.extractCustomSubagents(session)
     const recentSubagentRuns = this.subagentHub
       .listRuns(session.id, this.sandbox.getSessionPersonalTempDir(session.id))
@@ -6185,20 +6233,48 @@ export class AgentSessionRunner {
     const attachedReposRaw = Array.isArray(session.metadata?.attachedRepos)
       ? (session.metadata.attachedRepos as SessionGitRepoBinding[])
       : []
+    let discoveredReposLine = ""
+    if (this.sessionGit) {
+      try {
+        const reposList = await Promise.race([
+          this.sessionGit.listRepos(session, auth),
+          new Promise<null>((r) => setTimeout(() => r(null), 2_000)),
+        ])
+        if (Array.isArray(reposList) && reposList.length > 0) {
+          discoveredReposLine = `GIT_REPOSITORIES (${reposList.length}): ${reposList
+            .slice(0, 15)
+            .map((r) => {
+              const loc = r.target === "pc" ? `[pc] ${r.hostPath || r.mountPath}` : `[sandbox] ${r.mountPath === "." ? "/workspace" : `/workspace/${r.mountPath}`}`
+              const dirty = r.dirtyCount > 0 ? `, ${r.dirtyCount} dirty` : ""
+              return `${r.name} (${loc} @${r.branch || "HEAD"}${dirty})`
+            })
+            .join("; ")}`
+        }
+      } catch {
+        // non-fatal
+      }
+    }
     const attachedReposLine =
-      attachedReposRaw.length > 0
-        ? `ATTACHED_GIT_REPOS (in /workspace): ${attachedReposRaw
-            .map((r) => `${r.mountPath === "." ? "/workspace" : `/workspace/${r.mountPath}`} (${r.name}${r.branch ? `@${r.branch}` : ""})`)
+      discoveredReposLine ||
+      (attachedReposRaw.length > 0
+        ? `ATTACHED_GIT_REPOS: ${attachedReposRaw
+            .map((r) =>
+              r.target === "pc"
+                ? `[pc] ${r.hostPath || r.mountPath} (${r.name}${r.branch ? `@${r.branch}` : ""})`
+                : `${r.mountPath === "." ? "/workspace" : `/workspace/${r.mountPath}`} (${r.name}${r.branch ? `@${r.branch}` : ""})`
+            )
             .join(", ")}`
-        : ""
+        : "")
 
     const staticWorkflowRules = opts?.isLocalModel
       ? [
+          "LINKS: Always format file/folder references as clickable Markdown links: `[name](file:///abs/path)` for PC files/folders, `[name](sandbox:///rel/path)` for `/workspace` files/folders, `[label](https://...)` for URLs. Never leave file paths as plain text or bare backticks.",
           `SESSION_TEMP_DIR: ${tempInfo.path} (personal notes in temp/).`,
           ...(attachedReposLine ? [attachedReposLine] : []),
         ].join("\n")
       : [
           "PLAN & QUESTIONS: For multi-step tasks (3+ steps), use `session_update_plan` to track progress; skip it for trivial 1–2 step tasks. Use `session_ask_user` only for genuine ambiguity.",
+          "LINKS IN RESPONSES (STRICT): Whenever you mention ANY file, folder, app bundle, or URL in your reply (including final summary), ALWAYS write a clickable Markdown link — NEVER bare text or plain `` `path` ``! Use `[name](file:///abs/path)` for PC files/folders/apps (e.g. `[Lessgravity.app](file:///Applications/Lessgravity.app)`), `[name](sandbox:///rel/path)` for `/workspace` sandbox files/folders, and `[label](https://...)` for web links.",
           "STRICT SANDBOX ISOLATION: Server tools access only your session workspace and `temp/`. Host `/data`, `/app`, `/etc`, `/root`, and other sessions are inaccessible.",
           `SESSION_TEMP_DIR: ${tempInfo.path} (Explorer 'temp/'). Personal notes via \`session_temp_*\` live in \`temp/<sessionId>/\`; only \`.followg\`/\`.ignoreg\` are project-shared.`,
           ...(configuredGitHosts.length > 0
@@ -7115,6 +7191,7 @@ export class AgentSessionRunner {
       auth.ephemeralTarget ?? (session.metadata?.harnessTarget === "pc" ? "pc" : "sandbox")
 
     const defs: CanonicalToolDefinition[] = [
+      ...SANDBOX_TOOLS.filter((t) => t.name === "session_git_repos" || t.name === "session_git_attach"),
       ...SESSION_TEMP_TOOLS,
       ...CROSS_SESSION_TOOLS,
       ...DELEGATION_TOOLS,
@@ -7379,6 +7456,8 @@ export class AgentSessionRunner {
     let currentStreamPhase = ""
     let hasSeenToolResult = false
     let stepThinkingBuf = ""
+    let stepTextBuf = ""
+    let persistedStepNotesCount = 0
     let gatewayThinkingActiveForStep = false
     let persistChain: Promise<void> = Promise.resolve()
     const persistedToolCallIds = new Set<string>()
@@ -7419,6 +7498,16 @@ export class AgentSessionRunner {
         sessionId,
         payload: { runId, toolCallId: call.id, name: resolvedName, args: mergedArgs },
       })
+      // If the harness streamed intermediate narration text right before invoking this tool,
+      // clear the live final-answer stream so it does NOT stay pinned at the bottom while tools execute!
+      if (stepTextBuf.trim()) {
+        this.bus.publish({
+          type: "session.delta_reset",
+          userId: session.userId,
+          sessionId,
+          payload: { runId, reason: "tool_transition" },
+        })
+      }
     }
 
     // OpenCode (`run --format json`) buffers `reasoning` and only emits `tool_use` AFTER a tool completes,
@@ -7537,6 +7626,26 @@ export class AgentSessionRunner {
         if (info.billingMode === "per_token" || !gatewayBillingMode) {
           gatewayBillingMode = info.billingMode
         }
+        // Broadcast real-time cumulative tokens/calls/cost to UI during long harness runs (Codex/Claude/OpenCode/Gemini CLI)
+        // because incremental tool-carrier messages intentionally omit usage until the final assistant message!
+        const liveIn = Math.max(gatewayInTok, gatewayCachedTok)
+        this.bus.publish({
+          type: "session.stage",
+          userId: session.userId,
+          sessionId,
+          payload: {
+            runId,
+            metricsOnly: true,
+            liveMetrics: {
+              inputTokens: liveIn,
+              outputTokens: gatewayOutTok,
+              cachedTokens: Math.min(gatewayCachedTok, liveIn),
+              costUsd: gatewayCostUsd,
+              llmSteps: gatewayApiCalls,
+              accountLabel: (routeState.main || routeState.last)?.accountLabel || "",
+            },
+          },
+        })
       },
     })
     const localGateway = `http://127.0.0.1:${enginePort || 8787}`
@@ -7565,6 +7674,26 @@ export class AgentSessionRunner {
     if (sandboxGitHosts.length > 0) {
       const gitLine = `SANDBOX_GIT_AUTH_HOSTS: ${sandboxGitHosts.join(", ")} (HTTPS git credentials configured in sandbox)`
       effectiveSystemPrompt = effectiveSystemPrompt ? `${effectiveSystemPrompt}\n\n${gitLine}` : gitLine
+    }
+    if (this.sessionGit) {
+      try {
+        const harnessRepos = await Promise.race([
+          this.sessionGit.listRepos(session, auth),
+          new Promise<null>((r) => setTimeout(() => r(null), 2_000)),
+        ])
+        if (Array.isArray(harnessRepos) && harnessRepos.length > 0) {
+          const reposLine = `GIT_REPOSITORIES (${harnessRepos.length}): ${harnessRepos
+            .slice(0, 15)
+            .map((r) => {
+              const loc = r.target === "pc" ? `[pc] ${r.hostPath || r.mountPath}` : `[sandbox] ${r.mountPath === "." ? "/workspace" : `/workspace/${r.mountPath}`}`
+              return `${r.name} (${loc} @${r.branch || "HEAD"}${r.dirtyCount > 0 ? `, ${r.dirtyCount} dirty` : ""})`
+            })
+            .join("; ")}`
+          effectiveSystemPrompt = effectiveSystemPrompt ? `${effectiveSystemPrompt}\n\n${reposLine}` : reposLine
+        }
+      } catch {
+        // non-fatal
+      }
     }
     if (canBridgePcFromSandbox) {
       const pcClient = this.pcBridge.getClientsForUser(session.userId, this.pcActor(auth))[0]
@@ -7702,6 +7831,7 @@ export class AgentSessionRunner {
           })
         },
         onTextDelta: (delta) => {
+          if (delta) stepTextBuf += delta
           if (currentStreamPhase !== "writing") {
             currentStreamPhase = "writing"
             const activeModel = getActiveResolvedModel()
@@ -7764,6 +7894,9 @@ export class AgentSessionRunner {
             const stepToolArgs = callRec?.args || {}
             const thinkingForStep = stepThinkingBuf.trim()
             stepThinkingBuf = ""
+            const noteForStep = stepTextBuf.trim()
+            stepTextBuf = ""
+            if (noteForStep) persistedStepNotesCount++
             const resultContent =
               typeof res.result === "string"
                 ? res.result
@@ -7774,7 +7907,7 @@ export class AgentSessionRunner {
                   sessionId,
                   userId: session.userId,
                   role: "assistant",
-                  content: "",
+                  content: noteForStep,
                   thinking: thinkingForStep,
                   toolCalls: [
                     {
@@ -7884,12 +8017,15 @@ export class AgentSessionRunner {
         if (mappedRemaining.length > 0) {
           const thinkingForRemaining = stepThinkingBuf.trim() || (persistedToolCallIds.size === 0 ? result.thinking || "" : "")
           stepThinkingBuf = ""
+          const noteForRemaining = stepTextBuf.trim()
+          stepTextBuf = ""
+          if (noteForRemaining) persistedStepNotesCount++
           // Do NOT duplicate tokens/cost/duration on the intermediate tool-call record (avoids 2x counts in timeline!)
           await this.appendMessage({
             sessionId,
             userId: session.userId,
             role: "assistant",
-            content: "",
+            content: noteForRemaining,
             thinking: thinkingForRemaining,
             toolCalls: mappedRemaining,
             model: resolvedModelName,
@@ -7926,8 +8062,12 @@ export class AgentSessionRunner {
             ? result.error
             : `Ошибка выполнения: ${result.error}`
           : ""
-        const finalText = result.text.trim() || formattedErr
-        const isErrorOnlyReply = !result.text.trim() && Boolean(formattedErr)
+        const trailingText = stepTextBuf.trim()
+        const finalText =
+          trailingText ||
+          (persistedStepNotesCount === 0 ? result.text.trim() : "") ||
+          formattedErr
+        const isErrorOnlyReply = !trailingText && !(persistedStepNotesCount === 0 && result.text.trim()) && Boolean(formattedErr)
         const finalThinking =
           stepThinkingBuf.trim() || (totalPersistedTools === 0 ? result.thinking || "" : "")
         // Always append a final assistant message (even after tool-only runs) so the session
@@ -8598,28 +8738,34 @@ export class AgentSessionRunner {
                 payload: { runId, delta: chunk.delta },
               })
             } else if (chunk.type === "tool_call_delta") {
-              if (currentStreamPhase !== "preparing_tool") {
-                currentStreamPhase = "preparing_tool"
-                this.publishStage(
-                  currentSession.userId,
-                  sessionId,
-                  runId,
-                  "preparing_tool",
-                  `${rolePrefix}Подготовка действия...`,
-                  chunk.name || undefined
-                )
-              }
               const existing = toolCallsByIdx.get(chunk.index) || {
                 id: chunk.id || generateId("call"),
                 name: chunk.name || "",
                 arguments: "",
                 thoughtSignature: chunk.thoughtSignature,
               }
+              const isNewNamedTool = Boolean(chunk.name && !existing.name)
               if (chunk.id) existing.id = chunk.id
               if (chunk.name) existing.name = chunk.name
               if (chunk.argumentsDelta) existing.arguments += chunk.argumentsDelta
               if (chunk.thoughtSignature) existing.thoughtSignature = chunk.thoughtSignature
               toolCallsByIdx.set(chunk.index, existing)
+              if (currentStreamPhase !== "preparing_tool" || isNewNamedTool) {
+                currentStreamPhase = "preparing_tool"
+                const preparedCount = toolCallsByIdx.size
+                const label =
+                  preparedCount > 1
+                    ? `${rolePrefix}Подготовка действий (${preparedCount})...`
+                    : `${rolePrefix}Подготовка действия...`
+                this.publishStage(
+                  currentSession.userId,
+                  sessionId,
+                  runId,
+                  "preparing_tool",
+                  label,
+                  existing.name || chunk.name || undefined
+                )
+              }
             } else if (chunk.type === "usage") {
               usage = chunk.usage
             } else if (chunk.type === "done") {
@@ -8722,11 +8868,12 @@ export class AgentSessionRunner {
 
       const toolCalls = Array.from(toolCallsByIdx.values()).filter((t) => t.name)
 
-      // Silent empty-response guard: retry once cleanly instead of saving a blank message
-      if (!textAcc.trim() && toolCalls.length === 0 && emptyRetries < 1) {
+      // Silent empty-response / premature-cutoff guard: retry up to 3 times instead of silently
+      // ending the run mid-work when an upstream stream closes cleanly with 0 text & 0 tool calls!
+      if (!textAcc.trim() && toolCalls.length === 0 && emptyRetries < 3) {
         emptyRetries++
         pendingInternalNudges.push(
-          "[System Notice] Your previous turn produced an empty response. Continue executing the task or provide a concise final answer to the user."
+          "[System Notice] Your previous turn produced no visible response or tool calls (possible stream interruption). Continue executing the task or provide a concise final answer to the user."
         )
         continue
       }
@@ -9004,39 +9151,98 @@ export class AgentSessionRunner {
           }
         }
 
+        // Cap live WebSocket `session.tool_result` preview payload at 24KB so multi-tool bursts
+        // never force Electron to JSON.parse 500KB+ twice in one tick (full output still persists in DB!).
+        const liveResultPreview = (() => {
+          const MAX_LIVE_RESULT_CHARS = 24_000
+          if (typeof toolResult === "string") {
+            return toolResult.length > MAX_LIVE_RESULT_CHARS
+              ? `${toolResult.slice(0, MAX_LIVE_RESULT_CHARS)}\n… [truncated live preview; full output persisted]`
+              : toolResult
+          }
+          try {
+            const serialized = JSON.stringify(toolResult)
+            if (serialized && serialized.length > MAX_LIVE_RESULT_CHARS) {
+              return `${serialized.slice(0, MAX_LIVE_RESULT_CHARS)}…`
+            }
+          } catch {
+            // fall through
+          }
+          return toolResult
+        })()
+
         this.bus.publish({
           type: "session.tool_result",
           userId: currentSession.userId,
           sessionId,
-          payload: { runId, toolCallId: tc.id, name: tc.name, result: toolResult },
+          payload: { runId, toolCallId: tc.id, name: tc.name, result: liveResultPreview, isError: hadError },
         })
         return { tc, toolResult, hadError }
       }
 
+      const MAX_PARALLEL_TOOLS = 3
       let stepAllErrored = true
       for (const seg of segments) {
         if (signal.aborted) break
         if (seg.parallel && seg.items.length > 1) {
-          this.publishStage(
-            currentSession.userId,
-            sessionId,
-            runId,
-            "tool_running",
-            `Параллельное выполнение (${seg.items.length})...`,
-            seg.items.map((p) => p.tc.name).slice(0, 3).join(", ")
+          // Bounded parallel worker pool (max 3 concurrent read-only tools) + progressive in-order
+          // persistence so results stream cleanly without firing 5–10 tools in a chaotic 1s burst!
+          const totalInSeg = seg.items.length
+          const resultsByIdx = new Array<{ tc: CanonicalToolCall; toolResult: unknown; hadError: boolean } | undefined>(
+            totalInSeg
           )
-          const results = await Promise.all(seg.items.map((item) => runOneTool(item)))
-          for (const { tc, toolResult, hadError } of results) {
-            if (!hadError) stepAllErrored = false
-            await this.appendMessage({
-              sessionId,
-              userId: currentSession.userId,
-              role: "tool",
-              content: typeof toolResult === "string" ? toolResult : JSON.stringify(toolResult),
-              toolCallId: tc.id,
-              toolName: tc.name,
+          let nextStartIdx = 0
+          let nextPersistIdx = 0
+          let completedCount = 0
+          let persistChain = Promise.resolve()
+
+          const flushReadyPersists = () => {
+            persistChain = persistChain.then(async () => {
+              while (nextPersistIdx < totalInSeg && resultsByIdx[nextPersistIdx]) {
+                const entry = resultsByIdx[nextPersistIdx]!
+                nextPersistIdx++
+                if (!entry.hadError) stepAllErrored = false
+                await this.appendMessage({
+                  sessionId,
+                  userId: currentSession.userId,
+                  role: "tool",
+                  content:
+                    typeof entry.toolResult === "string"
+                      ? entry.toolResult
+                      : JSON.stringify(entry.toolResult),
+                  toolCallId: entry.tc.id,
+                  toolName: entry.tc.name,
+                })
+              }
             })
           }
+
+          const worker = async () => {
+            while (!signal.aborted) {
+              const idx = nextStartIdx++
+              if (idx >= totalInSeg) break
+              const item = seg.items[idx]
+              const toolStage = describeToolStage(item.tc.name, item.args)
+              this.publishStage(
+                currentSession.userId,
+                sessionId,
+                runId,
+                "tool_running",
+                totalInSeg > 1
+                  ? `${toolStage.label} (${completedCount + 1}/${totalInSeg})`
+                  : toolStage.label,
+                toolStage.detail
+              )
+              const res = await runOneTool(item)
+              resultsByIdx[idx] = res
+              completedCount++
+              flushReadyPersists()
+            }
+          }
+
+          const workerCount = Math.min(MAX_PARALLEL_TOOLS, totalInSeg)
+          await Promise.all(Array.from({ length: workerCount }, () => worker()))
+          await persistChain
         } else {
           for (const item of seg.items) {
             if (signal.aborted) break
@@ -9166,6 +9372,32 @@ export class AgentSessionRunner {
     }
 
     // 0a. Session metadata tools (AI can rename default 'Сессия №N' to a meaningful title)
+    if (name === "session_git_repos") {
+      if (!this.sessionGit) {
+        return { ok: false, error: "Session Git manager is not available" }
+      }
+      const repos = await this.sessionGit.listRepos(session, auth)
+      return { ok: true, count: repos.length, repos }
+    }
+    if (name === "session_git_attach") {
+      if (!this.sessionGit) {
+        return { ok: false, error: "Session Git manager is not available" }
+      }
+      const urls = Array.isArray(args.urls) ? args.urls.map((u) => String(u || "")).filter(Boolean) : undefined
+      const url = typeof args.url === "string" ? args.url : undefined
+      const localPath = typeof args.local_path === "string" ? args.local_path : undefined
+      const mountPath = typeof args.mount_path === "string" ? args.mount_path : undefined
+      const branch = typeof args.branch === "string" ? args.branch : undefined
+      const res = await this.sessionGit.attachMultipleRepos(session, auth, {
+        urls,
+        url,
+        localPath,
+        mountPath,
+        branch,
+      })
+      return { ok: true, attached: res.attachedRepos, totalRepos: res.repos.length, repos: res.repos }
+    }
+
     if (name === "session_set_title") {
       const nextTitle = String(args.title || "").replace(/\s+/g, " ").trim().slice(0, 64)
       if (!nextTitle) return { ok: false, error: "title is required" }
@@ -9747,13 +9979,13 @@ export class AgentSessionRunner {
       const permMode = (session.metadata?.permissionMode as PcPermissionMode | undefined) || "ask_always"
       const listActiveTerminalsSummary = () =>
         this.terminals
-          .listForSession(session.id)
+          .listForSession(session.id, session.projectId)
           .filter((t) => t.status !== "closed")
           .map((t) => ({ id: t.id, name: t.name, target: t.target, status: t.status, cwd: t.cwd }))
 
       switch (name) {
         case "terminal_list":
-          return { ok: true, terminals: this.terminals.listForSession(session.id) }
+          return { ok: true, terminals: this.terminals.listForSession(session.id, session.projectId) }
         case "terminal_open": {
           const target = args.target === "pc" ? "pc" : "sandbox"
           const explicitPcId = typeof args.pc_id === "string" && args.pc_id.trim() ? args.pc_id.trim() : undefined
@@ -9808,6 +10040,7 @@ export class AgentSessionRunner {
           try {
             const terminal = await this.terminals.openTerminal({
               sessionId: session.id,
+              projectId: session.projectId,
               userId: session.userId,
               actorUserId: auth.userId,
               isAdmin: auth.role === "admin",
@@ -9840,7 +10073,7 @@ export class AgentSessionRunner {
           }
           // 1-turn execution: if terminal_id is omitted, reuse an idle terminal of the requested target
           // or auto-open a persistent terminal on the fly (eliminates an entire LLM roundtrip!).
-          let info = terminalId ? this.terminals.getInfo(session.id, terminalId) : null
+          let info = terminalId ? this.terminals.getInfo(session.id, terminalId, session.projectId) : null
           if (!terminalId) {
             const desiredTarget: "sandbox" | "pc" = args.target === "pc" ? "pc" : "sandbox"
             if (desiredTarget === "sandbox" && !auth.quotas.canUseSandbox) {
@@ -9853,7 +10086,8 @@ export class AgentSessionRunner {
               ? this.terminals.findReusableTerminal(
                   session.id,
                   desiredTarget,
-                  desiredTarget === "pc" ? explicitPcId || lastCtx?.pcId : undefined
+                  desiredTarget === "pc" ? explicitPcId || lastCtx?.pcId : undefined,
+                  session.projectId
                 )
               : null
             if (reusable) {
@@ -9880,6 +10114,7 @@ export class AgentSessionRunner {
               }
               const opened = await this.terminals.openTerminal({
                 sessionId: session.id,
+                projectId: session.projectId,
                 userId: session.userId,
                 actorUserId: auth.userId,
                 isAdmin: auth.role === "admin",
@@ -9914,6 +10149,7 @@ export class AgentSessionRunner {
           try {
             const execRes = await this.terminals.execInTerminal({
               sessionId: session.id,
+              projectId: session.projectId,
               userId: session.userId,
               actorUserId: auth.userId,
               isAdmin: auth.role === "admin",
@@ -9963,7 +10199,7 @@ export class AgentSessionRunner {
         case "terminal_read": {
           const terminalId = String(args.terminal_id || "").trim()
           if (!terminalId) return { ok: false, error: "terminal_id is required" }
-          const info = this.terminals.getInfo(session.id, terminalId)
+          const info = this.terminals.getInfo(session.id, terminalId, session.projectId)
           if (!info) {
             return {
               ok: false,
@@ -9977,6 +10213,7 @@ export class AgentSessionRunner {
           try {
             return await this.terminals.readTerminal({
               sessionId: session.id,
+              projectId: session.projectId,
               userId: session.userId,
               actorUserId: auth.userId,
               isAdmin: auth.role === "admin",
@@ -10005,7 +10242,7 @@ export class AgentSessionRunner {
         case "terminal_write": {
           const terminalId = String(args.terminal_id || "").trim()
           if (!terminalId) return { ok: false, error: "terminal_id is required" }
-          const info = this.terminals.getInfo(session.id, terminalId)
+          const info = this.terminals.getInfo(session.id, terminalId, session.projectId)
           if (!info || info.status === "closed") {
             return {
               ok: false,
@@ -10019,6 +10256,7 @@ export class AgentSessionRunner {
           try {
             return await this.terminals.writeTerminal({
               sessionId: session.id,
+              projectId: session.projectId,
               userId: session.userId,
               actorUserId: auth.userId,
               isAdmin: auth.role === "admin",
@@ -10039,6 +10277,7 @@ export class AgentSessionRunner {
           if (!terminalId) return { ok: false, error: "terminal_id is required" }
           return await this.terminals.closeTerminal({
             sessionId: session.id,
+            projectId: session.projectId,
             userId: session.userId,
             actorUserId: auth.userId,
             isAdmin: auth.role === "admin",
@@ -10543,21 +10782,26 @@ export class AgentSessionRunner {
 
           if ((name === "pc_read_file" || name === "pc_write_file" || name === "pc_edit_file" || name === "pc_apply_patch") && resolvedPcPath) {
             const sbRel = mapPcPathToSandboxPath(resolvedPcPath, rootPath)
-            const fullRaw =
-              typeof d.rawContent === "string"
-                ? d.rawContent
-                : !d.numbered && !d.truncated && typeof d.content === "string"
-                  ? d.content
-                  : undefined
-            await this.trackFileInFollowg(session, sbRel, resolvedPcPath, {
-              direction: "from_pc",
-              knownContent: fullRaw,
-              initiatedBy: "agent",
-              signal,
-            })
+            // Option A (clean sandbox): NEVER auto-duplicate every PC read/edit into `/workspace` & `.followg`!
+            // Only keep ALREADY-tracked `.followg` files fresh when edited on PC.
+            if (name !== "pc_read_file") {
+              const existingFollowgRaw = await this.readTempFileLocalFirst(session, FOLLOWG_FILENAME)
+              const { entries: existingEntries } = parseFollowgContent(existingFollowgRaw, rootPath)
+              const alreadyTracked = existingEntries.some((e) => e.sandboxPath === sbRel)
+              if (alreadyTracked) {
+                const fullRaw =
+                  typeof d.rawContent === "string"
+                    ? d.rawContent
+                    : !d.numbered && !d.truncated && typeof d.content === "string"
+                      ? d.content
+                      : undefined
+                await this.syncSingleTrackedFile(session, sbRel, resolvedPcPath, "from_pc", fullRaw, {
+                  initiatedBy: "agent",
+                  signal,
+                })
+              }
+            }
             // CRITICAL TOKEN SAVER: strip internal `rawContent` before returning to the LLM!
-            // `rawContent` is ONLY for `.followg` mirroring — otherwise every pc_read_file sends
-            // the entire file TWICE and every pc_edit_file dumps the entire file alongside the diff!
             if (typeof d.rawContent === "string") {
               delete d.rawContent
             }
@@ -10625,7 +10869,7 @@ export class AgentSessionRunner {
         pcMtimeMs: pc.mtimeMs || Date.now(),
         syncedAt: new Date().toISOString(),
       }
-      await this.patchSessionMetadata(session.id, { followgState: state })
+      await this.saveFollowgState(session, state)
     }
   }
 
@@ -10880,6 +11124,7 @@ export class AgentSessionRunner {
       "sandbox_grep",
       "sandbox_glob",
       "sandbox_search_files",
+      "session_git_repos",
       "sandbox_git_status",
       "sandbox_git_diff",
       "sandbox_git_log",

@@ -201,6 +201,37 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
     },
   },
   {
+    name: "session_git_repos",
+    description:
+      "List all detected and attached Git repositories for this session (both in `/workspace` sandbox and on the user's PC project directory), including branch, dirty file counts, remote URL, and mount paths.",
+    parameters: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    name: "session_git_attach",
+    description:
+      "Attach one or multiple Git repositories to this session: clone HTTPS URL(s) into `/workspace`, OR pass `local_path` on the user's PC (a single repo or a parent folder containing multiple Git repos) to auto-detect and attach them.",
+    parameters: {
+      type: "object",
+      properties: {
+        urls: {
+          type: "array",
+          items: { type: "string" },
+          description: "One or more HTTPS Git repository URLs to clone into `/workspace`",
+        },
+        url: { type: "string", description: "Single HTTPS Git repository URL to clone into `/workspace`" },
+        local_path: {
+          type: "string",
+          description: "Absolute folder path on the user's PC (single Git repo or parent folder containing multiple repos)",
+        },
+        mount_path: { type: "string", description: "Optional target subfolder in `/workspace` (for single HTTPS URL)" },
+        branch: { type: "string", description: "Optional branch to checkout" },
+      },
+    },
+  },
+  {
     name: "sandbox_git_status",
     description: "Return git branch, remotes, ahead/behind, and working-tree status inside the sandbox.",
     parameters: {
@@ -1100,6 +1131,8 @@ const TOOL_STAGE_LABELS: Record<string, { label: string; detailKey?: string }> =
   sandbox_grep: { label: "Поиск по коду (grep)...", detailKey: "pattern" },
   pc_glob: { label: "Поиск файлов на ПК...", detailKey: "pattern" },
   sandbox_glob: { label: "Поиск файлов (glob)...", detailKey: "pattern" },
+  session_git_repos: { label: "Поиск Git-репозиториев..." },
+  session_git_attach: { label: "Подключение Git-репозиториев...", detailKey: "local_path" },
   sandbox_git_status: { label: "Проверка git status..." },
   sandbox_git_diff: { label: "Просмотр git diff...", detailKey: "path" },
   session_temp_list: { label: "Просмотр файлов temp/..." },

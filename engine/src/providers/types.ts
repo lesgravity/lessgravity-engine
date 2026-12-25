@@ -183,6 +183,10 @@ export interface SessionGitRepoBinding {
   url: string
   name: string
   mountPath: string
+  /** "sandbox" (default, inside /workspace) or "pc" (local Git repo on user's PC via PC Bridge). */
+  target?: "sandbox" | "pc"
+  /** Absolute host path on user's PC when `target === "pc"`. */
+  hostPath?: string
   branch?: string
   credentialId?: string | null
   lastSyncedAt?: string | null

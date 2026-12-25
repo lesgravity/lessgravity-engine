@@ -37,6 +37,7 @@ export interface TerminalCommandEntry {
 export interface TerminalInfo {
   id: string
   sessionId: string
+  projectId?: string | null
   name: string
   target: TerminalTarget
   cwd: string
@@ -59,6 +60,7 @@ interface InternalCommandRecord extends TerminalCommandEntry {
 
 interface SandboxTerminalState {
   info: TerminalInfo
+  scopeKey: string
   userId: string
   workspaceReal: string
   visibleRoot: string
@@ -80,6 +82,7 @@ interface SandboxTerminalState {
 
 interface PcTerminalRecord {
   info: TerminalInfo
+  scopeKey: string
   userId: string
   actorUserId?: string
   isAdmin?: boolean
@@ -131,13 +134,24 @@ export class TerminalManager {
     return this.outputRedactor(userId, text)
   }
 
+  static resolveScopeKey(sessionId: string, projectId?: string | null): string {
+    const cleanProj = typeof projectId === "string" ? projectId.trim() : ""
+    return cleanProj ? `proj:${cleanProj}` : sessionId
+  }
+
+  private matchesScope(recordScopeKey: string, sessionId: string, projectId?: string | null): boolean {
+    const target = TerminalManager.resolveScopeKey(sessionId, projectId)
+    return recordScopeKey === target || recordScopeKey === sessionId
+  }
+
   findReusableTerminal(
     sessionId: string,
     target: TerminalTarget,
-    preferredPcId?: string
+    preferredPcId?: string,
+    projectId?: string | null
   ): TerminalInfo | null {
     const cleanPc = (preferredPcId || "").trim().toLowerCase()
-    const list = this.listForSession(sessionId).filter((t) => {
+    const list = this.listForSession(sessionId, projectId).filter((t) => {
       if (t.target !== target || t.status === "closed") return false
       if (target === "pc" && cleanPc) {
         const idMatch = (t.pcClientId || "").toLowerCase() === cleanPc
@@ -149,30 +163,37 @@ export class TerminalManager {
     return list.find((t) => t.status === "idle") || null
   }
 
-  listForSession(sessionId: string): TerminalInfo[] {
+  listForSession(sessionId: string, projectId?: string | null): TerminalInfo[] {
     const out: TerminalInfo[] = []
     for (const st of this.sandboxTerminals.values()) {
-      if (st.info.sessionId === sessionId) out.push({ ...st.info })
+      if (this.matchesScope(st.scopeKey, sessionId, projectId)) out.push({ ...st.info })
     }
     for (const pc of this.pcTerminals.values()) {
-      if (pc.info.sessionId === sessionId) out.push({ ...pc.info })
+      if (this.matchesScope(pc.scopeKey, sessionId, projectId)) out.push({ ...pc.info })
     }
     return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
   }
 
-  getInfo(sessionId: string, terminalId: string): TerminalInfo | null {
+  getInfo(sessionId: string, terminalId: string, projectId?: string | null): TerminalInfo | null {
     const sb = this.sandboxTerminals.get(terminalId)
-    if (sb && sb.info.sessionId === sessionId) return { ...sb.info }
+    if (sb && this.matchesScope(sb.scopeKey, sessionId, projectId)) return { ...sb.info }
     const pc = this.pcTerminals.get(terminalId)
-    if (pc && pc.info.sessionId === sessionId) return { ...pc.info }
+    if (pc && this.matchesScope(pc.scopeKey, sessionId, projectId)) return { ...pc.info }
     return null
   }
 
-  private countActiveForSession(sessionId: string): number {
-    return this.listForSession(sessionId).filter((t) => t.status !== "closed").length
+  private countActiveForSession(sessionId: string, projectId?: string | null): number {
+    return this.listForSession(sessionId, projectId).filter((t) => t.status !== "closed").length
   }
 
-  private emitUpdate(userId: string, sessionId: string, action: string, terminal: TerminalInfo): void {
+  private emitUpdate(
+    userId: string,
+    sessionId: string,
+    action: string,
+    terminal: TerminalInfo,
+    projectId?: string | null
+  ): void {
+    const effectiveProjectId = projectId !== undefined ? projectId : terminal.projectId ?? null
     this.bus.publish({
       type: "session.terminal",
       userId,
@@ -180,13 +201,15 @@ export class TerminalManager {
       payload: {
         action,
         terminal,
-        terminals: this.listForSession(sessionId),
+        terminals: this.listForSession(sessionId, effectiveProjectId),
+        ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
       },
     })
   }
 
   async openTerminal(params: {
     sessionId: string
+    projectId?: string | null
     userId: string
     actorUserId?: string
     isAdmin?: boolean
@@ -202,21 +225,22 @@ export class TerminalManager {
     reason?: string
     signal?: AbortSignal
   }): Promise<TerminalInfo> {
+    const scopeKey = TerminalManager.resolveScopeKey(params.sessionId, params.projectId)
     const settings = this.database.getSettings()
     const rawLimit = settings.maxTerminalsPerSession
     const limit =
       typeof rawLimit === "number" && Number.isFinite(rawLimit)
         ? Math.max(0, Math.round(rawLimit))
         : 8
-    if (limit > 0 && this.countActiveForSession(params.sessionId) >= limit) {
+    if (limit > 0 && this.countActiveForSession(params.sessionId, params.projectId) >= limit) {
       throw new Error(
-        `Достигнут лимит активных терминалов в сессии (${limit}). Закройте ненужный терминал через terminal_close.`
+        `Достигнут лимит активных терминалов (${limit}). Закройте ненужный терминал через terminal_close.`
       )
     }
 
     const terminalId = generateId("term")
     const now = new Date().toISOString()
-    const existingCount = this.listForSession(params.sessionId).length
+    const existingCount = this.listForSession(params.sessionId, params.projectId).length
     const cleanName = (params.name || "").trim().slice(0, 48) || `${params.target}-${existingCount + 1}`
 
     if (params.target === "pc") {
@@ -246,6 +270,7 @@ export class TerminalManager {
       const info: TerminalInfo = {
         id: terminalId,
         sessionId: params.sessionId,
+        ...(params.projectId ? { projectId: params.projectId } : {}),
         name: cleanName,
         target: "pc",
         cwd: String(data.cwd || params.cwd || "~"),
@@ -262,6 +287,7 @@ export class TerminalManager {
       }
       this.pcTerminals.set(terminalId, {
         info,
+        scopeKey,
         userId: params.userId,
         actorUserId: params.actorUserId,
         isAdmin: params.isAdmin,
@@ -273,7 +299,7 @@ export class TerminalManager {
         commands: [],
         nextCommandIndex: 1,
       })
-      this.emitUpdate(params.userId, params.sessionId, "opened", info)
+      this.emitUpdate(params.userId, params.sessionId, "opened", info, params.projectId)
       return { ...info }
     }
 
@@ -315,6 +341,7 @@ export class TerminalManager {
     const info: TerminalInfo = {
       id: terminalId,
       sessionId: params.sessionId,
+      ...(params.projectId ? { projectId: params.projectId } : {}),
       name: cleanName,
       target: "sandbox",
       cwd: initialCwd,
@@ -330,6 +357,7 @@ export class TerminalManager {
 
     const state: SandboxTerminalState = {
       info,
+      scopeKey,
       userId: params.userId,
       workspaceReal,
       visibleRoot: plan.visibleWorkspaceDir,
@@ -587,6 +615,7 @@ export class TerminalManager {
 
   async execInTerminal(params: {
     sessionId: string
+    projectId?: string | null
     userId: string
     actorUserId?: string
     isAdmin?: boolean
@@ -640,7 +669,7 @@ export class TerminalManager {
 
     // 1. PC Terminal via PC Bridge
     const pcTerm = this.pcTerminals.get(params.terminalId)
-    if (pcTerm && pcTerm.info.sessionId === params.sessionId) {
+    if (pcTerm && this.matchesScope(pcTerm.scopeKey, params.sessionId, params.projectId)) {
       if (pcTerm.info.status === "closed") {
         throw new Error(`Terminal '${params.terminalId}' is closed`)
       }
@@ -813,7 +842,7 @@ export class TerminalManager {
 
     // 2. Sandbox Jailed Terminal
     const sb = this.sandboxTerminals.get(params.terminalId)
-    if (!sb || sb.info.sessionId !== params.sessionId) {
+    if (!sb || !this.matchesScope(sb.scopeKey, params.sessionId, params.projectId)) {
       throw new Error(`Terminal not found: ${params.terminalId}`)
     }
     if (!sb.child || !sb.child.stdin?.writable || sb.info.status === "closed") {
@@ -983,6 +1012,7 @@ export class TerminalManager {
 
   async readTerminal(params: {
     sessionId: string
+    projectId?: string | null
     userId: string
     actorUserId?: string
     isAdmin?: boolean
@@ -1037,7 +1067,7 @@ export class TerminalManager {
       params.order !== undefined
 
     const pcTerm = this.pcTerminals.get(params.terminalId)
-    if (pcTerm && pcTerm.info.sessionId === params.sessionId) {
+    if (pcTerm && this.matchesScope(pcTerm.scopeKey, params.sessionId, params.projectId)) {
       const lastCmd = pcTerm.commands.length > 0 ? pcTerm.commands[pcTerm.commands.length - 1] : null
       const shouldPollPcLive = !useCommandIndexMode || pcTerm.info.status === "running" || lastCmd?.status === "running"
       let rawOut = ""
@@ -1130,7 +1160,7 @@ export class TerminalManager {
     }
 
     const sb = this.sandboxTerminals.get(params.terminalId)
-    if (!sb || sb.info.sessionId !== params.sessionId) {
+    if (!sb || !this.matchesScope(sb.scopeKey, params.sessionId, params.projectId)) {
       throw new Error(`Terminal not found: ${params.terminalId}`)
     }
     if (useCommandIndexMode) {
@@ -1172,6 +1202,7 @@ export class TerminalManager {
 
   async writeTerminal(params: {
     sessionId: string
+    projectId?: string | null
     userId: string
     actorUserId?: string
     isAdmin?: boolean
@@ -1182,7 +1213,7 @@ export class TerminalManager {
     signal?: AbortSignal
   }): Promise<{ ok: boolean; terminalId: string; status: TerminalStatus }> {
     const pcTerm = this.pcTerminals.get(params.terminalId)
-    if (pcTerm && pcTerm.info.sessionId === params.sessionId) {
+    if (pcTerm && this.matchesScope(pcTerm.scopeKey, params.sessionId, params.projectId)) {
       const rpc = await this.pcBridge.requestAndExecutePcTool({
         userId: params.userId,
         actorUserId: params.actorUserId ?? pcTerm.actorUserId,
@@ -1210,7 +1241,7 @@ export class TerminalManager {
     }
 
     const sb = this.sandboxTerminals.get(params.terminalId)
-    if (!sb || sb.info.sessionId !== params.sessionId) {
+    if (!sb || !this.matchesScope(sb.scopeKey, params.sessionId, params.projectId)) {
       throw new Error(`Terminal not found: ${params.terminalId}`)
     }
     if (!sb.child || sb.info.status === "closed") {
@@ -1254,13 +1285,14 @@ export class TerminalManager {
 
   async closeTerminal(params: {
     sessionId: string
+    projectId?: string | null
     userId: string
     actorUserId?: string
     isAdmin?: boolean
     terminalId: string
   }): Promise<{ ok: boolean; terminalId: string }> {
     const pcTerm = this.pcTerminals.get(params.terminalId)
-    if (pcTerm && pcTerm.info.sessionId === params.sessionId) {
+    if (pcTerm && this.matchesScope(pcTerm.scopeKey, params.sessionId, params.projectId)) {
       this.pcTerminals.delete(params.terminalId)
       try {
         await this.pcBridge.requestAndExecutePcTool({
@@ -1285,7 +1317,7 @@ export class TerminalManager {
     }
 
     const sb = this.sandboxTerminals.get(params.terminalId)
-    if (!sb || sb.info.sessionId !== params.sessionId) {
+    if (!sb || !this.matchesScope(sb.scopeKey, params.sessionId, params.projectId)) {
       return { ok: false, terminalId: params.terminalId }
     }
     this.killSandboxTerminal(sb)
@@ -1295,13 +1327,34 @@ export class TerminalManager {
     return { ok: true, terminalId: params.terminalId }
   }
 
-  async closeAllForSession(sessionId: string, userId?: string): Promise<void> {
-    const list = this.listForSession(sessionId)
+  async closeAllForSession(sessionId: string, userId?: string, projectId?: string | null): Promise<void> {
+    const list = this.listForSession(sessionId, projectId)
     for (const t of list) {
       await this.closeTerminal({
         sessionId,
+        projectId,
         userId: userId || this.sandboxTerminals.get(t.id)?.userId || this.pcTerminals.get(t.id)?.userId || "admin",
         terminalId: t.id,
+      }).catch(() => {})
+    }
+  }
+
+  async closeAllForProject(projectId: string, userId?: string): Promise<void> {
+    if (!projectId) return
+    const scopeKey = TerminalManager.resolveScopeKey("", projectId)
+    const ids: Array<{ id: string; sessionId: string; userId: string }> = []
+    for (const [id, st] of this.sandboxTerminals.entries()) {
+      if (st.scopeKey === scopeKey) ids.push({ id, sessionId: st.info.sessionId, userId: st.userId })
+    }
+    for (const [id, pc] of this.pcTerminals.entries()) {
+      if (pc.scopeKey === scopeKey) ids.push({ id, sessionId: pc.info.sessionId, userId: pc.userId })
+    }
+    for (const item of ids) {
+      await this.closeTerminal({
+        sessionId: item.sessionId,
+        projectId,
+        userId: userId || item.userId || "admin",
+        terminalId: item.id,
       }).catch(() => {})
     }
   }

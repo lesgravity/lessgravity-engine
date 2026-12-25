@@ -436,6 +436,81 @@ describe("v2.55: Notification Prefs, Codex Namespace MCP Tools, Search Limit Cla
       const impPaths = (impFilesRes.json() as { files: Array<{ path: string }> }).files.map((f) => f.path)
       assert.ok(impPaths.includes("notes.md"))
       assert.ok(!impPaths.some((p) => p.includes(".zcode") || p.includes(".video_agent")))
+
+      // Shared project sandbox + shared persistent terminals across sessions in the same project
+      const projRes = await bundle.app.inject({
+        method: "POST",
+        url: "/api/projects",
+        headers,
+        payload: { name: "Shared Sandbox Proj" },
+      })
+      assert.equal(projRes.statusCode, 200)
+      const sharedProj = (projRes.json() as { project: { id: string } }).project
+      const psA = (
+        (
+          await bundle.app.inject({
+            method: "POST",
+            url: "/api/sessions",
+            headers,
+            payload: { title: "Proj Sess A", projectId: sharedProj.id },
+          })
+        ).json() as { session: { id: string; sandboxPath: string } }
+      ).session
+      const psB = (
+        (
+          await bundle.app.inject({
+            method: "POST",
+            url: "/api/sessions",
+            headers,
+            payload: { title: "Proj Sess B", projectId: sharedProj.id },
+          })
+        ).json() as { session: { id: string; sandboxPath: string } }
+      ).session
+      assert.equal(psA.sandboxPath, psB.sandboxPath)
+
+      const openTermRes = await bundle.app.inject({
+        method: "POST",
+        url: `/api/sessions/${psA.id}/terminals`,
+        headers,
+        payload: { target: "sandbox", name: "proj-shared" },
+      })
+      assert.equal(openTermRes.statusCode, 200)
+      const sharedTerm = (openTermRes.json() as { terminal: { id: string; projectId?: string } }).terminal
+      assert.equal(sharedTerm.projectId, sharedProj.id)
+
+      // Session B immediately sees & can execute commands in the shared terminal opened by Session A
+      const listTermB = await bundle.app.inject({
+        method: "GET",
+        url: `/api/sessions/${psB.id}/terminals`,
+        headers,
+      })
+      assert.equal(listTermB.statusCode, 200)
+      const termsB = (listTermB.json() as { terminals: Array<{ id: string }> }).terminals
+      assert.ok(termsB.some((t) => t.id === sharedTerm.id))
+
+      const execTermB = await bundle.app.inject({
+        method: "POST",
+        url: `/api/sessions/${psB.id}/terminals/${sharedTerm.id}/exec`,
+        headers,
+        payload: { command: "echo shared_ok > shared.txt && cat shared.txt" },
+      })
+      assert.equal(execTermB.statusCode, 200)
+      assert.ok((execTermB.json() as { output: string }).output.includes("shared_ok"))
+
+      // Deleting Session A must NOT kill the shared terminal while Session B still exists!
+      const delA = await bundle.app.inject({
+        method: "DELETE",
+        url: `/api/sessions/${psA.id}`,
+        headers,
+      })
+      assert.equal(delA.statusCode, 200)
+      const listTermBAfterDel = await bundle.app.inject({
+        method: "GET",
+        url: `/api/sessions/${psB.id}/terminals`,
+        headers,
+      })
+      const termsBAfterDel = (listTermBAfterDel.json() as { terminals: Array<{ id: string; status: string }> }).terminals
+      assert.ok(termsBAfterDel.some((t) => t.id === sharedTerm.id && t.status !== "closed"))
     } finally {
       await bundle.close()
     }

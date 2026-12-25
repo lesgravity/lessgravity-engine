@@ -197,14 +197,18 @@ export function registerGitRoutes(
       if (!sess) return
       const body = (req.body || {}) as {
         url?: string
+        urls?: string[]
+        localPath?: string
         name?: string
         mountPath?: string
         branch?: string
         credentialId?: string | null
       }
       try {
-        return await sessionGit.attachRepo(sess, req.auth!, {
-          url: String(body.url || ""),
+        return await sessionGit.attachMultipleRepos(sess, req.auth!, {
+          url: body.url,
+          urls: Array.isArray(body.urls) ? body.urls : undefined,
+          localPath: body.localPath,
           name: body.name,
           mountPath: body.mountPath,
           branch: body.branch,

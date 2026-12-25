@@ -204,8 +204,16 @@ describe("v2.54: Global Search, Session Fork, Serverless Multi-Repo Git, Event T
         headers,
       })
       assert.equal(stRes.statusCode, 200)
-      const stBody = stRes.json() as { files: Array<{ path: string; unstaged: boolean }> }
-      assert.ok(stBody.files.some((f) => f.path === "server.ts" && f.unstaged))
+      const stBody = stRes.json() as {
+        files: Array<{ path: string; unstaged: boolean; unstagedAdditions?: number; additions?: number }>
+        totals?: { unstagedAdditions: number; additions: number; deletions: number }
+      }
+      const serverFile = stBody.files.find((f) => f.path === "server.ts" && f.unstaged)
+      assert.ok(serverFile)
+      assert.equal(serverFile.unstagedAdditions, 1)
+      assert.equal(serverFile.additions, 1)
+      assert.equal(stBody.totals?.unstagedAdditions, 1)
+      assert.equal(stBody.totals?.additions, 1)
 
       const diffRes = await bundle.app.inject({
         method: "GET",

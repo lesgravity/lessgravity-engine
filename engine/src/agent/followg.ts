@@ -16,6 +16,8 @@ export interface FollowgTrackState {
   pcMtimeMs: number
   syncedAt: string
   pendingDelete?: boolean
+  /** True when the file was created or edited in sandbox while PC Bridge was offline and must push to PC on reconnect. */
+  dirtyInSandbox?: boolean
 }
 
 export interface FollowgSyncSummary {

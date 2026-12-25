@@ -413,3 +413,88 @@ describe("Colon Model IDs, canonicalModelKey & Local API Discovery", () => {
     }
   })
 })
+
+describe("VPN Lowest-Ping Priority Strictly Within Account Bound Country", () => {
+  it("picks the lowest measured ping proxy strictly inside stickyCountry, beats slower sticky proxy, and never overwrites network ping with LLM TTFT", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "lg-vpn-ping-country-"))
+    dirsToClean.push(dataDir)
+    const env = makeTestEnv(dataDir)
+    const db = await EngineDatabase.create(env)
+    const vault = new CryptoVault(env.encryptionSecret)
+    const bus = new EventBus()
+    const proxies = new ProxyManager(env, db, vault, bus)
+    const accounts = new AccountManager(db, vault, proxies, bus)
+
+    try {
+      await db.updateSettings({ autoProxyEnabled: true })
+
+      const nlFast = await proxies.addProxy({
+        name: "NL Fast 12ms",
+        uri: "http://198.51.100.10:8080",
+        country: "NL",
+      })
+      const deSlowSticky = await proxies.addProxy({
+        name: "DE Slow 240ms",
+        uri: "http://198.51.100.20:8080",
+        country: "DE",
+      })
+      const deFast = await proxies.addProxy({
+        name: "DE Fast 38ms",
+        uri: "http://198.51.100.21:8080",
+        country: "DE",
+      })
+      const deUnmeasured = await proxies.addProxy({
+        name: "DE Unmeasured",
+        uri: "http://198.51.100.22:8080",
+        country: "DE",
+      })
+
+      // Seed real measured network pings
+      await db.execute("UPDATE proxies SET health_status = 'healthy', latency_ms = 12 WHERE id = ?", [nlFast.id])
+      await db.execute("UPDATE proxies SET health_status = 'healthy', latency_ms = 240 WHERE id = ?", [deSlowSticky.id])
+      await db.execute("UPDATE proxies SET health_status = 'healthy', latency_ms = 38 WHERE id = ?", [deFast.id])
+      await db.execute("UPDATE proxies SET health_status = 'healthy', latency_ms = NULL WHERE id = ?", [deUnmeasured.id])
+      proxies.invalidateProxyCache()
+
+      // Even though NL is 12ms and deSlowSticky is pinned as stickyProxyId, DE account MUST stay in DE and pick deFast (38ms)!
+      const resolved = await proxies.resolveRoute("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse", {
+        preferredProxyMode: "auto",
+        stickyProxyId: deSlowSticky.id,
+        stickyCountry: "DE",
+        strictCountry: true,
+      })
+      assert.equal(resolved.mode, "proxy")
+      assert.equal(resolved.proxy?.id, deFast.id, "Must pick lowest-ping proxy strictly within bound country DE")
+
+      // Recording an LLM generation outcome with 14,500ms TTFT must NOT overwrite deFast's 38ms network ping!
+      await proxies.recordProxyOutcome(deFast.id, "daily-cloudcode-pa.googleapis.com", {
+        ok: true,
+        statusCode: 200,
+        latencyMs: 14_500,
+        preserveNetworkPing: true,
+      })
+      const afterGen = await proxies.getProxyById(deFast.id)
+      assert.equal(afterGen?.latencyMs, 38, "LLM TTFT must not poison proxy network ping")
+
+      // Account pinStickyProxy must allow upgrading from slow 240ms DE to fast 38ms DE
+      const acc = await accounts.createAccount({
+        ownerUserId: null,
+        isShared: true,
+        provider: "antigravity",
+        authType: "oauth",
+        label: "AG DE",
+        proxyMode: "auto",
+        credentials: { accessToken: "tok" },
+        models: ["gemini-4-neon"],
+        quota: { stickyProxyId: deSlowSticky.id, stickyCountry: "DE", stickyCountryLocked: true },
+      })
+      await accounts.pinStickyProxy(acc.id, afterGen!, { provenByModel: true })
+      const updatedAcc = await accounts.getById(acc.id)
+      assert.equal(updatedAcc?.quota.stickyProxyId, deFast.id, "Must seamlessly re-pin to faster same-country proxy")
+      assert.equal(updatedAcc?.quota.stickyCountry, "DE")
+    } finally {
+      proxies.shutdown()
+      await db.close()
+    }
+  })
+})

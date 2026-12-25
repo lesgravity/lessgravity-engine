@@ -104,7 +104,8 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     enginePort: env.port,
     dataDir: env.dataDir,
   })
-  const sessionGit = new SessionGitManager(sessions, gitAuth, router, bus)
+  const sessionGit = new SessionGitManager(sessions, gitAuth, router, bus, pcBridge)
+  sessions.setSessionGit(sessionGit)
   const queueScheduler = new QueueTriggerScheduler(database, bus, sessions, accounts, pcBridge, authService)
   sessions.setQueueScheduler(queueScheduler)
   const pluginRuntime = new PluginRuntimeHost({
