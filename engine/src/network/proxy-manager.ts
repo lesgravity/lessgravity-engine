@@ -2194,8 +2194,15 @@ export class ProxyManager {
               now - Date.parse(proven.checkedAt) < GOOGLE_PROVEN_TTL_MS
             if (provenFresh) {
               const isTwoHopSmart = Boolean(proven.blockedReason && proven.blockedReason.startsWith("smart_dns:"))
-              // Modest tie-breaker favoring proven 1-hop clean Google nodes without overriding a big ping advantage
-              effLatencyMs -= isTwoHopSmart ? 10 : 35
+              if (isTwoHopSmart) {
+                // 2-hop Smart-DNS relay sits below 1-hop direct-clean healthy nodes (tier 0)
+                // while remaining above unchecked (tier 5) and degraded (tier 15) nodes.
+                tier += 3
+                effLatencyMs -= 10
+              } else {
+                // Modest tie-breaker favoring proven 1-hop clean Google nodes without overriding a big ping advantage
+                effLatencyMs -= 35
+              }
             }
           }
           // Tiny 25ms hysteresis for already-pinned proxy in the same country so identical pings don't flap

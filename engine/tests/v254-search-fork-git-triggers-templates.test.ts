@@ -38,7 +38,7 @@ function initBareRepoWithFile(baseDir: string, name: string, fileName: string, c
   const workDir = join(baseDir, `${name}-seed`)
   mkdirSync(bareDir, { recursive: true })
   mkdirSync(workDir, { recursive: true })
-  execFileSync("git", ["init", "--bare", bareDir], { stdio: "ignore" })
+  execFileSync("git", ["init", "--bare", "-b", "main", bareDir], { stdio: "ignore" })
   execFileSync("git", ["init", "-b", "main", workDir], { stdio: "ignore" })
   execFileSync("git", ["config", "user.name", "Test Bot"], { cwd: workDir, stdio: "ignore" })
   execFileSync("git", ["config", "user.email", "bot@test.local"], { cwd: workDir, stdio: "ignore" })

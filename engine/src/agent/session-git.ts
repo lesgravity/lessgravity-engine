@@ -913,6 +913,33 @@ export class SessionGitManager {
         credentialId: input.credentialId,
         timeoutMs: 180_000,
       })
+      // If remote HEAD pointed to a nonexistent ref (e.g. bare repo with default HEAD=master when only main exists),
+      // git clone leaves an unborn HEAD with an empty worktree — recover cleanly by checking out origin/main|master.
+      const hasHead = await this.runGit(repoDir, ["rev-parse", "--verify", "HEAD"], auth, {
+        credentialId: input.credentialId,
+        timeoutMs: 5_000,
+      }).then(
+        () => true,
+        () => false
+      )
+      if (!hasHead) {
+        const refs = await this.runGit(repoDir, ["branch", "-r"], auth, {
+          credentialId: input.credentialId,
+          timeoutMs: 8_000,
+        }).catch(() => ({ stdout: "" }))
+        const lines = refs.stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l.startsWith("origin/") && !l.includes("->"))
+        const fallbackRef = lines.find((l) => l === "origin/main") || lines.find((l) => l === "origin/master") || lines[0]
+        if (fallbackRef) {
+          const fbBranch = fallbackRef.replace(/^origin\//, "")
+          await this.runGit(repoDir, ["checkout", "-f", "-B", fbBranch, fallbackRef], auth, {
+            credentialId: input.credentialId,
+            timeoutMs: 15_000,
+          }).catch(() => {})
+        }
+      }
     }
 
     const now = new Date().toISOString()
