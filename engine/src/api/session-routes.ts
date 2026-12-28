@@ -299,6 +299,7 @@ export function registerSessionAndBridgeRoutes(
       ...(usageSummary ? { usageSummary } : {}),
       pendingApprovals,
       pendingQuestion: sessions.getPendingQuestion(id),
+      liveRun: sessions.getLiveRunSnapshot(id),
       queue: await sessions.getQueuedMessages(id),
       terminals: sessions.terminals.listForSession(id, session.projectId),
       subagents: sessions.listSessionSubagents(session),

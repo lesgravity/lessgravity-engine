@@ -593,6 +593,15 @@ export class ProxyManager {
     this.h2Inflight.clear()
   }
 
+  private hasWarmH2SessionForProxy(proxyId: string): boolean {
+    for (const entry of this.h2Pool.values()) {
+      if (entry.proxyId === proxyId && !entry.session.destroyed && !entry.session.closed) {
+        return true
+      }
+    }
+    return false
+  }
+
   /**
    * Immediately closes and evicts pooled keep-alive sockets & HTTP/2 sessions for a proxy that just returned
    * a regional refusal or hard connection failure, preventing sticky reuse of a refused exit.
@@ -789,6 +798,7 @@ export class ProxyManager {
 
   async initialize(): Promise<void> {
     // Backfill ISO-2 country codes from proxy names/flags for all existing proxies
+    // and clear legacy LLM-TTFT-poisoned latencies (> 3500ms) so warm healthy nodes aren't falsely penalized
     const existing = await this.listProxies()
     for (const p of existing) {
       if (!p.country) {
@@ -796,6 +806,9 @@ export class ProxyManager {
         if (detected) {
           await this.database.execute("UPDATE proxies SET country = ? WHERE id = ?", [detected, p.id])
         }
+      }
+      if (p.healthStatus === "healthy" && typeof p.latencyMs === "number" && p.latencyMs > 3500) {
+        await this.database.execute("UPDATE proxies SET latency_ms = NULL WHERE id = ?", [p.id])
       }
     }
     // Recover all proxies previously poisoned by false geo/canary/WAF blocks (400/403/451/hl=/cloudflare/access denied)
@@ -2205,9 +2218,14 @@ export class ProxyManager {
               }
             }
           }
-          // Tiny 25ms hysteresis for already-pinned proxy in the same country so identical pings don't flap
-          if (options?.stickyProxyId && p.id === options.stickyProxyId) {
-            effLatencyMs -= 25
+          // Hysteresis for already-pinned healthy proxy + warm HTTP/2 connection bonus:
+          // avoids tearing down a warm multiplexed H2 tunnel & losing 500-2500ms on cold TCP+TLS+H2 handshake
+          // when two same-country nodes have similar pings, while still letting a dramatically faster node win.
+          if (options?.stickyProxyId && p.id === options.stickyProxyId && p.healthStatus === "healthy" && p.failCount === 0) {
+            effLatencyMs -= 120
+          }
+          if (p.healthStatus === "healthy" && p.failCount === 0 && this.hasWarmH2SessionForProxy(p.id)) {
+            effLatencyMs -= 250
           }
           if (avoidAutoRouters && !pCountry) {
             effLatencyMs += 400
@@ -2391,11 +2409,14 @@ export class ProxyManager {
               ? "degraded"
               : proxy.healthStatus
 
-    // Keep the proxy's true network ping intact: never let multi-second LLM TTFT overwrite a measured ping!
-    const nextProxyLatencyMs =
-      outcome.preserveNetworkPing && proxy.latencyMs !== null && proxy.latencyMs > 0
-        ? proxy.latencyMs
-        : outcome.latencyMs || proxy.latencyMs
+    // Keep the proxy's true network ping intact:
+    // - NEVER let multi-second LLM TTFT (`preserveNetworkPing`) pollute `proxies.latency_ms`, even when `proxy.latencyMs` is null!
+    // - NEVER let failed timeout probes (e.g. 4500ms / 280s) overwrite a measured healthy ping!
+    const nextProxyLatencyMs = outcome.preserveNetworkPing
+      ? proxy.latencyMs
+      : outcome.ok && typeof outcome.latencyMs === "number" && outcome.latencyMs > 0
+        ? outcome.latencyMs
+        : proxy.latencyMs
 
     await this.database.execute(
       `UPDATE proxies SET
@@ -2478,9 +2499,11 @@ export class ProxyManager {
     }
     const prevHealth = proxy.healthStatus
     const nextLatencyMs =
-      opts?.preserveNetworkPing !== false && proxy.latencyMs !== null && proxy.latencyMs > 0
+      opts?.preserveNetworkPing !== false
         ? proxy.latencyMs
-        : latencyMs || proxy.latencyMs
+        : latencyMs > 0
+          ? latencyMs
+          : proxy.latencyMs
     await this.database.execute(
       `UPDATE proxies SET
         health_status = 'healthy', latency_ms = ?, verified_domains_json = ?,
@@ -5363,6 +5386,7 @@ export class ProxyManager {
             this.smartDns.feedback(fbKey, route.smartDnsIp, false, "transport_error")
           }
           let activeDecomp: (NodeJS.ReadWriteStream & { destroyed?: boolean; destroy?: (err?: Error) => void }) | null = null
+          let activeFailStream: ((err: Error) => void) | null = null
           const stream = session.request(h2Headers)
           let watchdogTimer: ReturnType<typeof setTimeout> | null = null
           let pingAckTimer: ReturnType<typeof setTimeout> | null = null
@@ -5510,22 +5534,32 @@ export class ProxyManager {
           const onAbort = () => {
             clearWatchdogs()
             stopPostHeadersWatchdog?.()
-            try {
-              stream.close(http2.constants.NGHTTP2_CANCEL)
-            } catch {
-              // ignore
-            }
-            if (activeDecomp && !activeDecomp.destroyed) {
+            const abortErr = new Error("Request aborted")
+            if (activeFailStream) {
+              const fail = activeFailStream
+              activeFailStream = null
               try {
-                activeDecomp.destroy?.(new Error("Request aborted"))
+                fail(abortErr)
               } catch {
                 // ignore
               }
             }
+            if (activeDecomp && !activeDecomp.destroyed) {
+              try {
+                activeDecomp.destroy?.(abortErr)
+              } catch {
+                // ignore
+              }
+            }
+            try {
+              if (!stream.destroyed) stream.close(http2.constants.NGHTTP2_CANCEL)
+            } catch {
+              // ignore
+            }
             if (!settled) {
               settled = true
               clearTimeout(headersTimer)
-              reject(new Error("Request aborted"))
+              reject(abortErr)
             }
           }
           const cleanupAbort = () => {
@@ -5564,12 +5598,16 @@ export class ProxyManager {
 
             // Post-headers stream liveness watchdog: Google Cloud Code often returns `:status: 200`
             // headers immediately before streaming SSE frames. Keep monitoring BOTH connection liveness
-            // (H2 PING after 10s of silence) AND stream-level progress (65s max silence on cloud streams)
-            // so a silently wedged stream NEVER hangs for 3 minutes!
-            const postHeadersSilenceMs =
-              timeoutMs >= 150_000 ? timeoutMs : Math.max(45_000, Math.min(timeoutMs, 65_000))
+            // (H2 PING every 10s with 7s ACK timeout — detects dead proxies in 10-17s!) AND stream-level
+            // silence: crisp 60-90s before the first body byte arrives, then up to 240s once data has
+            // started flowing so xhigh/max thinking models & large atomic Gemini functionCall payloads
+            // are NEVER prematurely killed while the HTTP/2 tunnel is actively answering PINGs!
+            const initialSilenceMs =
+              timeoutMs >= 150_000 ? timeoutMs : Math.max(60_000, Math.min(timeoutMs, 90_000))
+            const activeStreamSilenceMs = Math.max(initialSilenceMs, 240_000)
             const attachPostHeadersWatchdog = (onStall: (err: Error) => void) => {
               let stopped = false
+              let receivedAnyData = false
               let silenceTimer: ReturnType<typeof setTimeout> | null = null
               let idlePingTimer: ReturnType<typeof setTimeout> | null = null
               let idlePingAckTimer: ReturnType<typeof setTimeout> | null = null
@@ -5593,6 +5631,8 @@ export class ProxyManager {
                 if (stopped) return
                 stopped = true
                 clearAll()
+                // Notify stream consumer FIRST so failStream() runs BEFORE stream.close() emits "close"!
+                onStall(new RoutedTransportError(msg, route))
                 try {
                   if (!stream.destroyed) stream.close(http2.constants.NGHTTP2_CANCEL)
                 } catch {
@@ -5601,7 +5641,6 @@ export class ProxyManager {
                 this.evictH2Entry(poolKey)
                 if (cutProxy && route.proxy) this.cutProxyTunnels(route.proxy)
                 benchSmartDnsOnStall()
-                onStall(new RoutedTransportError(msg, route))
               }
 
               const scheduleIdlePing = () => {
@@ -5640,15 +5679,17 @@ export class ProxyManager {
                 }, 10_000)
               }
 
-              const bump = () => {
+              const bump = (fromData = false) => {
                 if (stopped) return
+                if (fromData) receivedAnyData = true
+                const silenceBudgetMs = receivedAnyData ? activeStreamSilenceMs : initialSilenceMs
                 if (silenceTimer) clearTimeout(silenceTimer)
                 silenceTimer = setTimeout(() => {
                   triggerStall(
-                    `HTTP/2 stream stalled (${Math.round(postHeadersSilenceMs / 1000)}s without data)`,
+                    `HTTP/2 stream stalled (${Math.round(silenceBudgetMs / 1000)}s without data)`,
                     false
                   )
-                }, postHeadersSilenceMs)
+                }, silenceBudgetMs)
                 if (idlePingAckTimer) {
                   clearTimeout(idlePingAckTimer)
                   idlePingAckTimer = null
@@ -5662,7 +5703,7 @@ export class ProxyManager {
               }
 
               stopPostHeadersWatchdog = stop
-              bump()
+              bump(false)
               return { bump, stop }
             }
 
@@ -5683,7 +5724,7 @@ export class ProxyManager {
                       })
                     : null
                 if (monitor) {
-                  stream.on("data", () => monitor.bump())
+                  stream.on("data", () => monitor.bump(true))
                 }
                 stream.pipe(decomp)
                 headers.delete("content-encoding")
@@ -5700,9 +5741,11 @@ export class ProxyManager {
                 webStream = new ReadableStream<Uint8Array>({
                   start(controller) {
                     let closed = false
+                    let endedCleanly = false
                     const finish = () => {
                       if (closed) return
                       closed = true
+                      activeFailStream = null
                       cleanupAbort()
                       const cur = selfPool.get(poolKey)
                       if (cur) cur.lastUsedAt = Date.now()
@@ -5715,6 +5758,7 @@ export class ProxyManager {
                     const failStream = (err: Error) => {
                       if (closed) return
                       closed = true
+                      activeFailStream = null
                       cleanupAbort()
                       try {
                         controller.error(err)
@@ -5722,11 +5766,16 @@ export class ProxyManager {
                         // ignore
                       }
                     }
+                    activeFailStream = failStream
+                    if (options.signal?.aborted) {
+                      failStream(new Error("Request aborted"))
+                      return
+                    }
                     const monitor =
                       status >= 200 && status < 300 ? attachPostHeadersWatchdog(failStream) : null
                     stream.on("data", (chunk: Buffer) => {
                       if (closed) return
-                      monitor?.bump()
+                      monitor?.bump(true)
                       const cur = selfPool.get(poolKey)
                       if (cur) cur.lastUsedAt = Date.now()
                       controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength))
@@ -5734,14 +5783,33 @@ export class ProxyManager {
                         stream.pause()
                       }
                     })
-                    stream.once("end", finish)
-                    stream.once("close", finish)
+                    stream.once("end", () => {
+                      endedCleanly = true
+                      finish()
+                    })
+                    stream.once("close", () => {
+                      if (closed) return
+                      if (endedCleanly) {
+                        finish()
+                      } else if (options.signal?.aborted) {
+                        failStream(new Error("Request aborted"))
+                      } else if (stream.rstCode && stream.rstCode !== http2.constants.NGHTTP2_NO_ERROR) {
+                        failStream(
+                          new RoutedTransportError(`HTTP/2 stream reset (rstCode=${stream.rstCode})`, route)
+                        )
+                      } else {
+                        failStream(
+                          new RoutedTransportError("HTTP/2 stream closed prematurely before end-of-stream", route)
+                        )
+                      }
+                    })
                     stream.once("error", failStream)
                   },
                   pull() {
                     if (!stream.destroyed) stream.resume()
                   },
                   cancel() {
+                    activeFailStream = null
                     cleanupAbort()
                     try {
                       if (!stream.destroyed) stream.close(http2.constants.NGHTTP2_CANCEL)
@@ -6118,11 +6186,16 @@ export class ProxyManager {
           headers.delete("content-length")
         }
 
-        // Post-headers silence guard on HTTP/1.1 streams so carrier-SNI / HTTP/1.1 streams can never hang 3 minutes!
+        // Post-headers silence guard on HTTP/1.1 streams: crisp 60-90s before first byte,
+        // then up to 240s after data starts flowing so deep-thinking models aren't killed mid-thought!
         if (bodyAllowed && status >= 200 && status < 300) {
-          const postHeadersSilenceMs =
-            timeoutMs >= 150_000 ? timeoutMs : Math.max(45_000, Math.min(timeoutMs, 65_000))
-          const bumpHttp1Silence = () => {
+          const initialHttp1SilenceMs =
+            timeoutMs >= 150_000 ? timeoutMs : Math.max(60_000, Math.min(timeoutMs, 90_000))
+          const activeHttp1SilenceMs = Math.max(initialHttp1SilenceMs, 240_000)
+          let http1ReceivedData = false
+          const bumpHttp1Silence = (fromData = false) => {
+            if (fromData) http1ReceivedData = true
+            const budgetMs = http1ReceivedData ? activeHttp1SilenceMs : initialHttp1SilenceMs
             clearPostSilence()
             postSilenceTimer = setTimeout(() => {
               clearPostSilence()
@@ -6131,7 +6204,7 @@ export class ProxyManager {
                 this.smartDns.feedback(fbKey, route.smartDnsIp, false, "transport_error")
               }
               const stallErr = new RoutedTransportError(
-                `HTTP/1.1 stream stalled (${Math.round(postHeadersSilenceMs / 1000)}s without data)`,
+                `HTTP/1.1 stream stalled (${Math.round(budgetMs / 1000)}s without data)`,
                 route
               )
               try {
@@ -6144,10 +6217,10 @@ export class ProxyManager {
               } catch {
                 // ignore
               }
-            }, postHeadersSilenceMs)
+            }, budgetMs)
           }
-          bumpHttp1Silence()
-          res.on("data", bumpHttp1Silence)
+          bumpHttp1Silence(false)
+          res.on("data", () => bumpHttp1Silence(true))
           bodyStream.once("close", clearPostSilence)
         }
 

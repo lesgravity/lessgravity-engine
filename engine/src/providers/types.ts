@@ -583,4 +583,4 @@ export type CanonicalStreamChunk =
       thoughtSignature?: string
     }
   | { type: "usage"; usage: CanonicalUsage }
-  | { type: "done"; finishReason: "stop" | "tool_calls" | "length" }
+  | { type: "done"; finishReason: "stop" | "tool_calls" | "length"; rawFinishReason?: string }

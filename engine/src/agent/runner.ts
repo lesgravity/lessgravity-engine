@@ -160,11 +160,15 @@ function formatStreamingToolStats(chars: number, lines: number): string {
 }
 
 /**
- * Extracts live target metadata (file path / command / query) and written volume
+ * Extracts live target metadata (file path / command / query), model intent (`reason`),
+ * live streaming body preview (`contentPreview` / `rawPreview`), and written volume
  * from an incomplete, still-streaming JSON tool_call argument buffer.
  */
 export function extractStreamingToolPreview(rawArgs: string): {
   targetPreview: string
+  reasonPreview: string
+  contentPreview: string
+  rawPreview: string
   previewArgs: Record<string, string>
   argsChars: number
   lineCount: number
@@ -175,10 +179,11 @@ export function extractStreamingToolPreview(rawArgs: string): {
   const previewArgs: Record<string, string> = {}
   const keys = ["path", "file_path", "filename", "ssh_host", "command", "pattern", "query", "url", "title"] as const
   let targetPreview = ""
-  // Only scan the first 4KB where path/command/target keys normally appear to keep streaming O(1)
+  // Scan head (first 4KB) where path/command/target keys normally appear to keep streaming O(1)
   const head = rawArgs.length > 4096 ? rawArgs.slice(0, 4096) : rawArgs
+  const tail = rawArgs.length > 4096 ? rawArgs.slice(-4096) : rawArgs
   for (const key of keys) {
-    const re = new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\]){1,180})"`)
+    const re = new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\]){1,220})"`)
     const m = re.exec(head)
     if (m && m[1]) {
       const val = unescapePartialJsonString(m[1])
@@ -188,7 +193,86 @@ export function extractStreamingToolPreview(rawArgs: string): {
       }
     }
   }
-  return { targetPreview, previewArgs, argsChars, lineCount }
+
+  // Extract model's stated intent (`reason` / `reasoning` / `explanation` / `description`) from head or tail
+  let reasonPreview = ""
+  const reasonKeys = ["reason", "reasoning", "explanation", "intent", "description"] as const
+  for (const key of reasonKeys) {
+    const re = new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\]){1,320})(?:"|$)`)
+    const m = re.exec(head) || (tail !== head ? re.exec(tail) : null)
+    if (m && m[1]) {
+      const val = unescapePartialJsonString(m[1]).trim()
+      if (val) {
+        previewArgs[key] = val
+        if (!reasonPreview) reasonPreview = val
+        break
+      }
+    }
+  }
+
+  // Extract live streaming body (code/content/command/patch) even before the closing quote arrives!
+  let contentPreview = ""
+  const bodyKeys = ["content", "new_text", "patch", "command", "cmd", "code", "script", "text", "message"] as const
+  for (const key of bodyKeys) {
+    const markerRe = new RegExp(`"${key}"\\s*:\\s*"`)
+    const markerMatch = markerRe.exec(rawArgs)
+    if (markerMatch) {
+      const startIdx = markerMatch.index + markerMatch[0].length
+      // Walk up to the closing unescaped quote (or end of streaming buffer)
+      let slice = rawArgs.slice(startIdx)
+      // Bound scan window for huge 60KB+ payloads: keep the last 2400 raw chars for O(1) rendering
+      if (slice.length > 2400) {
+        // Check if string already closed before the end
+        let endPos = -1
+        for (let i = 0; i < slice.length; i++) {
+          const ch = slice.charCodeAt(i)
+          if (ch === 92) {
+            i++
+            continue
+          }
+          if (ch === 34) {
+            endPos = i
+            break
+          }
+        }
+        if (endPos >= 0) {
+          slice = slice.slice(Math.max(0, endPos - 1800), endPos)
+        } else {
+          slice = slice.slice(-1800)
+          // Avoid splitting a leading backslash escape sequence
+          if (slice.startsWith("\\")) slice = slice.slice(1)
+        }
+      } else {
+        let endPos = -1
+        for (let i = 0; i < slice.length; i++) {
+          const ch = slice.charCodeAt(i)
+          if (ch === 92) {
+            i++
+            continue
+          }
+          if (ch === 34) {
+            endPos = i
+            break
+          }
+        }
+        if (endPos >= 0) slice = slice.slice(0, endPos)
+      }
+      const unescaped = unescapePartialJsonString(slice)
+      if (unescaped.trim()) {
+        contentPreview = unescaped.length > 1000 ? unescaped.slice(-1000) : unescaped
+        break
+      }
+    }
+  }
+
+  // Fallback raw stream buffer when model output isn't recognized as a known field yet
+  let rawPreview = ""
+  if (!contentPreview && rawArgs.trim()) {
+    const trimmedRaw = rawArgs.length > 800 ? rawArgs.slice(-800) : rawArgs
+    rawPreview = unescapePartialJsonString(trimmedRaw).trim()
+  }
+
+  return { targetPreview, reasonPreview, contentPreview, rawPreview, previewArgs, argsChars, lineCount }
 }
 
 const PC_INTENT_RE =
@@ -400,10 +484,60 @@ export interface SessionBundleExportPayload {
   item: RichExternalSessionImportItem
 }
 
+export interface SessionLiveToolSnapshot {
+  toolCallId: string
+  name: string
+  args: Record<string, unknown>
+  status: "preparing" | "running" | "done" | "error"
+  resultRaw?: string | null
+  streamingChars?: number
+  streamingLines?: number
+  targetPreview?: string
+  reasonPreview?: string
+  contentPreview?: string
+  rawPreview?: string
+}
+
+export interface SessionLiveRunSnapshot {
+  runId: string
+  startedAt: number
+  stage: {
+    phase: string
+    label: string
+    detail?: string
+    resolvedModel?: string
+    startedAt: number
+  } | null
+  streamingThinking: string
+  streamingText: string
+  liveTools: SessionLiveToolSnapshot[]
+  liveMetrics: {
+    inputTokens: number
+    outputTokens: number
+    cachedTokens: number
+    costUsd: number
+    llmSteps: number
+    accountLabel?: string
+  } | null
+}
+
 export class AgentSessionRunner {
   private readonly activeAbortControllers = new Map<string, AbortController>()
   /** sessionId -> runId of the run that currently owns the session (guards stale runs from clobbering state) */
   private readonly activeRunIds = new Map<string, string>()
+  /** sessionId -> live in-progress streaming snapshot so client restarts / reloads never lose thinking or active tool progress! */
+  private readonly liveRunStates = new Map<
+    string,
+    {
+      runId: string
+      startedAt: number
+      stage: SessionLiveRunSnapshot["stage"]
+      streamingThinking: string
+      streamingText: string
+      liveTools: Map<string, SessionLiveToolSnapshot>
+      liveMetrics: SessionLiveRunSnapshot["liveMetrics"]
+    }
+  >()
   private readonly syncingSessions = new Set<string>()
   private readonly subagentHub = new SubagentCollaborationHub()
   /** `${sessionId}:${subagentId}` -> AbortController for stopping an individual running subagent */
@@ -566,7 +700,9 @@ export class AgentSessionRunner {
           this.syncFollowgForUser(event.userId).catch(() => {})
           this.prunePcOrphanTempForUser(event.userId).catch(() => {})
         }
+        return
       }
+      this.captureLiveRunEvent(event)
     })
 
     // Orphan reaper: never let a session stay "running" while nothing is actually running here.
@@ -598,6 +734,195 @@ export class AgentSessionRunner {
 
   isSessionRunning(sessionId: string): boolean {
     return this.activeRunIds.has(sessionId)
+  }
+
+  getLiveRunSnapshot(sessionId: string): SessionLiveRunSnapshot | null {
+    const state = this.liveRunStates.get(sessionId)
+    if (!state) return null
+    if (!this.activeRunIds.has(sessionId)) {
+      this.liveRunStates.delete(sessionId)
+      return null
+    }
+    return {
+      runId: state.runId,
+      startedAt: state.startedAt,
+      stage: state.stage ? { ...state.stage } : null,
+      streamingThinking: state.streamingThinking,
+      streamingText: state.streamingText,
+      liveTools: Array.from(state.liveTools.values()).map((t) => ({ ...t })),
+      liveMetrics: state.liveMetrics ? { ...state.liveMetrics } : null,
+    }
+  }
+
+  private ensureLiveRunState(sessionId: string, runId?: string) {
+    let state = this.liveRunStates.get(sessionId)
+    const activeRunId = runId || this.activeRunIds.get(sessionId)
+    if (!activeRunId) return null
+    if (!state || (runId && state.runId !== runId)) {
+      state = {
+        runId: activeRunId,
+        startedAt: Date.now(),
+        stage: null,
+        streamingThinking: "",
+        streamingText: "",
+        liveTools: new Map(),
+        liveMetrics: null,
+      }
+      this.liveRunStates.set(sessionId, state)
+    }
+    return state
+  }
+
+  private captureLiveRunEvent(event: {
+    type: string
+    sessionId?: string
+    payload?: Record<string, unknown>
+  }): void {
+    const sid = event.sessionId
+    if (!sid) return
+    const p = event.payload || {}
+    const eventRunId = typeof p.runId === "string" ? p.runId : undefined
+
+    if (event.type === "session.status") {
+      const st = String(p.status || "")
+      if (st === "idle" || st === "error") {
+        this.liveRunStates.delete(sid)
+      }
+      return
+    }
+
+    if (!this.activeRunIds.has(sid)) return
+    const state = this.ensureLiveRunState(sid, eventRunId)
+    if (!state) return
+    if (eventRunId && state.runId !== eventRunId) return
+
+    const MAX_LIVE_BUF_CHARS = 65_536
+    if (event.type === "session.stage") {
+      const rawMetrics = p.liveMetrics as SessionLiveRunSnapshot["liveMetrics"] | undefined
+      if (rawMetrics && typeof rawMetrics === "object") {
+        state.liveMetrics = {
+          inputTokens: Number(rawMetrics.inputTokens || 0),
+          outputTokens: Number(rawMetrics.outputTokens || 0),
+          cachedTokens: Number(rawMetrics.cachedTokens || 0),
+          costUsd: Number(rawMetrics.costUsd || 0),
+          llmSteps: Number(rawMetrics.llmSteps || 0),
+          ...(typeof rawMetrics.accountLabel === "string" ? { accountLabel: rawMetrics.accountLabel } : {}),
+        }
+      }
+      if (p.metricsOnly === true) return
+      const phase = String(p.phase || "working")
+      if (phase === "retrying") {
+        state.streamingThinking = ""
+        state.streamingText = ""
+      }
+      const label = String(p.label || "")
+      const detail = typeof p.detail === "string" && p.detail.trim() ? p.detail.trim() : undefined
+      const resolvedModel =
+        typeof p.resolvedModel === "string" && p.resolvedModel.trim()
+          ? p.resolvedModel.trim()
+          : state.stage?.resolvedModel
+      const keepStartedAt = state.stage && state.stage.phase === phase ? state.stage.startedAt : Date.now()
+      state.stage = { phase, label, detail, resolvedModel, startedAt: keepStartedAt }
+    } else if (event.type === "session.delta_reset") {
+      state.streamingThinking = ""
+      state.streamingText = ""
+    } else if (event.type === "session.thinking") {
+      const delta = typeof p.delta === "string" ? p.delta : ""
+      if (delta) {
+        state.streamingThinking += delta
+        if (state.streamingThinking.length > MAX_LIVE_BUF_CHARS) {
+          state.streamingThinking = state.streamingThinking.slice(-MAX_LIVE_BUF_CHARS)
+        }
+      }
+    } else if (event.type === "session.delta") {
+      const delta = typeof p.delta === "string" ? p.delta : ""
+      if (delta) {
+        state.streamingText += delta
+        if (state.streamingText.length > MAX_LIVE_BUF_CHARS) {
+          state.streamingText = state.streamingText.slice(-MAX_LIVE_BUF_CHARS)
+        }
+      }
+    } else if (event.type === "session.tool_call") {
+      const tcId = String(p.toolCallId || "")
+      if (!tcId) return
+      const existing = state.liveTools.get(tcId)
+      const isPreparing = p.phase === "preparing"
+      const incomingArgs = p.args && typeof p.args === "object" ? (p.args as Record<string, unknown>) : {}
+      const mergedArgs =
+        Object.keys(incomingArgs).length > 0
+          ? isPreparing && existing?.args
+            ? { ...existing.args, ...incomingArgs }
+            : incomingArgs
+          : existing?.args || {}
+      const nextStatus: SessionLiveToolSnapshot["status"] =
+        existing?.status === "done" || existing?.status === "error"
+          ? existing.status
+          : isPreparing && existing?.status !== "running"
+            ? "preparing"
+            : "running"
+      state.liveTools.set(tcId, {
+        toolCallId: tcId,
+        name: String(p.name || existing?.name || "tool"),
+        args: mergedArgs,
+        status: nextStatus,
+        ...(typeof p.streamingChars === "number"
+          ? { streamingChars: p.streamingChars }
+          : existing?.streamingChars !== undefined
+            ? { streamingChars: existing.streamingChars }
+            : {}),
+        ...(typeof p.streamingLines === "number"
+          ? { streamingLines: p.streamingLines }
+          : existing?.streamingLines !== undefined
+            ? { streamingLines: existing.streamingLines }
+            : {}),
+        ...(typeof p.targetPreview === "string" && p.targetPreview.trim()
+          ? { targetPreview: p.targetPreview.trim() }
+          : existing?.targetPreview
+            ? { targetPreview: existing.targetPreview }
+            : {}),
+        ...(typeof p.reasonPreview === "string" && p.reasonPreview.trim()
+          ? { reasonPreview: p.reasonPreview.trim() }
+          : existing?.reasonPreview
+            ? { reasonPreview: existing.reasonPreview }
+            : {}),
+        ...(typeof p.contentPreview === "string" && p.contentPreview.trim()
+          ? { contentPreview: p.contentPreview }
+          : existing?.contentPreview
+            ? { contentPreview: existing.contentPreview }
+            : {}),
+        ...(typeof p.rawPreview === "string" && p.rawPreview.trim()
+          ? { rawPreview: p.rawPreview }
+          : existing?.rawPreview
+            ? { rawPreview: existing.rawPreview }
+            : {}),
+        ...(existing?.resultRaw !== undefined ? { resultRaw: existing.resultRaw } : {}),
+      })
+    } else if (event.type === "session.tool_result") {
+      const tcId = String(p.toolCallId || "")
+      if (!tcId) return
+      const existing = state.liveTools.get(tcId)
+      const rawRes = p.result
+      const resultRaw =
+        typeof rawRes === "string" ? rawRes : rawRes !== undefined ? JSON.stringify(rawRes) : null
+      state.liveTools.set(tcId, {
+        toolCallId: tcId,
+        name: String(p.name || existing?.name || "tool"),
+        args: existing?.args || {},
+        status: p.isError ? "error" : "done",
+        resultRaw,
+      })
+    } else if (event.type === "session.message") {
+      const msg = p.message as { role?: string; toolCallId?: string | null } | undefined
+      if (msg?.role === "assistant") {
+        state.streamingThinking = ""
+        state.streamingText = ""
+        for (const [k, t] of state.liveTools.entries()) {
+          if (t.status === "preparing") state.liveTools.delete(k)
+        }
+      } else if (msg?.role === "tool" && msg.toolCallId) {
+        state.liveTools.delete(msg.toolCallId)
+      }
+    }
   }
 
   private pcActor(auth?: AuthContext): { userId?: string; isAdmin?: boolean } | undefined {
@@ -4232,6 +4557,7 @@ export class AgentSessionRunner {
       this.activeAbortControllers.delete(sessionId)
     }
     this.activeRunIds.delete(sessionId)
+    this.liveRunStates.delete(sessionId)
 
     // Unblock any tool that is waiting on the local PC bridge (approval gate / RPC execution)
     try {
@@ -4291,6 +4617,7 @@ export class AgentSessionRunner {
           if (cur && (cur.status === "running" || cur.status === "awaiting_pc_approval")) {
             this.activeAbortControllers.delete(sessionId)
             this.activeRunIds.delete(sessionId)
+    this.liveRunStates.delete(sessionId)
             await this.setSessionStatus(sessionId, cur.userId, "idle", null, {
               reason: "stopped",
               forced: true,
@@ -4386,6 +4713,7 @@ export class AgentSessionRunner {
   private releaseRun(sessionId: string, runId: string): void {
     if (this.activeRunIds.get(sessionId) !== runId) return
     this.activeRunIds.delete(sessionId)
+    this.liveRunStates.delete(sessionId)
     this.activeAbortControllers.delete(sessionId)
   }
 
@@ -5562,6 +5890,15 @@ export class AgentSessionRunner {
     const abortController = new AbortController()
     this.activeAbortControllers.set(session.id, abortController)
     this.activeRunIds.set(session.id, runId)
+    this.liveRunStates.set(session.id, {
+      runId,
+      startedAt: Date.now(),
+      stage: null,
+      streamingThinking: "",
+      streamingText: "",
+      liveTools: new Map(),
+      liveMetrics: null,
+    })
     this.executeRun(auth, session.id, runId, abortController.signal, opts).catch(async (err) => {
       const latestSess = (await this.getSession(session.id)) || session
       const isCurrentRun = this.isRunActive(session.id, runId)
@@ -6723,7 +7060,16 @@ export class AgentSessionRunner {
     // Cache-stable serialization: every tool message gets a FIXED deterministic cap (16KB cloud / 8KB local)
     // that NEVER mutates as newer steps append, preserving 85-95% KV prefix cache hits across multi-step runs!
     // Rolling auto-compaction cleanly summarizes older history once the window threshold is approached.
-    const mapped: CanonicalMessage[] = sanitized.map((m, idx) => {
+    const mapped: CanonicalMessage[] = sanitized.flatMap((m, idx) => {
+      // Never feed a previously saved empty assistant message (0 text & 0 toolCalls) back into upstream
+      // history, which can leave adjacent functionResponse + user turns ambiguously merged.
+      if (
+        m.role === "assistant" &&
+        !String(m.content || "").trim() &&
+        (!m.toolCalls || m.toolCalls.length === 0)
+      ) {
+        return []
+      }
       let mediaOpts: { stripInlineMedia?: boolean; maxInlineMediaBytes?: number } | undefined
       if (m.role === "user" && m.attachments && m.attachments.length > 0) {
         const userPos = userTurnPosByMsgIdx.get(idx) ?? totalUserTurns - 1
@@ -6736,22 +7082,24 @@ export class AgentSessionRunner {
           mediaOpts = { maxInlineMediaBytes: 220_000 }
         }
       }
-      return {
-        role: m.role,
-        content: this.trimCanonicalContent(m.role, this.buildCanonicalMessageContent(m, mediaOpts), {
-          cacheStable: true,
-          cacheStableToolResultChars: opts?.cacheStableToolResultChars,
-          preserveMedia: preserveMediaToolIndices.has(idx),
-        }),
-        thinking: m.thinking || undefined,
-        thinkingSignature:
-          typeof m.usage?.thinkingSignature === "string" && m.usage.thinkingSignature
-            ? m.usage.thinkingSignature
-            : undefined,
-        toolCalls: m.toolCalls || undefined,
-        toolCallId: m.toolCallId || undefined,
-        toolName: m.toolName || undefined,
-      }
+      return [
+        {
+          role: m.role,
+          content: this.trimCanonicalContent(m.role, this.buildCanonicalMessageContent(m, mediaOpts), {
+            cacheStable: true,
+            cacheStableToolResultChars: opts?.cacheStableToolResultChars,
+            preserveMedia: preserveMediaToolIndices.has(idx),
+          }),
+          thinking: m.thinking || undefined,
+          thinkingSignature:
+            typeof m.usage?.thinkingSignature === "string" && m.usage.thinkingSignature
+              ? m.usage.thinkingSignature
+              : undefined,
+          toolCalls: m.toolCalls || undefined,
+          toolCallId: m.toolCallId || undefined,
+          toolName: m.toolName || undefined,
+        },
+      ]
     })
     // After a mid-turn compaction, the kept tail starts with an assistant step; prepend a compact
     // user continuation anchor so Anthropic / Gemini / OpenAI strict role alternation never fails.
@@ -8741,6 +9089,7 @@ export class AgentSessionRunner {
       let proxyName = ""
       let usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 }
       let lastFinishReason: "stop" | "tool_calls" | "length" = "stop"
+      let lastRawFinishReason = ""
       const toolCallsByIdx = new Map<number, CanonicalToolCall>()
 
       const sessionEffort = currentSession.metadata?.reasoningEffort as EffortLevel | undefined
@@ -8766,6 +9115,7 @@ export class AgentSessionRunner {
         thinkingAcc = ""
         thinkingSignatureAcc = ""
         lastFinishReason = "stop"
+        lastRawFinishReason = ""
         toolCallsByIdx.clear()
         let currentStreamPhase = ""
         this.publishStage(
@@ -8781,7 +9131,9 @@ export class AgentSessionRunner {
                 ? `${rolePrefix}Анализ результатов, ожидание ответа от API...`
                 : `${rolePrefix}Ожидание ответа от API...`
         )
-        const STREAM_STALL_MS = isLocalModel ? 180_000 : 80_000
+        const isDeepThinkingEffort =
+          effectiveEffort === "xhigh" || effectiveEffort === "max" || effectiveEffort === "high"
+        const STREAM_STALL_MS = isLocalModel || isDeepThinkingEffort ? 240_000 : 120_000
         const stallCtrl = new AbortController()
         let stallTimer: ReturnType<typeof setTimeout> = setTimeout(() => stallCtrl.abort(), STREAM_STALL_MS)
         const bumpStall = () => {
@@ -8897,7 +9249,8 @@ export class AgentSessionRunner {
               const nowMs = Date.now()
               const lastToolEmit = lastToolStreamEmitAt.get(chunk.index) || 0
               const shouldEmitToolPreview =
-                Boolean(existing.name) && (isNewNamedTool || nowMs - lastToolEmit >= 250)
+                (Boolean(existing.name) || existing.arguments.length > 0) &&
+                (isNewNamedTool || nowMs - lastToolEmit >= 220)
               const shouldEmitStage =
                 currentStreamPhase !== "preparing_tool" ||
                 isNewNamedTool ||
@@ -8914,12 +9267,15 @@ export class AgentSessionRunner {
                     payload: {
                       runId,
                       toolCallId: existing.id,
-                      name: existing.name,
+                      name: existing.name || "preparing",
                       args: preview.previewArgs,
                       phase: "preparing",
                       streamingChars: preview.argsChars,
                       streamingLines: preview.lineCount,
                       ...(preview.targetPreview ? { targetPreview: preview.targetPreview } : {}),
+                      ...(preview.reasonPreview ? { reasonPreview: preview.reasonPreview } : {}),
+                      ...(preview.contentPreview ? { contentPreview: preview.contentPreview } : {}),
+                      ...(preview.rawPreview ? { rawPreview: preview.rawPreview } : {}),
                     },
                   })
                 }
@@ -8935,7 +9291,11 @@ export class AgentSessionRunner {
                     ? preview.targetPreview.split(/[\\/]/).filter(Boolean).slice(-1)[0] || preview.targetPreview
                     : ""
                   const statsStr = formatStreamingToolStats(preview.argsChars, preview.lineCount)
-                  const detail = [shortTarget || existing.name || chunk.name || "", statsStr]
+                  const detail = [
+                    shortTarget || existing.name || chunk.name || "",
+                    statsStr,
+                    preview.reasonPreview ? preview.reasonPreview.slice(0, 70) : "",
+                  ]
                     .filter(Boolean)
                     .join(" · ")
                   this.publishStage(
@@ -8953,7 +9313,13 @@ export class AgentSessionRunner {
               usage = chunk.usage
             } else if (chunk.type === "done") {
               lastFinishReason = chunk.finishReason
+              if (chunk.rawFinishReason) lastRawFinishReason = chunk.rawFinishReason
             }
+          }
+          if (!signal.aborted && stallCtrl.signal.aborted) {
+            throw new Error(
+              `upstream timeout: provider stream stalled for ${Math.round(STREAM_STALL_MS / 1000)}s without data`
+            )
           }
           break
         } catch (err) {
@@ -9051,15 +9417,37 @@ export class AgentSessionRunner {
 
       const toolCalls = Array.from(toolCallsByIdx.values()).filter((t) => t.name)
 
-      // Silent empty-response / premature-cutoff guard: retry up to 3 times instead of silently
-      // ending the run mid-work when an upstream stream closes cleanly with 0 text & 0 tool calls!
-      if (!textAcc.trim() && toolCalls.length === 0 && emptyRetries < 3) {
-        emptyRetries++
-        pendingInternalNudges.push(
-          "[System Notice] Your previous turn produced no visible response or tool calls (possible stream interruption). Continue executing the task or provide a concise final answer to the user."
+      // Silent empty-response / premature-cutoff guard: retry up to 3 consecutive times on THIS step
+      // instead of silently ending the run mid-work when an upstream stream closes with 0 text & 0 tool calls!
+      if (!textAcc.trim() && toolCalls.length === 0) {
+        if (emptyRetries < 3) {
+          emptyRetries++
+          this.bus.publish({
+            type: "session.delta_reset",
+            userId: currentSession.userId,
+            sessionId,
+            payload: { runId, reason: "empty_response_retry" },
+          })
+          this.publishStage(
+            currentSession.userId,
+            sessionId,
+            runId,
+            "retrying",
+            `${rolePrefix}Модель завершила шаг без ответа — повтор (${emptyRetries}/3)...`,
+            [resolvedModel, lastRawFinishReason].filter(Boolean).join(" · ") || undefined,
+            resolvedModel || undefined
+          )
+          pendingInternalNudges.push(
+            "[System Notice] Your previous turn produced no visible response or tool calls (possible stream interruption). Continue executing the task or provide a concise final answer to the user."
+          )
+          continue
+        }
+        throw new Error(
+          `Модель завершила генерацию без текста и вызовов инструментов после 3 попыток${lastRawFinishReason ? ` (${lastRawFinishReason})` : ""}. Попробуйте повторить запрос или сжать контекст.`
         )
-        continue
       }
+      // Reset per-step empty retry counter as soon as a step succeeds with visible output or tool calls
+      emptyRetries = 0
 
       if (usage.inputTokens > 0) {
         lastReportedInputTokens = usage.inputTokens

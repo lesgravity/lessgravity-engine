@@ -3080,6 +3080,9 @@ export async function* streamUpstreamChat(params: UpstreamChatCallParams): Async
     }
   }
 
-  yield { type: "done", finishReason }
+  if (params.signal?.aborted) {
+    throw new Error("Request aborted")
+  }
+  yield { type: "done", finishReason, rawFinishReason }
   return { usage, route, rateLimit, rawFinishReason }
 }

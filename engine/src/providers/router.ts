@@ -2405,6 +2405,9 @@ export class GatewayRouter {
             }
           }
 
+          if (signal?.aborted || reqGuard.signal.aborted) {
+            throw new Error("Request aborted")
+          }
           if (!emittedAny) {
             throw new EmptyUpstreamResponseError(rawFinishReason, usage.inputTokens, routeRef)
           }

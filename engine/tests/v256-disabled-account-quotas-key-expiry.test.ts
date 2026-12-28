@@ -4,6 +4,7 @@ import { createServer, type Server } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { after, describe, it } from "node:test"
+import { extractStreamingToolPreview } from "../src/agent/runner.js"
 import type { EngineEnv } from "../src/config/env.js"
 import { createEngineServer } from "../src/index.js"
 
@@ -335,6 +336,214 @@ describe("v2.56: Disabled accounts mid-request failover, user token limits, API 
       assert.ok(refreshedAuth)
       const unblocked = await bundle.authService.checkRateAndQuota(refreshedAuth, "gpt-5", "openai")
       assert.equal(unblocked.allowed, true)
+    } finally {
+      await bundle.close()
+    }
+  })
+
+  it("3. Aborted mid-stream request NEVER returns clean EOF / 200 OK, and runner never silently saves empty thought-only turns", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "lg-v256-stream-"))
+    tmpRoots.push(tmp)
+    const env = makeEnv(tmp)
+    const bundle = await createEngineServer(env)
+
+    let firstChunkSent!: () => void
+    const firstChunkPromise = new Promise<void>((resolve) => {
+      firstChunkSent = resolve
+    })
+
+    const upstream = createServer((req, res) => {
+      req.resume()
+      req.on("end", () => {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+        })
+        res.write(
+          `data: ${JSON.stringify({
+            id: "chatcmpl-stream",
+            object: "chat.completion.chunk",
+            model: "mock-stream-model",
+            choices: [{ index: 0, delta: { reasoning_content: "Deep thinking paragraph 1..." }, finish_reason: null }],
+          })}\n\n`
+        )
+        firstChunkSent()
+        const timer = setTimeout(() => {
+          if (!res.writableEnded) {
+            res.write("data: [DONE]\n\n")
+            res.end()
+          }
+        }, 10_000)
+        req.on("close", () => clearTimeout(timer))
+      })
+    })
+    servers.push(upstream)
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", () => resolve()))
+    const addr = upstream.address()
+    assert.ok(addr && typeof addr === "object")
+
+    try {
+      await bundle.accounts.createAccount({
+        ownerUserId: null,
+        isShared: true,
+        provider: "openai",
+        authType: "api_key",
+        label: "Stream Acc",
+        credentials: { apiKey: "sk-stream-1", baseUrl: `http://127.0.0.1:${addr.port}/v1` },
+        proxyMode: "direct",
+        models: ["mock-stream-model"],
+        priority: 90,
+        enabled: true,
+      })
+
+      const auth = await bundle.authService.authenticateToken(env.adminApiKey)
+      assert.ok(auth)
+      const ac = new AbortController()
+      const chunks: string[] = []
+      const runStream = (async () => {
+        for await (const chunk of bundle.router.dispatchChatStream(
+          auth,
+          { model: "mock-stream-model", messages: [{ role: "user", content: "think" }], stream: true },
+          "openai",
+          ac.signal
+        )) {
+          if (chunk.type === "thinking") chunks.push(chunk.delta)
+        }
+      })()
+
+      await firstChunkPromise
+      await new Promise((r) => setTimeout(r, 40))
+      ac.abort(new Error("User stopped"))
+
+      await assert.rejects(() => runStream, /abort|cancel|stopped/i)
+      assert.ok(chunks.length >= 1)
+
+      // Must NOT have logged a fake HTTP 200 for the aborted stream!
+      const logs = await bundle.database.query<{ status_code: number }>(
+        "SELECT status_code FROM request_logs WHERE requested_model = 'mock-stream-model'"
+      )
+      assert.equal(logs.filter((l) => l.status_code === 200).length, 0)
+    } finally {
+      await bundle.close()
+    }
+  })
+
+  it("4. Extracts streaming reason/content/raw previews, exposes liveRun snapshot on GET /api/sessions/:id, and never poisons null proxy ping with LLM TTFT", async () => {
+    // A. extractStreamingToolPreview extracts reason, partial unclosed code, and raw unrecognized buffer
+    const partialWrite = `{"path":"src/botw_hooks.cpp","reason":"Implement 60fps VFR hook","content":"void hook() {\\n  int x = 1;\\n  return;`
+    const p1 = extractStreamingToolPreview(partialWrite)
+    assert.equal(p1.targetPreview, "src/botw_hooks.cpp")
+    assert.equal(p1.reasonPreview, "Implement 60fps VFR hook")
+    assert.ok(p1.contentPreview.includes("void hook()"))
+    assert.ok(p1.contentPreview.includes("int x = 1;"))
+
+    const unrecognized = `{"custom_payload": "working on binary offsets 0x969AD0`
+    const p2 = extractStreamingToolPreview(unrecognized)
+    assert.ok(p2.rawPreview.includes("0x969AD0"))
+
+    // B. Proxy latency_ms stays null when preserveNetworkPing=true (never overwritten with 12s LLM TTFT)
+    const tmp = mkdtempSync(join(tmpdir(), "lg-v256-live-"))
+    tmpRoots.push(tmp)
+    const env = makeEnv(tmp)
+    const bundle = await createEngineServer(env)
+    const adminHeaders = { Authorization: `Bearer ${env.adminApiKey}` }
+
+    try {
+      const prx = await bundle.proxies.addProxy({
+        name: "CH Test Proxy",
+        uri: "http://127.0.0.1:19999",
+        country: "CH",
+      })
+      assert.equal(prx.latencyMs, null)
+      await bundle.proxies.recordProxyOutcome(prx.id, "daily-cloudcode-pa.googleapis.com", {
+        ok: true,
+        statusCode: 200,
+        latencyMs: 12_450,
+        preserveNetworkPing: true,
+      })
+      const afterLlm = await bundle.proxies.getProxyById(prx.id)
+      assert.ok(afterLlm)
+      assert.equal(afterLlm.latencyMs, null)
+
+      // Real network probe sets ping, and subsequent failed timeout probe does NOT overwrite it with 4500ms
+      await bundle.proxies.recordProxyOutcome(prx.id, "__liveness__", {
+        ok: true,
+        statusCode: 200,
+        latencyMs: 185,
+      })
+      await bundle.proxies.recordProxyOutcome(prx.id, "__liveness__", {
+        ok: false,
+        statusCode: 0,
+        latencyMs: 4507,
+        error: "timeout",
+      })
+      const afterFail = await bundle.proxies.getProxyById(prx.id)
+      assert.equal(afterFail?.latencyMs, 185)
+
+      // C. liveRun snapshot survives client reload / restart via GET /api/sessions/:id
+      const auth = await bundle.authService.authenticateToken(env.adminApiKey)
+      assert.ok(auth)
+      const sess = await bundle.sessions.createSession(auth, { title: "Live Recovery Test" })
+
+      // Simulate active run emitting stage + thinking + preparing tool call
+      const activeRunsMap = (bundle.sessions as unknown as { activeRunIds: Map<string, string> }).activeRunIds
+      activeRunsMap.set(sess.id, "run_live_1")
+      const bus = (bundle.sessions as unknown as { bus: { publish: (ev: Record<string, unknown>) => void } }).bus
+      bus.publish({
+        type: "session.stage",
+        userId: auth.userId,
+        sessionId: sess.id,
+        payload: { runId: "run_live_1", phase: "thinking", label: "Модель размышляет...", resolvedModel: "gemini-4-neon-xhigh" },
+      })
+      bus.publish({
+        type: "session.thinking",
+        userId: auth.userId,
+        sessionId: sess.id,
+        payload: { runId: "run_live_1", delta: "Analyzing offsets..." },
+      })
+      bus.publish({
+        type: "session.tool_call",
+        userId: auth.userId,
+        sessionId: sess.id,
+        payload: {
+          runId: "run_live_1",
+          toolCallId: "tc_live_1",
+          name: "pc_write_file",
+          args: { path: "botw_hooks.cpp", reason: "Write audio hook" },
+          phase: "preparing",
+          streamingChars: 1200,
+          streamingLines: 40,
+          targetPreview: "botw_hooks.cpp",
+          reasonPreview: "Write audio hook",
+          contentPreview: "void applyAudio() {}",
+        },
+      })
+
+      const detailRes = await bundle.app.inject({
+        method: "GET",
+        url: `/api/sessions/${sess.id}?turns=6`,
+        headers: adminHeaders,
+      })
+      assert.equal(detailRes.statusCode, 200)
+      const detail = detailRes.json() as {
+        liveRun: {
+          runId: string
+          streamingThinking: string
+          stage: { phase: string; label: string } | null
+          liveTools: Array<{ toolCallId: string; reasonPreview?: string; contentPreview?: string }>
+        } | null
+      }
+      assert.ok(detail.liveRun)
+      assert.equal(detail.liveRun.runId, "run_live_1")
+      assert.equal(detail.liveRun.streamingThinking, "Analyzing offsets...")
+      assert.equal(detail.liveRun.stage?.phase, "thinking")
+      assert.equal(detail.liveRun.liveTools.length, 1)
+      assert.equal(detail.liveRun.liveTools[0].reasonPreview, "Write audio hook")
+      assert.equal(detail.liveRun.liveTools[0].contentPreview, "void applyAudio() {}")
+
+      activeRunsMap.delete(sess.id)
+      bus.publish({ type: "session.status", userId: auth.userId, sessionId: sess.id, payload: { status: "idle" } })
+      assert.equal(bundle.sessions.getLiveRunSnapshot(sess.id), null)
     } finally {
       await bundle.close()
     }

@@ -132,6 +132,7 @@ const RAW_SANDBOX_TOOLS: CanonicalToolDefinition[] = [
       properties: {
         path: { type: "string", description: "Relative file path" },
         content: { type: "string", description: "Full file contents" },
+        reason: { type: "string", description: "Optional short note shown in UI explaining what this step changes" },
       },
       required: ["path", "content"],
     },
@@ -154,6 +155,7 @@ const RAW_SANDBOX_TOOLS: CanonicalToolDefinition[] = [
         insert_before: { type: "string" },
         regex: { type: "boolean" },
         case_insensitive: { type: "boolean" },
+        reason: { type: "string", description: "Optional short note shown in UI explaining what this edit does" },
       },
       required: ["path", "new_text"],
     },
@@ -190,6 +192,7 @@ const RAW_SANDBOX_TOOLS: CanonicalToolDefinition[] = [
           type: "string",
           description: "Optional Codex-style multi-file `*** Begin Patch ... *** End Patch` block for atomic multi-file add/update/move/delete",
         },
+        reason: { type: "string", description: "Optional short note shown in UI explaining the purpose of this patch" },
       },
     },
   },
