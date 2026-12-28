@@ -132,412 +132,66 @@ import {
 } from "./subagent-hub.js"
 import { webFetchUrl, webSearchQuery } from "./web-tools.js"
 
-function safeJsonParse<T>(raw: unknown, fallback: T): T {
-  if (typeof raw !== "string" || !raw.trim()) return fallback
-  try {
-    return JSON.parse(raw) as T
-  } catch {
-    return fallback
-  }
-}
+import {
+  appendImportedSessionData as appendImportedSessionDataHelper,
+  exportSessionBundle as exportSessionBundleHelper,
+  importExternalSessions as importExternalSessionsHelper,
+  inferProviderName,
+  type SessionTransferHost,
+} from "./session-transfer.js"
+import {
+  executeCrossSessionTool as runCrossSessionTool,
+  type CrossSessionToolHost,
+  type CrossSessionToolName,
+} from "./cross-session-tools.js"
+import { LiveRunTracker } from "./live-run-tracker.js"
+import {
+  formatPlanMarkdown,
+  isExhaustedRoutingRetryableError,
+  isParallelSafeTool,
+  isPathCompatibleWithPlatform,
+  isTransientStreamError,
+  normalizeQueueTrigger,
+  normalizeRequestClientContext,
+  PC_INTENT_RE,
+  safeJsonParse,
+  SANDBOX_HOST_CWD_RE,
+  shouldAttachPcToolsForSession,
+  type ProjectRecord,
+  type RequestClientContext,
+  type RichExternalSessionImportItem,
+  type SessionBundleExportPayload,
+  type SessionContextStatus,
+  type SessionLiveRunSnapshot,
+  type SessionLiveToolSnapshot,
+  type SessionMessageRecord,
+  type SessionRecord,
+} from "./runner-types.js"
+import {
+  extractStreamingToolPreview,
+  formatStreamingToolStats,
+} from "./streaming-preview.js"
 
-function unescapePartialJsonString(raw: string): string {
-  return raw
-    .replace(/\\n/g, " ")
-    .replace(/\\r/g, "")
-    .replace(/\\t/g, " ")
-    .replace(/\\"/g, '"')
-    .replace(/\\\\/g, "\\")
-    .trim()
-}
-
-function formatStreamingToolStats(chars: number, lines: number): string {
-  const parts: string[] = []
-  if (lines >= 2) parts.push(`${lines} стр`)
-  if (chars >= 1024) parts.push(`${(chars / 1024).toFixed(1)} КБ`)
-  else if (chars >= 80) parts.push(`${chars} Б`)
-  return parts.join(" · ")
-}
-
-/**
- * Extracts live target metadata (file path / command / query), model intent (`reason`),
- * live streaming body preview (`contentPreview` / `rawPreview`), and written volume
- * from an incomplete, still-streaming JSON tool_call argument buffer.
- */
-export function extractStreamingToolPreview(rawArgs: string): {
-  targetPreview: string
-  reasonPreview: string
-  contentPreview: string
-  rawPreview: string
-  previewArgs: Record<string, string>
-  argsChars: number
-  lineCount: number
-} {
-  const argsChars = rawArgs.length
-  const lineMatches = rawArgs.match(/\\n/g)
-  const lineCount = lineMatches ? lineMatches.length : 0
-  const previewArgs: Record<string, string> = {}
-  const keys = ["path", "file_path", "filename", "ssh_host", "command", "pattern", "query", "url", "title"] as const
-  let targetPreview = ""
-  // Scan head (first 4KB) where path/command/target keys normally appear to keep streaming O(1)
-  const head = rawArgs.length > 4096 ? rawArgs.slice(0, 4096) : rawArgs
-  const tail = rawArgs.length > 4096 ? rawArgs.slice(-4096) : rawArgs
-  for (const key of keys) {
-    const re = new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\]){1,220})"`)
-    const m = re.exec(head)
-    if (m && m[1]) {
-      const val = unescapePartialJsonString(m[1])
-      if (val) {
-        previewArgs[key] = val
-        if (!targetPreview) targetPreview = val
-      }
-    }
-  }
-
-  // Extract model's stated intent (`reason` / `reasoning` / `explanation` / `description`) from head or tail
-  let reasonPreview = ""
-  const reasonKeys = ["reason", "reasoning", "explanation", "intent", "description"] as const
-  for (const key of reasonKeys) {
-    const re = new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\]){1,320})(?:"|$)`)
-    const m = re.exec(head) || (tail !== head ? re.exec(tail) : null)
-    if (m && m[1]) {
-      const val = unescapePartialJsonString(m[1]).trim()
-      if (val) {
-        previewArgs[key] = val
-        if (!reasonPreview) reasonPreview = val
-        break
-      }
-    }
-  }
-
-  // Extract live streaming body (code/content/command/patch) even before the closing quote arrives!
-  let contentPreview = ""
-  const bodyKeys = ["content", "new_text", "patch", "command", "cmd", "code", "script", "text", "message"] as const
-  for (const key of bodyKeys) {
-    const markerRe = new RegExp(`"${key}"\\s*:\\s*"`)
-    const markerMatch = markerRe.exec(rawArgs)
-    if (markerMatch) {
-      const startIdx = markerMatch.index + markerMatch[0].length
-      // Walk up to the closing unescaped quote (or end of streaming buffer)
-      let slice = rawArgs.slice(startIdx)
-      // Bound scan window for huge 60KB+ payloads: keep the last 2400 raw chars for O(1) rendering
-      if (slice.length > 2400) {
-        // Check if string already closed before the end
-        let endPos = -1
-        for (let i = 0; i < slice.length; i++) {
-          const ch = slice.charCodeAt(i)
-          if (ch === 92) {
-            i++
-            continue
-          }
-          if (ch === 34) {
-            endPos = i
-            break
-          }
-        }
-        if (endPos >= 0) {
-          slice = slice.slice(Math.max(0, endPos - 1800), endPos)
-        } else {
-          slice = slice.slice(-1800)
-          // Avoid splitting a leading backslash escape sequence
-          if (slice.startsWith("\\")) slice = slice.slice(1)
-        }
-      } else {
-        let endPos = -1
-        for (let i = 0; i < slice.length; i++) {
-          const ch = slice.charCodeAt(i)
-          if (ch === 92) {
-            i++
-            continue
-          }
-          if (ch === 34) {
-            endPos = i
-            break
-          }
-        }
-        if (endPos >= 0) slice = slice.slice(0, endPos)
-      }
-      const unescaped = unescapePartialJsonString(slice)
-      if (unescaped.trim()) {
-        contentPreview = unescaped.length > 1000 ? unescaped.slice(-1000) : unescaped
-        break
-      }
-    }
-  }
-
-  // Fallback raw stream buffer when model output isn't recognized as a known field yet
-  let rawPreview = ""
-  if (!contentPreview && rawArgs.trim()) {
-    const trimmedRaw = rawArgs.length > 800 ? rawArgs.slice(-800) : rawArgs
-    rawPreview = unescapePartialJsonString(trimmedRaw).trim()
-  }
-
-  return { targetPreview, reasonPreview, contentPreview, rawPreview, previewArgs, argsChars, lineCount }
-}
-
-const PC_INTENT_RE =
-  /(?:^|[\s"'`(])(?:\/Applications\/|\/Users\/|\/Library\/|\/Volumes\/|\/tmp\/|~\/|[a-zA-Z]:\\)|(?:\.app\b|\.asar\b|\.exe\b|\.dmg\b|\bпк\b|компьютер|локальн|диск|папк|finder|explorer|macos|mac\s+os|windows|desktop|приложени[еяюй])/i
-
-const SANDBOX_HOST_CWD_RE =
-  /^\/(?:Applications|Users|Library|System|tmp|var|etc|home|Volumes|private|root|opt|data|app)(?:\/|$)/i
-
-/**
- * Decides whether `pc_*` tools should be attached to a session step.
- * Sticky across the entire session history for local models so KV prompt caches (llama.cpp/Ollama)
- * never get invalidated mid-session when a follow-up prompt omits explicit host-path keywords!
- */
-export function shouldAttachPcToolsForSession(params: {
-  pcOnline: boolean
-  isLocalModel: boolean
-  hasProjectOrWorkingDir: boolean
-  messages: Array<{
-    role: string
-    content?: string | null
-    toolName?: string | null
-    toolCalls?: CanonicalToolCall[] | null
-  }>
-}): boolean {
-  if (!params.pcOnline) return false
-  if (!params.isLocalModel) return true
-  if (params.hasProjectOrWorkingDir) return true
-
-  for (const m of params.messages) {
-    if (m.role === "user" && typeof m.content === "string" && PC_INTENT_RE.test(m.content)) {
-      return true
-    }
-    if (m.toolName && m.toolName.startsWith("pc_")) {
-      return true
-    }
-    if (Array.isArray(m.toolCalls)) {
-      for (const tc of m.toolCalls) {
-        if (tc.name.startsWith("pc_")) return true
-        if (tc.name === "terminal_open" && /"target"\s*:\s*"pc"/i.test(tc.arguments || "")) {
-          return true
-        }
-      }
-    }
-  }
-  return false
-}
-
-export interface RequestClientContext {
-  clientType: "desktop" | "web" | "mobile_web" | "api"
-  pcId?: string
-  pcHostname?: string
-  pcPlatform?: string
-  pcArch?: string
-  /** Per-PC local folder setting for this session/project (`""` = app personal memory / session sandbox). */
-  localWorkingDir?: string
-  sentAt?: string
-}
-
-export function normalizeRequestClientContext(raw: unknown): RequestClientContext | undefined {
-  if (!raw || typeof raw !== "object") return undefined
-  const r = raw as Record<string, unknown>
-  const rawType = String(r.clientType || "").trim()
-  const clientType: RequestClientContext["clientType"] =
-    rawType === "desktop" || rawType === "web" || rawType === "mobile_web" || rawType === "api"
-      ? rawType
-      : "web"
-  const pcId = typeof r.pcId === "string" && r.pcId.trim() ? r.pcId.trim().slice(0, 120) : undefined
-  const pcHostname =
-    typeof r.pcHostname === "string" && r.pcHostname.trim() ? r.pcHostname.trim().slice(0, 160) : undefined
-  const pcPlatform =
-    typeof r.pcPlatform === "string" && r.pcPlatform.trim() ? r.pcPlatform.trim().slice(0, 40) : undefined
-  const pcArch = typeof r.pcArch === "string" && r.pcArch.trim() ? r.pcArch.trim().slice(0, 40) : undefined
-  const localWorkingDir =
-    typeof r.localWorkingDir === "string" ? r.localWorkingDir.trim().slice(0, 1024) : undefined
-  return {
-    clientType,
-    ...(pcId ? { pcId } : {}),
-    ...(pcHostname ? { pcHostname } : {}),
-    ...(pcPlatform ? { pcPlatform } : {}),
-    ...(pcArch ? { pcArch } : {}),
-    ...(localWorkingDir !== undefined ? { localWorkingDir } : {}),
-    sentAt: typeof r.sentAt === "string" && r.sentAt.trim() ? r.sentAt : new Date().toISOString(),
-  }
-}
-
-function isPathCompatibleWithPlatform(rootPath: string, platform?: string): boolean {
-  const clean = (rootPath || "").trim()
-  if (!clean) return false
-  const plat = (platform || "").toLowerCase()
-  if (!plat) return true
-  const isWindowsPath = /^[a-zA-Z]:[\\/]/.test(clean) || clean.startsWith("\\\\")
-  const isPosixPath = clean.startsWith("/")
-  if (plat === "win32") return !isPosixPath
-  return !isWindowsPath
-}
-
-export interface ProjectRecord {
-  id: string
-  userId: string
-  name: string
-  rootPath: string
-  description: string
-  defaultModel: string
-  defaultSystemPrompt: string
-  defaultPermissionMode: PcPermissionMode | ""
-  createdAt: string
-  updatedAt: string
-}
-
-export interface SessionRecord {
-  id: string
-  userId: string
-  projectId: string | null
-  title: string
-  model: string
-  runtime: HarnessId
-  systemPrompt: string
-  sandboxPath: string
-  gitRepoUrl: string
-  gitBranch: string
-  status: "idle" | "running" | "awaiting_pc_approval" | "awaiting_user_input" | "paused" | "error" | "archived"
-  activeRunId: string | null
-  metadata: Record<string, unknown>
-  createdAt: string
-  updatedAt: string
-}
-
-export interface SessionMessageRecord {
-  id: string
-  sessionId: string
-  seq: number
-  role: "system" | "user" | "assistant" | "tool"
-  content: string
-  thinking: string
-  toolCalls: CanonicalToolCall[] | null
-  toolCallId: string | null
-  toolName: string | null
-  model: string
-  accountId: string
-  usage: Record<string, unknown>
-  attachments: ChatAttachment[]
-  createdAt: string
-}
-
-/**
- * Live context-window snapshot for a session (rendered by the UI meter and used by auto-compaction).
- */
-export interface SessionContextStatus {
-  sessionId: string
-  model: string
-  limitTokens: number
-  usedTokens: number
-  percent: number
-  systemTokens: number
-  summaryTokens: number
-  historyTokens: number
-  lastRequestInputTokens: number | null
-  messagesTotal: number
-  messagesInPrompt: number
-  compactedMessages: number
-  autoCompactEnabled: boolean
-  autoCompactAtPct: number
-  canCompact: boolean
-  compaction: CompactionRecord | null
-  compactionsCount: number
-  updatedAt: string
-}
-
-export interface RichExternalSessionImportItem {
-  externalKey: string
-  sourceApp: string
-  title: string
-  projectName?: string
-  projectRootPath?: string
-  migratedAppDataDir?: string
-  importedFiles?: Array<{ path: string; encoding?: "base64" | "utf8"; data: string }>
-  importedTempFiles?: Array<{ path: string; encoding?: "base64" | "utf8"; data: string }>
-  model?: string
-  runtime?: string
-  harnessSessionId?: string
-  systemPrompt?: string
-  gitRepoUrl?: string
-  gitBranch?: string
-  reasoningEffort?: string
-  permissionMode?: PcPermissionMode
-  plan?: SessionPlan | null
-  customSubagents?: CustomSubagentDef[]
-  subagents?: Array<Partial<SubagentRunRecord> & { name?: string }>
-  subagentMessages?: Array<Partial<SubagentPeerMessage>>
-  createdAt?: string
-  updatedAt?: string
-  messages: Array<{
-    role: "user" | "assistant" | "system" | "tool"
-    content: string
-    thinking?: string
-    toolCalls?: CanonicalToolCall[] | null
-    toolCallId?: string | null
-    toolName?: string | null
-    model?: string
-    usage?: Record<string, unknown>
-    attachments?: ChatAttachment[]
-    createdAt?: string
-  }>
-}
-
-export interface SessionBundleExportPayload {
-  format: "lessgravity-session-v1"
-  exportedAt: string
-  item: RichExternalSessionImportItem
-}
-
-export interface SessionLiveToolSnapshot {
-  toolCallId: string
-  name: string
-  args: Record<string, unknown>
-  status: "preparing" | "running" | "done" | "error"
-  resultRaw?: string | null
-  streamingChars?: number
-  streamingLines?: number
-  targetPreview?: string
-  reasonPreview?: string
-  contentPreview?: string
-  rawPreview?: string
-}
-
-export interface SessionLiveRunSnapshot {
-  runId: string
-  startedAt: number
-  stage: {
-    phase: string
-    label: string
-    detail?: string
-    resolvedModel?: string
-    startedAt: number
-  } | null
-  streamingThinking: string
-  streamingText: string
-  liveTools: SessionLiveToolSnapshot[]
-  liveMetrics: {
-    inputTokens: number
-    outputTokens: number
-    cachedTokens: number
-    costUsd: number
-    llmSteps: number
-    accountLabel?: string
-  } | null
+export {
+  extractStreamingToolPreview,
+  normalizeRequestClientContext,
+  shouldAttachPcToolsForSession,
+  type ProjectRecord,
+  type RequestClientContext,
+  type RichExternalSessionImportItem,
+  type SessionBundleExportPayload,
+  type SessionContextStatus,
+  type SessionLiveRunSnapshot,
+  type SessionLiveToolSnapshot,
+  type SessionMessageRecord,
+  type SessionRecord,
 }
 
 export class AgentSessionRunner {
   private readonly activeAbortControllers = new Map<string, AbortController>()
   /** sessionId -> runId of the run that currently owns the session (guards stale runs from clobbering state) */
   private readonly activeRunIds = new Map<string, string>()
-  /** sessionId -> live in-progress streaming snapshot so client restarts / reloads never lose thinking or active tool progress! */
-  private readonly liveRunStates = new Map<
-    string,
-    {
-      runId: string
-      startedAt: number
-      stage: SessionLiveRunSnapshot["stage"]
-      streamingThinking: string
-      streamingText: string
-      liveTools: Map<string, SessionLiveToolSnapshot>
-      liveMetrics: SessionLiveRunSnapshot["liveMetrics"]
-    }
-  >()
+  private readonly liveRuns = new LiveRunTracker()
   private readonly syncingSessions = new Set<string>()
   private readonly subagentHub = new SubagentCollaborationHub()
   /** `${sessionId}:${subagentId}` -> AbortController for stopping an individual running subagent */
@@ -583,48 +237,8 @@ export class AgentSessionRunner {
   private readonly crossSessionDepthByRunId = new Map<string, number>()
 
   private isParallelSafeTool(toolName: string, permMode: PcPermissionMode): boolean {
-    if (
-      toolName === "sandbox_read_file" ||
-      toolName === "sandbox_read_files" ||
-      toolName === "sandbox_file_outline" ||
-      toolName === "sandbox_list_files" ||
-      toolName === "sandbox_search_files" ||
-      toolName === "sandbox_grep" ||
-      toolName === "sandbox_glob" ||
-      toolName === "session_git_repos" ||
-      toolName === "sandbox_git_status" ||
-      toolName === "sandbox_git_diff" ||
-      toolName === "sandbox_git_log" ||
-      toolName === "session_temp_read" ||
-      toolName === "session_temp_list" ||
-      toolName === "followg_project_inspect" ||
-      toolName === "skill_load" ||
-      toolName === "terminal_list" ||
-      toolName === "terminal_read" ||
-      toolName === "subagent_list" ||
-      toolName === "subagent_read_chat" ||
-      toolName === "subagent_read_messages" ||
-      toolName === "sessions_list" ||
-      toolName === "sessions_read" ||
-      toolName === "web_search" ||
-      toolName === "web_fetch"
-    ) {
-      return true
-    }
-    if (
-      permMode !== "ask_always" &&
-      (toolName === "pc_read_file" ||
-        toolName === "pc_read_files" ||
-        toolName === "pc_file_outline" ||
-        toolName === "pc_list_dir" ||
-        toolName === "pc_grep" ||
-        toolName === "pc_glob")
-    ) {
-      return true
-    }
-    return false
+    return isParallelSafeTool(toolName, permMode)
   }
-
   private scheduleCheckpointInBackground(
     sessionId: string,
     sandboxPath: string,
@@ -702,7 +316,7 @@ export class AgentSessionRunner {
         }
         return
       }
-      this.captureLiveRunEvent(event)
+      this.liveRuns.captureEvent(event, this.activeRunIds)
     })
 
     // Orphan reaper: never let a session stay "running" while nothing is actually running here.
@@ -737,194 +351,8 @@ export class AgentSessionRunner {
   }
 
   getLiveRunSnapshot(sessionId: string): SessionLiveRunSnapshot | null {
-    const state = this.liveRunStates.get(sessionId)
-    if (!state) return null
-    if (!this.activeRunIds.has(sessionId)) {
-      this.liveRunStates.delete(sessionId)
-      return null
-    }
-    return {
-      runId: state.runId,
-      startedAt: state.startedAt,
-      stage: state.stage ? { ...state.stage } : null,
-      streamingThinking: state.streamingThinking,
-      streamingText: state.streamingText,
-      liveTools: Array.from(state.liveTools.values()).map((t) => ({ ...t })),
-      liveMetrics: state.liveMetrics ? { ...state.liveMetrics } : null,
-    }
+    return this.liveRuns.getSnapshot(sessionId, this.activeRunIds)
   }
-
-  private ensureLiveRunState(sessionId: string, runId?: string) {
-    let state = this.liveRunStates.get(sessionId)
-    const activeRunId = runId || this.activeRunIds.get(sessionId)
-    if (!activeRunId) return null
-    if (!state || (runId && state.runId !== runId)) {
-      state = {
-        runId: activeRunId,
-        startedAt: Date.now(),
-        stage: null,
-        streamingThinking: "",
-        streamingText: "",
-        liveTools: new Map(),
-        liveMetrics: null,
-      }
-      this.liveRunStates.set(sessionId, state)
-    }
-    return state
-  }
-
-  private captureLiveRunEvent(event: {
-    type: string
-    sessionId?: string
-    payload?: Record<string, unknown>
-  }): void {
-    const sid = event.sessionId
-    if (!sid) return
-    const p = event.payload || {}
-    const eventRunId = typeof p.runId === "string" ? p.runId : undefined
-
-    if (event.type === "session.status") {
-      const st = String(p.status || "")
-      if (st === "idle" || st === "error") {
-        this.liveRunStates.delete(sid)
-      }
-      return
-    }
-
-    if (!this.activeRunIds.has(sid)) return
-    const state = this.ensureLiveRunState(sid, eventRunId)
-    if (!state) return
-    if (eventRunId && state.runId !== eventRunId) return
-
-    const MAX_LIVE_BUF_CHARS = 65_536
-    if (event.type === "session.stage") {
-      const rawMetrics = p.liveMetrics as SessionLiveRunSnapshot["liveMetrics"] | undefined
-      if (rawMetrics && typeof rawMetrics === "object") {
-        state.liveMetrics = {
-          inputTokens: Number(rawMetrics.inputTokens || 0),
-          outputTokens: Number(rawMetrics.outputTokens || 0),
-          cachedTokens: Number(rawMetrics.cachedTokens || 0),
-          costUsd: Number(rawMetrics.costUsd || 0),
-          llmSteps: Number(rawMetrics.llmSteps || 0),
-          ...(typeof rawMetrics.accountLabel === "string" ? { accountLabel: rawMetrics.accountLabel } : {}),
-        }
-      }
-      if (p.metricsOnly === true) return
-      const phase = String(p.phase || "working")
-      if (phase === "retrying") {
-        state.streamingThinking = ""
-        state.streamingText = ""
-      }
-      const label = String(p.label || "")
-      const detail = typeof p.detail === "string" && p.detail.trim() ? p.detail.trim() : undefined
-      const resolvedModel =
-        typeof p.resolvedModel === "string" && p.resolvedModel.trim()
-          ? p.resolvedModel.trim()
-          : state.stage?.resolvedModel
-      const keepStartedAt = state.stage && state.stage.phase === phase ? state.stage.startedAt : Date.now()
-      state.stage = { phase, label, detail, resolvedModel, startedAt: keepStartedAt }
-    } else if (event.type === "session.delta_reset") {
-      state.streamingThinking = ""
-      state.streamingText = ""
-    } else if (event.type === "session.thinking") {
-      const delta = typeof p.delta === "string" ? p.delta : ""
-      if (delta) {
-        state.streamingThinking += delta
-        if (state.streamingThinking.length > MAX_LIVE_BUF_CHARS) {
-          state.streamingThinking = state.streamingThinking.slice(-MAX_LIVE_BUF_CHARS)
-        }
-      }
-    } else if (event.type === "session.delta") {
-      const delta = typeof p.delta === "string" ? p.delta : ""
-      if (delta) {
-        state.streamingText += delta
-        if (state.streamingText.length > MAX_LIVE_BUF_CHARS) {
-          state.streamingText = state.streamingText.slice(-MAX_LIVE_BUF_CHARS)
-        }
-      }
-    } else if (event.type === "session.tool_call") {
-      const tcId = String(p.toolCallId || "")
-      if (!tcId) return
-      const existing = state.liveTools.get(tcId)
-      const isPreparing = p.phase === "preparing"
-      const incomingArgs = p.args && typeof p.args === "object" ? (p.args as Record<string, unknown>) : {}
-      const mergedArgs =
-        Object.keys(incomingArgs).length > 0
-          ? isPreparing && existing?.args
-            ? { ...existing.args, ...incomingArgs }
-            : incomingArgs
-          : existing?.args || {}
-      const nextStatus: SessionLiveToolSnapshot["status"] =
-        existing?.status === "done" || existing?.status === "error"
-          ? existing.status
-          : isPreparing && existing?.status !== "running"
-            ? "preparing"
-            : "running"
-      state.liveTools.set(tcId, {
-        toolCallId: tcId,
-        name: String(p.name || existing?.name || "tool"),
-        args: mergedArgs,
-        status: nextStatus,
-        ...(typeof p.streamingChars === "number"
-          ? { streamingChars: p.streamingChars }
-          : existing?.streamingChars !== undefined
-            ? { streamingChars: existing.streamingChars }
-            : {}),
-        ...(typeof p.streamingLines === "number"
-          ? { streamingLines: p.streamingLines }
-          : existing?.streamingLines !== undefined
-            ? { streamingLines: existing.streamingLines }
-            : {}),
-        ...(typeof p.targetPreview === "string" && p.targetPreview.trim()
-          ? { targetPreview: p.targetPreview.trim() }
-          : existing?.targetPreview
-            ? { targetPreview: existing.targetPreview }
-            : {}),
-        ...(typeof p.reasonPreview === "string" && p.reasonPreview.trim()
-          ? { reasonPreview: p.reasonPreview.trim() }
-          : existing?.reasonPreview
-            ? { reasonPreview: existing.reasonPreview }
-            : {}),
-        ...(typeof p.contentPreview === "string" && p.contentPreview.trim()
-          ? { contentPreview: p.contentPreview }
-          : existing?.contentPreview
-            ? { contentPreview: existing.contentPreview }
-            : {}),
-        ...(typeof p.rawPreview === "string" && p.rawPreview.trim()
-          ? { rawPreview: p.rawPreview }
-          : existing?.rawPreview
-            ? { rawPreview: existing.rawPreview }
-            : {}),
-        ...(existing?.resultRaw !== undefined ? { resultRaw: existing.resultRaw } : {}),
-      })
-    } else if (event.type === "session.tool_result") {
-      const tcId = String(p.toolCallId || "")
-      if (!tcId) return
-      const existing = state.liveTools.get(tcId)
-      const rawRes = p.result
-      const resultRaw =
-        typeof rawRes === "string" ? rawRes : rawRes !== undefined ? JSON.stringify(rawRes) : null
-      state.liveTools.set(tcId, {
-        toolCallId: tcId,
-        name: String(p.name || existing?.name || "tool"),
-        args: existing?.args || {},
-        status: p.isError ? "error" : "done",
-        resultRaw,
-      })
-    } else if (event.type === "session.message") {
-      const msg = p.message as { role?: string; toolCallId?: string | null } | undefined
-      if (msg?.role === "assistant") {
-        state.streamingThinking = ""
-        state.streamingText = ""
-        for (const [k, t] of state.liveTools.entries()) {
-          if (t.status === "preparing") state.liveTools.delete(k)
-        }
-      } else if (msg?.role === "tool" && msg.toolCallId) {
-        state.liveTools.delete(msg.toolCallId)
-      }
-    }
-  }
-
   private pcActor(auth?: AuthContext): { userId?: string; isAdmin?: boolean } | undefined {
     if (!auth) return undefined
     return { userId: auth.userId, isAdmin: auth.role === "admin" }
@@ -4219,7 +3647,7 @@ export class AgentSessionRunner {
         let c = Number(u.costUsd || 0)
         if (c <= 0 && (inTok > 0 || outTok > 0)) {
           const modelId = String(r.model || u.model || "")
-          const prov = (typeof u.provider === "string" && u.provider ? u.provider : this.inferProviderName(modelId, "")) || "openai"
+          const prov = (typeof u.provider === "string" && u.provider ? u.provider : inferProviderName(modelId, "")) || "openai"
           c = pricingRegistry.resolveRequestCost({
             modelId,
             provider: prov as ProviderId,
@@ -4318,7 +3746,7 @@ export class AgentSessionRunner {
     let prevActiveTs = 0
 
     const importedMeta = session.metadata?.importedFrom as { sourceApp?: string } | undefined
-    const fallbackImportedProvider = this.inferProviderName(
+    const fallbackImportedProvider = inferProviderName(
       session.model || "",
       importedMeta?.sourceApp || ""
     )
@@ -4389,7 +3817,7 @@ export class AgentSessionRunner {
       const providerKey =
         (typeof usage.provider === "string" && usage.provider.trim() && usage.provider !== "unknown"
           ? usage.provider.trim()
-          : this.inferProviderName(modelKey, importedMeta?.sourceApp || "")) || "unknown"
+          : inferProviderName(modelKey, importedMeta?.sourceApp || "")) || "unknown"
       let stepCost = num("costUsd")
       if (stepCost <= 0 && (inTok > 0 || outTok > 0)) {
         stepCost = pricingRegistry.resolveRequestCost({
@@ -4653,7 +4081,7 @@ export class AgentSessionRunner {
       this.activeAbortControllers.delete(sessionId)
     }
     this.activeRunIds.delete(sessionId)
-    this.liveRunStates.delete(sessionId)
+    this.liveRuns.clear(sessionId)
 
     // Unblock any tool that is waiting on the local PC bridge (approval gate / RPC execution)
     try {
@@ -4713,7 +4141,7 @@ export class AgentSessionRunner {
           if (cur && (cur.status === "running" || cur.status === "awaiting_pc_approval")) {
             this.activeAbortControllers.delete(sessionId)
             this.activeRunIds.delete(sessionId)
-    this.liveRunStates.delete(sessionId)
+    this.liveRuns.clear(sessionId)
             await this.setSessionStatus(sessionId, cur.userId, "idle", null, {
               reason: "stopped",
               forced: true,
@@ -4809,7 +4237,7 @@ export class AgentSessionRunner {
   private releaseRun(sessionId: string, runId: string): void {
     if (this.activeRunIds.get(sessionId) !== runId) return
     this.activeRunIds.delete(sessionId)
-    this.liveRunStates.delete(sessionId)
+    this.liveRuns.clear(sessionId)
     this.activeAbortControllers.delete(sessionId)
   }
 
@@ -5026,64 +4454,8 @@ export class AgentSessionRunner {
   }
 
   private normalizeQueueTrigger(raw: QueueMessageTrigger | null | undefined): QueueMessageTrigger | null {
-    if (!raw || typeof raw !== "object") return null
-    const kind = raw.kind
-    if (
-      kind !== "delay" &&
-      kind !== "cron" &&
-      kind !== "quota_reset" &&
-      kind !== "pc_online" &&
-      kind !== "session_idle"
-    ) {
-      throw new Error(`Unsupported queue trigger kind: "${String(kind)}"`)
-    }
-    const nowIso = new Date().toISOString()
-    const base: QueueMessageTrigger = {
-      kind,
-      ...(raw.label ? { label: String(raw.label).trim().slice(0, 120) } : {}),
-      paused: Boolean(raw.paused),
-      armedAt: raw.armedAt || nowIso,
-      lastFiredAt: raw.lastFiredAt ?? null,
-      fireCount: Number(raw.fireCount || 0),
-      notifyOnFire: raw.notifyOnFire !== false,
-    }
-
-    if (kind === "delay") {
-      const fireTs = raw.fireAt ? Date.parse(raw.fireAt) : NaN
-      if (!Number.isFinite(fireTs)) {
-        throw new Error("Scheduled delay trigger requires a valid fireAt timestamp")
-      }
-      base.fireAt = new Date(fireTs).toISOString()
-    } else if (kind === "cron") {
-      const expr = String(raw.cronExpr || "").trim()
-      const nextDate = computeNextCronDate(expr, new Date())
-      if (!nextDate) {
-        throw new Error(`Cron expression "${expr}" has no upcoming execution within 1 year`)
-      }
-      base.cronExpr = expr
-      base.fireAt = nextDate.toISOString()
-    } else if (kind === "quota_reset") {
-      base.accountId = raw.accountId ? String(raw.accountId).trim() : null
-      base.accountName = raw.accountName ? String(raw.accountName).trim().slice(0, 120) : null
-      base.minQuotaPct = Math.max(1, Math.min(100, Math.round(Number(raw.minQuotaPct ?? 15))))
-      base.waitForReset = Boolean(raw.waitForReset)
-      base.baselineQuotaPct =
-        typeof raw.baselineQuotaPct === "number" && Number.isFinite(raw.baselineQuotaPct)
-          ? raw.baselineQuotaPct
-          : null
-      base.baselineResetAt = raw.baselineResetAt ? String(raw.baselineResetAt) : null
-    } else if (kind === "pc_online") {
-      base.pcId = raw.pcId ? String(raw.pcId).trim() : null
-      base.pcName = raw.pcName ? String(raw.pcName).trim().slice(0, 120) : null
-    } else if (kind === "session_idle") {
-      const targetSid = String(raw.targetSessionId || "").trim()
-      if (!targetSid) throw new Error("session_idle trigger requires targetSessionId")
-      base.targetSessionId = targetSid
-      base.targetSessionTitle = raw.targetSessionTitle ? String(raw.targetSessionTitle).trim().slice(0, 120) : null
-    }
-    return base
+    return normalizeQueueTrigger(raw)
   }
-
   private async dispatchPromptImmediately(
     auth: AuthContext,
     session: SessionRecord,
@@ -5940,42 +5312,12 @@ export class AgentSessionRunner {
   }
 
   private isTransientStreamError(err: unknown): boolean {
-    const msg = (err instanceof Error ? err.message : String(err || "")).toLowerCase()
-    return (
-      msg === "aborted" ||
-      msg.includes("premature close") ||
-      msg.includes("econnreset") ||
-      msg.includes("econnrefused") ||
-      msg.includes("etimedout") ||
-      msg.includes("epipe") ||
-      msg.includes("socket hang up") ||
-      msg.includes("other side closed") ||
-      msg.includes("fetch failed") ||
-      msg.includes("terminated") ||
-      msg.includes("upstream timeout") ||
-      msg.includes("stalled") ||
-      msg.includes("tunnel dead") ||
-      msg.includes("ping failed") ||
-      msg.includes("overloaded") ||
-      msg.includes("capacity") ||
-      msg.includes("bad gateway") ||
-      msg.includes("service unavailable") ||
-      msg.includes("gateway timeout") ||
-      msg.includes("пустой ответ") ||
-      msg.includes("empty upstream") ||
-      /\b(?:429|502|503|504)\b/.test(msg)
-    )
+    return isTransientStreamError(err)
   }
 
   private isExhaustedRoutingRetryableError(err: unknown): boolean {
-    const msg = (err instanceof Error ? err.message : String(err || "")).toLowerCase()
-    return (
-      msg.includes("отклонил регион") ||
-      msg.includes("location is not supported") ||
-      msg.includes("all proxy candidates failed")
-    )
+    return isExhaustedRoutingRetryableError(err)
   }
-
   private async launchBackgroundRun(
     auth: AuthContext,
     session: SessionRecord,
@@ -5986,15 +5328,7 @@ export class AgentSessionRunner {
     const abortController = new AbortController()
     this.activeAbortControllers.set(session.id, abortController)
     this.activeRunIds.set(session.id, runId)
-    this.liveRunStates.set(session.id, {
-      runId,
-      startedAt: Date.now(),
-      stage: null,
-      streamingThinking: "",
-      streamingText: "",
-      liveTools: new Map(),
-      liveMetrics: null,
-    })
+    this.liveRuns.begin(session.id, runId)
     this.executeRun(auth, session.id, runId, abortController.signal, opts).catch(async (err) => {
       const latestSess = (await this.getSession(session.id)) || session
       const isCurrentRun = this.isRunActive(session.id, runId)
@@ -6416,26 +5750,8 @@ export class AgentSessionRunner {
   }
 
   private formatPlanMarkdown(plan: SessionPlan): string {
-    const iconFor = (st: SessionPlanStepStatus): string => {
-      if (st === "done") return "[x]"
-      if (st === "in_progress") return "[~]"
-      if (st === "failed") return "[!]"
-      if (st === "skipped") return "[-]"
-      return "[ ]"
-    }
-    const done = plan.steps.filter((s) => s.status === "done").length
-    const lines = [
-      `# ${plan.title || "План выполнения"} (${done}/${plan.steps.length})`,
-      "",
-      ...plan.steps.map(
-        (s, idx) =>
-          `${idx + 1}. ${iconFor(s.status)} ${s.title}${s.detail ? ` — ${s.detail}` : ""}`
-      ),
-      "",
-    ]
-    return lines.join("\n")
+    return formatPlanMarkdown(plan)
   }
-
   private async isLocalOnlyModel(auth: AuthContext, modelRef: string): Promise<boolean> {
     try {
       const raw = String(modelRef || "").trim()
@@ -12990,221 +12306,30 @@ export class AgentSessionRunner {
     }
   }
 
-  private normalizeSafeRelativeImportPath(rawPath: string): string | null {
-    const clean = String(rawPath || "")
-      .replace(/\\/g, "/")
-      .replace(/^\/+/, "")
-      .trim()
-    if (!clean || clean.includes("\0")) return null
-    const segments = clean.split("/").filter(Boolean)
-    if (segments.length === 0 || segments.some((s) => s === "." || s === "..")) return null
-    return segments.join("/")
-  }
-
-  private sanitizeImportedPlan(raw?: SessionPlan | null): SessionPlan | undefined {
-    if (!raw || typeof raw !== "object" || !Array.isArray(raw.steps)) return undefined
-    const validStatuses = new Set<SessionPlanStepStatus>([
-      "pending",
-      "in_progress",
-      "done",
-      "failed",
-      "skipped",
-    ])
-    const steps: SessionPlanStep[] = raw.steps
-      .slice(0, 40)
-      .map((s, idx) => {
-        const obj = s && typeof s === "object" ? (s as unknown as Record<string, unknown>) : {}
-        const title = String(obj.title || "").replace(/\s+/g, " ").trim().slice(0, 180)
-        const stRaw = String(obj.status || "pending") as SessionPlanStepStatus
-        const status: SessionPlanStepStatus = validStatuses.has(stRaw) ? stRaw : "pending"
-        const detail =
-          typeof obj.detail === "string" && obj.detail.trim()
-            ? obj.detail.replace(/\s+/g, " ").trim().slice(0, 240)
-            : undefined
-        const id =
-          typeof obj.id === "string" && obj.id.trim() ? obj.id.trim().slice(0, 32) : String(idx + 1)
-        return { id, title, status, ...(detail ? { detail } : {}) }
-      })
-      .filter((s) => s.title.length > 0)
-    if (steps.length === 0) return undefined
+  private getSessionTransferHost(): SessionTransferHost {
     return {
-      title: String(raw.title || "План выполнения").replace(/\s+/g, " ").trim().slice(0, 100) || "План выполнения",
-      steps,
-      updatedAt: typeof raw.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : new Date().toISOString(),
+      database: this.database,
+      bus: this.bus,
+      sandbox: this.sandbox,
+      subagentHub: this.subagentHub,
+      listProjects: (auth) => this.listProjects(auth),
+      createProject: (auth, input) => this.createProject(auth, input),
+      listSessions: (auth, limit) => this.listSessions(auth, limit),
+      getSession: (id) => this.getSession(id),
+      listMessages: (sessionId, afterSeq) => this.listMessages(sessionId, afterSeq),
+      getResolvedProjectRoot: (session) => this.getResolvedProjectRoot(session),
+      isEphemeralOrAppWorkspacePath: (rawPath) => this.isEphemeralOrAppWorkspacePath(rawPath),
+      extractSessionPlan: (session) => this.extractSessionPlan(session),
+      extractCustomSubagents: (session) => this.extractCustomSubagents(session),
+      persistUploadedAttachments: (sessionId, attachments, opts) =>
+        this.persistUploadedAttachments(sessionId, attachments, opts),
     }
   }
 
-  private sanitizeImportedCustomSubagents(raw?: CustomSubagentDef[] | null): CustomSubagentDef[] | undefined {
-    if (!Array.isArray(raw) || raw.length === 0) return undefined
-    const validPresets = new Set<SubagentToolPreset>(["read_only", "research", "coding", "full"])
-    const out: CustomSubagentDef[] = []
-    for (const item of raw.slice(0, 25)) {
-      if (!item || typeof item !== "object" || typeof item.name !== "string" || !item.name.trim()) continue
-      const preset = validPresets.has(item.toolPreset) ? item.toolPreset : "full"
-      out.push({
-        id: typeof item.id === "string" && item.id.trim() ? item.id.trim() : generateId("csub"),
-        name: item.name.trim().slice(0, 64),
-        role: String(item.role || item.name).trim().slice(0, 80),
-        ...(typeof item.description === "string" && item.description.trim()
-          ? { description: item.description.trim().slice(0, 240) }
-          : {}),
-        systemPrompt: String(item.systemPrompt || "").slice(0, 8000),
-        ...(typeof item.model === "string" && item.model.trim() ? { model: item.model.trim() } : {}),
-        ...(item.effort ? { effort: item.effort } : {}),
-        toolPreset: preset,
-        ...(Array.isArray(item.allowedTools) ? { allowedTools: item.allowedTools.map(String) } : {}),
-        ...(typeof item.maxSteps === "number" && item.maxSteps > 0 ? { maxSteps: item.maxSteps } : {}),
-        createdAt: typeof item.createdAt === "string" && item.createdAt ? item.createdAt : new Date().toISOString(),
-      })
-    }
-    return out.length > 0 ? out : undefined
+  async exportSessionBundle(auth: AuthContext, session: SessionRecord): Promise<SessionBundleExportPayload> {
+    return await exportSessionBundleHelper(this.getSessionTransferHost(), auth, session)
   }
 
-  /**
-   * Exports a full, self-contained Lessgravity session bundle including messages (with thinking,
-   * tool calls/results, usage, attachments), execution plan, custom subagents, subagent runs/chats,
-   * session-temp artifacts, and (for standalone sessions) workspace files.
-   */
-  async exportSessionBundle(_auth: AuthContext, session: SessionRecord): Promise<SessionBundleExportPayload> {
-    const msgs = await this.listMessages(session.id)
-    const { project, rootPath } = await this.getResolvedProjectRoot(session)
-    const personalTempDir = this.sandbox.getSessionPersonalTempDir(session.id)
-    const subagentSnap = this.subagentHub.exportSnapshot(session.id, personalTempDir)
-
-    const MAX_BUNDLE_FILES = 80
-    const MAX_FILE_BYTES = 5 * 1024 * 1024
-    const MAX_TOTAL_BYTES = 15 * 1024 * 1024
-    let remainingBytes = MAX_TOTAL_BYTES
-    let remainingFiles = MAX_BUNDLE_FILES
-
-    const importedTempFiles: Array<{ path: string; encoding: "base64"; data: string }> = []
-    try {
-      const tempList = this.sandbox.listSessionTempFiles(session.id)
-      const personalPrefix = this.sandbox.personalTempPrefix(session.id)
-      for (const entry of tempList.files) {
-        if (remainingFiles <= 0 || remainingBytes <= 0) break
-        if (entry.type !== "file") continue
-        const rawRel = entry.path.replace(/\\/g, "/").replace(/^\/+/, "")
-        let rel = rawRel
-        if (personalPrefix) {
-          if (!rawRel.startsWith(personalPrefix)) continue
-          rel = rawRel.slice(personalPrefix.length)
-        }
-        if (!rel || rel === "subagents/hub.json" || rel.startsWith("subagents/hub.json")) continue
-        try {
-          const raw = this.sandbox.readSessionTempRawFile(session.id, rawRel, MAX_FILE_BYTES)
-          if (raw.data.byteLength > remainingBytes) continue
-          importedTempFiles.push({
-            path: rel,
-            encoding: "base64",
-            data: raw.data.toString("base64"),
-          })
-          remainingBytes -= raw.data.byteLength
-          remainingFiles--
-        } catch {
-          // skip unreadable or oversized temp file
-        }
-      }
-    } catch {
-      // non-fatal
-    }
-
-    const importedFiles: Array<{ path: string; encoding: "base64"; data: string }> = []
-    if (!session.projectId && session.sandboxPath && existsSync(session.sandboxPath)) {
-      try {
-        const wsEntries = this.sandbox.listFiles(session.sandboxPath, ".", 5, 200)
-        for (const entry of wsEntries) {
-          if (remainingFiles <= 0 || remainingBytes <= 0) break
-          if (entry.type !== "file") continue
-          const rel = entry.path.replace(/\\/g, "/").replace(/^\/+/, "")
-          if (!rel || rel.startsWith(".git/") || rel.startsWith(".lg_checkpoints/")) continue
-          try {
-            const raw = this.sandbox.readRawFile(session.sandboxPath, rel, MAX_FILE_BYTES)
-            if (raw.data.byteLength > remainingBytes) continue
-            importedFiles.push({
-              path: rel,
-              encoding: "base64",
-              data: raw.data.toString("base64"),
-            })
-            remainingBytes -= raw.data.byteLength
-            remainingFiles--
-          } catch {
-            // skip unreadable or oversized workspace file
-          }
-        }
-      } catch {
-        // non-fatal
-      }
-    }
-
-    const meta = (session.metadata || {}) as Record<string, unknown>
-    const imp = meta.importedFrom as { sourceApp?: string; externalKey?: string; migratedAppDataDir?: string } | undefined
-    const reasoningEffort =
-      typeof meta.reasoningEffort === "string" && meta.reasoningEffort.trim()
-        ? meta.reasoningEffort.trim()
-        : undefined
-    const permissionMode =
-      meta.permissionMode === "ask_always" ||
-      meta.permissionMode === "ask_smart" ||
-      meta.permissionMode === "full_access"
-        ? meta.permissionMode
-        : undefined
-    const harnessSessionId =
-      typeof meta.harnessSessionId === "string" && meta.harnessSessionId.trim()
-        ? meta.harnessSessionId.trim()
-        : undefined
-    const plan = this.extractSessionPlan(session) || undefined
-    const customSubagents = this.extractCustomSubagents(session)
-    const isRealRoot = Boolean(rootPath) && !this.isEphemeralOrAppWorkspacePath(rootPath)
-
-    return {
-      format: "lessgravity-session-v1",
-      exportedAt: new Date().toISOString(),
-      item: {
-        externalKey: imp?.externalKey ? String(imp.externalKey) : `lessgravity:${session.id}`,
-        sourceApp: imp?.sourceApp ? String(imp.sourceApp) : "Lessgravity",
-        title: session.title,
-        ...(project?.name ? { projectName: project.name } : {}),
-        ...(isRealRoot ? { projectRootPath: rootPath } : {}),
-        ...(imp?.migratedAppDataDir ? { migratedAppDataDir: imp.migratedAppDataDir } : {}),
-        model: session.model,
-        runtime: normalizeHarnessId(session.runtime),
-        ...(harnessSessionId ? { harnessSessionId } : {}),
-        ...(session.systemPrompt ? { systemPrompt: session.systemPrompt } : {}),
-        ...(session.gitRepoUrl ? { gitRepoUrl: session.gitRepoUrl } : {}),
-        ...(session.gitBranch ? { gitBranch: session.gitBranch } : {}),
-        ...(reasoningEffort ? { reasoningEffort } : {}),
-        ...(permissionMode ? { permissionMode } : {}),
-        ...(plan ? { plan } : {}),
-        ...(customSubagents.length > 0 ? { customSubagents } : {}),
-        ...(subagentSnap.runs.length > 0 ? { subagents: subagentSnap.runs } : {}),
-        ...(subagentSnap.messages.length > 0 ? { subagentMessages: subagentSnap.messages } : {}),
-        ...(importedFiles.length > 0 ? { importedFiles } : {}),
-        ...(importedTempFiles.length > 0 ? { importedTempFiles } : {}),
-        createdAt: session.createdAt,
-        updatedAt: session.updatedAt,
-        messages: msgs.map((m) => ({
-          role: m.role,
-          content: m.content,
-          ...(m.thinking ? { thinking: m.thinking } : {}),
-          ...(m.toolCalls && m.toolCalls.length > 0 ? { toolCalls: m.toolCalls } : {}),
-          ...(m.toolCallId ? { toolCallId: m.toolCallId } : {}),
-          ...(m.toolName ? { toolName: m.toolName } : {}),
-          ...(m.model ? { model: m.model } : {}),
-          ...(m.usage && Object.keys(m.usage).length > 0 ? { usage: m.usage } : {}),
-          ...(m.attachments && m.attachments.length > 0 ? { attachments: m.attachments } : {}),
-          createdAt: m.createdAt,
-        })),
-      },
-    }
-  }
-
-  /**
-   * Imports sessions & linked projects from external PC AI applications (Claude Code, Codex,
-   * Antigravity, Gemini CLI, Copilot, ZCode, OpenCode) or native Lessgravity JSON bundles —
-   * preserving messages, thinking, tool calls/results, token/cost usage, attachments, execution
-   * plans, subagent transcripts, workspace files, and session-temp artifacts.
-   */
   async importExternalSessions(
     auth: AuthContext,
     items: RichExternalSessionImportItem[],
@@ -13219,595 +12344,9 @@ export class AgentSessionRunner {
     importedFiles: number
     sessionIds: string[]
   }> {
-    const existingProjects = await this.listProjects(auth)
-    const projectByRoot = new Map<string, ProjectRecord>()
-    for (const p of existingProjects) {
-      if (p.rootPath && !this.isEphemeralOrAppWorkspacePath(p.rootPath)) {
-        projectByRoot.set(p.rootPath.replace(/[/\\]+$/, "").toLowerCase(), p)
-      }
-    }
-
-    const existingSessions = await this.listSessions(auth, 2000)
-    const existingByKey = new Map<string, SessionRecord>()
-    for (const s of existingSessions) {
-      const imp = s.metadata?.importedFrom as { externalKey?: string } | undefined
-      if (imp?.externalKey) existingByKey.set(String(imp.externalKey), s)
-    }
-
-    let importedSessions = 0
-    let updatedSessions = 0
-    let skippedDuplicates = 0
-    let createdProjects = 0
-    let importedMessages = 0
-    let importedSubagents = 0
-    let importedFilesCount = 0
-    const sessionIds: string[] = []
-
-    for (const item of items.slice(0, 200)) {
-      const extKey = String(item.externalKey || "").trim()
-      const hasMsgs = Array.isArray(item.messages) && item.messages.length > 0
-      const hasSubs = Array.isArray(item.subagents) && item.subagents.length > 0
-      if (!extKey || (!hasMsgs && !hasSubs)) continue
-
-      const existingSess = existingByKey.get(extKey)
-      const isOverwrite = Boolean(existingSess && opts?.overwriteExisting)
-      if (existingSess && !isOverwrite) {
-        skippedDuplicates++
-        continue
-      }
-      if (existingSess && existingSess.status === "running") {
-        skippedDuplicates++
-        continue
-      }
-
-      let projectId: string | null = existingSess?.projectId ?? null
-      const rawRoot = (item.projectRootPath || "").trim().replace(/[/\\]+$/, "")
-      const isRealProjectRoot = Boolean(rawRoot) && !this.isEphemeralOrAppWorkspacePath(rawRoot)
-      const normRoot = isRealProjectRoot ? rawRoot : ""
-      if (normRoot) {
-        const lookupKey = normRoot.toLowerCase()
-        let proj = projectByRoot.get(lookupKey)
-        if (!proj) {
-          const derivedName =
-            (item.projectName || "").trim() ||
-            normRoot.split(/[/\\]/).filter(Boolean).pop() ||
-            "Импортированный проект"
-          proj = await this.createProject(auth, {
-            name: derivedName,
-            rootPath: normRoot,
-            description: `Импортировано из ${item.sourceApp}`,
-          })
-          projectByRoot.set(lookupKey, proj)
-          createdProjects++
-        }
-        projectId = proj.id
-      }
-
-      const id = existingSess ? existingSess.id : generateId("sess")
-      const createdAt = item.createdAt || existingSess?.createdAt || new Date().toISOString()
-      const updatedAt = item.updatedAt || createdAt
-      this.sandbox.setSessionScope(id, projectId)
-      const sandboxPath = projectId
-        ? this.sandbox.ensureProjectWorkspace(projectId)
-        : this.sandbox.ensureSessionWorkspace(id)
-      const title =
-        (item.title || "").trim().slice(0, 96) ||
-        existingSess?.title ||
-        `${item.sourceApp} (${createdAt.slice(0, 10)})`
-      const migratedDir = (item.migratedAppDataDir || "").trim()
-      const runtime = item.runtime ? normalizeHarnessId(item.runtime) : "vanilla"
-      const lastMsgModel = Array.isArray(item.messages)
-        ? [...item.messages].reverse().find((m) => typeof m.model === "string" && m.model.trim())?.model
-        : undefined
-      const normSessionModel = this.normalizeImportedModelAndEffort(
-        item.model?.trim() || lastMsgModel || existingSess?.model || "auto",
-        item.reasoningEffort
-      )
-      const sanitizedPlan = this.sanitizeImportedPlan(item.plan)
-      const sanitizedCustomSubs = this.sanitizeImportedCustomSubagents(item.customSubagents)
-      const permMode: PcPermissionMode | undefined =
-        item.permissionMode === "ask_always" ||
-        item.permissionMode === "ask_smart" ||
-        item.permissionMode === "full_access"
-          ? item.permissionMode
-          : undefined
-
-      const metadata: Record<string, unknown> = {
-        ...(existingSess?.metadata || {}),
-        importedFrom: {
-          sourceApp: item.sourceApp,
-          externalKey: extKey,
-          importedAt: new Date().toISOString(),
-          ...(migratedDir ? { migratedAppDataDir: migratedDir } : {}),
-        },
-        ...(normRoot ? { workingDir: normRoot } : migratedDir ? { workingDir: migratedDir } : {}),
-        ...(typeof item.harnessSessionId === "string" && item.harnessSessionId.trim()
-          ? { harnessSessionId: item.harnessSessionId.trim() }
-          : {}),
-        ...(normSessionModel.effort ? { reasoningEffort: normSessionModel.effort } : {}),
-        ...(permMode ? { permissionMode: permMode } : {}),
-        ...(sanitizedPlan ? { plan: sanitizedPlan } : {}),
-        ...(sanitizedCustomSubs ? { customSubagents: sanitizedCustomSubs } : {}),
-      }
-      // On re-import overwrite, wipe stale compaction/interrupted state and clear old personal temp files
-      // so stale Dec-1 artifacts or broken compactions never haunt a freshly overwritten session!
-      if (isOverwrite) {
-        delete metadata.contextCompaction
-        delete metadata.contextCompactions
-        delete metadata.interrupted
-        delete metadata.followgState
-        if ("plan" in item && item.plan === null && "plan" in metadata) {
-          delete metadata.plan
-        }
-        this.sandbox.clearSessionPersonalTemp(id)
-      }
-
-      if (existingSess) {
-        await this.database.execute("DELETE FROM session_messages WHERE session_id = ?", [id])
-        await this.database.execute(
-          `UPDATE sessions
-           SET project_id = ?, title = ?, model = ?, runtime = ?, system_prompt = ?,
-               sandbox_path = ?, git_repo_url = ?, git_branch = ?, metadata_json = ?, updated_at = ?
-           WHERE id = ?`,
-          [
-            projectId,
-            title,
-            normSessionModel.model || existingSess.model || "auto",
-            runtime,
-            typeof item.systemPrompt === "string" ? item.systemPrompt : existingSess.systemPrompt || "",
-            sandboxPath,
-            typeof item.gitRepoUrl === "string" ? item.gitRepoUrl : existingSess.gitRepoUrl || "",
-            typeof item.gitBranch === "string" ? item.gitBranch : existingSess.gitBranch || "",
-            JSON.stringify(metadata),
-            updatedAt,
-            id,
-          ]
-        )
-      } else {
-        await this.database.execute(
-          `INSERT INTO sessions (
-            id, user_id, project_id, title, model, runtime, system_prompt, sandbox_path,
-            git_repo_url, git_branch, status, metadata_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?)`,
-          [
-            id,
-            auth.userId,
-            projectId,
-            title,
-            normSessionModel.model || "auto",
-            runtime,
-            typeof item.systemPrompt === "string" ? item.systemPrompt : "",
-            sandboxPath,
-            typeof item.gitRepoUrl === "string" ? item.gitRepoUrl : "",
-            typeof item.gitBranch === "string" ? item.gitBranch : "",
-            JSON.stringify(metadata),
-            createdAt,
-            updatedAt,
-          ]
-        )
-      }
-
-      if (sanitizedPlan) {
-        try {
-          this.sandbox.writeSessionTempFile(id, "PLAN.md", this.formatPlanMarkdown(sanitizedPlan))
-        } catch {
-          // non-fatal
-        }
-      }
-
-      const personalTempDir = this.sandbox.getSessionPersonalTempDir(id)
-      const hasSubagentsField = Array.isArray(item.subagents) || Array.isArray(item.subagentMessages)
-      if (
-        (Array.isArray(item.subagents) && item.subagents.length > 0) ||
-        (isOverwrite && hasSubagentsField)
-      ) {
-        importedSubagents += this.subagentHub.importRuns(
-          id,
-          personalTempDir,
-          Array.isArray(item.subagents) ? item.subagents : [],
-          Array.isArray(item.subagentMessages) ? item.subagentMessages : [],
-          { replace: isOverwrite }
-        )
-      }
-
-      const written = await this.writeImportedFilesAndMessages(id, sandboxPath, {
-        defaultCreatedAt: createdAt,
-        defaultModel: normSessionModel.model || existingSess?.model || "auto",
-        sourceApp: item.sourceApp,
-        importedFiles: item.importedFiles,
-        importedTempFiles: item.importedTempFiles,
-        messages: item.messages,
-        startSeq: 0,
-        initialPromptTokens: 0,
-      })
-      importedFilesCount += written.importedFiles
-      importedMessages += written.importedMessages
-
-      if (isOverwrite) {
-        updatedSessions++
-      } else {
-        existingByKey.set(extKey, (await this.getSession(id)) || existingSess!)
-        importedSessions++
-      }
-      sessionIds.push(id)
-    }
-
-    if (importedSessions > 0 || updatedSessions > 0) {
-      this.bus.publish({
-        type: "session.updated",
-        userId: auth.userId,
-        payload: { action: "imported", importedSessions, updatedSessions, createdProjects },
-      })
-    }
-
-    return {
-      importedSessions,
-      updatedSessions,
-      skippedDuplicates,
-      createdProjects,
-      importedMessages,
-      importedSubagents,
-      importedFiles: importedFilesCount,
-      sessionIds,
-    }
+    return await importExternalSessionsHelper(this.getSessionTransferHost(), auth, items, opts)
   }
 
-  /**
-   * Normalizes imported external model IDs into Lessgravity's canonical base model + reasoningEffort pair
-   * (e.g. `gemini-4-neon-xhigh` → `{ model: "gemini-4-neon", effort: "xhigh" }`,
-   * `claude-sonnet-5-5-high` → `{ model: "claude-sonnet-5.5", effort: "high" }`).
-   */
-  private normalizeImportedModelAndEffort(
-    rawModel: string | null | undefined,
-    explicitEffort?: string | null
-  ): { model: string; effort?: string } {
-    const cleaned = String(rawModel || "").trim()
-    const cleanExplicitEffort =
-      typeof explicitEffort === "string" && explicitEffort.trim()
-        ? explicitEffort.trim().toLowerCase()
-        : undefined
-    if (!cleaned || cleaned.toLowerCase() === "auto") {
-      return {
-        model: cleaned || "auto",
-        ...(cleanExplicitEffort ? { effort: cleanExplicitEffort } : {}),
-      }
-    }
-    const ref = parseProviderModelRef(cleaned)
-    const unprefixed = ref.provider
-      ? ref.model
-      : cleaned.replace(/^(?:copilot|github-copilot|antigravity|google|vertex|anthropic|openai)\//i, "")
-    let { baseId, effort } = parseEffortVariant(unprefixed)
-    if (!effort && /-thinking$/i.test(baseId)) {
-      baseId = baseId.replace(/-thinking$/i, "")
-      effort = "high"
-    }
-    const canonical = canonicalModelKey(baseId) || baseId
-    const finalEffort = cleanExplicitEffort || effort || undefined
-    return { model: canonical, ...(finalEffort ? { effort: finalEffort } : {}) }
-  }
-
-  private inferProviderName(model: string, sourceApp = ""): string {
-    const src = String(sourceApp || "").toLowerCase()
-    const mdl = String(model || "").trim().toLowerCase()
-    if (src.includes("antigravity")) return "antigravity"
-    if (src.includes("copilot")) return "copilot"
-    if (src.includes("zcode")) return "zcode"
-    if (src.includes("codex")) return "codex"
-    if (src.includes("opencode")) return "opencode"
-    if (src.includes("gemini")) return "gemini"
-    if (src.includes("claude")) return "claude"
-    if (mdl.startsWith("gemini-")) return "gemini"
-    if (mdl.startsWith("claude-")) return "claude"
-    if (/^(?:gpt-|o[134](?:-|$)|codex)/.test(mdl)) return "openai"
-    if (mdl.startsWith("glm-")) return "zcode"
-    if (mdl.startsWith("deepseek")) return "deepseek"
-    if (mdl.startsWith("kimi")) return "kimi"
-    if (mdl.startsWith("grok")) return "xai"
-    return ""
-  }
-
-  private normalizeImportedUsage(
-    m: RichExternalSessionImportItem["messages"][number],
-    role: SessionMessageRecord["role"],
-    sourceApp: string,
-    defaultModel: string,
-    runningPromptTokens: number,
-    prevMsgTs: number
-  ): { usageObj: Record<string, unknown>; nextRunningPromptTokens: number; curTs: number } {
-    const text = String(m.content || "")
-    const think = String(m.thinking || "")
-    const toolCallsStr =
-      Array.isArray(m.toolCalls) && m.toolCalls.length > 0 ? JSON.stringify(m.toolCalls) : ""
-    const curTs = m.createdAt ? Date.parse(m.createdAt) : 0
-    const nextPromptTok =
-      runningPromptTokens +
-      Math.max(1, estimateTokens(text) + estimateTokens(think) + estimateTokens(toolCallsStr))
-
-    if (role !== "assistant") {
-      return { usageObj: {}, nextRunningPromptTokens: nextPromptTok, curTs }
-    }
-
-    const baseUsage =
-      m.usage && typeof m.usage === "object" && !Array.isArray(m.usage) ? { ...m.usage } : {}
-    const msgModel = String(m.model || baseUsage.model || defaultModel || "auto")
-    const inferredProv = this.inferProviderName(msgModel, sourceApp)
-    const provider =
-      typeof baseUsage.provider === "string" && baseUsage.provider.trim() && baseUsage.provider !== "unknown"
-        ? baseUsage.provider.trim()
-        : inferredProv
-
-    let inTok =
-      typeof baseUsage.inputTokens === "number" && Number.isFinite(baseUsage.inputTokens)
-        ? Math.max(0, Math.round(baseUsage.inputTokens))
-        : 0
-    let outTok =
-      typeof baseUsage.outputTokens === "number" && Number.isFinite(baseUsage.outputTokens)
-        ? Math.max(0, Math.round(baseUsage.outputTokens))
-        : 0
-    let cachedTok =
-      typeof baseUsage.cachedTokens === "number" && Number.isFinite(baseUsage.cachedTokens)
-        ? Math.max(0, Math.round(baseUsage.cachedTokens))
-        : 0
-
-    if (cachedTok > inTok) {
-      inTok = inTok + cachedTok
-    }
-
-    let estimated = false
-    if (inTok === 0 && outTok === 0) {
-      outTok = Math.max(1, estimateTokens(text) + estimateTokens(think) + estimateTokens(toolCallsStr))
-      inTok = Math.max(1, runningPromptTokens)
-      estimated = true
-    }
-
-    let latencyMs =
-      typeof baseUsage.latencyMs === "number" && Number.isFinite(baseUsage.latencyMs) && baseUsage.latencyMs > 0
-        ? Math.round(baseUsage.latencyMs)
-        : 0
-    if (latencyMs === 0 && Number.isFinite(curTs) && curTs > 0 && Number.isFinite(prevMsgTs) && prevMsgTs > 0) {
-      const gap = curTs - prevMsgTs
-      if (gap > 0 && gap <= 10 * 60_000) {
-        latencyMs = Math.round(gap)
-      }
-    }
-
-    let costUsd =
-      typeof baseUsage.costUsd === "number" && Number.isFinite(baseUsage.costUsd)
-        ? baseUsage.costUsd
-        : undefined
-    let billingMode = typeof baseUsage.billingMode === "string" ? baseUsage.billingMode : ""
-
-    if (costUsd === undefined || (costUsd <= 0 && (inTok > 0 || outTok > 0))) {
-      const srcLower = String(sourceApp || "").toLowerCase()
-      const isSubApp =
-        srcLower.includes("antigravity") ||
-        srcLower.includes("copilot") ||
-        srcLower.includes("zcode") ||
-        srcLower.includes("codex") ||
-        srcLower.includes("claude") ||
-        srcLower.includes("opencode") ||
-        srcLower.includes("gemini")
-      const resolved = pricingRegistry.resolveRequestCost({
-        modelId: msgModel,
-        provider: (provider || "openai") as ProviderId,
-        authType: isSubApp ? "oauth" : "api_key",
-        usage: { inputTokens: inTok, outputTokens: outTok, cachedTokens: cachedTok },
-      })
-      billingMode = billingMode || (isSubApp ? "subscription" : "per_token")
-      costUsd = resolved.costUsd
-    } else if (!billingMode) {
-      billingMode = costUsd > 0 ? "per_token" : "subscription"
-    }
-
-    return {
-      usageObj: {
-        ...baseUsage,
-        inputTokens: inTok,
-        outputTokens: outTok,
-        cachedTokens: Math.min(cachedTok, inTok),
-        ...(latencyMs > 0 ? { latencyMs } : {}),
-        ...(provider ? { provider } : {}),
-        costUsd,
-        billingMode,
-        ...(estimated ? { estimated: true } : {}),
-      },
-      nextRunningPromptTokens: nextPromptTok,
-      curTs,
-    }
-  }
-
-  private async writeImportedFilesAndMessages(
-    sessionId: string,
-    sandboxPath: string,
-    opts: {
-      defaultCreatedAt: string
-      defaultModel: string
-      sourceApp: string
-      importedFiles?: RichExternalSessionImportItem["importedFiles"]
-      importedTempFiles?: RichExternalSessionImportItem["importedTempFiles"]
-      messages?: RichExternalSessionImportItem["messages"]
-      startSeq?: number
-      initialPromptTokens?: number
-    }
-  ): Promise<{ importedMessages: number; importedFiles: number }> {
-    let importedFilesCount = 0
-    let importedMessages = 0
-
-    if (Array.isArray(opts.importedFiles) && opts.importedFiles.length > 0) {
-      const blockedImportRootDirs = new Set([
-        ".zcode",
-        ".claude",
-        ".codex",
-        ".cursor",
-        ".antigravity",
-        ".gemini",
-        ".opencode",
-        ".video_agent",
-        ".idea",
-        ".vscode",
-        ".lg_tmp",
-        "__macosx",
-      ])
-      for (const f of opts.importedFiles) {
-        const cleanRel = this.normalizeSafeRelativeImportPath(f?.path || "")
-        if (!cleanRel || typeof f.data !== "string") continue
-        const firstSeg = cleanRel.split("/")[0]?.toLowerCase() || ""
-        if (blockedImportRootDirs.has(firstSeg)) continue
-        try {
-          const buf =
-            f.encoding === "utf8" ? Buffer.from(f.data, "utf8") : Buffer.from(f.data, "base64")
-          if (buf.byteLength > 10 * 1024 * 1024) continue
-          this.sandbox.writeBinaryFile(sandboxPath, cleanRel, buf)
-          importedFilesCount++
-        } catch {
-          // skip unsafe or invalid path cleanly
-        }
-      }
-    }
-
-    if (Array.isArray(opts.importedTempFiles) && opts.importedTempFiles.length > 0) {
-      for (const f of opts.importedTempFiles) {
-        const rawPath = String(f?.path || "").replace(/\\/g, "/").replace(/^\/+/, "").replace(/^temp\//i, "")
-        const cleanRel = this.normalizeSafeRelativeImportPath(rawPath)
-        if (!cleanRel || cleanRel === "subagents/hub.json" || typeof f.data !== "string") continue
-        try {
-          const buf =
-            f.encoding === "utf8" ? Buffer.from(f.data, "utf8") : Buffer.from(f.data, "base64")
-          if (buf.byteLength > 10 * 1024 * 1024) continue
-          this.sandbox.writeSessionTempPersonalBinary(sessionId, cleanRel, buf)
-          importedFilesCount++
-        } catch {
-          // skip unsafe or invalid temp path cleanly
-        }
-      }
-    }
-
-    const rawMessages = Array.isArray(opts.messages) ? opts.messages : []
-    if (rawMessages.length === 0) {
-      return { importedMessages, importedFiles: importedFilesCount }
-    }
-
-    let seq = opts.startSeq ?? 0
-    let runningPromptTokens = opts.initialPromptTokens ?? 0
-    let prevMsgTs = 0
-
-    const preparedRows: Array<unknown[]> = []
-    for (const m of rawMessages) {
-      const text = String(m.content || "")
-      const think = String(m.thinking || "")
-      const validToolCalls: CanonicalToolCall[] = Array.isArray(m.toolCalls)
-        ? m.toolCalls
-            .filter(
-              (tc): tc is CanonicalToolCall =>
-                Boolean(tc) &&
-                typeof tc === "object" &&
-                typeof tc.name === "string" &&
-                tc.name.trim().length > 0
-            )
-            .map((tc, idx) => ({
-              id: typeof tc.id === "string" && tc.id.trim() ? tc.id.trim() : generateId(`imp_${idx}`),
-              name: tc.name.trim(),
-              arguments:
-                typeof tc.arguments === "string" ? tc.arguments : JSON.stringify(tc.arguments ?? {}),
-              ...(typeof tc.thoughtSignature === "string" && tc.thoughtSignature
-                ? { thoughtSignature: tc.thoughtSignature }
-                : {}),
-            }))
-        : []
-      const rawAttachments = Array.isArray(m.attachments)
-        ? m.attachments.filter((att) => {
-            if (!att || typeof att !== "object" || typeof att.name !== "string") return false
-            const textBytes =
-              typeof att.textContent === "string" ? Buffer.byteLength(att.textContent, "utf8") : 0
-            const dataBytes =
-              typeof att.dataUrl === "string" ? Math.floor((att.dataUrl.length * 3) / 4) : 0
-            return textBytes <= 6 * 1024 * 1024 && dataBytes <= 6 * 1024 * 1024
-          })
-        : []
-      const storedAttachments =
-        rawAttachments.length > 0
-          ? await this.persistUploadedAttachments(sessionId, rawAttachments, { mirrorToPc: false })
-          : []
-
-      if (
-        !text.trim() &&
-        !think.trim() &&
-        validToolCalls.length === 0 &&
-        storedAttachments.length === 0
-      ) {
-        continue
-      }
-
-      seq++
-      const msgId = generateId("msg")
-      const role = m.role === "assistant" || m.role === "system" || m.role === "tool" ? m.role : "user"
-      const normMsgModel = m.model ? this.normalizeImportedModelAndEffort(m.model) : null
-      const msgForUsage = normMsgModel
-        ? {
-            ...m,
-            model: normMsgModel.model,
-            usage: {
-              ...(m.usage && typeof m.usage === "object" ? m.usage : {}),
-              ...(normMsgModel.effort && !(m.usage as Record<string, unknown> | undefined)?.reasoningEffort
-                ? { reasoningEffort: normMsgModel.effort }
-                : {}),
-            },
-          }
-        : m
-      const enriched = this.normalizeImportedUsage(
-        msgForUsage,
-        role,
-        opts.sourceApp,
-        opts.defaultModel,
-        runningPromptTokens,
-        prevMsgTs
-      )
-      runningPromptTokens = enriched.nextRunningPromptTokens
-      if (Number.isFinite(enriched.curTs) && enriched.curTs > 0) prevMsgTs = enriched.curTs
-
-      preparedRows.push([
-        msgId,
-        sessionId,
-        seq,
-        role,
-        text,
-        think,
-        validToolCalls.length > 0 ? JSON.stringify(validToolCalls) : null,
-        m.toolCallId || null,
-        m.toolName || null,
-        normMsgModel ? normMsgModel.model : m.model || "",
-        JSON.stringify(enriched.usageObj),
-        JSON.stringify(storedAttachments),
-        m.createdAt || opts.defaultCreatedAt,
-      ])
-    }
-
-    const SQL_BATCH_SIZE = 200
-    for (let i = 0; i < preparedRows.length; i += SQL_BATCH_SIZE) {
-      const batch = preparedRows.slice(i, i + SQL_BATCH_SIZE)
-      const placeholders = batch
-        .map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)")
-        .join(", ")
-      const flatParams: unknown[] = []
-      for (const r of batch) flatParams.push(...r)
-      await this.database.execute(
-        `INSERT INTO session_messages (
-          id, session_id, seq, role, content, thinking, tool_calls_json,
-          tool_call_id, tool_name, model, account_id, usage_json, attachments_json, created_at
-        ) VALUES ${placeholders}`,
-        flatParams
-      )
-      importedMessages += batch.length
-    }
-
-    return { importedMessages, importedFiles: importedFilesCount }
-  }
-
-  /**
-   * Appends additional chunked messages, subagents, or files onto an existing imported session
-   * so arbitrarily large sessions (1000s of turns or dozens of MB of artifacts) import cleanly
-   * without triggering HTTP 413 payload limits.
-   */
   async appendImportedSessionData(
     auth: AuthContext,
     sessionId: string,
@@ -13819,510 +12358,34 @@ export class AgentSessionRunner {
       importedTempFiles?: RichExternalSessionImportItem["importedTempFiles"]
     }
   ): Promise<{ appendedMessages: number; appendedSubagents: number; appendedFiles: number }> {
-    const session = await this.getSession(sessionId)
-    if (!session) throw new Error("Session not found")
-    if (session.userId !== auth.userId && auth.role !== "admin") {
-      throw new Error("Forbidden")
-    }
-
-    const maxSeqRow = await this.database.queryOne<{ max_seq: number | null; bytes: number | null }>(
-      `SELECT COALESCE(MAX(seq), 0) AS max_seq,
-              COALESCE(SUM(octet_length(COALESCE(content, '')) + octet_length(COALESCE(thinking, ''))), 0) AS bytes
-       FROM session_messages WHERE session_id = ?`,
-      [sessionId]
-    )
-    const startSeq = Number(maxSeqRow?.max_seq || 0)
-    const existingApproxTokens = Math.max(0, Math.round(Number(maxSeqRow?.bytes || 0) / 4))
-
-    const importedMeta = session.metadata?.importedFrom as { sourceApp?: string } | undefined
-    const res = await this.writeImportedFilesAndMessages(sessionId, session.sandboxPath, {
-      defaultCreatedAt: session.createdAt,
-      defaultModel: session.model,
-      sourceApp: importedMeta?.sourceApp || "Lessgravity",
-      importedFiles: chunk.importedFiles,
-      importedTempFiles: chunk.importedTempFiles,
-      messages: chunk.messages,
-      startSeq,
-      initialPromptTokens: existingApproxTokens,
-    })
-
-    let appendedSubagents = 0
-    if (
-      (Array.isArray(chunk.subagents) && chunk.subagents.length > 0) ||
-      (Array.isArray(chunk.subagentMessages) && chunk.subagentMessages.length > 0)
-    ) {
-      const personalTempDir = this.sandbox.getSessionPersonalTempDir(sessionId)
-      appendedSubagents = this.subagentHub.importRuns(
-        sessionId,
-        personalTempDir,
-        Array.isArray(chunk.subagents) ? chunk.subagents : [],
-        Array.isArray(chunk.subagentMessages) ? chunk.subagentMessages : [],
-        { replace: false }
-      )
-    }
-
-    if (res.importedMessages > 0 || appendedSubagents > 0) {
-      this.bus.publish({
-        type: "session.updated",
-        userId: session.userId,
-        sessionId,
-        payload: { session },
-      })
-    }
-
-    return {
-      appendedMessages: res.importedMessages,
-      appendedSubagents,
-      appendedFiles: res.importedFiles,
-    }
+    return await appendImportedSessionDataHelper(this.getSessionTransferHost(), auth, sessionId, chunk)
   }
 
-  private async resolveAccessibleSessionBySelector(
-    auth: AuthContext,
-    selector: string
-  ): Promise<{ session: SessionRecord | null; error?: string }> {
-    const clean = String(selector || "").trim()
-    if (!clean) return { session: null, error: "session_id is required" }
-
-    const direct = await this.getSession(clean)
-    if (direct) {
-      if (direct.userId !== auth.userId && auth.role !== "admin") {
-        return { session: null, error: "Forbidden: target session belongs to another user" }
-      }
-      return { session: direct }
-    }
-
-    const visible = await this.listSessions(auth)
-    const lower = clean.toLowerCase()
-    const exact = visible.filter((s) => s.title.trim().toLowerCase() === lower)
-    if (exact.length === 1) return { session: exact[0] }
-    if (exact.length > 1) {
-      return {
-        session: null,
-        error: `Multiple sessions match title '${clean}'. Specify exact session_id: ${exact
-          .slice(0, 5)
-          .map((s) => `${s.id} ("${s.title}")`)
-          .join(", ")}`,
-      }
-    }
-
-    const partial = visible.filter((s) => s.title.toLowerCase().includes(lower))
-    if (partial.length === 1) return { session: partial[0] }
-    if (partial.length > 1) {
-      return {
-        session: null,
-        error: `Ambiguous session title '${clean}'. Matching sessions: ${partial
-          .slice(0, 5)
-          .map((s) => `${s.id} ("${s.title}")`)
-          .join(", ")}`,
-      }
-    }
-    return { session: null, error: `Session '${clean}' not found` }
-  }
-
-  private async waitForCrossSessionReply(
-    targetSessionId: string,
-    afterSeq: number,
-    waitSec: number,
-    signal?: AbortSignal
-  ): Promise<{
-    completed: boolean
-    timedOut: boolean
-    status: string
-    reply: string | null
-    error: string | null
-    latestSeq: number
-  }> {
-    const timeoutMs = Math.max(1_000, Math.min(120_000, Math.round(waitSec * 1000)))
-    const readLatestReply = async () => {
-      const latestSession = await this.getSession(targetSessionId)
-      const msgs = await this.listMessages(targetSessionId, afterSeq)
-      const lastAssistant = [...msgs]
-        .reverse()
-        .find((m) => m.role === "assistant" && typeof m.content === "string" && m.content.trim().length > 0)
-      const latestSeq = msgs.reduce((mx, m) => Math.max(mx, m.seq), afterSeq)
-      return {
-        status: latestSession?.status || "idle",
-        reply: lastAssistant ? lastAssistant.content.slice(0, 12_000) : null,
-        latestSeq,
-      }
-    }
-
-    // Fast path: if already idle and produced a reply after afterSeq
-    if (!this.activeRunIds.has(targetSessionId)) {
-      const snap = await readLatestReply()
-      if (snap.reply) {
-        return { completed: true, timedOut: false, status: snap.status, reply: snap.reply, error: null, latestSeq: snap.latestSeq }
-      }
-    }
-
-    let statusError: string | null = null
-    let settledStatus: string | null = null
-    let timedOut = false
-
-    await new Promise<void>((resolveWait) => {
-      let done = false
-      const finish = () => {
-        if (done) return
-        done = true
-        clearTimeout(timer)
-        unsub()
-        signal?.removeEventListener("abort", onAbort)
-        resolveWait()
-      }
-      const onAbort = () => {
-        timedOut = true
-        finish()
-      }
-      const timer = setTimeout(() => {
-        timedOut = true
-        finish()
-      }, timeoutMs)
-      const unsub = this.bus.subscribe((ev) => {
-        if (ev.sessionId !== targetSessionId) return
-        if (ev.type === "session.status") {
-          const st = String(ev.payload?.status || "")
-          if (st === "idle" || st === "error" || st === "awaiting_user_input" || st === "awaiting_pc_approval") {
-            settledStatus = st
-            if (st === "error" && typeof ev.payload?.error === "string") {
-              statusError = ev.payload.error
-            }
-            finish()
-          }
-        }
-      })
-      if (signal?.aborted) {
-        onAbort()
-      } else {
-        signal?.addEventListener("abort", onAbort, { once: true })
-      }
-    })
-
-    const snap = await readLatestReply()
-    const finalStatus = settledStatus || snap.status
+  private getCrossSessionHost(): CrossSessionToolHost {
     return {
-      completed: !timedOut && (finalStatus === "idle" || finalStatus === "error"),
-      timedOut,
-      status: finalStatus,
-      reply: snap.reply,
-      error: statusError,
-      latestSeq: snap.latestSeq,
+      database: this.database,
+      bus: this.bus,
+      activeRunIds: this.activeRunIds,
+      crossSessionDepthByRunId: this.crossSessionDepthByRunId,
+      getSession: (id) => this.getSession(id),
+      listSessions: (auth) => this.listSessions(auth),
+      listProjects: (auth) => this.listProjects(auth),
+      listMessages: (sessionId, afterSeq) => this.listMessages(sessionId, afterSeq),
+      createSession: (auth, input) => this.createSession(auth, input),
+      getLastClientContext: (session) => this.getLastClientContext(session),
+      recordRequestClientContext: (sessionId, rawCtx) => this.recordRequestClientContext(sessionId, rawCtx),
+      enqueueUserMessage: (auth, sessionId, input) => this.enqueueUserMessage(auth, sessionId, input),
     }
   }
 
   private async executeCrossSessionTool(
     auth: AuthContext,
-    currentSession: SessionRecord,
+    session: SessionRecord,
     runId: string,
-    name: "sessions_list" | "sessions_read" | "sessions_create" | "sessions_send_message",
+    name: CrossSessionToolName,
     args: Record<string, unknown>,
     signal?: AbortSignal
   ): Promise<unknown> {
-    if (name === "sessions_list") {
-      const query = typeof args.query === "string" ? args.query.trim().toLowerCase() : ""
-      const rawProject = typeof args.project_id === "string" ? args.project_id.trim() : ""
-      const filterProjectId =
-        rawProject === "current" ? currentSession.projectId || null : rawProject || undefined
-      const statusFilter = typeof args.status === "string" ? args.status.trim() : "all"
-      const limit = Math.max(1, Math.min(80, Math.floor(Number(args.limit) || 25)))
-
-      const [allSessions, projects] = await Promise.all([
-        this.listSessions(auth),
-        this.listProjects(auth),
-      ])
-      const projNameById = new Map(projects.map((p) => [p.id, p.name]))
-
-      const filtered = allSessions.filter((s) => {
-        if (filterProjectId !== undefined && (s.projectId || null) !== filterProjectId) return false
-        if (statusFilter && statusFilter !== "all" && s.status !== statusFilter) return false
-        if (query && !s.title.toLowerCase().includes(query) && !s.id.toLowerCase().includes(query)) {
-          return false
-        }
-        return true
-      })
-
-      const page = filtered.slice(0, limit)
-      const items = await Promise.all(
-        page.map(async (s) => {
-          const statsRow = await this.database.queryOne<{ cnt: number }>(
-            "SELECT COUNT(*) AS cnt FROM session_messages WHERE session_id = ?",
-            [s.id]
-          )
-          const lastRow = await this.database.queryOne<{ role: string; content: string; seq: number }>(
-            "SELECT role, content, seq FROM session_messages WHERE session_id = ? AND role IN ('user', 'assistant') ORDER BY seq DESC LIMIT 1",
-            [s.id]
-          )
-          return {
-            id: s.id,
-            title: s.title,
-            isCurrent: s.id === currentSession.id,
-            projectId: s.projectId,
-            projectName: s.projectId ? projNameById.get(s.projectId) || null : null,
-            status: s.status,
-            model: s.model,
-            runtime: s.runtime,
-            messageCount: Number(statsRow?.cnt || 0),
-            lastSeq: lastRow ? Number(lastRow.seq) : 0,
-            lastMessageRole: lastRow?.role || null,
-            lastMessagePreview: lastRow?.content
-              ? String(lastRow.content).replace(/\s+/g, " ").trim().slice(0, 200)
-              : null,
-            updatedAt: s.updatedAt,
-          }
-        })
-      )
-
-      return {
-        ok: true,
-        currentSessionId: currentSession.id,
-        totalMatched: filtered.length,
-        sessions: items,
-      }
-    }
-
-    if (name === "sessions_read") {
-      const selector = String(args.session_id || "").trim()
-      const resolved = await this.resolveAccessibleSessionBySelector(auth, selector)
-      if (!resolved.session) {
-        return { ok: false, error: resolved.error || "Session not found" }
-      }
-      const target = resolved.session
-      const limit = Math.max(1, Math.min(60, Math.floor(Number(args.limit) || 20)))
-      const includeTools = Boolean(args.include_tools)
-      const beforeSeq =
-        typeof args.before_seq === "number" && Number.isFinite(args.before_seq) && args.before_seq > 0
-          ? Math.floor(args.before_seq)
-          : null
-      const afterSeq =
-        typeof args.after_seq === "number" && Number.isFinite(args.after_seq) && args.after_seq > 0
-          ? Math.floor(args.after_seq)
-          : null
-
-      const allMsgs = await this.listMessages(target.id)
-      const roleFiltered = includeTools
-        ? allMsgs
-        : allMsgs.filter((m) => m.role === "user" || m.role === "assistant")
-      const rangeFiltered = roleFiltered.filter((m) => {
-        if (beforeSeq !== null && m.seq >= beforeSeq) return false
-        if (afterSeq !== null && m.seq <= afterSeq) return false
-        return true
-      })
-
-      const sliced = afterSeq !== null ? rangeFiltered.slice(0, limit) : rangeFiltered.slice(-limit)
-      const hasMore = rangeFiltered.length > sliced.length
-
-      return {
-        ok: true,
-        session: {
-          id: target.id,
-          title: target.title,
-          projectId: target.projectId,
-          status: target.status,
-          model: target.model,
-          runtime: target.runtime,
-          updatedAt: target.updatedAt,
-        },
-        totalMessages: allMsgs.length,
-        returnedCount: sliced.length,
-        hasMore,
-        messages: sliced.map((m) => ({
-          seq: m.seq,
-          role: m.role,
-          model: m.model || undefined,
-          createdAt: m.createdAt,
-          ...(m.toolName ? { toolName: m.toolName } : {}),
-          ...(m.toolCalls && m.toolCalls.length > 0
-            ? { toolCalls: m.toolCalls.map((tc) => tc.name) }
-            : {}),
-          content:
-            m.role === "tool"
-              ? m.content.slice(0, 1200) + (m.content.length > 1200 ? "… [truncated]" : "")
-              : m.content.slice(0, 3500) + (m.content.length > 3500 ? "… [truncated]" : ""),
-        })),
-      }
-    }
-
-    if (name === "sessions_create") {
-      const title = String(args.title || "").replace(/\s+/g, " ").trim().slice(0, 90)
-      if (!title) return { ok: false, error: "title is required" }
-
-      const rawProject = typeof args.project_id === "string" ? args.project_id.trim() : ""
-      const projectId =
-        rawProject === "current"
-          ? currentSession.projectId
-          : rawProject
-            ? rawProject
-            : null
-      const model =
-        typeof args.model === "string" && args.model.trim()
-          ? args.model.trim()
-          : currentSession.model || "auto"
-      const runtime =
-        typeof args.runtime === "string" && args.runtime.trim()
-          ? (args.runtime.trim() as HarnessId)
-          : "vanilla"
-      const systemPrompt = typeof args.system_prompt === "string" ? args.system_prompt.slice(0, 12_000) : undefined
-      const inheritedPerm =
-        (currentSession.metadata?.permissionMode as PcPermissionMode | undefined) || undefined
-
-      const created = await this.createSession(auth, {
-        title,
-        projectId,
-        model,
-        runtime,
-        ...(systemPrompt !== undefined ? { systemPrompt } : {}),
-        ...(inheritedPerm ? { permissionMode: inheritedPerm } : {}),
-      })
-
-      const originCtx = this.getLastClientContext(currentSession)
-      if (originCtx) {
-        await this.recordRequestClientContext(created.id, originCtx)
-      }
-
-      const initialMessage = typeof args.initial_message === "string" ? args.initial_message.trim() : ""
-      const waitSec =
-        typeof args.wait_for_reply_sec === "number" && Number.isFinite(args.wait_for_reply_sec)
-          ? Math.max(0, Math.min(120, args.wait_for_reply_sec))
-          : 0
-
-      if (!initialMessage) {
-        return {
-          ok: true,
-          session: {
-            id: created.id,
-            title: created.title,
-            projectId: created.projectId,
-            model: created.model,
-            runtime: created.runtime,
-            status: created.status,
-          },
-        }
-      }
-
-      const curDepth = this.crossSessionDepthByRunId.get(runId) || 0
-      if (curDepth >= 3) {
-        return {
-          ok: true,
-          session: { id: created.id, title: created.title, projectId: created.projectId, model: created.model },
-          warning: "Cross-session auto-dispatch depth limit (3) reached; session created without auto-running initial_message.",
-        }
-      }
-
-      const framedContent = `[Сообщение из чата «${currentSession.title}» (${currentSession.id})]\n\n${initialMessage}`
-      const dispatched = await this.enqueueUserMessage(auth, created.id, {
-        content: framedContent,
-        model,
-        ...(inheritedPerm ? { permissionMode: inheritedPerm } : {}),
-        ...(originCtx ? { clientContext: originCtx } : {}),
-      })
-      if (dispatched.runId) {
-        this.crossSessionDepthByRunId.set(dispatched.runId, curDepth + 1)
-        if (this.crossSessionDepthByRunId.size > 500) {
-          const oldest = this.crossSessionDepthByRunId.keys().next().value
-          if (oldest) this.crossSessionDepthByRunId.delete(oldest)
-        }
-      }
-
-      let waitResult: Awaited<ReturnType<AgentSessionRunner["waitForCrossSessionReply"]>> | null = null
-      if (waitSec > 0 && !dispatched.queued) {
-        waitResult = await this.waitForCrossSessionReply(
-          created.id,
-          dispatched.userMessage?.seq || 0,
-          waitSec,
-          signal
-        )
-      }
-
-      return {
-        ok: true,
-        session: {
-          id: created.id,
-          title: created.title,
-          projectId: created.projectId,
-          model: created.model,
-          runtime: created.runtime,
-        },
-        dispatched: {
-          queued: dispatched.queued,
-          runId: dispatched.runId || null,
-          userMessageSeq: dispatched.userMessage?.seq || null,
-        },
-        ...(waitResult ? { replyResult: waitResult } : {}),
-      }
-    }
-
-    // sessions_send_message
-    const selector = String(args.session_id || "").trim()
-    const rawMsg = typeof args.message === "string" ? args.message.trim() : ""
-    if (!rawMsg) return { ok: false, error: "message is required" }
-
-    const resolved = await this.resolveAccessibleSessionBySelector(auth, selector)
-    if (!resolved.session) {
-      return { ok: false, error: resolved.error || "Session not found" }
-    }
-    const target = resolved.session
-    if (target.id === currentSession.id) {
-      return { ok: false, error: "Cannot send a cross-session message to the current session itself." }
-    }
-
-    const curDepth = this.crossSessionDepthByRunId.get(runId) || 0
-    if (curDepth >= 3) {
-      return {
-        ok: false,
-        error: "Cross-session relay depth limit (3) reached to prevent infinite chat-to-chat loops.",
-      }
-    }
-
-    const targetLastSeqRow = await this.database.queryOne<{ max_seq: number }>(
-      "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM session_messages WHERE session_id = ?",
-      [target.id]
-    )
-    const beforeSeq = Number(targetLastSeqRow?.max_seq || 0)
-
-    const originCtx = this.getLastClientContext(target) || this.getLastClientContext(currentSession)
-    const modelOverride =
-      typeof args.model === "string" && args.model.trim() ? args.model.trim() : undefined
-    const framedContent = `[Сообщение из чата «${currentSession.title}» (${currentSession.id})]\n\n${rawMsg}`
-
-    const dispatched = await this.enqueueUserMessage(auth, target.id, {
-      content: framedContent,
-      ...(modelOverride ? { model: modelOverride } : {}),
-      ...(originCtx ? { clientContext: originCtx } : {}),
-    })
-    if (dispatched.runId) {
-      this.crossSessionDepthByRunId.set(dispatched.runId, curDepth + 1)
-      if (this.crossSessionDepthByRunId.size > 500) {
-        const oldest = this.crossSessionDepthByRunId.keys().next().value
-        if (oldest) this.crossSessionDepthByRunId.delete(oldest)
-      }
-    }
-
-    const waitSec =
-      typeof args.wait_for_reply_sec === "number" && Number.isFinite(args.wait_for_reply_sec)
-        ? Math.max(0, Math.min(120, args.wait_for_reply_sec))
-        : 0
-
-    let waitResult: Awaited<ReturnType<AgentSessionRunner["waitForCrossSessionReply"]>> | null = null
-    if (waitSec > 0) {
-      waitResult = await this.waitForCrossSessionReply(
-        target.id,
-        dispatched.userMessage?.seq || beforeSeq,
-        waitSec,
-        signal
-      )
-    }
-
-    return {
-      ok: true,
-      targetSession: {
-        id: target.id,
-        title: target.title,
-        status: target.status,
-      },
-      queued: dispatched.queued,
-      runId: dispatched.runId || null,
-      userMessageSeq: dispatched.userMessage?.seq || null,
-      ...(waitResult ? { replyResult: waitResult } : {}),
-    }
+    return await runCrossSessionTool(this.getCrossSessionHost(), auth, session, runId, name, args, signal)
   }
 }

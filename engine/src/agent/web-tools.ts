@@ -1,5 +1,6 @@
 import { lookup } from "node:dns/promises"
 import { isIP } from "node:net"
+import { isPrivateOrReservedIp } from "../network/proxy-utils.js"
 
 /**
  * SSRF-hardened web fetch & resilient multi-backend web search tools for the Lessgravity AI agent.
@@ -73,34 +74,6 @@ const SEARCH_STOP_WORDS = new Set([
   "над",
 ])
 
-function isPrivateIpAddress(ip: string): boolean {
-  const clean = ip.trim().toLowerCase()
-  if (!clean) return true
-  if (clean.startsWith("::ffff:")) {
-    return isPrivateIpAddress(clean.slice(7))
-  }
-  const family = isIP(clean)
-  if (family === 4) {
-    const parts = clean.split(".").map((x) => Number(x))
-    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true
-    const [a, b] = parts
-    if (a === 0 || a === 10 || a === 127) return true
-    if (a === 169 && b === 254) return true // Link-local & AWS/GCP/Azure metadata
-    if (a === 172 && b >= 16 && b <= 31) return true
-    if (a === 192 && b === 168) return true
-    if (a === 100 && b >= 64 && b <= 127) return true // CGNAT
-    if (a >= 224) return true // Multicast / reserved
-    return false
-  }
-  if (family === 6) {
-    if (clean === "::1" || clean === "::" || clean.startsWith("fe80:") || clean.startsWith("fc") || clean.startsWith("fd")) {
-      return true
-    }
-    return false
-  }
-  return true
-}
-
 export async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
   let parsed: URL
   try {
@@ -124,7 +97,7 @@ export async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
   }
 
   if (isIP(host)) {
-    if (isPrivateIpAddress(host)) {
+    if (isPrivateOrReservedIp(host)) {
       throw new Error(`Blocked private/loopback IP '${host}' for security (SSRF protection).`)
     }
     return parsed
@@ -135,7 +108,7 @@ export async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
     throw new Error(`Could not resolve hostname '${host}'`)
   }
   for (const r of records) {
-    if (isPrivateIpAddress(r.address)) {
+    if (isPrivateOrReservedIp(r.address)) {
       throw new Error(`Hostname '${host}' resolves to blocked private/loopback IP '${r.address}' (SSRF protection).`)
     }
   }
