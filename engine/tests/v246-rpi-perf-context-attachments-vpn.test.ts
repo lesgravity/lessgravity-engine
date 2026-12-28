@@ -97,7 +97,6 @@ describe("v2.46: Context 1M threshold, >512KB temp attachments, VPN sticky reset
       role: "admin" as const,
       apiKeyId: null,
       quotas: {
-        maxRequestsPerMinute: 0,
         maxDailyTokens: 0,
         maxMonthlyTokens: 0,
         allowedProviders: ["*"],
@@ -300,7 +299,6 @@ describe("v2.46: Context 1M threshold, >512KB temp attachments, VPN sticky reset
       role: "admin" as const,
       apiKeyId: null,
       quotas: {
-        maxRequestsPerMinute: 0,
         maxDailyTokens: 0,
         maxMonthlyTokens: 0,
         allowedProviders: ["*"],
@@ -430,7 +428,6 @@ describe("v2.46: Context 1M threshold, >512KB temp attachments, VPN sticky reset
         role: "admin" as const,
         apiKeyId: null,
         quotas: {
-          maxRequestsPerMinute: 0,
           maxDailyTokens: 0,
           maxMonthlyTokens: 0,
           allowedProviders: ["*"],

@@ -13,6 +13,7 @@ import {
 import { executePluginHooks } from "../plugins/hooks-runner.js"
 import type { PluginManager } from "../plugins/manager.js"
 import { PluginMcpRuntime } from "../plugins/mcp-client.js"
+import type { McpServerManager } from "../plugins/mcp-manager.js"
 import type { InstalledPlugin } from "../plugins/types.js"
 import { canonicalModelKey, parseEffortVariant } from "../providers/antigravity-client.js"
 import { isSubscriptionBilling, parseProviderModelRef } from "../providers/catalog.js"
@@ -89,9 +90,25 @@ import {
 import type { SmartReadOptions } from "./file-tools-core.js"
 import type { PcBridgeHub, PcPermissionMode } from "./pc-bridge.js"
 import { computeNextCronDate, type QueueTriggerScheduler } from "./queue-scheduler.js"
-import { getVisibleSandboxWorkspace, runJailedHarnessProcess } from "./sandbox-jail.js"
+import { getVisibleSandboxWorkspace, resolveStrictSandboxPath, runJailedHarnessProcess } from "./sandbox-jail.js"
 import type { SandboxFileChange, SandboxFileEntry, SandboxManager } from "./sandbox.js"
-import type { TerminalManager } from "./terminal-manager.js"
+import {
+  sshApplyPatch,
+  sshDeleteFile,
+  sshEditFile,
+  sshFileOutline,
+  sshGitCommand,
+  sshGlob,
+  sshGrep,
+  sshListDir,
+  sshReadFile,
+  sshReadFilesBatch,
+  sshReadRemoteBytes,
+  sshWriteFile,
+  sshWriteRemoteBytes,
+  type SshExecContext,
+} from "./ssh-file-ops.js"
+import { normalizeSshConfig, type SshTerminalConfig, type TerminalManager } from "./terminal-manager.js"
 import {
   compactToolDefinitionsForLocalModel,
   CROSS_SESSION_TOOLS,
@@ -122,6 +139,56 @@ function safeJsonParse<T>(raw: unknown, fallback: T): T {
   } catch {
     return fallback
   }
+}
+
+function unescapePartialJsonString(raw: string): string {
+  return raw
+    .replace(/\\n/g, " ")
+    .replace(/\\r/g, "")
+    .replace(/\\t/g, " ")
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, "\\")
+    .trim()
+}
+
+function formatStreamingToolStats(chars: number, lines: number): string {
+  const parts: string[] = []
+  if (lines >= 2) parts.push(`${lines} стр`)
+  if (chars >= 1024) parts.push(`${(chars / 1024).toFixed(1)} КБ`)
+  else if (chars >= 80) parts.push(`${chars} Б`)
+  return parts.join(" · ")
+}
+
+/**
+ * Extracts live target metadata (file path / command / query) and written volume
+ * from an incomplete, still-streaming JSON tool_call argument buffer.
+ */
+export function extractStreamingToolPreview(rawArgs: string): {
+  targetPreview: string
+  previewArgs: Record<string, string>
+  argsChars: number
+  lineCount: number
+} {
+  const argsChars = rawArgs.length
+  const lineMatches = rawArgs.match(/\\n/g)
+  const lineCount = lineMatches ? lineMatches.length : 0
+  const previewArgs: Record<string, string> = {}
+  const keys = ["path", "file_path", "filename", "ssh_host", "command", "pattern", "query", "url", "title"] as const
+  let targetPreview = ""
+  // Only scan the first 4KB where path/command/target keys normally appear to keep streaming O(1)
+  const head = rawArgs.length > 4096 ? rawArgs.slice(0, 4096) : rawArgs
+  for (const key of keys) {
+    const re = new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\]){1,180})"`)
+    const m = re.exec(head)
+    if (m && m[1]) {
+      const val = unescapePartialJsonString(m[1])
+      if (val) {
+        previewArgs[key] = val
+        if (!targetPreview) targetPreview = val
+      }
+    }
+  }
+  return { targetPreview, previewArgs, argsChars, lineCount }
 }
 
 const PC_INTENT_RE =
@@ -359,8 +426,9 @@ export class AgentSessionRunner {
       resolve: (answer: AgentQuestionAnswer) => void
     }
   >()
-  /** Runtime MCP client manager for `.mcp.json` plugin servers (Streamable HTTP & Stdio JSON-RPC 2.0). */
+  /** Runtime MCP client manager for plugin & standalone MCP servers (Streamable HTTP, Server Stdio, PC Bridge Stdio). */
   private readonly mcpRuntime = new PluginMcpRuntime()
+  private mcpServers: McpServerManager | null = null
   /** Optional external harness dependencies wired at server boot (keeps Vanilla tests zero-config). */
   private harnessDeps: {
     harnesses: HarnessManager
@@ -518,6 +586,14 @@ export class AgentSessionRunner {
 
   setQueueScheduler(scheduler: QueueTriggerScheduler): void {
     this.queueScheduler = scheduler
+  }
+
+  setMcpServers(mcpServers: McpServerManager): void {
+    this.mcpServers = mcpServers
+  }
+
+  getMcpRuntime(): PluginMcpRuntime {
+    return this.mcpRuntime
   }
 
   isSessionRunning(sessionId: string): boolean {
@@ -4401,10 +4477,15 @@ export class AgentSessionRunner {
         }
       }
 
+      const isNativeMediaMime =
+        kind === "image" ||
+        mimeType === "application/pdf" ||
+        mimeType.startsWith("audio/") ||
+        mimeType.startsWith("video/")
       const inlineDataUrl =
         typeof item.dataUrl === "string" &&
-        item.dataUrl.length <= 16 * 1024 * 1024 &&
-        (kind === "image" || mimeType === "application/pdf")
+        item.dataUrl.length <= 24 * 1024 * 1024 &&
+        isNativeMediaMime
           ? item.dataUrl
           : undefined
 
@@ -4442,7 +4523,12 @@ export class AgentSessionRunner {
       const pathHint = att.savedPath
         ? `${att.savedPath} (читай/ищи через sandbox_read_file, sandbox_grep или session_temp_read по пути "${att.savedPath}")`
         : "temp"
-      if ((att.kind === "image" || att.mimeType === "application/pdf") && att.dataUrl) {
+      const isInlineMedia =
+        att.kind === "image" ||
+        att.mimeType === "application/pdf" ||
+        att.mimeType.startsWith("audio/") ||
+        att.mimeType.startsWith("video/")
+      if (isInlineMedia && att.dataUrl) {
         const approxBytes = att.size || Math.round(att.dataUrl.length * 0.75)
         const shouldStrip =
           Boolean(opts?.stripInlineMedia) ||
@@ -6139,8 +6225,12 @@ export class AgentSessionRunner {
         : "",
       !opts?.isLocalModel && activeTerminals.length > 0
         ? `ACTIVE_TERMINALS:\n${activeTerminals
-            .map((t) => `  - ${t.id} ("${t.name}", target=${t.target}${t.pcHostname ? `, pc="${t.pcHostname}"` : ""}, status=${t.status}, cwd=${t.cwd})`)
-            .join("\n")}`
+            .map((t) => `  - ${t.id} ("${t.name}", target=${t.target}${t.sshTarget ? `, ssh="${t.sshTarget}", via=${t.sshVia || "pc"}` : ""}${t.pcHostname ? `, pc="${t.pcHostname}"` : ""}, status=${t.status}, cwd=${t.cwd})`)
+            .join("\n")}${
+            activeTerminals.some((t) => t.target === "ssh")
+              ? '\n  (SSH tip: pass `ssh_terminal_id="<id>"` to any file/git tool like `sandbox_read_file`/`pc_read_file`/`sandbox_edit_file`/`sandbox_grep`/`sandbox_glob`/`sandbox_list_files`/`sandbox_git_status` or use `terminal_ssh_transfer` to work directly on that SSH host without reconnecting.)'
+              : ""
+          }`
         : "",
       orchestratorStage
         ? `ORCHESTRATOR_ACTIVE_ROLE: ${orchestratorStage.role.toUpperCase()} (${orchestratorStage.roleLabel})\n${orchestratorStage.instruction}`
@@ -6202,8 +6292,8 @@ export class AgentSessionRunner {
       : [
           "ENGINEERING_DISCIPLINE:",
           "1. Explore minimally: use `file_outline`, `glob`, and `grep(output_mode='files'|'count', offset=...)` before full reads. Read targeted ranges (`start_line`/`end_line`, `ranges`, `pattern`) or batch up to 8 files via `read_files`. `sandbox_read_file` also renders workspace images & PDFs directly.",
-          "2. Edit surgically: prefer `edit_file` (handles fuzzy/indentation matching) or `sandbox_apply_patch` (single-file `edits` OR atomic multi-file `*** Begin Patch` across multiple files in 1 call) over full-file rewrites.",
-          "3. Execute in 1 turn: call `terminal_exec(command=..., target='sandbox'|'pc')` directly — it automatically reuses an active terminal or opens one (no extra `terminal_open` turn needed), returning stdout/stderr and `exitCode` immediately. Use `filter_pattern`/`tail_lines` for noisy logs.",
+          "2. Edit surgically & fast: prefer `edit_file` or `apply_patch` with SHORT minimal `old_text` anchors (2–5 unique lines) or `start_line`/`end_line` — NEVER copy hundreds of unchanged lines into `old_text`/`new_text` or pack 1000+ lines into a single huge tool-call turn (split large multi-file edits across smaller fast turns so progress streams immediately).",
+          "3. Execute in 1 turn: call `terminal_exec(command=..., target='sandbox'|'pc'|'ssh')` directly — it automatically reuses an active terminal or opens one (no extra `terminal_open` turn needed), returning stdout/stderr and `exitCode` immediately. For remote SSH servers, choose `ssh_via='server'` (direct from Engine without PC Bridge), `ssh_via='pc'` (via PC Bridge for local ~/.ssh/VPN/LAN), or `ssh_via='auto'`, and pass `ssh_terminal_id` to any file/git tool to edit/read remote files over the same live connection.",
           "4. Parallelize & isolate: batch independent read/search calls in one turn; use `agent_delegate` / `agent_delegate_parallel` for heavy multi-file exploration or independent subtasks.",
           "5. Anti-thrashing & verification: if an edit or command fails twice identically, stop and diagnose root cause. Verify fixes with real commands/tests, report actual observed results, and match the user's language.",
         ].join("\n")
@@ -6573,7 +6663,12 @@ export class AgentSessionRunner {
   private trimCanonicalContent(
     role: SessionMessageRecord["role"],
     content: CanonicalMessage["content"],
-    opts?: { cacheStable?: boolean; toolRecencyIndex?: number; cacheStableToolResultChars?: number }
+    opts?: {
+      cacheStable?: boolean
+      toolRecencyIndex?: number
+      cacheStableToolResultChars?: number
+      preserveMedia?: boolean
+    }
   ): CanonicalMessage["content"] {
     if (typeof content !== "string") return content
     if (role === "tool") {
@@ -6581,7 +6676,8 @@ export class AgentSessionRunner {
         return trimToolResultCacheStable(
           content,
           opts?.cacheStableToolResultChars || CONTEXT_COMPACT_DEFAULTS.cacheStableToolResultChars,
-          "результат инструмента сокращён"
+          "результат инструмента сокращён",
+          { preserveMedia: opts?.preserveMedia }
         )
       }
       return trimToolResultForPrompt(content, opts?.toolRecencyIndex ?? 99, "результат инструмента сокращён")
@@ -6600,10 +6696,29 @@ export class AgentSessionRunner {
     // uncompressed on every single step of a large chat!
     const userTurnPosByMsgIdx = new Map<number, number>()
     let totalUserTurns = 0
+    let lastUserMsgIdx = -1
     for (let i = 0; i < sanitized.length; i++) {
       if (sanitized[i].role === "user") {
         userTurnPosByMsgIdx.set(i, totalUserTurns++)
+        lastUserMsgIdx = i
       }
+    }
+    // Preserve inline multimodal payloads (`media.dataUrl`: images, PDFs, audio, video) on up to the 3
+    // most recent media-bearing tool results in the CURRENT turn (capped at ~18 MB total base64 budget)
+    // so Gemini can sequentially watch/listen to many clips without overflowing API request limits!
+    const preserveMediaToolIndices = new Set<number>()
+    let mediaInlineCharsBudget = 24 * 1024 * 1024 // ~18 MB binary
+    let preservedMediaCount = 0
+    for (let i = sanitized.length - 1; i > lastUserMsgIdx; i--) {
+      const m = sanitized[i]
+      if (m.role !== "tool" || typeof m.content !== "string") continue
+      if (!m.content.includes('"dataUrl"')) continue
+      if (preservedMediaCount >= 3) break
+      const cost = m.content.length
+      if (preservedMediaCount > 0 && cost > mediaInlineCharsBudget) continue
+      preserveMediaToolIndices.add(i)
+      mediaInlineCharsBudget = Math.max(0, mediaInlineCharsBudget - cost)
+      preservedMediaCount++
     }
     // Cache-stable serialization: every tool message gets a FIXED deterministic cap (16KB cloud / 8KB local)
     // that NEVER mutates as newer steps append, preserving 85-95% KV prefix cache hits across multi-step runs!
@@ -6617,7 +6732,7 @@ export class AgentSessionRunner {
           mediaOpts = { stripInlineMedia: true }
         } else if (turnsAgo >= 1) {
           // Keep compact/compressed images from the last 1-2 turns inline, but strip heavy (>220KB)
-          // already-answered Retina PNG screenshots whose content was already analyzed in prior turns.
+          // already-answered Retina PNG screenshots or audio/video clips already analyzed in prior turns.
           mediaOpts = { maxInlineMediaBytes: 220_000 }
         }
       }
@@ -6626,6 +6741,7 @@ export class AgentSessionRunner {
         content: this.trimCanonicalContent(m.role, this.buildCanonicalMessageContent(m, mediaOpts), {
           cacheStable: true,
           cacheStableToolResultChars: opts?.cacheStableToolResultChars,
+          preserveMedia: preserveMediaToolIndices.has(idx),
         }),
         thinking: m.thinking || undefined,
         thinkingSignature:
@@ -8217,12 +8333,35 @@ export class AgentSessionRunner {
     const activePlugins = this.plugins
       ? await this.plugins.getActivePluginsForUser(auth).catch(() => [])
       : []
+    const mcpPcCtx =
+      auth.quotas.canUsePcBridge && settings.allowPcBridge !== false
+        ? {
+            pcBridge: this.pcBridge,
+            userId: session.userId,
+            actorUserId: auth.userId,
+            isAdmin: auth.role === "admin",
+            sessionId,
+            runId,
+            preferredClientId: this.getLastClientContext(session)?.pcId,
+            permissionMode: (session.metadata?.permissionMode as PcPermissionMode | undefined) || "ask_always",
+          }
+        : undefined
+    const standaloneMcp = this.mcpServers
+      ? (await this.mcpServers.listActiveForUser(auth.userId).catch(() => [])).map((rec) => ({
+          id: rec.id,
+          name: rec.name,
+          label: rec.label,
+          server: this.mcpServers!.toPluginMcpServer(rec),
+        }))
+      : []
     const mcpDiscovered =
-      activePlugins.some((p) => p.mcpServers && p.mcpServers.length > 0)
-        ? await this.mcpRuntime.discoverTools(activePlugins, session.sandboxPath, signal).catch(() => ({
-            definitions: [],
-            lookup: new Map(),
-          }))
+      standaloneMcp.length > 0 || activePlugins.some((p) => p.mcpServers && p.mcpServers.length > 0)
+        ? await this.mcpRuntime
+            .discoverTools(activePlugins, session.sandboxPath, signal, mcpPcCtx, standaloneMcp)
+            .catch(() => ({
+              definitions: [],
+              lookup: new Map(),
+            }))
         : { definitions: [], lookup: new Map() }
 
     const initialActive = await this.listActiveContextMessages(session)
@@ -8649,6 +8788,8 @@ export class AgentSessionRunner {
           clearTimeout(stallTimer)
           stallTimer = setTimeout(() => stallCtrl.abort(), STREAM_STALL_MS)
         }
+        const lastToolStreamEmitAt = new Map<number, number>()
+        let lastPrepStageEmitAt = 0
         const streamSignal = AbortSignal.any([signal, stallCtrl.signal])
         try {
           for await (const chunk of this.router.dispatchChatStream(
@@ -8738,33 +8879,75 @@ export class AgentSessionRunner {
                 payload: { runId, delta: chunk.delta },
               })
             } else if (chunk.type === "tool_call_delta") {
-              const existing = toolCallsByIdx.get(chunk.index) || {
+              const prevEntry = toolCallsByIdx.get(chunk.index)
+              const prevName = prevEntry?.name || ""
+              const existing = prevEntry || {
                 id: chunk.id || generateId("call"),
                 name: chunk.name || "",
                 arguments: "",
                 thoughtSignature: chunk.thoughtSignature,
               }
-              const isNewNamedTool = Boolean(chunk.name && !existing.name)
+              const isNewNamedTool = Boolean((chunk.name && !prevName) || (!prevEntry && existing.name))
               if (chunk.id) existing.id = chunk.id
               if (chunk.name) existing.name = chunk.name
               if (chunk.argumentsDelta) existing.arguments += chunk.argumentsDelta
               if (chunk.thoughtSignature) existing.thoughtSignature = chunk.thoughtSignature
               toolCallsByIdx.set(chunk.index, existing)
-              if (currentStreamPhase !== "preparing_tool" || isNewNamedTool) {
-                currentStreamPhase = "preparing_tool"
-                const preparedCount = toolCallsByIdx.size
-                const label =
-                  preparedCount > 1
-                    ? `${rolePrefix}Подготовка действий (${preparedCount})...`
-                    : `${rolePrefix}Подготовка действия...`
-                this.publishStage(
-                  currentSession.userId,
-                  sessionId,
-                  runId,
-                  "preparing_tool",
-                  label,
-                  existing.name || chunk.name || undefined
-                )
+
+              const nowMs = Date.now()
+              const lastToolEmit = lastToolStreamEmitAt.get(chunk.index) || 0
+              const shouldEmitToolPreview =
+                Boolean(existing.name) && (isNewNamedTool || nowMs - lastToolEmit >= 250)
+              const shouldEmitStage =
+                currentStreamPhase !== "preparing_tool" ||
+                isNewNamedTool ||
+                nowMs - lastPrepStageEmitAt >= 320
+
+              if (shouldEmitToolPreview || shouldEmitStage) {
+                const preview = extractStreamingToolPreview(existing.arguments)
+                if (shouldEmitToolPreview) {
+                  lastToolStreamEmitAt.set(chunk.index, nowMs)
+                  this.bus.publish({
+                    type: "session.tool_call",
+                    userId: currentSession.userId,
+                    sessionId,
+                    payload: {
+                      runId,
+                      toolCallId: existing.id,
+                      name: existing.name,
+                      args: preview.previewArgs,
+                      phase: "preparing",
+                      streamingChars: preview.argsChars,
+                      streamingLines: preview.lineCount,
+                      ...(preview.targetPreview ? { targetPreview: preview.targetPreview } : {}),
+                    },
+                  })
+                }
+                if (shouldEmitStage) {
+                  currentStreamPhase = "preparing_tool"
+                  lastPrepStageEmitAt = nowMs
+                  const preparedCount = toolCallsByIdx.size
+                  const label =
+                    preparedCount > 1
+                      ? `${rolePrefix}Подготовка действий (${preparedCount})...`
+                      : `${rolePrefix}Подготовка действия...`
+                  const shortTarget = preview.targetPreview
+                    ? preview.targetPreview.split(/[\\/]/).filter(Boolean).slice(-1)[0] || preview.targetPreview
+                    : ""
+                  const statsStr = formatStreamingToolStats(preview.argsChars, preview.lineCount)
+                  const detail = [shortTarget || existing.name || chunk.name || "", statsStr]
+                    .filter(Boolean)
+                    .join(" · ")
+                  this.publishStage(
+                    currentSession.userId,
+                    sessionId,
+                    runId,
+                    "preparing_tool",
+                    label,
+                    detail || undefined,
+                    resolvedModel || undefined
+                  )
+                }
               }
             } else if (chunk.type === "usage") {
               usage = chunk.usage
@@ -9151,8 +9334,8 @@ export class AgentSessionRunner {
           }
         }
 
-        // Cap live WebSocket `session.tool_result` preview payload at 24KB so multi-tool bursts
-        // never force Electron to JSON.parse 500KB+ twice in one tick (full output still persists in DB!).
+        // Cap live WebSocket `session.tool_result` preview payload at 24KB AND strip inline base64 media
+        // so reading audio/video/images never floods WebSocket or freezes Electron UI (full payload goes to LLM!).
         const liveResultPreview = (() => {
           const MAX_LIVE_RESULT_CHARS = 24_000
           if (typeof toolResult === "string") {
@@ -9161,10 +9344,28 @@ export class AgentSessionRunner {
               : toolResult
           }
           try {
-            const serialized = JSON.stringify(toolResult)
+            let previewObj: unknown = toolResult
+            if (toolResult && typeof toolResult === "object" && !Array.isArray(toolResult)) {
+              const copy = { ...(toolResult as Record<string, unknown>) }
+              if (copy.media && typeof copy.media === "object") {
+                const m = copy.media as { mimeType?: string }
+                copy.media = { mimeType: m.mimeType || "media", inline: true }
+              }
+              if (copy.data && typeof copy.data === "object" && !Array.isArray(copy.data)) {
+                const dCopy = { ...(copy.data as Record<string, unknown>) }
+                if (dCopy.media && typeof dCopy.media === "object") {
+                  const m = dCopy.media as { mimeType?: string }
+                  dCopy.media = { mimeType: m.mimeType || "media", inline: true }
+                }
+                copy.data = dCopy
+              }
+              previewObj = copy
+            }
+            const serialized = JSON.stringify(previewObj)
             if (serialized && serialized.length > MAX_LIVE_RESULT_CHARS) {
               return `${serialized.slice(0, MAX_LIVE_RESULT_CHARS)}…`
             }
+            return previewObj
           } catch {
             // fall through
           }
@@ -9966,11 +10167,37 @@ export class AgentSessionRunner {
       if (!mcpTool) {
         return { ok: false, error: `MCP tool '${name}' is not registered in active plugins.` }
       }
+      const permMode = (session.metadata?.permissionMode as PcPermissionMode | undefined) || "ask_always"
+      const mcpUsesPc = mcpTool.server.target === "pc"
+      if (mcpUsesPc && permMode !== "full_access") {
+        await this.setSessionStatus(session.id, session.userId, "awaiting_pc_approval", runId)
+      }
       try {
-        const result = await this.mcpRuntime.invokeTool(mcpTool, args, session.sandboxPath, signal)
+        const result = await this.mcpRuntime.invokeTool(
+          mcpTool,
+          args,
+          session.sandboxPath,
+          signal,
+          mcpUsesPc
+            ? {
+                pcBridge: this.pcBridge,
+                userId: session.userId,
+                actorUserId: auth.userId,
+                isAdmin: auth.role === "admin",
+                sessionId: session.id,
+                runId,
+                preferredClientId: this.getLastClientContext(session)?.pcId,
+                permissionMode: permMode,
+              }
+            : undefined
+        )
         return { ok: true, server: mcpTool.serverName, tool: mcpTool.toolName, result }
       } catch (err) {
         return { ok: false, server: mcpTool.serverName, tool: mcpTool.toolName, error: err instanceof Error ? err.message : String(err) }
+      } finally {
+        if (mcpUsesPc && this.isRunActive(session.id, runId) && !signal?.aborted) {
+          await this.setSessionStatus(session.id, session.userId, "running", runId)
+        }
       }
     }
 
@@ -9981,13 +10208,48 @@ export class AgentSessionRunner {
         this.terminals
           .listForSession(session.id, session.projectId)
           .filter((t) => t.status !== "closed")
-          .map((t) => ({ id: t.id, name: t.name, target: t.target, status: t.status, cwd: t.cwd }))
+          .map((t) => ({
+            id: t.id,
+            name: t.name,
+            target: t.target,
+            ...(t.sshTarget ? { sshTarget: t.sshTarget, sshVia: t.sshVia } : {}),
+            status: t.status,
+            cwd: t.cwd,
+          }))
+
+      const extractSshArgs = (): SshTerminalConfig | undefined => {
+        const host = typeof args.ssh_host === "string" ? args.ssh_host.trim() : ""
+        if (!host) return undefined
+        return {
+          host,
+          ...(typeof args.ssh_user === "string" && args.ssh_user.trim() ? { user: args.ssh_user.trim() } : {}),
+          ...(typeof args.ssh_port === "number" && Number.isFinite(args.ssh_port) ? { port: args.ssh_port } : {}),
+          via: args.ssh_via === "pc" || args.ssh_via === "server" ? args.ssh_via : "auto",
+          ...(typeof args.ssh_identity_file === "string" && args.ssh_identity_file.trim()
+            ? { identityFile: args.ssh_identity_file.trim() }
+            : {}),
+          ...(typeof args.ssh_private_key === "string" && args.ssh_private_key.trim()
+            ? { privateKey: args.ssh_private_key }
+            : {}),
+          ...(typeof args.ssh_password === "string" && args.ssh_password.length > 0
+            ? { password: args.ssh_password }
+            : {}),
+          ...(typeof args.ssh_jump_host === "string" && args.ssh_jump_host.trim()
+            ? { jumpHost: args.ssh_jump_host.trim() }
+            : {}),
+        }
+      }
 
       switch (name) {
         case "terminal_list":
           return { ok: true, terminals: this.terminals.listForSession(session.id, session.projectId) }
         case "terminal_open": {
-          const target = args.target === "pc" ? "pc" : "sandbox"
+          const target: "sandbox" | "pc" | "ssh" =
+            args.target === "ssh" || (typeof args.ssh_host === "string" && args.ssh_host.trim())
+              ? "ssh"
+              : args.target === "pc"
+                ? "pc"
+                : "sandbox"
           const explicitPcId = typeof args.pc_id === "string" && args.pc_id.trim() ? args.pc_id.trim() : undefined
           const lastCtx = this.getLastClientContext(session)
           if (target === "sandbox" && !auth.quotas.canUseSandbox) {
@@ -9996,6 +10258,35 @@ export class AgentSessionRunner {
           if (target === "pc" && !auth.quotas.canUsePcBridge) {
             return { ok: false, error: "PC Bridge access is disabled for your user API key." }
           }
+          const sshCfg = target === "ssh" ? extractSshArgs() : undefined
+          const pcBridgePermitted =
+            auth.quotas.canUsePcBridge && this.database.getSettings().allowPcBridge !== false
+          const serverSshPermitted = auth.quotas.canUseSandbox || auth.role === "admin"
+          if (target === "ssh") {
+            if (!sshCfg) {
+              return { ok: false, error: "ssh_host is required when target='ssh' (e.g. user@host or ~/.ssh/config alias)" }
+            }
+            if (sshCfg.via === "pc" && !pcBridgePermitted) {
+              return {
+                ok: false,
+                error:
+                  "PC Bridge access is disabled. Use `ssh_via: 'server'` to connect directly from the Engine server without PC Bridge.",
+              }
+            }
+            if (sshCfg.via === "server" && !serverSshPermitted) {
+              return { ok: false, error: "Direct server SSH access is disabled for your user API key." }
+            }
+            if (!pcBridgePermitted && sshCfg.via === "auto") {
+              sshCfg.via = "server"
+            }
+          }
+          const usesPcBridge =
+            target === "pc" ||
+            (target === "ssh" &&
+              (sshCfg?.via === "pc" ||
+                (sshCfg?.via === "auto" &&
+                  pcBridgePermitted &&
+                  this.pcBridge.isPcOnlineForUser(session.userId, this.pcActor(auth)))))
           let resolvedCwd = typeof args.cwd === "string" ? args.cwd.trim() : ""
           if (target === "pc") {
             if (resolvedCwd === "/workspace" || resolvedCwd.startsWith("/workspace/")) {
@@ -10023,6 +10314,7 @@ export class AgentSessionRunner {
               resolvedCwd = join(usableRoot, resolvedCwd)
             }
           } else if (
+            target === "sandbox" &&
             resolvedCwd &&
             (SANDBOX_HOST_CWD_RE.test(resolvedCwd) ||
               resolvedCwd.startsWith("~") ||
@@ -10034,7 +10326,7 @@ export class AgentSessionRunner {
               activeTerminals: listActiveTerminalsSummary(),
             }
           }
-          if (target === "pc" && permMode !== "full_access") {
+          if (usesPcBridge && permMode !== "full_access") {
             await this.setSessionStatus(session.id, session.userId, "awaiting_pc_approval", runId)
           }
           try {
@@ -10046,6 +10338,9 @@ export class AgentSessionRunner {
               isAdmin: auth.role === "admin",
               sandboxPath: session.sandboxPath,
               target,
+              ssh: sshCfg,
+              allowPcBridge: pcBridgePermitted,
+              allowServerSsh: serverSshPermitted,
               targetClientId: explicitPcId,
               preferredClientId: lastCtx?.pcId,
               name: typeof args.name === "string" ? args.name : undefined,
@@ -10058,7 +10353,7 @@ export class AgentSessionRunner {
             })
             return { ok: true, terminal }
           } finally {
-            if (target === "pc" && this.isRunActive(session.id, runId) && !signal?.aborted) {
+            if (usesPcBridge && this.isRunActive(session.id, runId) && !signal?.aborted) {
               await this.setSessionStatus(session.id, session.userId, "running", runId)
             }
           }
@@ -10072,28 +10367,65 @@ export class AgentSessionRunner {
             return { ok: false, error: "command is required" }
           }
           // 1-turn execution: if terminal_id is omitted, reuse an idle terminal of the requested target
-          // or auto-open a persistent terminal on the fly (eliminates an entire LLM roundtrip!).
+          // (matching ssh_host for SSH terminals!) or auto-open a persistent terminal on the fly.
           let info = terminalId ? this.terminals.getInfo(session.id, terminalId, session.projectId) : null
           if (!terminalId) {
-            const desiredTarget: "sandbox" | "pc" = args.target === "pc" ? "pc" : "sandbox"
+            const sshCfg = extractSshArgs()
+            const desiredTarget: "sandbox" | "pc" | "ssh" =
+              args.target === "ssh" || sshCfg
+                ? "ssh"
+                : args.target === "pc"
+                  ? "pc"
+                  : "sandbox"
             if (desiredTarget === "sandbox" && !auth.quotas.canUseSandbox) {
               return { ok: false, error: "Sandbox execution is disabled for your user API key." }
             }
             if (desiredTarget === "pc" && !auth.quotas.canUsePcBridge) {
               return { ok: false, error: "PC Bridge access is disabled for your user API key." }
             }
+            const desiredSshTarget = sshCfg ? normalizeSshConfig(sshCfg).displayTarget : undefined
+            const desiredSshVia: "pc" | "server" | undefined =
+              sshCfg && sshCfg.via && sshCfg.via !== "auto" ? sshCfg.via : undefined
+            const pcBridgePermitted =
+              auth.quotas.canUsePcBridge && this.database.getSettings().allowPcBridge !== false
+            const serverSshPermitted = auth.quotas.canUseSandbox || auth.role === "admin"
             const reusable = !args.cwd
               ? this.terminals.findReusableTerminal(
                   session.id,
                   desiredTarget,
                   desiredTarget === "pc" ? explicitPcId || lastCtx?.pcId : undefined,
-                  session.projectId
+                  session.projectId,
+                  desiredSshTarget,
+                  desiredSshVia
                 )
               : null
             if (reusable) {
               terminalId = reusable.id
               info = reusable
             } else {
+              if (desiredTarget === "ssh" && !sshCfg) {
+                return {
+                  ok: false,
+                  error:
+                    "No active SSH terminal found. Pass `ssh_host` (e.g. 'user@host') to open a persistent SSH connection or specify an active `terminal_id`.",
+                  activeTerminals: listActiveTerminalsSummary(),
+                }
+              }
+              if (desiredTarget === "ssh" && sshCfg) {
+                if (sshCfg.via === "pc" && !pcBridgePermitted) {
+                  return {
+                    ok: false,
+                    error:
+                      "PC Bridge access is disabled. Use `ssh_via: 'server'` to connect directly from the Engine server without PC Bridge.",
+                  }
+                }
+                if (sshCfg.via === "server" && !serverSshPermitted) {
+                  return { ok: false, error: "Direct server SSH access is disabled for your user API key." }
+                }
+                if (!pcBridgePermitted && sshCfg.via === "auto") {
+                  sshCfg.via = "server"
+                }
+              }
               let autoCwd = typeof args.cwd === "string" ? args.cwd.trim() : ""
               if (desiredTarget === "pc") {
                 const { rootPath } = await this.getResolvedProjectRoot(session, {
@@ -10109,7 +10441,14 @@ export class AgentSessionRunner {
                   : { exists: false }
                 if (!autoCwd || autoCwd === ".") autoCwd = rootCheck.exists ? rootPath : ""
               }
-              if (desiredTarget === "pc" && permMode !== "full_access") {
+              const autoUsesPc =
+                desiredTarget === "pc" ||
+                (desiredTarget === "ssh" &&
+                  (sshCfg?.via === "pc" ||
+                    (sshCfg?.via === "auto" &&
+                      pcBridgePermitted &&
+                      this.pcBridge.isPcOnlineForUser(session.userId, this.pcActor(auth)))))
+              if (autoUsesPc && permMode !== "full_access") {
                 await this.setSessionStatus(session.id, session.userId, "awaiting_pc_approval", runId)
               }
               const opened = await this.terminals.openTerminal({
@@ -10120,14 +10459,27 @@ export class AgentSessionRunner {
                 isAdmin: auth.role === "admin",
                 sandboxPath: session.sandboxPath,
                 target: desiredTarget,
+                ssh: sshCfg,
+                allowPcBridge: pcBridgePermitted,
+                allowServerSsh: serverSshPermitted,
                 targetClientId: explicitPcId,
                 preferredClientId: lastCtx?.pcId,
-                name: desiredTarget === "pc" ? "pc-main" : "main",
+                name:
+                  desiredTarget === "ssh"
+                    ? undefined
+                    : desiredTarget === "pc"
+                      ? "pc-main"
+                      : "main",
                 cwd: autoCwd || undefined,
                 runId,
                 toolCallId,
                 permissionMode: permMode,
-                reason: typeof args.reason === "string" ? args.reason : `Auto-open ${desiredTarget} terminal for command`,
+                reason:
+                  typeof args.reason === "string"
+                    ? args.reason
+                    : desiredTarget === "ssh" && desiredSshTarget
+                      ? `Open persistent SSH connection to ${desiredSshTarget}`
+                      : `Auto-open ${desiredTarget} terminal for command`,
                 signal,
               })
               terminalId = opened.id
@@ -10143,7 +10495,8 @@ export class AgentSessionRunner {
               activeTerminals: listActiveTerminalsSummary(),
             }
           }
-          if (info.target === "pc" && permMode !== "full_access") {
+          const infoUsesPc = info.target === "pc" || info.sshVia === "pc"
+          if (infoUsesPc && permMode !== "full_access") {
             await this.setSessionStatus(session.id, session.userId, "awaiting_pc_approval", runId)
           }
           try {
@@ -10191,7 +10544,7 @@ export class AgentSessionRunner {
             }
             return execRes
           } finally {
-            if (info.target === "pc" && this.isRunActive(session.id, runId) && !signal?.aborted) {
+            if (infoUsesPc && this.isRunActive(session.id, runId) && !signal?.aborted) {
               await this.setSessionStatus(session.id, session.userId, "running", runId)
             }
           }
@@ -10207,7 +10560,8 @@ export class AgentSessionRunner {
               activeTerminals: listActiveTerminalsSummary(),
             }
           }
-          if (info.target === "pc" && permMode === "ask_always") {
+          const readUsesPc = info.target === "pc" || info.sshVia === "pc"
+          if (readUsesPc && permMode === "ask_always") {
             await this.setSessionStatus(session.id, session.userId, "awaiting_pc_approval", runId)
           }
           try {
@@ -10234,7 +10588,7 @@ export class AgentSessionRunner {
               signal,
             })
           } finally {
-            if (info.target === "pc" && permMode === "ask_always" && this.isRunActive(session.id, runId) && !signal?.aborted) {
+            if (readUsesPc && permMode === "ask_always" && this.isRunActive(session.id, runId) && !signal?.aborted) {
               await this.setSessionStatus(session.id, session.userId, "running", runId)
             }
           }
@@ -10250,7 +10604,8 @@ export class AgentSessionRunner {
               activeTerminals: listActiveTerminalsSummary(),
             }
           }
-          if (info.target === "pc" && permMode !== "full_access") {
+          const writeUsesPc = info.target === "pc" || info.sshVia === "pc"
+          if (writeUsesPc && permMode !== "full_access") {
             await this.setSessionStatus(session.id, session.userId, "awaiting_pc_approval", runId)
           }
           try {
@@ -10267,7 +10622,7 @@ export class AgentSessionRunner {
               signal,
             })
           } finally {
-            if (info.target === "pc" && permMode !== "full_access" && this.isRunActive(session.id, runId) && !signal?.aborted) {
+            if (writeUsesPc && permMode !== "full_access" && this.isRunActive(session.id, runId) && !signal?.aborted) {
               await this.setSessionStatus(session.id, session.userId, "running", runId)
             }
           }
@@ -10284,8 +10639,354 @@ export class AgentSessionRunner {
             terminalId,
           })
         }
+        case "terminal_ssh_transfer": {
+          const sshTermRef = String(args.ssh_terminal_id || "").trim()
+          const direction = args.direction === "download" ? "download" : args.direction === "upload" ? "upload" : ""
+          const remotePath = String(args.remote_path || "").trim()
+          const localPath = String(args.local_path || "").trim()
+          const localTarget: "sandbox" | "pc" = args.local_target === "pc" ? "pc" : "sandbox"
+          if (!sshTermRef || !direction || !remotePath || !localPath) {
+            return { ok: false, error: "ssh_terminal_id, direction ('upload'|'download'), remote_path, and local_path are required" }
+          }
+          const sshTerm = this.terminals.resolveSshTerminal(session.id, sshTermRef, session.projectId)
+          if (!sshTerm) {
+            return {
+              ok: false,
+              error: `Active SSH terminal '${sshTermRef}' not found. Open one via terminal_open(target='ssh', ssh_host='...') first.`,
+              activeTerminals: listActiveTerminalsSummary(),
+            }
+          }
+          if (localTarget === "sandbox" && !auth.quotas.canUseSandbox) {
+            return { ok: false, error: "Sandbox access is disabled for your user API key." }
+          }
+          if (localTarget === "pc" && !auth.quotas.canUsePcBridge) {
+            return { ok: false, error: "PC Bridge access is disabled for your user API key." }
+          }
+          const explicitPcId = typeof args.pc_id === "string" && args.pc_id.trim() ? args.pc_id.trim() : undefined
+          const lastCtx = this.getLastClientContext(session)
+          const sshCtx: SshExecContext = {
+            terminals: this.terminals,
+            terminal: sshTerm,
+            sessionId: session.id,
+            projectId: session.projectId,
+            userId: session.userId,
+            actorUserId: auth.userId,
+            isAdmin: auth.role === "admin",
+            permissionMode: permMode,
+            signal,
+          }
+          const usesPc = localTarget === "pc" || sshTerm.sshVia === "pc"
+          if (usesPc && permMode !== "full_access") {
+            await this.setSessionStatus(session.id, session.userId, "awaiting_pc_approval", runId)
+          }
+          try {
+            if (direction === "upload") {
+              let bytes: Buffer
+              if (localTarget === "sandbox") {
+                const absLocal = resolveStrictSandboxPath(session.sandboxPath, localPath)
+                if (!existsSync(absLocal)) {
+                  return { ok: false, target: "ssh", sshTarget: sshTerm.sshTarget, error: `Sandbox file not found: ${localPath}` }
+                }
+                bytes = readFileSync(absLocal)
+              } else {
+                const pcRes = await this.pcBridge.requestAndExecutePcTool({
+                  userId: session.userId,
+                  actorUserId: auth.userId,
+                  isAdmin: auth.role === "admin",
+                  targetClientId: explicitPcId,
+                  preferredClientId: lastCtx?.pcId,
+                  sessionId: session.id,
+                  runId,
+                  toolCallId,
+                  toolName: "pc_copy_to_sandbox",
+                  args: { path: localPath },
+                  reason: typeof args.reason === "string" ? args.reason : `Read PC file '${localPath}' for SSH upload`,
+                  permissionMode: permMode,
+                  signal,
+                })
+                if (!pcRes.ok || !pcRes.data || typeof (pcRes.data as { content?: unknown }).content !== "string") {
+                  return { ok: false, target: "ssh", sshTarget: sshTerm.sshTarget, error: pcRes.error || `Failed to read PC file: ${localPath}` }
+                }
+                bytes = Buffer.from((pcRes.data as { content: string }).content, "utf8")
+              }
+              const wrote = await sshWriteRemoteBytes(sshCtx, remotePath, bytes)
+              if (!wrote.ok) {
+                return { ok: false, target: "ssh", sshTarget: sshTerm.sshTarget, sshTerminalId: sshTerm.id, error: wrote.error }
+              }
+              return {
+                ok: true,
+                target: "ssh",
+                sshTarget: sshTerm.sshTarget,
+                sshTerminalId: sshTerm.id,
+                direction: "upload",
+                localTarget,
+                localPath,
+                remotePath: wrote.resolvedPath,
+                bytes: wrote.bytes,
+              }
+            } else {
+              // download: SSH -> sandbox or PC
+              const fetched = await sshReadRemoteBytes(sshCtx, remotePath)
+              if (!fetched.ok) {
+                return { ok: false, target: "ssh", sshTarget: sshTerm.sshTarget, sshTerminalId: sshTerm.id, error: fetched.error }
+              }
+              if (localTarget === "sandbox") {
+                const absLocal = resolveStrictSandboxPath(session.sandboxPath, localPath)
+                mkdirSync(dirname(absLocal), { recursive: true })
+                writeFileSync(absLocal, fetched.bytes)
+                return {
+                  ok: true,
+                  target: "ssh",
+                  sshTarget: sshTerm.sshTarget,
+                  sshTerminalId: sshTerm.id,
+                  direction: "download",
+                  localTarget: "sandbox",
+                  remotePath: fetched.resolvedPath,
+                  localPath,
+                  bytes: fetched.bytes.length,
+                }
+              } else {
+                const pcRes = await this.pcBridge.requestAndExecutePcTool({
+                  userId: session.userId,
+                  actorUserId: auth.userId,
+                  isAdmin: auth.role === "admin",
+                  targetClientId: explicitPcId,
+                  preferredClientId: lastCtx?.pcId,
+                  sessionId: session.id,
+                  runId,
+                  toolCallId,
+                  toolName: "pc_write_file",
+                  args: { path: localPath, content: fetched.bytes.toString("utf8") },
+                  reason: typeof args.reason === "string" ? args.reason : `Write downloaded SSH file to PC '${localPath}'`,
+                  permissionMode: permMode,
+                  signal,
+                })
+                if (!pcRes.ok) {
+                  return { ok: false, target: "ssh", sshTarget: sshTerm.sshTarget, error: pcRes.error || `Failed to write PC file: ${localPath}` }
+                }
+                return {
+                  ok: true,
+                  target: "ssh",
+                  sshTarget: sshTerm.sshTarget,
+                  sshTerminalId: sshTerm.id,
+                  direction: "download",
+                  localTarget: "pc",
+                  remotePath: fetched.resolvedPath,
+                  localPath,
+                  bytes: fetched.bytes.length,
+                }
+              }
+            }
+          } finally {
+            if (usesPc && this.isRunActive(session.id, runId) && !signal?.aborted) {
+              await this.setSessionStatus(session.id, session.userId, "running", runId)
+            }
+          }
+        }
         default:
           return { ok: false, error: `Unknown terminal tool: ${name}` }
+      }
+    }
+
+    // 0b. Unified Remote SSH File & Git Operations via `ssh_terminal_id` on ANY existing `sandbox_*` / `pc_*` file tool!
+    if (
+      typeof args.ssh_terminal_id === "string" &&
+      args.ssh_terminal_id.trim() &&
+      (name.startsWith("sandbox_") || name.startsWith("pc_"))
+    ) {
+      const sshRef = args.ssh_terminal_id.trim()
+      const sshTerm = this.terminals.resolveSshTerminal(session.id, sshRef, session.projectId)
+      if (!sshTerm) {
+        const activeSsh = this.terminals
+          .listForSession(session.id, session.projectId)
+          .filter((t) => t.target === "ssh" && t.status !== "closed")
+          .map((t) => ({ id: t.id, name: t.name, sshTarget: t.sshTarget, cwd: t.cwd }))
+        return {
+          ok: false,
+          error: `Active SSH terminal '${sshRef}' not found. Open one via terminal_open(target='ssh', ssh_host='...') or pick from activeSshTerminals.`,
+          activeSshTerminals: activeSsh,
+        }
+      }
+      const permMode = (session.metadata?.permissionMode as PcPermissionMode | undefined) || "ask_always"
+      const sshCtx: SshExecContext = {
+        terminals: this.terminals,
+        terminal: sshTerm,
+        sessionId: session.id,
+        projectId: session.projectId,
+        userId: session.userId,
+        actorUserId: auth.userId,
+        isAdmin: auth.role === "admin",
+        permissionMode: permMode,
+        signal,
+      }
+      if (sshTerm.sshVia === "pc" && permMode !== "full_access") {
+        await this.setSessionStatus(session.id, session.userId, "awaiting_pc_approval", runId)
+      }
+      try {
+        switch (name) {
+          case "sandbox_list_files":
+          case "pc_list_dir":
+            return await sshListDir(sshCtx, String(args.path || "."))
+          case "sandbox_read_file":
+          case "pc_read_file": {
+            const rawRanges = Array.isArray(args.ranges)
+              ? (args.ranges as Array<Record<string, unknown>>)
+                  .filter((r) => r && typeof r === "object")
+                  .map((r) => ({
+                    startLine: Number(r.start_line ?? r.startLine ?? 1),
+                    endLine: Number(r.end_line ?? r.endLine ?? 1),
+                  }))
+              : undefined
+            return await sshReadFile(sshCtx, String(args.path || ""), {
+              startLine: typeof args.start_line === "number" ? args.start_line : undefined,
+              endLine: typeof args.end_line === "number" ? args.end_line : undefined,
+              headLines: typeof args.head_lines === "number" ? args.head_lines : undefined,
+              tailLines: typeof args.tail_lines === "number" ? args.tail_lines : undefined,
+              ranges: rawRanges && rawRanges.length > 0 ? rawRanges : undefined,
+              pattern: typeof args.pattern === "string" ? args.pattern : undefined,
+              caseInsensitive: Boolean(args.case_insensitive),
+              fixedStrings: Boolean(args.fixed_strings),
+              contextLines: typeof args.context_lines === "number" ? args.context_lines : undefined,
+              maxMatches: typeof args.max_matches === "number" ? args.max_matches : undefined,
+              colStart: typeof args.col_start === "number" ? args.col_start : undefined,
+              colEnd: typeof args.col_end === "number" ? args.col_end : undefined,
+              maxLineChars: typeof args.max_line_chars === "number" ? args.max_line_chars : undefined,
+              numbered: true,
+            })
+          }
+          case "sandbox_read_files":
+          case "pc_read_files": {
+            const rawFiles = Array.isArray(args.files) ? (args.files as Array<Record<string, unknown>>) : []
+            return await sshReadFilesBatch(
+              sshCtx,
+              rawFiles.map((f) => ({
+                path: String(f?.path || ""),
+                startLine: typeof f?.start_line === "number" ? f.start_line : undefined,
+                endLine: typeof f?.end_line === "number" ? f.end_line : undefined,
+                headLines: typeof f?.head_lines === "number" ? f.head_lines : undefined,
+                tailLines: typeof f?.tail_lines === "number" ? f.tail_lines : undefined,
+                pattern: typeof f?.pattern === "string" ? f.pattern : undefined,
+                fixedStrings: Boolean(f?.fixed_strings),
+                caseInsensitive: Boolean(f?.case_insensitive),
+              })),
+              typeof args.max_total_chars === "number" ? args.max_total_chars : undefined
+            )
+          }
+          case "sandbox_file_outline":
+          case "pc_file_outline":
+            return await sshFileOutline(sshCtx, String(args.path || ""), {
+              query: typeof args.query === "string" ? args.query : undefined,
+              maxSymbols: typeof args.max_symbols === "number" ? args.max_symbols : undefined,
+            })
+          case "sandbox_write_file":
+          case "pc_write_file":
+            return await sshWriteFile(sshCtx, String(args.path || ""), String(args.content || ""))
+          case "sandbox_edit_file":
+          case "pc_edit_file":
+            return await sshEditFile(sshCtx, String(args.path || ""), {
+              oldText: typeof args.old_text === "string" ? args.old_text : undefined,
+              newText: String(args.new_text ?? ""),
+              replaceAll: Boolean(args.replace_all),
+              startLine: typeof args.start_line === "number" ? args.start_line : undefined,
+              endLine: typeof args.end_line === "number" ? args.end_line : undefined,
+              insertAtLine: typeof args.insert_at_line === "number" ? args.insert_at_line : undefined,
+              insertAfter: typeof args.insert_after === "string" ? args.insert_after : undefined,
+              insertBefore: typeof args.insert_before === "string" ? args.insert_before : undefined,
+              regex: Boolean(args.regex),
+              caseInsensitive: Boolean(args.case_insensitive),
+            })
+          case "sandbox_apply_patch":
+          case "pc_apply_patch": {
+            const rawEdits = Array.isArray(args.edits) ? (args.edits as Array<Record<string, unknown>>) : undefined
+            return await sshApplyPatch(sshCtx, {
+              path: typeof args.path === "string" ? args.path : undefined,
+              patch: typeof args.patch === "string" ? args.patch : undefined,
+              edits: rawEdits?.map((e) => ({
+                oldText: typeof e.old_text === "string" ? e.old_text : undefined,
+                newText: String(e.new_text ?? ""),
+                replaceAll: Boolean(e.replace_all),
+                startLine: typeof e.start_line === "number" ? e.start_line : undefined,
+                endLine: typeof e.end_line === "number" ? e.end_line : undefined,
+                insertAtLine: typeof e.insert_at_line === "number" ? e.insert_at_line : undefined,
+                insertAfter: typeof e.insert_after === "string" ? e.insert_after : undefined,
+                insertBefore: typeof e.insert_before === "string" ? e.insert_before : undefined,
+                regex: Boolean(e.regex),
+                caseInsensitive: Boolean(e.case_insensitive),
+              })),
+            })
+          }
+          case "sandbox_grep":
+          case "pc_grep":
+            return await sshGrep(sshCtx, {
+              pattern: String(args.pattern || ""),
+              path: typeof args.path === "string" ? args.path : undefined,
+              glob: typeof args.glob === "string" ? args.glob : undefined,
+              excludeGlob: typeof args.exclude_glob === "string" ? args.exclude_glob : undefined,
+              caseInsensitive: Boolean(args.case_insensitive),
+              fixedStrings: Boolean(args.fixed_strings),
+              contextLines: typeof args.context_lines === "number" ? args.context_lines : undefined,
+              outputMode:
+                args.output_mode === "files" || args.output_mode === "count" ? args.output_mode : "content",
+              maxResults: typeof args.max_results === "number" ? args.max_results : undefined,
+              offset: typeof args.offset === "number" ? args.offset : undefined,
+            })
+          case "sandbox_glob":
+          case "pc_glob":
+            return await sshGlob(sshCtx, {
+              pattern: String(args.pattern || "*"),
+              path: typeof args.path === "string" ? args.path : undefined,
+              maxResults: typeof args.max_results === "number" ? args.max_results : undefined,
+            })
+          case "sandbox_delete_file":
+            return await sshDeleteFile(sshCtx, String(args.path || ""), true)
+          case "pc_delete_file":
+            return await sshDeleteFile(sshCtx, String(args.path || ""), false)
+          case "sandbox_git_status":
+            return await sshGitCommand(sshCtx, "status", {
+              repoPath: typeof args.repo_path === "string" ? args.repo_path : undefined,
+            })
+          case "sandbox_git_diff":
+            return await sshGitCommand(sshCtx, "diff", {
+              repoPath: typeof args.repo_path === "string" ? args.repo_path : undefined,
+              path: typeof args.path === "string" ? args.path : undefined,
+              staged: Boolean(args.staged),
+            })
+          case "sandbox_git_log":
+            return await sshGitCommand(sshCtx, "log", {
+              repoPath: typeof args.repo_path === "string" ? args.repo_path : undefined,
+              path: typeof args.path === "string" ? args.path : undefined,
+              limit: typeof args.limit === "number" ? args.limit : undefined,
+            })
+          case "pc_copy_to_sandbox": {
+            if (!auth.quotas.canUseSandbox) {
+              return { ok: false, error: "Sandbox access is disabled for your user API key." }
+            }
+            const fetched = await sshReadRemoteBytes(sshCtx, String(args.path || ""))
+            if (!fetched.ok) {
+              return { ok: false, target: "ssh", sshTarget: sshTerm.sshTarget, error: fetched.error }
+            }
+            const destRel = String(args.sandbox_dest || "").trim()
+            if (!destRel) {
+              return { ok: false, error: "sandbox_dest is required" }
+            }
+            const absDest = resolveStrictSandboxPath(session.sandboxPath, destRel)
+            mkdirSync(dirname(absDest), { recursive: true })
+            writeFileSync(absDest, fetched.bytes)
+            return {
+              ok: true,
+              target: "ssh",
+              sshTarget: sshTerm.sshTarget,
+              sshTerminalId: sshTerm.id,
+              copiedToSandbox: { path: destRel, bytes: fetched.bytes.length, fromRemote: fetched.resolvedPath },
+            }
+          }
+          default:
+            break
+        }
+      } finally {
+        if (sshTerm.sshVia === "pc" && this.isRunActive(session.id, runId) && !signal?.aborted) {
+          await this.setSessionStatus(session.id, session.userId, "running", runId)
+        }
       }
     }
 

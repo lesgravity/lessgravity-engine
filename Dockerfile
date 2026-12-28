@@ -59,7 +59,7 @@ RUN set -eux; \
 
 FROM node:22-bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      bash bubblewrap ca-certificates curl git python3 ripgrep unzip \
+      bash bubblewrap ca-certificates curl git openssh-client python3 ripgrep unzip \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=singbox-fetcher /usr/local/bin/sing-box /usr/local/bin/sing-box

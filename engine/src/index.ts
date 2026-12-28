@@ -14,6 +14,7 @@ import { TerminalManager } from "./agent/terminal-manager.js"
 import { registerAdminAndManagementRoutes } from "./api/admin-routes.js"
 import { registerGitRoutes } from "./api/git-routes.js"
 import { registerHarnessRoutes } from "./api/harness-routes.js"
+import { registerMcpRoutes } from "./api/mcp-routes.js"
 import { registerPluginRoutes } from "./api/plugin-routes.js"
 import { registerSessionAndBridgeRoutes } from "./api/session-routes.js"
 import { registerTemplateRoutes } from "./api/template-routes.js"
@@ -27,6 +28,7 @@ import { registerGatewayRoutes } from "./gateway/routes.js"
 import { HarnessManager } from "./harnesses/manager.js"
 import { ProxyManager } from "./network/proxy-manager.js"
 import { PluginManager } from "./plugins/manager.js"
+import { McpServerManager } from "./plugins/mcp-manager.js"
 import { PluginRuntimeHost } from "./plugins/runtime-host.js"
 import { AccountManager } from "./providers/accounts.js"
 import { OAuthManager } from "./providers/oauth.js"
@@ -40,12 +42,14 @@ export interface EngineServerBundle {
   app: FastifyInstance
   env: EngineEnv
   database: EngineDatabase
+  authService: AuthService
   proxies: ProxyManager
   accounts: AccountManager
   router: GatewayRouter
   pcBridge: PcBridgeHub
   terminals: TerminalManager
   plugins: PluginManager
+  mcpServers: McpServerManager
   pluginRuntime: PluginRuntimeHost
   harnesses: HarnessManager
   gitAuth: GitAuthService
@@ -94,9 +98,11 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
   })
   const plugins = new PluginManager(database, bus)
   await plugins.seedBuiltins()
+  const mcpServers = new McpServerManager(database, vault, bus)
   const harnesses = new HarnessManager(database, bus, env)
   await harnesses.initialize()
   const sessions = new AgentSessionRunner(database, router, sandbox, pcBridge, bus, terminals, plugins)
+  sessions.setMcpServers(mcpServers)
   sessions.setGitAuth(gitAuth)
   sessions.setHarnessDeps({
     harnesses,
@@ -239,7 +245,9 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   })
-  await app.register(websocket)
+  await app.register(websocket, {
+    options: { maxPayload: 64 * 1024 * 1024 },
+  })
 
   // Public health endpoint (never exposes secrets!)
   app.get("/health", async () => ({
@@ -281,6 +289,14 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     plugins,
     pluginRuntime,
     database,
+  })
+  registerMcpRoutes(app, {
+    authService,
+    mcpServers,
+    mcpRuntime: sessions.getMcpRuntime(),
+    pcBridge,
+    database,
+    env,
   })
   registerHarnessRoutes(app, {
     harnesses,
@@ -326,12 +342,14 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     app,
     env,
     database,
+    authService,
     proxies,
     accounts,
     router,
     pcBridge,
     terminals,
     plugins,
+    mcpServers,
     pluginRuntime,
     harnesses,
     gitAuth,

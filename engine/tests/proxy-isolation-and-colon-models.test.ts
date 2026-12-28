@@ -373,7 +373,7 @@ describe("Colon Model IDs, canonicalModelKey & Local API Discovery", () => {
         apiKeyId: "k1",
         role: "admin" as const,
         isMasterAdmin: true,
-        quotas: { allowedModels: ["*"], maxRpm: 0, maxDailyTokens: 0 },
+        quotas: { allowedModels: ["*"], maxDailyTokens: 0 },
       }
 
       // Exact colon-tagged model ID routes cleanly

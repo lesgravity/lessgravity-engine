@@ -778,6 +778,7 @@ export function parsePluginFiles(
           if (!cfg || typeof cfg !== "object") continue
           mcpServers.push({
             name: srvName,
+            target: cfg.target === "pc" ? "pc" : cfg.target === "server" ? "server" : undefined,
             command: typeof cfg.command === "string" ? cfg.command : undefined,
             args: Array.isArray(cfg.args) ? cfg.args.map(String) : undefined,
             url: typeof cfg.url === "string" ? cfg.url : undefined,

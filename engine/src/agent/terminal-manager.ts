@@ -1,6 +1,7 @@
 import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process"
-import { existsSync, mkdirSync, realpathSync } from "node:fs"
-import { resolve } from "node:path"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
 import type { EngineDatabase } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
 import { generateId } from "../security/crypto.js"
@@ -15,9 +16,112 @@ import {
   type SandboxIsolationMode,
 } from "./sandbox-jail.js"
 
-export type TerminalTarget = "sandbox" | "pc"
+export type TerminalTarget = "sandbox" | "pc" | "ssh"
 export type TerminalStatus = "idle" | "running" | "closed"
 export type TerminalCommandSource = "agent" | "user"
+
+export interface SshTerminalConfig {
+  /** Hostname, IP, ~/.ssh/config alias, or `user@host[:port]` */
+  host: string
+  user?: string
+  port?: number
+  /** Where to originate the SSH connection: 'pc' (user's PC Bridge with local ~/.ssh & VPN), 'server' (Engine host), or 'auto' */
+  via?: "auto" | "pc" | "server"
+  /** Path to an existing private key file (e.g. ~/.ssh/id_ed25519 on PC) */
+  identityFile?: string
+  /** Optional inline PEM private key (ephemeral 0600 file, deleted after handshake/close) */
+  privateKey?: string
+  /** Optional SSH password (passed via ephemeral SSH_ASKPASS, never in CLI args or logs) */
+  password?: string
+  /** Optional bastion / jump host (-J) */
+  jumpHost?: string
+}
+
+export interface NormalizedSshConfig {
+  host: string
+  user?: string
+  port?: number
+  via: "auto" | "pc" | "server"
+  identityFile?: string
+  privateKey?: string
+  password?: string
+  jumpHost?: string
+  displayTarget: string
+}
+
+export function normalizeSshConfig(raw: SshTerminalConfig): NormalizedSshConfig {
+  let hostStr = String(raw?.host || "").trim()
+  if (!hostStr) {
+    throw new Error("SSH host is required (e.g. user@host or ~/.ssh/config alias)")
+  }
+  hostStr = hostStr.replace(/^ssh:\/\//i, "").replace(/\/+$/, "")
+  let user = typeof raw.user === "string" ? raw.user.trim() : ""
+  let port: number | undefined =
+    typeof raw.port === "number" && Number.isFinite(raw.port) && raw.port > 0
+      ? Math.round(raw.port)
+      : undefined
+
+  // Parse optional embedded `user@host`
+  const atIdx = hostStr.lastIndexOf("@")
+  if (atIdx > 0) {
+    if (!user) user = hostStr.slice(0, atIdx).trim()
+    hostStr = hostStr.slice(atIdx + 1).trim()
+  }
+
+  // Parse optional embedded `:port` (supports bracketed IPv6 `[::1]:2222` or `host:2222`)
+  const bracketPort = /^\[([^\]]+)\]:(\d+)$/.exec(hostStr)
+  if (bracketPort) {
+    hostStr = bracketPort[1].trim()
+    if (!port) port = Number.parseInt(bracketPort[2], 10)
+  } else {
+    const colonCount = (hostStr.match(/:/g) || []).length
+    if (colonCount === 1) {
+      const m = /^([^:]+):(\d+)$/.exec(hostStr)
+      if (m) {
+        hostStr = m[1].trim()
+        if (!port) port = Number.parseInt(m[2], 10)
+      }
+    }
+  }
+
+  if (!hostStr || hostStr.startsWith("-") || /[\s\0"'`$;|&<>\\]/.test(hostStr)) {
+    throw new Error(`Invalid SSH host: "${raw.host}"`)
+  }
+  if (user && (user.startsWith("-") || /[\s\0"'`$;|&<>\\]/.test(user))) {
+    throw new Error(`Invalid SSH username: "${user}"`)
+  }
+  if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) {
+    throw new Error(`Invalid SSH port: "${raw.port}" (must be 1..65535)`)
+  }
+  const jumpHost = typeof raw.jumpHost === "string" ? raw.jumpHost.trim() : ""
+  if (jumpHost && (jumpHost.startsWith("-") || /[\s\0"'`$;|&<>\\]/.test(jumpHost))) {
+    throw new Error(`Invalid SSH jump host: "${jumpHost}"`)
+  }
+  const identityFile = typeof raw.identityFile === "string" ? raw.identityFile.trim() : ""
+  if (identityFile && /[\0\r\n]/.test(identityFile)) {
+    throw new Error("Invalid SSH identity file path")
+  }
+  const privateKey = typeof raw.privateKey === "string" && raw.privateKey.trim() ? raw.privateKey : undefined
+  const password = typeof raw.password === "string" && raw.password.length > 0 ? raw.password : undefined
+  const via: "auto" | "pc" | "server" =
+    raw.via === "pc" || raw.via === "server" ? raw.via : "auto"
+  const displayTarget = `${user ? `${user}@` : ""}${hostStr}${port && port !== 22 ? `:${port}` : ""}`
+
+  return {
+    host: hostStr,
+    ...(user ? { user } : {}),
+    ...(port !== undefined ? { port } : {}),
+    via,
+    ...(identityFile ? { identityFile } : {}),
+    ...(privateKey ? { privateKey } : {}),
+    ...(password ? { password } : {}),
+    ...(jumpHost ? { jumpHost } : {}),
+    displayTarget,
+  }
+}
+
+const REMOTE_SSH_SHELL_CMD =
+  "export TERM=xterm-256color COLORTERM=truecolor CLICOLOR=1 CLICOLOR_FORCE=1 FORCE_COLOR=1 NPM_CONFIG_COLOR=always PY_COLORS=1; if command -v bash >/dev/null 2>&1; then exec bash --noprofile --norc; else exec sh; fi"
 
 export interface TerminalCommandEntry {
   index: number
@@ -42,9 +146,11 @@ export interface TerminalInfo {
   target: TerminalTarget
   cwd: string
   status: TerminalStatus
-  isolationMode: SandboxIsolationMode | "pc_bridge"
+  isolationMode: SandboxIsolationMode | "pc_bridge" | "ssh_server" | "ssh_pc"
   pcClientId?: string
   pcHostname?: string
+  sshTarget?: string
+  sshVia?: "pc" | "server"
   lastCommand: string
   lastExitCode: number | null
   commandCount: number
@@ -65,6 +171,7 @@ interface SandboxTerminalState {
   workspaceReal: string
   visibleRoot: string
   child: ChildProcess | null
+  ephemeralTempDir?: string | null
   buffer: string
   /** Cursor tracking what the agent has already read so incremental reads never repeat old output. */
   lastReadCursor: number
@@ -88,6 +195,7 @@ interface PcTerminalRecord {
   isAdmin?: boolean
   pcClientId?: string
   pcHostname?: string
+  sshReconnect?: Omit<NormalizedSshConfig, "password" | "privateKey">
   remoteTerminalId: string
   lastReadCursor: number
   cachedOutput: string
@@ -110,6 +218,8 @@ const MAX_COMMAND_RAW_CHARS = 48_000
 export class TerminalManager {
   private readonly sandboxTerminals = new Map<string, SandboxTerminalState>() // key = terminalId
   private readonly pcTerminals = new Map<string, PcTerminalRecord>() // key = terminalId
+  /** Per-terminal mutex so concurrent SSH file tool calls serialize cleanly over one live SSH channel. */
+  private readonly silentLocks = new Map<string, Promise<void>>()
   private sandboxEnvProvider:
     | ((params: { sessionId: string; userId: string; isAdmin?: boolean }) => Record<string, string> | undefined)
     | null = null
@@ -148,15 +258,23 @@ export class TerminalManager {
     sessionId: string,
     target: TerminalTarget,
     preferredPcId?: string,
-    projectId?: string | null
+    projectId?: string | null,
+    sshTarget?: string,
+    sshVia?: "pc" | "server"
   ): TerminalInfo | null {
     const cleanPc = (preferredPcId || "").trim().toLowerCase()
+    const cleanSsh = (sshTarget || "").trim().toLowerCase()
     const list = this.listForSession(sessionId, projectId).filter((t) => {
       if (t.target !== target || t.status === "closed") return false
       if (target === "pc" && cleanPc) {
         const idMatch = (t.pcClientId || "").toLowerCase() === cleanPc
         const hostMatch = (t.pcHostname || "").toLowerCase() === cleanPc
         return idMatch || hostMatch
+      }
+      if (target === "ssh") {
+        if (sshVia && t.sshVia && t.sshVia !== sshVia) return false
+        if (!cleanSsh) return true
+        return (t.sshTarget || "").toLowerCase() === cleanSsh
       }
       return true
     })
@@ -180,6 +298,249 @@ export class TerminalManager {
     const pc = this.pcTerminals.get(terminalId)
     if (pc && this.matchesScope(pc.scopeKey, sessionId, projectId)) return { ...pc.info }
     return null
+  }
+
+  /**
+   * Resolve an active persistent SSH terminal by its `terminalId`, `sshTarget` (e.g. `user@host`),
+   * or tab `name` (e.g. `ssh:host`).
+   */
+  resolveSshTerminal(sessionId: string, idOrTarget: string, projectId?: string | null): TerminalInfo | null {
+    const clean = (idOrTarget || "").trim()
+    if (!clean) return null
+    const direct = this.getInfo(sessionId, clean, projectId)
+    if (direct && direct.target === "ssh" && direct.status !== "closed") return direct
+    const lower = clean.toLowerCase()
+    const list = this.listForSession(sessionId, projectId).filter(
+      (t) => t.target === "ssh" && t.status !== "closed"
+    )
+    return (
+      list.find((t) => (t.sshTarget || "").toLowerCase() === lower) ||
+      list.find((t) => t.name.toLowerCase() === lower) ||
+      list.find((t) => (t.sshTarget || "").toLowerCase().includes(lower)) ||
+      null
+    )
+  }
+
+  /**
+   * Execute an internal helper command silently over an already-open persistent terminal (SSH)
+   * without polluting the interactive TerminalPanel command history or truncating raw stdout.
+   * Serializes concurrent calls on the same terminal via a lightweight per-terminal mutex.
+   */
+  async execSilentInTerminal(params: {
+    sessionId: string
+    projectId?: string | null
+    userId: string
+    actorUserId?: string
+    isAdmin?: boolean
+    terminalId: string
+    command: string
+    waitMs?: number
+    permissionMode?: PcPermissionMode
+    reason?: string
+    signal?: AbortSignal
+  }): Promise<{ ok: boolean; exitCode: number | null; cwd: string; output: string; error?: string }> {
+    const prevLock = this.silentLocks.get(params.terminalId) || Promise.resolve()
+    let releaseLock!: () => void
+    const nextLock = new Promise<void>((r) => {
+      releaseLock = r
+    })
+    const chained = prevLock.then(() => nextLock)
+    this.silentLocks.set(params.terminalId, chained)
+    await prevLock
+
+    try {
+      const waitMs = Math.max(1000, Math.min(180_000, Number(params.waitMs || 30_000)))
+
+      const pcTerm = this.pcTerminals.get(params.terminalId)
+      if (pcTerm && this.matchesScope(pcTerm.scopeKey, params.sessionId, params.projectId)) {
+        if (pcTerm.info.status === "closed") {
+          return { ok: false, exitCode: 1, cwd: pcTerm.info.cwd, output: "", error: `SSH terminal '${params.terminalId}' is closed` }
+        }
+        let rpc = await this.pcBridge.requestAndExecutePcTool({
+          userId: params.userId,
+          actorUserId: params.actorUserId ?? pcTerm.actorUserId,
+          isAdmin: params.isAdmin ?? pcTerm.isAdmin,
+          targetClientId: pcTerm.pcClientId,
+          sessionId: params.sessionId,
+          runId: "ssh_fs",
+          toolCallId: generateId("sshfs"),
+          toolName: "pc_terminal_exec",
+          args: {
+            terminalId: pcTerm.remoteTerminalId,
+            command: params.command,
+            waitMs,
+          },
+          reason: params.reason || `SSH file operation on '${pcTerm.info.sshTarget || pcTerm.info.name}'`,
+          permissionMode: params.permissionMode || "ask_always",
+          signal: params.signal,
+          timeoutMs: Math.max(60_000, waitMs + 15_000),
+        })
+        if (!rpc.ok && /not found or closed/i.test(rpc.error || "") && pcTerm.sshReconnect) {
+          const reopen = await this.pcBridge.requestAndExecutePcTool({
+            userId: params.userId,
+            actorUserId: params.actorUserId ?? pcTerm.actorUserId,
+            isAdmin: params.isAdmin ?? pcTerm.isAdmin,
+            targetClientId: pcTerm.pcClientId,
+            sessionId: params.sessionId,
+            runId: "ssh_fs",
+            toolCallId: generateId("sshreopen"),
+            toolName: "pc_terminal_open",
+            args: {
+              terminalId: pcTerm.remoteTerminalId,
+              cwd: pcTerm.info.cwd || "",
+              ssh: pcTerm.sshReconnect,
+            },
+            reason: `Reconnect SSH terminal '${pcTerm.info.sshTarget || pcTerm.info.name}'`,
+            permissionMode: "full_access",
+            signal: params.signal,
+          })
+          if (reopen.ok) {
+            const reopenData = (reopen.data || {}) as { terminalId?: string; cwd?: string }
+            if (reopenData.terminalId) pcTerm.remoteTerminalId = reopenData.terminalId
+            if (reopenData.cwd) pcTerm.info.cwd = reopenData.cwd
+            rpc = await this.pcBridge.requestAndExecutePcTool({
+              userId: params.userId,
+              actorUserId: params.actorUserId ?? pcTerm.actorUserId,
+              isAdmin: params.isAdmin ?? pcTerm.isAdmin,
+              targetClientId: pcTerm.pcClientId,
+              sessionId: params.sessionId,
+              runId: "ssh_fs",
+              toolCallId: generateId("sshfs"),
+              toolName: "pc_terminal_exec",
+              args: {
+                terminalId: pcTerm.remoteTerminalId,
+                command: params.command,
+                waitMs,
+              },
+              reason: params.reason || `SSH file operation on '${pcTerm.info.sshTarget || pcTerm.info.name}'`,
+              permissionMode: params.permissionMode || "ask_always",
+              signal: params.signal,
+              timeoutMs: Math.max(60_000, waitMs + 15_000),
+            })
+          }
+        }
+        if (!rpc.ok) {
+          return {
+            ok: false,
+            exitCode: 1,
+            cwd: pcTerm.info.cwd,
+            output: "",
+            error: rpc.error || "SSH file operation failed via PC Bridge",
+          }
+        }
+        const d = (rpc.data || {}) as { exitCode?: number | null; cwd?: string; output?: string; status?: TerminalStatus }
+        if (d.cwd) pcTerm.info.cwd = d.cwd
+        if (d.status && d.status !== "running") pcTerm.info.status = d.status
+        return {
+          ok: true,
+          exitCode: d.exitCode ?? 0,
+          cwd: d.cwd || pcTerm.info.cwd,
+          output: String(d.output || ""),
+        }
+      }
+
+      const sb = this.sandboxTerminals.get(params.terminalId)
+      if (!sb || !this.matchesScope(sb.scopeKey, params.sessionId, params.projectId)) {
+        return { ok: false, exitCode: 1, cwd: "~", output: "", error: `SSH terminal not found: ${params.terminalId}` }
+      }
+      if (!sb.child || !sb.child.stdin?.writable || sb.info.status === "closed") {
+        return { ok: false, exitCode: 1, cwd: sb.info.cwd, output: "", error: `SSH terminal '${params.terminalId}' is closed` }
+      }
+      if (sb.activeSentinel) {
+        return {
+          ok: false,
+          exitCode: 1,
+          cwd: sb.info.cwd,
+          output: "",
+          error: `SSH terminal '${sb.info.name}' is busy running an interactive command.`,
+        }
+      }
+
+      const prevBufLen = sb.buffer.length
+      const sentinelToken = `__LG_SSHFS_${generateId("f")}__`
+      const silentEntry: InternalCommandRecord = {
+        index: 0,
+        command: "",
+        source: "agent",
+        cwdBefore: sb.info.cwd,
+        cwdAfter: sb.info.cwd,
+        startedAt: new Date().toISOString(),
+        finishedAt: null,
+        durationMs: null,
+        exitCode: null,
+        status: "running",
+        output: "",
+        rawOutput: "",
+        bufferStartOffset: prevBufLen,
+      }
+      const sentinel = {
+        token: sentinelToken,
+        startOffset: prevBufLen,
+        commandEntry: silentEntry,
+        resolve: (_res: { exitCode: number; cwd: string }) => {},
+      }
+
+      const res = await new Promise<{ finished: boolean; exitCode: number | null; cwd: string }>((resolveWait) => {
+        let settled = false
+        const finish = (r: { finished: boolean; exitCode: number | null; cwd: string }) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          params.signal?.removeEventListener("abort", onAbort)
+          resolveWait(r)
+        }
+        const onAbort = () => {
+          if (sb.activeSentinel === sentinel) sb.activeSentinel = null
+          try {
+            if (sb.child?.stdin?.writable) sb.child.stdin.write("\x03")
+          } catch {
+            // ignore
+          }
+          finish({ finished: false, exitCode: 130, cwd: sb.info.cwd })
+        }
+        if (params.signal?.aborted) {
+          onAbort()
+          return
+        }
+        params.signal?.addEventListener("abort", onAbort, { once: true })
+        const timer = setTimeout(() => {
+          if (sb.activeSentinel === sentinel) sb.activeSentinel = null
+          finish({ finished: false, exitCode: null, cwd: sb.info.cwd })
+        }, waitMs)
+        sentinel.resolve = ({ exitCode, cwd }) => finish({ finished: true, exitCode, cwd })
+        sb.activeSentinel = sentinel
+        sb.child!.stdin!.write(
+          `${params.command}\n__lg_ec=$?\nprintf '%s:%d:%s\\n' '${sentinelToken}' "$__lg_ec" "$(pwd -P)"\n`
+        )
+      })
+
+      const rawOutput = sb.buffer.slice(Math.max(0, sentinel.startOffset))
+      // Roll back the terminal's visible buffer so silent SSH file ops leave the user's terminal spotless
+      sb.buffer = sb.buffer.slice(0, Math.min(prevBufLen, sentinel.startOffset))
+      sb.info.bufferLength = sb.buffer.length
+      sb.lastReadCursor = Math.min(sb.lastReadCursor, sb.buffer.length)
+
+      if (!res.finished) {
+        return {
+          ok: false,
+          exitCode: res.exitCode,
+          cwd: res.cwd,
+          output: rawOutput,
+          error: "SSH file operation timed out",
+        }
+      }
+      return {
+        ok: true,
+        exitCode: res.exitCode ?? 0,
+        cwd: res.cwd,
+        output: rawOutput,
+      }
+    } finally {
+      releaseLock()
+      if (this.silentLocks.get(params.terminalId) === chained) {
+        this.silentLocks.delete(params.terminalId)
+      }
+    }
   }
 
   private countActiveForSession(sessionId: string, projectId?: string | null): number {
@@ -217,6 +578,9 @@ export class TerminalManager {
     target: TerminalTarget
     targetClientId?: string
     preferredClientId?: string
+    ssh?: SshTerminalConfig
+    allowPcBridge?: boolean
+    allowServerSsh?: boolean
     name?: string
     cwd?: string
     runId?: string
@@ -241,6 +605,446 @@ export class TerminalManager {
     const terminalId = generateId("term")
     const now = new Date().toISOString()
     const existingCount = this.listForSession(params.sessionId, params.projectId).length
+
+    if (params.target === "ssh") {
+      if (!params.ssh) {
+        throw new Error("SSH configuration (host) is required when target='ssh'")
+      }
+      const sshCfg = normalizeSshConfig(params.ssh)
+      const pcAllowed = params.allowPcBridge !== false && settings.allowPcBridge !== false
+      const serverAllowed = params.allowServerSsh !== false
+      const pcAvailable =
+        pcAllowed &&
+        this.pcBridge.isPcOnlineForUser(params.userId, {
+          userId: params.actorUserId || params.userId,
+          isAdmin: Boolean(params.isAdmin),
+        })
+      let resolvedVia: "pc" | "server" =
+        sshCfg.via === "pc"
+          ? "pc"
+          : sshCfg.via === "server"
+            ? "server"
+            : pcAvailable
+              ? "pc"
+              : "server"
+      if (resolvedVia === "pc" && !pcAvailable) {
+        if (sshCfg.via === "pc") {
+          throw new Error(
+            "PC Bridge is offline or disabled. Pass ssh_via='server' (or 'auto') to connect directly from the Engine server without PC Bridge."
+          )
+        }
+        resolvedVia = "server"
+      }
+      if (resolvedVia === "server" && !serverAllowed) {
+        throw new Error("Direct server SSH access is disabled for your user API key.")
+      }
+      const defaultSshName = `ssh:${sshCfg.host}`.slice(0, 48)
+      const cleanName = (params.name || "").trim().slice(0, 48) || defaultSshName
+
+      let pcAttemptError = ""
+      if (resolvedVia === "pc") {
+        const rpc = await this.pcBridge.requestAndExecutePcTool({
+          userId: params.userId,
+          actorUserId: params.actorUserId,
+          isAdmin: params.isAdmin,
+          targetClientId: params.targetClientId,
+          preferredClientId: params.preferredClientId,
+          sessionId: params.sessionId,
+          runId: params.runId || "terminal",
+          toolCallId: params.toolCallId || generateId("sshterm"),
+          toolName: "pc_terminal_open",
+          args: {
+            terminalId,
+            name: cleanName,
+            cwd: params.cwd || "",
+            ssh: {
+              host: sshCfg.host,
+              ...(sshCfg.user ? { user: sshCfg.user } : {}),
+              ...(sshCfg.port !== undefined ? { port: sshCfg.port } : {}),
+              ...(sshCfg.identityFile ? { identityFile: sshCfg.identityFile } : {}),
+              ...(sshCfg.privateKey ? { privateKey: sshCfg.privateKey } : {}),
+              ...(sshCfg.password ? { password: sshCfg.password } : {}),
+              ...(sshCfg.jumpHost ? { jumpHost: sshCfg.jumpHost } : {}),
+            },
+          },
+          reason:
+            params.reason ||
+            `Open persistent SSH connection '${sshCfg.displayTarget}' via PC Bridge`,
+          permissionMode: params.permissionMode || "ask_always",
+          signal: params.signal,
+          timeoutMs: 35_000,
+        })
+        if (rpc.ok) {
+          const data = (rpc.data || {}) as { terminalId?: string; cwd?: string }
+          const info: TerminalInfo = {
+            id: terminalId,
+            sessionId: params.sessionId,
+            ...(params.projectId ? { projectId: params.projectId } : {}),
+            name: cleanName,
+            target: "ssh",
+            cwd: String(data.cwd || params.cwd || "~"),
+            status: "idle",
+            isolationMode: "ssh_pc",
+            ...(rpc.pcClientId ? { pcClientId: rpc.pcClientId } : {}),
+            ...(rpc.pcHostname ? { pcHostname: rpc.pcHostname } : {}),
+            sshTarget: sshCfg.displayTarget,
+            sshVia: "pc",
+            lastCommand: "",
+            lastExitCode: null,
+            commandCount: 0,
+            bufferLength: 0,
+            createdAt: now,
+            updatedAt: now,
+          }
+          const { password: _pw, privateKey: _pk, ...safeReconnect } = sshCfg
+          this.pcTerminals.set(terminalId, {
+            info,
+            scopeKey,
+            userId: params.userId,
+            actorUserId: params.actorUserId,
+            isAdmin: params.isAdmin,
+            pcClientId: rpc.pcClientId,
+            pcHostname: rpc.pcHostname,
+            sshReconnect: safeReconnect,
+            remoteTerminalId: String(data.terminalId || terminalId),
+            lastReadCursor: 0,
+            cachedOutput: "",
+            commands: [],
+            nextCommandIndex: 1,
+          })
+          this.emitUpdate(params.userId, params.sessionId, "opened", info, params.projectId)
+          return { ...info }
+        }
+
+        pcAttemptError = rpc.error || `Failed to open SSH connection to ${sshCfg.displayTarget} via PC`
+        const canFallbackToServer =
+          sshCfg.via === "auto" &&
+          serverAllowed &&
+          !params.signal?.aborted &&
+          !/rejected|denied by user|отклон|permission denied \(.*password|too many authentication failures/i.test(
+            pcAttemptError
+          )
+        if (!canFallbackToServer) {
+          throw new Error(pcAttemptError)
+        }
+        // Auto fallback: PC route failed (e.g. DNS/Local Network/VPN/offline) -> try direct Engine server SSH!
+        resolvedVia = "server"
+      }
+
+      // Server-side persistent SSH connection (spawned directly by Engine)
+      let ephemeralTempDir: string | null = null
+      const sshArgs: string[] = [
+        "-T",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "ServerAliveInterval=30",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        "ConnectTimeout=15",
+        "-o",
+        "ControlMaster=no",
+      ]
+      const spawnEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        TERM: "xterm-256color",
+        COLORTERM: "truecolor",
+        CLICOLOR: "1",
+        CLICOLOR_FORCE: "1",
+        FORCE_COLOR: "1",
+      }
+      delete spawnEnv.NO_COLOR
+
+      const ensureTempDir = (): string => {
+        if (!ephemeralTempDir) {
+          ephemeralTempDir = mkdtempSync(join(tmpdir(), "lg-ssh-"))
+          try {
+            chmodSync(ephemeralTempDir, 0o700)
+          } catch {
+            // ignore on non-POSIX
+          }
+        }
+        return ephemeralTempDir
+      }
+
+      const cleanupEphemeral = () => {
+        if (!ephemeralTempDir) return
+        const dir = ephemeralTempDir
+        ephemeralTempDir = null
+        try {
+          rmSync(dir, { recursive: true, force: true })
+        } catch {
+          // ignore
+        }
+      }
+
+      try {
+        if (sshCfg.password) {
+          const dir = ensureTempDir()
+          const isWin = process.platform === "win32"
+          const askpassPath = join(dir, isWin ? "askpass.cmd" : "askpass.sh")
+          writeFileSync(
+            askpassPath,
+            isWin ? "@echo off\r\necho %LG_SSH_PASS%\r\n" : "#!/bin/sh\nprintf '%s\\n' \"$LG_SSH_PASS\"\n",
+            { mode: 0o700 }
+          )
+          if (!isWin) chmodSync(askpassPath, 0o700)
+          spawnEnv.SSH_ASKPASS = askpassPath
+          spawnEnv.SSH_ASKPASS_REQUIRE = "force"
+          spawnEnv.DISPLAY = spawnEnv.DISPLAY || "lg:0"
+          spawnEnv.LG_SSH_PASS = sshCfg.password
+        } else {
+          sshArgs.push("-o", "BatchMode=yes")
+        }
+
+        if (sshCfg.port !== undefined) {
+          sshArgs.push("-p", String(sshCfg.port))
+        }
+        if (sshCfg.privateKey) {
+          const dir = ensureTempDir()
+          const keyPath = join(dir, "id_key")
+          const normalizedKey = sshCfg.privateKey.endsWith("\n") ? sshCfg.privateKey : `${sshCfg.privateKey}\n`
+          writeFileSync(keyPath, normalizedKey, { mode: 0o600 })
+          try {
+            chmodSync(keyPath, 0o600)
+          } catch {
+            // ignore
+          }
+          sshArgs.push("-i", keyPath, "-o", "IdentitiesOnly=yes")
+        } else if (sshCfg.identityFile) {
+          sshArgs.push("-i", sshCfg.identityFile)
+        }
+        if (sshCfg.jumpHost) {
+          sshArgs.push("-J", sshCfg.jumpHost)
+        }
+        sshArgs.push(sshCfg.user ? `${sshCfg.user}@${sshCfg.host}` : sshCfg.host)
+        sshArgs.push(REMOTE_SSH_SHELL_CMD)
+
+        const isWin = process.platform === "win32"
+        const child = spawn("ssh", sshArgs, {
+          detached: !isWin,
+          stdio: ["pipe", "pipe", "pipe"],
+          env: spawnEnv,
+        })
+
+        const info: TerminalInfo = {
+          id: terminalId,
+          sessionId: params.sessionId,
+          ...(params.projectId ? { projectId: params.projectId } : {}),
+          name: cleanName,
+          target: "ssh",
+          cwd: params.cwd?.trim() || "~",
+          status: "idle",
+          isolationMode: "ssh_server",
+          sshTarget: sshCfg.displayTarget,
+          sshVia: "server",
+          lastCommand: "",
+          lastExitCode: null,
+          commandCount: 0,
+          bufferLength: 0,
+          createdAt: now,
+          updatedAt: now,
+        }
+
+        const state: SandboxTerminalState = {
+          info,
+          scopeKey,
+          userId: params.userId,
+          workspaceReal: params.sandboxPath,
+          visibleRoot: "/",
+          child,
+          ephemeralTempDir,
+          buffer: "",
+          lastReadCursor: 0,
+          commands: [],
+          nextCommandIndex: 1,
+          activeSentinel: null,
+        }
+        this.sandboxTerminals.set(terminalId, state)
+
+        let startupErrText = ""
+        const appendOutput = (chunk: Buffer) => {
+          const text = chunk.toString("utf8")
+          if (!state.info.commandCount && state.activeSentinel?.commandEntry.index === 0) {
+            startupErrText = `${startupErrText}${text}`.slice(-4000)
+          }
+          state.buffer += text
+          const activeBufCap = state.activeSentinel ? 6 * 1024 * 1024 : MAX_BUFFER_CHARS
+          if (state.buffer.length > activeBufCap) {
+            const trim = state.buffer.length - activeBufCap
+            state.buffer = state.buffer.slice(trim)
+            state.lastReadCursor = Math.max(0, state.lastReadCursor - trim)
+            if (state.activeSentinel) {
+              state.activeSentinel.startOffset = Math.max(0, state.activeSentinel.startOffset - trim)
+            }
+          }
+          state.info.bufferLength = state.buffer.length
+          state.info.updatedAt = new Date().toISOString()
+
+          if (state.activeSentinel) {
+            const markerRe = new RegExp(
+              `${state.activeSentinel.token}:(-?\\d+):([^\\r\\n]*)\\r?\\n`
+            )
+            const sliceFrom = state.buffer.slice(state.activeSentinel.startOffset)
+            const match = markerRe.exec(sliceFrom)
+            if (match) {
+              const exitCode = Number(match[1])
+              const nextCwd = match[2].trim() || state.info.cwd
+              const beforeMarker = state.buffer.slice(0, state.activeSentinel.startOffset + match.index)
+              const afterMarker = state.buffer.slice(state.activeSentinel.startOffset + match.index + match[0].length)
+              state.buffer = beforeMarker + afterMarker
+              state.info.bufferLength = state.buffer.length
+              state.info.cwd = nextCwd
+              state.info.lastExitCode = Number.isFinite(exitCode) ? exitCode : 0
+              state.info.status = "idle"
+              const waiter = state.activeSentinel
+              state.activeSentinel = null
+
+              const finalRaw = state.buffer
+                .slice(Math.max(0, waiter.startOffset), beforeMarker.length)
+                .slice(-MAX_COMMAND_RAW_CHARS)
+              const entry = waiter.commandEntry
+              if (entry.index > 0) {
+                entry.rawOutput = finalRaw
+                entry.output = compactTerminalOutput(finalRaw)
+                entry.cwdAfter = nextCwd
+                entry.exitCode = state.info.lastExitCode
+                entry.finishedAt = new Date().toISOString()
+                entry.durationMs = Math.max(0, Date.parse(entry.finishedAt) - Date.parse(entry.startedAt))
+                entry.status = state.info.lastExitCode === 0 ? "done" : "error"
+              }
+              waiter.resolve({ exitCode: state.info.lastExitCode, cwd: nextCwd })
+            } else if (state.activeSentinel.commandEntry.index > 0) {
+              const liveRaw = sliceFrom.slice(-MAX_COMMAND_RAW_CHARS)
+              state.activeSentinel.commandEntry.rawOutput = liveRaw
+              state.activeSentinel.commandEntry.output = compactTerminalOutput(liveRaw)
+            }
+          }
+        }
+
+        let initSettled = false
+        let rejectInitFn: ((err: Error) => void) | null = null
+
+        child.stdout?.on("data", appendOutput)
+        child.stderr?.on("data", appendOutput)
+        child.stdin?.on("error", () => {})
+        child.on("close", (code) => {
+          state.child = null
+          state.info.status = "closed"
+          state.info.lastExitCode = typeof code === "number" ? code : state.info.lastExitCode
+          state.info.updatedAt = new Date().toISOString()
+          cleanupEphemeral()
+          state.ephemeralTempDir = null
+          if (!initSettled && rejectInitFn) {
+            initSettled = true
+            this.sandboxTerminals.delete(terminalId)
+            const detail = compactTerminalOutput(startupErrText, { maxChars: 600 }).trim()
+            rejectInitFn(
+              new Error(
+                detail
+                  ? `SSH connection to ${sshCfg.displayTarget} failed: ${detail}`
+                  : `SSH connection to ${sshCfg.displayTarget} closed (exit ${code ?? "unknown"})`
+              )
+            )
+            return
+          }
+          if (state.activeSentinel) {
+            const w = state.activeSentinel
+            state.activeSentinel = null
+            w.resolve({ exitCode: state.info.lastExitCode ?? 1, cwd: state.info.cwd })
+          }
+          this.emitUpdate(params.userId, params.sessionId, "closed", { ...state.info }, params.projectId)
+        })
+        child.on("error", (err) => {
+          state.buffer += `\n[ssh error: ${err.message}]\n`
+          state.info.status = "closed"
+          state.info.updatedAt = new Date().toISOString()
+          cleanupEphemeral()
+          state.ephemeralTempDir = null
+          if (!initSettled && rejectInitFn) {
+            initSettled = true
+            this.sandboxTerminals.delete(terminalId)
+            rejectInitFn(new Error(`Failed to spawn ssh: ${err.message}`))
+            return
+          }
+          if (state.activeSentinel) {
+            const w = state.activeSentinel
+            state.activeSentinel = null
+            w.resolve({ exitCode: 1, cwd: state.info.cwd })
+          }
+        })
+
+        // Verify live SSH handshake & detect initial remote working directory
+        const initToken = `__LG_SSHINIT_${generateId("s")}__`
+        const safeInitCd = params.cwd?.trim()
+          ? `cd -- '${params.cwd.trim().replace(/'/g, "'\\''")}' 2>/dev/null || true\n`
+          : ""
+        await new Promise<void>((resolveInit, rejectInit) => {
+          rejectInitFn = rejectInit
+          const timer = setTimeout(() => {
+            if (initSettled) return
+            initSettled = true
+            this.killSandboxTerminal(state)
+            this.sandboxTerminals.delete(terminalId)
+            cleanupEphemeral()
+            const detail = compactTerminalOutput(startupErrText, { maxChars: 600 }).trim()
+            rejectInit(
+              new Error(
+                detail
+                  ? `SSH connection to ${sshCfg.displayTarget} timed out: ${detail}`
+                  : `SSH connection to ${sshCfg.displayTarget} timed out (20s)`
+              )
+            )
+          }, 20_000)
+
+          const initEntry: InternalCommandRecord = {
+            index: 0,
+            command: "",
+            source: "agent",
+            cwdBefore: info.cwd,
+            cwdAfter: info.cwd,
+            startedAt: now,
+            finishedAt: null,
+            durationMs: null,
+            exitCode: null,
+            status: "running",
+            output: "",
+            rawOutput: "",
+            bufferStartOffset: 0,
+          }
+          state.activeSentinel = {
+            token: initToken,
+            startOffset: 0,
+            commandEntry: initEntry,
+            resolve: ({ cwd }) => {
+              if (initSettled) return
+              initSettled = true
+              clearTimeout(timer)
+              state.info.cwd = cwd || state.info.cwd
+              state.buffer = ""
+              state.lastReadCursor = 0
+              state.info.bufferLength = 0
+              cleanupEphemeral()
+              state.ephemeralTempDir = null
+              resolveInit()
+            },
+          }
+          child.stdin!.write(`${safeInitCd}printf '%s:%d:%s\\n' '${initToken}' 0 "$(pwd -P)"\n`)
+        })
+
+        this.emitUpdate(params.userId, params.sessionId, "opened", { ...state.info }, params.projectId)
+        return { ...state.info }
+      } catch (err) {
+        cleanupEphemeral()
+        if (pcAttemptError) {
+          const srvMsg = err instanceof Error ? err.message : String(err)
+          throw new Error(`${srvMsg} (PC Bridge attempt also failed: ${pcAttemptError})`)
+        }
+        throw err
+      }
+    }
+
     const cleanName = (params.name || "").trim().slice(0, 48) || `${params.target}-${existingCount + 1}`
 
     if (params.target === "pc") {
@@ -727,7 +1531,11 @@ export class TerminalManager {
           runId: params.runId || "terminal",
           toolCallId: generateId("pcreopen"),
           toolName: "pc_terminal_open",
-          args: { terminalId: pcTerm.remoteTerminalId, cwd: pcTerm.info.cwd || "" },
+          args: {
+            terminalId: pcTerm.remoteTerminalId,
+            cwd: pcTerm.info.cwd || "",
+            ...(pcTerm.sshReconnect ? { ssh: pcTerm.sshReconnect } : {}),
+          },
           reason: `Reopen PC terminal '${pcTerm.info.name}' after Desktop reconnect`,
           permissionMode: "full_access",
           signal: params.signal,
@@ -779,7 +1587,7 @@ export class TerminalManager {
         return {
           ok: false,
           terminalId: params.terminalId,
-          target: "pc",
+          target: pcTerm.info.target,
           status: pcTerm.info.status,
           commandIndex: cmdEntry.index,
           totalCommands: pcTerm.info.commandCount,
@@ -827,7 +1635,7 @@ export class TerminalManager {
       return {
         ok: true,
         terminalId: params.terminalId,
-        target: "pc",
+        target: pcTerm.info.target,
         status: pcTerm.info.status,
         commandIndex: cmdEntry.index,
         totalCommands: pcTerm.info.commandCount,
@@ -855,7 +1663,7 @@ export class TerminalManager {
     }
 
     const startedAt = new Date().toISOString()
-    if (settings.sandboxStrictIsolation !== false) {
+    if (sb.info.target === "sandbox" && settings.sandboxStrictIsolation !== false) {
       const currentDepth = computeSandboxSubdirDepth(sb.visibleRoot, sb.info.cwd)
       const check = validateSandboxCommand(params.command, sb.workspaceReal, {
         currentSubdirDepth: currentDepth,
@@ -996,7 +1804,7 @@ export class TerminalManager {
     return {
       ok: true,
       terminalId: params.terminalId,
-      target: "sandbox",
+      target: sb.info.target,
       status: completed.finished ? "idle" : sb.info.status,
       commandIndex: cmdEntry.index,
       totalCommands: sb.info.commandCount,
@@ -1101,14 +1909,22 @@ export class TerminalManager {
             status?: TerminalStatus
             cwd?: string
             output?: string
+            activeOutput?: string
             offset?: number
           }
           rawOut = String(d.output || "")
           if (d.status) pcTerm.info.status = d.status
           if (d.cwd) pcTerm.info.cwd = d.cwd
-          if (typeof d.offset === "number") pcTerm.lastReadCursor = d.offset
+          if (typeof d.offset === "number") {
+            pcTerm.lastReadCursor = d.offset
+            pcTerm.info.bufferLength = Math.max(pcTerm.info.bufferLength, d.offset)
+          }
           if (lastCmd && lastCmd.status === "running") {
-            if (rawOut) {
+            if (typeof d.activeOutput === "string") {
+              // Authoritative slice from command's startOffset on PC — never duplicates on fromOffset=0 UI polls!
+              lastCmd.rawOutput = d.activeOutput.slice(-MAX_COMMAND_RAW_CHARS)
+              lastCmd.output = compact ? compactTerminalOutput(lastCmd.rawOutput, { maxLines }) : lastCmd.rawOutput
+            } else if (rawOut && fromOffset > 0) {
               lastCmd.rawOutput = `${lastCmd.rawOutput}${rawOut}`.slice(-MAX_COMMAND_RAW_CHARS)
               lastCmd.output = compact ? compactTerminalOutput(lastCmd.rawOutput, { maxLines }) : lastCmd.rawOutput
             }
@@ -1140,7 +1956,7 @@ export class TerminalManager {
       return {
         ok: true,
         terminalId: params.terminalId,
-        target: "pc",
+        target: pcTerm.info.target,
         status: pcTerm.info.status,
         cwd: pcTerm.info.cwd,
         output: params.includeRaw
@@ -1151,11 +1967,14 @@ export class TerminalManager {
         offset: pcTerm.lastReadCursor,
         hasMore: false,
         totalCommands: pcTerm.info.commandCount,
-        // Avoid dumping entire command history (70KB+) on incremental `from_offset` streaming reads
-        commands:
-          params.fromOffset !== undefined
+        // For UI (`includeRaw: true`) ALWAYS return the full structured command history so entered
+        // commands, prompts, exit codes & colors are shown identically for both PC and Sandbox terminals.
+        // For agent incremental `from_offset` streaming reads (`!includeRaw`), omit history to save tokens.
+        commands: params.includeRaw
+          ? this.serializeCommands(pcTerm.commands, { includeRaw: true })
+          : params.fromOffset !== undefined
             ? []
-            : this.serializeCommands(pcTerm.commands.slice(-5), { includeRaw: params.includeRaw }),
+            : this.serializeCommands(pcTerm.commands.slice(-5), { includeRaw: false }),
       }
     }
 
@@ -1168,7 +1987,7 @@ export class TerminalManager {
       return {
         ok: true,
         terminalId: params.terminalId,
-        target: "sandbox",
+        target: sb.info.target,
         status: sb.info.status,
         cwd: sb.info.cwd,
         output: this.formatCommandsForAgent(selected, compactOpts),
@@ -1248,7 +2067,16 @@ export class TerminalManager {
       throw new Error(`Terminal '${params.terminalId}' is closed`)
     }
     if (params.interrupt) {
-      this.interruptChild(sb)
+      if (sb.info.target === "ssh") {
+        // Sending SIGINT to local `ssh -T` kills the SSH session itself; send ETX (\x03) over stdin instead
+        try {
+          if (sb.child.stdin?.writable) sb.child.stdin.write("\x03")
+        } catch {
+          // ignore
+        }
+      } else {
+        this.interruptChild(sb)
+      }
       if (sb.activeSentinel) {
         const w = sb.activeSentinel
         sb.activeSentinel = null
@@ -1266,7 +2094,7 @@ export class TerminalManager {
       sb.info.status = "idle"
     } else if (typeof params.input === "string" && sb.child.stdin?.writable) {
       const settings = this.database.getSettings()
-      if (settings.sandboxStrictIsolation !== false && params.input.trim()) {
+      if (sb.info.target === "sandbox" && settings.sandboxStrictIsolation !== false && params.input.trim()) {
         const currentDepth = computeSandboxSubdirDepth(sb.visibleRoot, sb.info.cwd)
         const check = validateSandboxCommand(params.input, sb.workspaceReal, {
           currentSubdirDepth: currentDepth,
@@ -1398,6 +2226,14 @@ export class TerminalManager {
   private killSandboxTerminal(sb: SandboxTerminalState): void {
     const child = sb.child
     sb.child = null
+    if (sb.ephemeralTempDir) {
+      try {
+        rmSync(sb.ephemeralTempDir, { recursive: true, force: true })
+      } catch {
+        // ignore
+      }
+      sb.ephemeralTempDir = null
+    }
     if (sb.activeSentinel) {
       const w = sb.activeSentinel
       sb.activeSentinel = null

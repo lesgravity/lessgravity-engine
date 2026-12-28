@@ -178,7 +178,6 @@ describe("Claude-Compatible Plugins & Skills, PC AI App Session Import & Update 
       apiKeyId: null,
       scopes: ["*"],
       quotas: {
-        maxRequestsPerMinute: 60,
         maxDailyTokens: 1_000_000,
         maxMonthlyTokens: 10_000_000,
         allowedProviders: ["*"],

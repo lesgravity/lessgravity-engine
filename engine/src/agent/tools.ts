@@ -1,6 +1,39 @@
 import type { CanonicalToolDefinition } from "../providers/types.js"
 
-export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
+const SSH_FILE_CAPABLE_TOOLS = new Set([
+  "sandbox_list_files",
+  "sandbox_read_file",
+  "sandbox_read_files",
+  "sandbox_file_outline",
+  "sandbox_write_file",
+  "sandbox_edit_file",
+  "sandbox_apply_patch",
+  "sandbox_grep",
+  "sandbox_glob",
+  "sandbox_git_status",
+  "sandbox_git_diff",
+  "sandbox_git_log",
+  "sandbox_delete_file",
+  "pc_list_dir",
+  "pc_read_file",
+  "pc_read_files",
+  "pc_file_outline",
+  "pc_grep",
+  "pc_glob",
+  "pc_copy_to_sandbox",
+  "pc_write_file",
+  "pc_edit_file",
+  "pc_apply_patch",
+  "pc_delete_file",
+])
+
+const SSH_TERMINAL_ID_PROP = {
+  type: "string",
+  description:
+    "Optional active SSH terminal ID or sshTarget (from terminal_open(target='ssh') / ACTIVE_TERMINALS) to run this file/git operation directly on that remote SSH server without reconnecting.",
+}
+
+const RAW_SANDBOX_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "sandbox_list_files",
     description: "[SANDBOX /workspace] List files and directories (capped at 400; use sandbox_glob for large trees).",
@@ -12,7 +45,7 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "sandbox_read_file",
     description:
-      "[SANDBOX /workspace] Read text/minified files (up to 64MB) or images/PDFs (up to 5MB). Supports `start_line`/`end_line` (default 1..600), `pattern` search, `ranges`, `head_lines`/`tail_lines`, and `col_start`/`col_end`.",
+      "[SANDBOX /workspace] Read text/minified files (up to 64MB) OR multimodal media (images, PDFs, audio .mp3/.wav/.m4a/.flac, video .mp4/.mov/.webm up to 16MB — sent natively to multimodal LLMs like Gemini!). Supports `start_line`/`end_line` (default 1..600), `pattern` search, `ranges`, `head_lines`/`tail_lines`, and `col_start`/`col_end`.",
     parameters: {
       type: "object",
       properties: {
@@ -291,6 +324,24 @@ export const SANDBOX_TOOLS: CanonicalToolDefinition[] = [
   },
 ]
 
+export const SANDBOX_TOOLS: CanonicalToolDefinition[] = RAW_SANDBOX_TOOLS.map((tool) => {
+  if (!SSH_FILE_CAPABLE_TOOLS.has(tool.name)) return tool
+  const props =
+    tool.parameters && typeof tool.parameters === "object" && tool.parameters.properties && typeof tool.parameters.properties === "object"
+      ? (tool.parameters.properties as Record<string, unknown>)
+      : {}
+  return {
+    ...tool,
+    parameters: {
+      ...tool.parameters,
+      properties: {
+        ...props,
+        ssh_terminal_id: SSH_TERMINAL_ID_PROP,
+      },
+    },
+  }
+})
+
 const RAW_PC_BRIDGE_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "pc_list_devices",
@@ -316,7 +367,7 @@ const RAW_PC_BRIDGE_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "pc_read_file",
     description:
-      "[USER PC ONLY — NOT /workspace] Read a file on the user's LOCAL PC (default 1..600 lines, `pattern`, `ranges`, `head_lines`/`tail_lines`, `col_start`/`col_end`).",
+      "[USER PC ONLY — NOT /workspace] Read a text file OR multimodal media (images, PDFs, audio .mp3/.wav/.m4a/.flac, video .mp4/.mov/.webm — sent natively to Gemini; large macOS video/audio >14MB auto-transcoded to lightweight hardware preview proxy!). Supports `start_line`/`end_line`, `pattern`, `ranges`, `head_lines`/`tail_lines`, `col_start`/`col_end`.",
     parameters: {
       type: "object",
       properties: {
@@ -561,6 +612,7 @@ export const PC_BRIDGE_TOOLS: CanonicalToolDefinition[] = RAW_PC_BRIDGE_TOOLS.ma
           description:
             "Optional target PC ID or hostname when multiple PCs are connected via PC Bridge (defaults to the request origin PC).",
         },
+        ...(SSH_FILE_CAPABLE_TOOLS.has(tool.name) ? { ssh_terminal_id: SSH_TERMINAL_ID_PROP } : {}),
       },
     },
   }
@@ -710,24 +762,43 @@ export const TERMINAL_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "terminal_open",
     description:
-      "Open a persistent interactive terminal (preserves cwd, env, background servers). `terminal_exec` can also auto-open/reuse one directly.",
+      "Open a persistent interactive terminal (preserves cwd, env, background servers, and remote SSH connections). Prefer target='ssh' for remote servers so you stay connected across commands instead of running one-shot `ssh` repeatedly. `terminal_exec` can also auto-open/reuse one directly.",
     parameters: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Short label (e.g. 'main', 'tests')" },
+        name: { type: "string", description: "Short label (e.g. 'main', 'tests', 'prod-ssh')" },
         target: {
           type: "string",
-          enum: ["sandbox", "pc"],
-          description: "'sandbox' (/workspace, default) or 'pc' (user's PC)",
+          enum: ["sandbox", "pc", "ssh"],
+          description: "'sandbox' (/workspace, default), 'pc' (user's PC), or 'ssh' (persistent remote SSH shell)",
         },
         cwd: {
           type: "string",
-          description: "Initial cwd (relative for sandbox; host path for pc)",
+          description: "Initial cwd (relative for sandbox; host path for pc; remote path for ssh)",
         },
         pc_id: {
           type: "string",
-          description: "Optional PC ID/hostname when target='pc'",
+          description: "Optional PC ID/hostname when target='pc' or target='ssh' via PC",
         },
+        ssh_host: {
+          type: "string",
+          description: "Required when target='ssh': hostname, IP, ~/.ssh/config alias, or user@host[:port]",
+        },
+        ssh_user: { type: "string", description: "Optional SSH username (if not in ssh_host)" },
+        ssh_port: { type: "number", description: "Optional SSH port (default 22 or ~/.ssh/config)" },
+        ssh_via: {
+          type: "string",
+          enum: ["auto", "server", "pc"],
+          description:
+            "Where to originate SSH from: 'server' (direct from Engine server — works independently WITHOUT PC Bridge, ideal for VPS/public/Docker-reachable hosts), 'pc' (via user's PC Bridge — uses local ~/.ssh keys, config & LAN/VPN), or 'auto' (prefers PC if online with automatic fallback to direct Engine server).",
+        },
+        ssh_identity_file: { type: "string", description: "Optional path to private key file (e.g. ~/.ssh/id_ed25519)" },
+        ssh_private_key: {
+          type: "string",
+          description: "Optional inline PEM private key (ephemeral 0600 file deleted immediately after handshake; ideal for ssh_via='server' without PC Bridge)",
+        },
+        ssh_password: { type: "string", description: "Optional SSH password (used ephemerally via SSH_ASKPASS, never logged)" },
+        ssh_jump_host: { type: "string", description: "Optional SSH jump/bastion host (-J)" },
         reason: { type: "string" },
       },
     },
@@ -735,21 +806,36 @@ export const TERMINAL_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "terminal_exec",
     description:
-      "Run a shell command in a persistent terminal (auto-reuses an idle terminal for `target` or opens one when `terminal_id` is omitted). Returns stdout/stderr, `terminalId`, `commandIndex`, `exitCode`, and `cwd`.",
+      "Run a shell command in a persistent terminal (auto-reuses an idle terminal for `target` / `ssh_host` or opens one when `terminal_id` is omitted). Use `target='ssh'` + `ssh_host` to stay connected to a remote server across multiple commands without reconnecting.",
     parameters: {
       type: "object",
       properties: {
         terminal_id: { type: "string", description: "Optional existing terminal ID" },
         target: {
           type: "string",
-          enum: ["sandbox", "pc"],
-          description: "Used if terminal_id omitted ('sandbox' default or 'pc')",
+          enum: ["sandbox", "pc", "ssh"],
+          description: "Used if terminal_id omitted ('sandbox' default, 'pc', or 'ssh')",
         },
         cwd: { type: "string", description: "Initial cwd if auto-opening a terminal" },
         pc_id: {
           type: "string",
-          description: "Optional PC ID/hostname when target='pc'",
+          description: "Optional PC ID/hostname when target='pc' or target='ssh' via PC",
         },
+        ssh_host: {
+          type: "string",
+          description: "Required when target='ssh' and terminal_id is omitted: user@host[:port] or ~/.ssh/config alias",
+        },
+        ssh_user: { type: "string", description: "Optional SSH username" },
+        ssh_port: { type: "number", description: "Optional SSH port" },
+        ssh_via: {
+          type: "string",
+          enum: ["auto", "server", "pc"],
+          description: "Origin route: 'server' (direct without PC Bridge), 'pc' (via PC Bridge), or 'auto' (PC with server fallback)",
+        },
+        ssh_identity_file: { type: "string" },
+        ssh_private_key: { type: "string", description: "Optional inline PEM private key (ephemeral, never logged)" },
+        ssh_password: { type: "string" },
+        ssh_jump_host: { type: "string" },
         command: { type: "string" },
         wait_ms: { type: "number", description: "Wait ms before returning running status (default 15000)" },
         filter_pattern: { type: "string", description: "Regex/text filter over output lines" },
@@ -811,6 +897,35 @@ export const TERMINAL_TOOLS: CanonicalToolDefinition[] = [
       type: "object",
       properties: { terminal_id: { type: "string" } },
       required: ["terminal_id"],
+    },
+  },
+  {
+    name: "terminal_ssh_transfer",
+    description:
+      "Upload or download a file (text or binary, up to 4MB) over an already-open persistent SSH terminal without reconnecting.",
+    parameters: {
+      type: "object",
+      properties: {
+        ssh_terminal_id: {
+          type: "string",
+          description: "Active SSH terminal ID or sshTarget (from terminal_open(target='ssh') / ACTIVE_TERMINALS)",
+        },
+        direction: {
+          type: "string",
+          enum: ["upload", "download"],
+          description: "'upload' (local -> remote SSH host) or 'download' (remote SSH host -> local)",
+        },
+        remote_path: { type: "string", description: "File path on the remote SSH host" },
+        local_path: { type: "string", description: "Path in sandbox (/workspace relative) or on user's PC" },
+        local_target: {
+          type: "string",
+          enum: ["sandbox", "pc"],
+          description: "Local side of transfer: 'sandbox' (default) or 'pc'",
+        },
+        pc_id: { type: "string", description: "Optional PC ID/hostname when local_target='pc'" },
+        reason: { type: "string" },
+      },
+      required: ["ssh_terminal_id", "direction", "remote_path", "local_path"],
     },
   },
 ]
@@ -1154,6 +1269,7 @@ const TOOL_STAGE_LABELS: Record<string, { label: string; detailKey?: string }> =
   terminal_write: { label: "Ввод в терминал...", detailKey: "terminal_id" },
   terminal_list: { label: "Список терминалов сессии..." },
   terminal_close: { label: "Закрытие терминала...", detailKey: "terminal_id" },
+  terminal_ssh_transfer: { label: "SSH · Перенос файла...", detailKey: "remote_path" },
   skill_load: { label: "Загрузка скилла плагина...", detailKey: "skill" },
   web_search: { label: "Поиск в интернете...", detailKey: "query" },
   web_fetch: { label: "Чтение веб-страницы...", detailKey: "url" },
@@ -1180,13 +1296,16 @@ export function describeToolStage(
   }
   const entry = TOOL_STAGE_LABELS[name]
   if (!entry) return { label: `Выполняется действие: ${name}...` }
-  if (!entry.detailKey) return { label: entry.label }
+  const isSshOp =
+    typeof args.ssh_terminal_id === "string" && args.ssh_terminal_id.trim().length > 0
+  const label = isSshOp && !entry.label.startsWith("SSH") ? `SSH · ${entry.label}` : entry.label
+  if (!entry.detailKey) return { label }
   const raw = args[entry.detailKey]
-  if (typeof raw !== "string") return { label: entry.label }
+  if (typeof raw !== "string") return { label }
   const clean = raw.replace(/\s+/g, " ").trim()
-  if (!clean) return { label: entry.label }
+  if (!clean) return { label }
   return {
-    label: entry.label,
+    label,
     detail: clean.length <= 64 ? clean : `${clean.slice(0, 63)}…`,
   }
 }
@@ -1248,13 +1367,13 @@ const LOCAL_COMPACT_SPECS: Record<
   },
   terminal_open: {
     description:
-      "Open a persistent shell terminal. target='sandbox' (default): isolated Linux container at '/workspace' (for creating/running code). target='pc': user's actual computer (for '/Applications', '/Users', '~', local apps).",
-    keepProps: ["name", "target", "cwd", "reason"],
+      "Open a persistent shell terminal. target='sandbox' (default): Linux container '/workspace'. target='pc': user's computer. target='ssh': persistent remote SSH shell (`ssh_host`, choose `ssh_via`: 'server' direct without PC Bridge, 'pc' via PC Bridge, or 'auto').",
+    keepProps: ["name", "target", "cwd", "ssh_host", "ssh_user", "ssh_port", "ssh_via", "ssh_identity_file", "ssh_private_key", "ssh_password", "reason"],
   },
   terminal_exec: {
     description:
-      "Run a command in a terminal (auto-reuses idle terminal for `target` or opens one if `terminal_id` is omitted). Returns output, `exitCode`, and `cwd`.",
-    keepProps: ["terminal_id", "target", "cwd", "command", "wait_ms", "filter_pattern", "tail_lines", "reason"],
+      "Run a command in a terminal (auto-reuses idle terminal for `target`/`ssh_host` or opens one if `terminal_id` is omitted). Returns output, `exitCode`, and `cwd`.",
+    keepProps: ["terminal_id", "target", "cwd", "ssh_host", "ssh_user", "ssh_port", "ssh_via", "ssh_password", "command", "wait_ms", "filter_pattern", "tail_lines", "reason"],
   },
   terminal_read: {
     description: "Read past command output by `command_index` (1=first, -1=latest) or `last_commands`, or stream running background output.",

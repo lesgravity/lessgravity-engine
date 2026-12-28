@@ -925,8 +925,23 @@ export function registerSessionAndBridgeRoutes(
     const { id } = req.params as { id: string }
     const session = await requireOwnedSession(req, reply, id)
     if (!session) return
-    const body = (req.body || {}) as { name?: string; target?: "sandbox" | "pc"; cwd?: string; pcId?: string }
-    const target = body.target === "pc" ? "pc" : "sandbox"
+    const body = (req.body || {}) as {
+      name?: string
+      target?: "sandbox" | "pc" | "ssh"
+      cwd?: string
+      pcId?: string
+      ssh?: {
+        host: string
+        user?: string
+        port?: number
+        via?: "auto" | "pc" | "server"
+        identityFile?: string
+        privateKey?: string
+        password?: string
+        jumpHost?: string
+      }
+    }
+    const target = body.target === "ssh" ? "ssh" : body.target === "pc" ? "pc" : "sandbox"
     const auth = req.auth!
     if (target === "sandbox" && auth.role !== "admin" && !auth.quotas.canUseSandbox) {
       return reply.code(403).send({ error: { message: "Доступ к серверной песочнице ограничен вашей ролью" } })
@@ -939,11 +954,33 @@ export function registerSessionAndBridgeRoutes(
         return reply.code(403).send({ error: { message: "PC Bridge отключён на этом сервере" } })
       }
     }
+    if (target === "ssh") {
+      if (!body.ssh?.host?.trim()) {
+        return reply.code(400).send({ error: { message: "Укажите SSH-хост (например user@host или алиас из ~/.ssh/config)" } })
+      }
+      const reqVia = body.ssh.via === "pc" || body.ssh.via === "server" ? body.ssh.via : "auto"
+      if (reqVia === "pc") {
+        if (auth.role !== "admin" && !auth.quotas.canUsePcBridge) {
+          return reply.code(403).send({ error: { message: "Доступ к PC Bridge ограничен вашей ролью" } })
+        }
+        if (database && !database.getSettings().allowPcBridge) {
+          return reply.code(403).send({ error: { message: "PC Bridge отключён на этом сервере" } })
+        }
+      } else if (reqVia === "server" && auth.role !== "admin" && !auth.quotas.canUseSandbox) {
+        return reply.code(403).send({ error: { message: "Доступ к серверным терминалам ограничен вашей ролью" } })
+      }
+      if (reqVia === "auto" && ((auth.role !== "admin" && !auth.quotas.canUsePcBridge) || (database && !database.getSettings().allowPcBridge))) {
+        body.ssh = { ...body.ssh, via: "server" }
+      }
+    }
     try {
       const { rootPath } = await sessions.getResolvedProjectRoot(session, {
         targetClientId: body.pcId,
         actor: { userId: req.auth!.userId, isAdmin: req.auth!.role === "admin" },
       })
+      const pcBridgeAllowed =
+        (auth.role === "admin" || auth.quotas.canUsePcBridge) && (!database || database.getSettings().allowPcBridge)
+      const serverSshAllowed = auth.role === "admin" || auth.quotas.canUseSandbox
       const terminal = await sessions.terminals.openTerminal({
         sessionId: id,
         projectId: session.projectId,
@@ -952,12 +989,18 @@ export function registerSessionAndBridgeRoutes(
         isAdmin: req.auth!.role === "admin",
         sandboxPath: session.sandboxPath,
         target,
+        ssh: body.ssh,
+        allowPcBridge: pcBridgeAllowed,
+        allowServerSsh: serverSshAllowed,
         targetClientId: body.pcId,
         preferredClientId: sessions.getLastClientContext(session)?.pcId,
         name: body.name,
         cwd: body.cwd || (target === "pc" ? rootPath : undefined),
         permissionMode: "full_access", // explicitly triggered by user in UI
-        reason: "User opened terminal from Lessgravity UI",
+        reason:
+          target === "ssh"
+            ? `User opened SSH terminal (${body.ssh?.host}) from Lessgravity UI`
+            : "User opened terminal from Lessgravity UI",
       })
       return { terminal }
     } catch (err) {

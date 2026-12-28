@@ -1,4 +1,4 @@
-import type { EngineDatabase } from "../db/database.js"
+import { normalizeUserQuotas, type EngineDatabase } from "../db/database.js"
 import type { EventBus } from "../events/bus.js"
 import { RoutedTransportError, type ProxyManager, type ResolvedRoute } from "../network/proxy-manager.js"
 import type { AuthContext } from "../security/auth.js"
@@ -206,6 +206,10 @@ export class GatewayRouter {
   private pluginRuntime: import("../plugins/runtime-host.js").PluginRuntimeHost | null = null
   /** Session-level KV prompt cache affinity: keeps multi-step sessions on the same healthy account to maintain 95%+ KV cache hits! */
   private readonly sessionAccountAffinity = new Map<string, { accountId: string; ts: number }>()
+  private readonly activeAccountControllers = new Map<
+    string,
+    Set<{ controller: AbortController; markDisabled: () => void }>
+  >()
   /** EWMA TTFT latency per account/model so `lowest_latency` routes cleanly to the fastest healthy upstream. */
   private readonly accountEwmaTtftMs = new Map<string, number>()
   private readonly lastProvenPinAt = new Map<string, number>()
@@ -283,6 +287,131 @@ export class GatewayRouter {
     }
   }
 
+  private clearSessionAccountAffinityForAccount(accountId: string): void {
+    if (!accountId) return
+    for (const [key, hit] of this.sessionAccountAffinity.entries()) {
+      if (hit.accountId === accountId) {
+        this.sessionAccountAffinity.delete(key)
+      }
+    }
+  }
+
+  private abortRequestsForAccount(accountId: string): void {
+    if (!accountId) return
+    const set = this.activeAccountControllers.get(accountId)
+    if (!set || set.size === 0) return
+    this.activeAccountControllers.delete(accountId)
+    for (const entry of set) {
+      entry.markDisabled()
+      try {
+        entry.controller.abort(new Error("Account disabled"))
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private trackAccountRequest(
+    accountId: string,
+    parentSignal?: AbortSignal
+  ): { signal: AbortSignal; wasDisabledAbort: () => boolean; release: () => void } {
+    const controller = new AbortController()
+    let disabledAborted = false
+    const onParentAbort = () => {
+      try {
+        controller.abort(parentSignal?.reason)
+      } catch {
+        // ignore
+      }
+    }
+    if (parentSignal) {
+      if (parentSignal.aborted) {
+        onParentAbort()
+      } else {
+        parentSignal.addEventListener("abort", onParentAbort, { once: true })
+      }
+    }
+    const entry = {
+      controller,
+      markDisabled: () => {
+        disabledAborted = true
+      },
+    }
+    let set = this.activeAccountControllers.get(accountId)
+    if (!set) {
+      set = new Set()
+      this.activeAccountControllers.set(accountId, set)
+    }
+    set.add(entry)
+    const release = () => {
+      if (parentSignal) {
+        parentSignal.removeEventListener("abort", onParentAbort)
+      }
+      const bucket = this.activeAccountControllers.get(accountId)
+      if (bucket) {
+        bucket.delete(entry)
+        if (bucket.size === 0) this.activeAccountControllers.delete(accountId)
+      }
+    }
+    return {
+      signal: controller.signal,
+      wasDisabledAbort: () => disabledAborted,
+      release,
+    }
+  }
+
+  private async verifyUserCanExecute(auth: AuthContext): Promise<void> {
+    if (auth.isMasterAdmin) return
+    const userRow = await this.database.queryOne<{
+      enabled: number | boolean | string
+      quotas_json: string | null
+    }>("SELECT enabled, quotas_json FROM users WHERE id = ?", [auth.userId])
+    if (userRow) {
+      const userEnabled =
+        userRow.enabled === true || userRow.enabled === 1 || userRow.enabled === "1" || userRow.enabled === "true"
+      if (!userEnabled) {
+        throw new Error("User account is disabled")
+      }
+    }
+    let quotas = normalizeUserQuotas(auth.quotas)
+    if (userRow?.quotas_json) {
+      try {
+        quotas = normalizeUserQuotas(JSON.parse(userRow.quotas_json))
+      } catch {
+        // fallback to auth.quotas
+      }
+    }
+    if (quotas.maxDailyTokens > 0) {
+      const startOfDay = new Date()
+      startOfDay.setUTCHours(0, 0, 0, 0)
+      const dailyUsage = await this.database.queryOne<{ total: number }>(
+        `SELECT COALESCE(SUM(input_tokens + output_tokens), 0) as total
+         FROM request_logs
+         WHERE user_id = ? AND timestamp >= ?`,
+        [auth.userId, startOfDay.toISOString()]
+      )
+      const used = Number(dailyUsage?.total || 0)
+      if (used >= quotas.maxDailyTokens) {
+        throw new Error(`Daily token quota reached (${used}/${quotas.maxDailyTokens})`)
+      }
+    }
+    if (quotas.maxMonthlyTokens > 0) {
+      const startOfMonth = new Date()
+      startOfMonth.setUTCDate(1)
+      startOfMonth.setUTCHours(0, 0, 0, 0)
+      const monthlyUsage = await this.database.queryOne<{ total: number }>(
+        `SELECT COALESCE(SUM(input_tokens + output_tokens), 0) as total
+         FROM request_logs
+         WHERE user_id = ? AND timestamp >= ?`,
+        [auth.userId, startOfMonth.toISOString()]
+      )
+      const used = Number(monthlyUsage?.total || 0)
+      if (used >= quotas.maxMonthlyTokens) {
+        throw new Error(`Monthly token quota reached (${used}/${quotas.maxMonthlyTokens})`)
+      }
+    }
+  }
+
   constructor(
     private readonly database: EngineDatabase,
     private readonly accounts: AccountManager,
@@ -293,6 +422,24 @@ export class GatewayRouter {
     this.bus?.subscribe?.((ev) => {
       if (ev.type === "account.updated" || ev.type === "routes.updated" || ev.type === "settings.updated") {
         this.unifiedCatalogCache.clear()
+      }
+      if (ev.type === "account.updated" && ev.payload && typeof ev.payload === "object") {
+        const p = ev.payload as {
+          action?: string
+          accountId?: string
+          enabled?: boolean
+          account?: { id?: string; enabled?: boolean; healthStatus?: string }
+        }
+        const disabledOrDeleted =
+          p.action === "deleted" ||
+          p.enabled === false ||
+          p.account?.enabled === false ||
+          p.account?.healthStatus === "disabled"
+        const targetId = p.accountId || p.account?.id
+        if (disabledOrDeleted && targetId) {
+          this.clearSessionAccountAffinityForAccount(targetId)
+          this.abortRequestsForAccount(targetId)
+        }
       }
     })
   }
@@ -1618,6 +1765,7 @@ export class GatewayRouter {
     signal?: AbortSignal
   ): Promise<CanonicalChatResponse> {
     const started = Date.now()
+    await this.verifyUserCanExecute(auth)
     const candidates = await this.resolveCandidates(auth, req)
     if (candidates.length === 0) {
       throw new Error(formatFriendlyFailureMessage(req.model, []))
@@ -1634,6 +1782,12 @@ export class GatewayRouter {
 
     for (let i = 0; i < candidates.length; i++) {
       let { account, resolvedModel } = candidates[i]
+      const preCheckAcc = await this.accounts.getById(account.id)
+      if (!preCheckAcc || !preCheckAcc.enabled || preCheckAcc.healthStatus === "disabled") {
+        this.clearSessionAccountAffinityForAccount(account.id)
+        continue
+      }
+      account = preCheckAcc
       const excludeProxyIds: string[] = []
       let stopAll = false
 
@@ -1666,6 +1820,25 @@ export class GatewayRouter {
       let emptyRetries = 0
       let geoPatchRetried = false
       for (let attempt = 0; attempt < 6; attempt++) {
+        const liveAccount = await this.accounts.getById(account.id)
+        if (!liveAccount || !liveAccount.enabled || liveAccount.healthStatus === "disabled") {
+          this.clearSessionAccountAffinityForAccount(account.id)
+          failedAttempts.push({
+            accountLabel: account.label,
+            provider: account.provider,
+            resolvedModel,
+            parsed: {
+              kind: "unknown",
+              statusCode: 403,
+              isModelSpecific: false,
+              shortReason: "Аккаунт выключен",
+              rawSummary: "Account disabled",
+            },
+          })
+          break
+        }
+        account = liveAccount
+        const reqGuard = this.trackAccountRequest(account.id, signal)
         try {
           const ipConstraints = await this.accounts.getSameServiceIpConstraints(account.provider, account.id)
           const avoidProxyIds = ipConstraints.usedProxyIds
@@ -1682,7 +1855,7 @@ export class GatewayRouter {
             blockDirectForSameService,
             excludeProxyIds,
             preResolvedRouteHolder,
-            signal,
+            signal: reqGuard.signal,
             transformBuiltRequest: this.pluginRuntime
               ? async (built) => {
                   let proxyUrl: string | null = null
@@ -1813,6 +1986,22 @@ export class GatewayRouter {
           return response
         } catch (err) {
           lastError = err instanceof Error ? err : new Error(String(err))
+          if (reqGuard.wasDisabledAbort()) {
+            this.clearSessionAccountAffinityForAccount(account.id)
+            failedAttempts.push({
+              accountLabel: account.label,
+              provider: account.provider,
+              resolvedModel,
+              parsed: {
+                kind: "unknown",
+                statusCode: 403,
+                isModelSpecific: false,
+                shortReason: "Аккаунт выключен",
+                rawSummary: "Account disabled during request",
+              },
+            })
+            break
+          }
           if (signal?.aborted) throw lastError
           retries++
           if (err instanceof EmptyUpstreamResponseError) {
@@ -1875,6 +2064,8 @@ export class GatewayRouter {
           })
           if (recovery.stopRotating) stopAll = true
           break
+        } finally {
+          reqGuard.release()
         }
       }
       if (stopAll) break
@@ -1911,6 +2102,7 @@ export class GatewayRouter {
     onStage?: (stage: { phase: string; label: string; detail?: string }) => void
   ): AsyncGenerator<CanonicalStreamChunk, void, void> {
     const started = Date.now()
+    await this.verifyUserCanExecute(auth)
     const candidates = await this.resolveCandidates(auth, req)
     if (candidates.length === 0) {
       throw new Error(formatFriendlyFailureMessage(req.model, []))
@@ -1927,6 +2119,12 @@ export class GatewayRouter {
 
     for (let i = 0; i < candidates.length; i++) {
       let { account, resolvedModel } = candidates[i]
+      const preCheckAcc = await this.accounts.getById(account.id)
+      if (!preCheckAcc || !preCheckAcc.enabled || preCheckAcc.healthStatus === "disabled") {
+        this.clearSessionAccountAffinityForAccount(account.id)
+        continue
+      }
+      account = preCheckAcc
       const excludeProxyIds: string[] = []
       let emittedAny = false
       let stopAll = false
@@ -1970,6 +2168,25 @@ export class GatewayRouter {
       const maxCapRetries = hasMoreCandidates ? 1 : 3
       for (let attempt = 0; attempt < 6; attempt++) {
         const attemptStarted = Date.now()
+        const liveAccount = await this.accounts.getById(account.id)
+        if (!liveAccount || !liveAccount.enabled || liveAccount.healthStatus === "disabled") {
+          this.clearSessionAccountAffinityForAccount(account.id)
+          failedAttempts.push({
+            accountLabel: account.label,
+            provider: account.provider,
+            resolvedModel,
+            parsed: {
+              kind: "unknown",
+              statusCode: 403,
+              isModelSpecific: false,
+              shortReason: "Аккаунт выключен",
+              rawSummary: "Account disabled",
+            },
+          })
+          break
+        }
+        account = liveAccount
+        const reqGuard = this.trackAccountRequest(account.id, signal)
         try {
           const prevFail = failedAttempts[failedAttempts.length - 1]
           const prevIsSilentGeo = prevFail?.parsed.kind === "geo_block"
@@ -2005,7 +2222,7 @@ export class GatewayRouter {
             blockDirectForSameService,
             excludeProxyIds,
             preResolvedRouteHolder,
-            signal,
+            signal: reqGuard.signal,
             transformBuiltRequest: this.pluginRuntime
               ? async (built) => {
                   let proxyUrl: string | null = null
@@ -2257,6 +2474,25 @@ export class GatewayRouter {
           return
         } catch (err) {
           lastError = err instanceof Error ? err : new Error(String(err))
+          if (reqGuard.wasDisabledAbort()) {
+            this.clearSessionAccountAffinityForAccount(account.id)
+            if (emittedAny) {
+              throw new Error("Аккаунт выключен во время выполнения запроса")
+            }
+            failedAttempts.push({
+              accountLabel: account.label,
+              provider: account.provider,
+              resolvedModel,
+              parsed: {
+                kind: "unknown",
+                statusCode: 403,
+                isModelSpecific: false,
+                shortReason: "Аккаунт выключен",
+                rawSummary: "Account disabled during request",
+              },
+            })
+            break
+          }
           if (signal?.aborted) throw lastError
           if (emittedAny) throw lastError
           retries++
@@ -2370,6 +2606,8 @@ export class GatewayRouter {
           })
           if (recovery.stopRotating) stopAll = true
           break
+        } finally {
+          reqGuard.release()
         }
       }
       if (stopAll) break

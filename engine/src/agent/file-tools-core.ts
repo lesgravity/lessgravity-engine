@@ -54,8 +54,21 @@ const MULTIMODAL_EXT_MIME: Record<string, string> = {
   ".webp": "image/webp",
   ".gif": "image/gif",
   ".pdf": "application/pdf",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".aac": "audio/aac",
+  ".ogg": "audio/ogg",
+  ".flac": "audio/flac",
+  ".opus": "audio/opus",
+  ".mp4": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+  ".m4v": "video/mp4",
+  ".mpeg": "video/mpeg",
+  ".mpg": "video/mpeg",
 }
-const MAX_MULTIMODAL_READ_BYTES = 5 * 1024 * 1024
+const MAX_MULTIMODAL_READ_BYTES = 16 * 1024 * 1024
 
 export interface OutlineSymbol {
   line: number
@@ -316,12 +329,17 @@ export function smartReadFileOnDisk(
   if (mediaMime && !opts?.pattern && opts?.startLine === undefined && opts?.tailLines === undefined && opts?.headLines === undefined) {
     if (st.size <= MAX_MULTIMODAL_READ_BYTES) {
       const b64 = readFileSync(fullPath).toString("base64")
+      const mediaKind = mediaMime.startsWith("video/")
+        ? "Video"
+        : mediaMime.startsWith("audio/")
+          ? "Audio"
+          : "Visual media"
       return {
         path: displayPath,
         mode: "media",
         size: st.size,
         isBinary: true,
-        content: `[Visual media loaded: ${displayPath} (${mediaMime}, ${Math.round(st.size / 1024)} KB)]`,
+        content: `[${mediaKind} loaded natively for multimodal LLM inspection: ${displayPath} (${mediaMime}, ${Math.round(st.size / 1024)} KB)]`,
         media: { mimeType: mediaMime, dataUrl: `data:${mediaMime};base64,${b64}` },
         truncated: false,
         hasMore: false,
@@ -332,7 +350,7 @@ export function smartReadFileOnDisk(
       mode: "binary",
       size: st.size,
       isBinary: true,
-      content: `[Media file ${displayPath} (${mediaMime}) is ${Math.round(st.size / 1024)} KB, exceeding the 5 MB inline visual inspection limit.]`,
+      content: `[Media file ${displayPath} (${mediaMime}) is ${(st.size / (1024 * 1024)).toFixed(1)} MB, exceeding the ${Math.round(MAX_MULTIMODAL_READ_BYTES / (1024 * 1024))} MB inline multimodal limit.]`,
       truncated: false,
       hasMore: false,
     }

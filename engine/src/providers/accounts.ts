@@ -580,7 +580,7 @@ export class AccountManager {
       cooldownUntil: row.cooldown_until ? String(row.cooldown_until) : null,
       priority: Number(row.priority ?? 50),
       weight: Number(row.weight ?? 100),
-      enabled: Boolean(row.enabled),
+      enabled: row.enabled === true || row.enabled === 1 || row.enabled === "1" || row.enabled === "true",
       totalRequests: Number(row.total_requests || 0),
       totalTokens: Number(row.total_tokens || 0),
       lastUsedAt: row.last_used_at ? String(row.last_used_at) : null,
@@ -1031,7 +1031,12 @@ export class AccountManager {
     this.bus.publish({
       type: "account.updated",
       userId: updated.ownerUserId,
-      payload: { action: "updated", account: await this.sanitize(updated) },
+      payload: {
+        action: "updated",
+        accountId: updated.id,
+        enabled: updated.enabled,
+        account: await this.sanitize(updated),
+      },
     })
     return updated
   }
@@ -1134,8 +1139,8 @@ export class AccountManager {
           total_requests = total_requests + 1,
           total_tokens = total_tokens + ?,
           last_used_at = ?,
-          health_status = 'healthy',
-          last_error = '',
+          health_status = CASE WHEN enabled = 1 AND health_status != 'disabled' THEN 'healthy' ELSE health_status END,
+          last_error = CASE WHEN enabled = 1 THEN '' ELSE last_error END,
           quota_json = ?,
           updated_at = ?
          WHERE id = ?`,

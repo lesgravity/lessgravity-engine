@@ -3,6 +3,13 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { after, describe, it } from "node:test"
+import { trimToolResultCacheStable } from "../src/agent/context.js"
+import { extractStreamingToolPreview } from "../src/agent/runner.js"
+import { posixQuote, remotePathExpr } from "../src/agent/ssh-file-ops.js"
+import { normalizeSshConfig } from "../src/agent/terminal-manager.js"
+import { PC_BRIDGE_TOOLS, SANDBOX_TOOLS, TERMINAL_TOOLS } from "../src/agent/tools.js"
+import { parsePluginFiles } from "../src/plugins/parser.js"
+import { buildGeminiBody } from "../src/providers/adapters.js"
 import type { EngineEnv } from "../src/config/env.js"
 import { createEngineServer } from "../src/index.js"
 import type { CanonicalChatRequest, CanonicalChatResponse, CanonicalStreamChunk } from "../src/providers/types.js"
@@ -511,6 +518,209 @@ describe("v2.55: Notification Prefs, Codex Namespace MCP Tools, Search Limit Cla
       })
       const termsBAfterDel = (listTermBAfterDel.json() as { terminals: Array<{ id: string; status: string }> }).terminals
       assert.ok(termsBAfterDel.some((t) => t.id === sharedTerm.id && t.status !== "closed"))
+
+      // 8. Persistent SSH terminal config normalization & security validation
+      const parsed1 = normalizeSshConfig({ host: "ssh://root@10.0.0.5:2222/" })
+      assert.equal(parsed1.user, "root")
+      assert.equal(parsed1.host, "10.0.0.5")
+      assert.equal(parsed1.port, 2222)
+      assert.equal(parsed1.displayTarget, "root@10.0.0.5:2222")
+
+      const parsed2 = normalizeSshConfig({ host: "prod-vps", via: "pc", identityFile: "~/.ssh/id_ed25519" })
+      assert.equal(parsed2.host, "prod-vps")
+      assert.equal(parsed2.port, undefined)
+      assert.equal(parsed2.via, "pc")
+      assert.equal(parsed2.displayTarget, "prod-vps")
+
+      const parsedIpv6 = normalizeSshConfig({ host: "ubuntu@[::1]:2200" })
+      assert.equal(parsedIpv6.user, "ubuntu")
+      assert.equal(parsedIpv6.host, "::1")
+      assert.equal(parsedIpv6.port, 2200)
+
+      assert.throws(() => normalizeSshConfig({ host: "-oProxyCommand=evil" }), /Invalid SSH host/)
+      assert.throws(() => normalizeSshConfig({ host: "host;rm -rf /" }), /Invalid SSH host/)
+      assert.throws(() => normalizeSshConfig({ host: "example.com", port: 99999 }), /Invalid SSH port/)
+      assert.throws(() => normalizeSshConfig({ host: "example.com", user: "-bad" }), /Invalid SSH username/)
+
+      const missingSshHost = await bundle.app.inject({
+        method: "POST",
+        url: `/api/sessions/${psB.id}/terminals`,
+        headers,
+        payload: { target: "ssh" },
+      })
+      assert.equal(missingSshHost.statusCode, 400)
+
+      const badSshHost = await bundle.app.inject({
+        method: "POST",
+        url: `/api/sessions/${psB.id}/terminals`,
+        headers,
+        payload: { target: "ssh", ssh: { host: "-oProxyCommand=id", via: "server" } },
+      })
+      assert.equal(badSshHost.statusCode, 400)
+
+      // 9. Streaming partial tool_call preview extraction (path + line count + byte size before JSON closes)
+      const partialPatchJson =
+        '{"path":"lessgravity/src/components/WorkspaceView.tsx","edits":[{"old_text":"a\\nb","new_text":"a\\nb\\nc\\nd\\ne'
+      const preview = extractStreamingToolPreview(partialPatchJson)
+      assert.equal(preview.targetPreview, "lessgravity/src/components/WorkspaceView.tsx")
+      assert.equal(preview.previewArgs.path, "lessgravity/src/components/WorkspaceView.tsx")
+      assert.equal(preview.lineCount, 5)
+      assert.equal(preview.argsChars, partialPatchJson.length)
+
+      // 10. Unified SSH file ops helpers & ssh_terminal_id injection across existing file/git tools
+      assert.equal(posixQuote("it's a test"), "'it'\\''s a test'")
+      assert.equal(remotePathExpr("~/my dir/file.txt"), '"$HOME/"\'my dir/file.txt\'')
+      assert.equal(remotePathExpr("~"), '"$HOME"')
+      assert.equal(remotePathExpr("/etc/nginx/nginx.conf"), "'/etc/nginx/nginx.conf'")
+
+      const sbRead = SANDBOX_TOOLS.find((t) => t.name === "sandbox_read_file")
+      const sbEdit = SANDBOX_TOOLS.find((t) => t.name === "sandbox_edit_file")
+      const sbGit = SANDBOX_TOOLS.find((t) => t.name === "sandbox_git_status")
+      const pcRead = PC_BRIDGE_TOOLS.find((t) => t.name === "pc_read_file")
+      const pcPatch = PC_BRIDGE_TOOLS.find((t) => t.name === "pc_apply_patch")
+      const sshTransfer = TERMINAL_TOOLS.find((t) => t.name === "terminal_ssh_transfer")
+      const termOpen = TERMINAL_TOOLS.find((t) => t.name === "terminal_open")
+      const termExec = TERMINAL_TOOLS.find((t) => t.name === "terminal_exec")
+      assert.ok((sbRead?.parameters?.properties as Record<string, unknown>)?.ssh_terminal_id)
+      assert.ok((sbEdit?.parameters?.properties as Record<string, unknown>)?.ssh_terminal_id)
+      assert.ok((sbGit?.parameters?.properties as Record<string, unknown>)?.ssh_terminal_id)
+      assert.ok((pcRead?.parameters?.properties as Record<string, unknown>)?.ssh_terminal_id)
+      assert.ok((pcPatch?.parameters?.properties as Record<string, unknown>)?.ssh_terminal_id)
+      assert.ok((termOpen?.parameters?.properties as Record<string, unknown>)?.ssh_private_key)
+      assert.ok((termExec?.parameters?.properties as Record<string, unknown>)?.ssh_private_key)
+      assert.ok(sshTransfer)
+
+      // Direct server SSH route works without PC Bridge (explicit via="pc" fails cleanly with actionable hint when PC is offline)
+      const pcOfflineSsh = await bundle.app.inject({
+        method: "POST",
+        url: `/api/sessions/${psB.id}/terminals`,
+        headers,
+        payload: { target: "ssh", ssh: { host: "127.0.0.1", port: 22, via: "pc" } },
+      })
+      assert.equal(pcOfflineSsh.statusCode, 400)
+      assert.match((pcOfflineSsh.json() as { error?: { message?: string } }).error?.message || "", /ssh_via='server'|PC Bridge/i)
+
+      // 11. Native multimodal audio/video for Gemini (inlineData) + media preservation in context trimming + PC MCP target
+      const fakeMp4 = Buffer.from("ftypisom-fake-mp4-bytes").toString("base64")
+      const fakeMp3 = Buffer.from("ID3-fake-mp3-bytes").toString("base64")
+      const bigMediaToolJson = JSON.stringify({
+        ok: true,
+        data: {
+          path: "/Users/artem/Videos/clip01.mp4",
+          mode: "media",
+          content: "x".repeat(20_000),
+          media: { mimeType: "video/mp4", dataUrl: `data:video/mp4;base64,${fakeMp4}` },
+        },
+      })
+      const keptMedia = trimToolResultCacheStable(bigMediaToolJson, 4000, "trim", { preserveMedia: true })
+      assert.ok(keptMedia.includes(fakeMp4))
+      const strippedMedia = trimToolResultCacheStable(bigMediaToolJson, 4000, "trim", { preserveMedia: false })
+      assert.ok(!strippedMedia.includes(fakeMp4))
+      assert.ok(strippedMedia.includes("_mediaAnalyzed"))
+
+      const gemReq = buildGeminiBody({
+        model: "gemini-4-neon",
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Listen to this techno track" },
+              { type: "image_url", url: `data:audio/mpeg;base64,${fakeMp3}`, mimeType: "audio/mpeg", name: "track.mp3" },
+            ],
+          },
+          {
+            role: "assistant",
+            content: "",
+            toolCalls: [{ id: "call_vid1", name: "pc_read_file", arguments: '{"path":"/tmp/clip.mp4"}' }],
+          },
+          {
+            role: "tool",
+            toolCallId: "call_vid1",
+            toolName: "pc_read_file",
+            content: keptMedia,
+          },
+        ],
+      }) as { contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> }
+      const gemPartsJson = JSON.stringify(gemReq.contents)
+      assert.ok(gemPartsJson.includes('"mimeType":"audio/mpeg"'))
+      assert.ok(gemPartsJson.includes('"mimeType":"video/mp4"'))
+
+      const parsedPcPlugin = parsePluginFiles({
+        "lessgravity-plugin.json": JSON.stringify({ name: "DaVinci Resolve Studio", slug: "davinci-resolve-studio", version: "1.0.0" }),
+        ".mcp.json": JSON.stringify({
+          mcpServers: {
+            davinci_resolve: {
+              target: "pc",
+              command: "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Applications/ResolveMCP",
+            },
+          },
+        }),
+      })
+      assert.equal(parsedPcPlugin.mcpServers.length, 1)
+      assert.equal(parsedPcPlugin.mcpServers[0].target, "pc")
+
+      // 12. Standalone MCP server manager CRUD + JSON import + encrypted secret masking
+      const createMcp = await bundle.app.inject({
+        method: "POST",
+        url: "/api/mcp-servers",
+        headers,
+        payload: {
+          name: "davinci_resolve",
+          label: "DaVinci Resolve Studio",
+          transport: "stdio",
+          target: "pc",
+          command: "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Applications/ResolveMCP",
+          env: { SECRET_TOKEN: "super-secret-value" },
+          isShared: true,
+        },
+      })
+      assert.equal(createMcp.statusCode, 200)
+      const createdMcp = (createMcp.json() as { server: { id: string; name: string; target: string; envKeys: string[] } }).server
+      assert.equal(createdMcp.name, "davinci_resolve")
+      assert.equal(createdMcp.target, "pc")
+      assert.deepEqual(createdMcp.envKeys, ["SECRET_TOKEN"])
+      assert.ok(!JSON.stringify(createMcp.json()).includes("super-secret-value"))
+
+      const importJsonRes = await bundle.app.inject({
+        method: "POST",
+        url: "/api/mcp-servers/import-json",
+        headers,
+        payload: {
+          target: "server",
+          json: JSON.stringify({
+            mcpServers: {
+              github_mcp: { command: "npx", args: ["-y", "@modelcontextprotocol/server-github"], env: { GITHUB_TOKEN: "ghp_123" } },
+              remote_docs: { url: "https://mcp.example.com/mcp", headers: { Authorization: "Bearer tok" } },
+            },
+          }),
+        },
+      })
+      assert.equal(importJsonRes.statusCode, 200)
+      assert.equal((importJsonRes.json() as { importedCount: number }).importedCount, 2)
+
+      const listMcp = await bundle.app.inject({
+        method: "GET",
+        url: "/api/mcp-servers",
+        headers,
+      })
+      assert.equal(listMcp.statusCode, 200)
+      assert.equal((listMcp.json() as { servers: unknown[] }).servers.length, 3)
+
+      const patchMcp = await bundle.app.inject({
+        method: "PATCH",
+        url: `/api/mcp-servers/${createdMcp.id}`,
+        headers,
+        payload: { enabled: false },
+      })
+      assert.equal(patchMcp.statusCode, 200)
+      assert.equal((patchMcp.json() as { server: { enabled: boolean } }).server.enabled, false)
+
+      const delMcp = await bundle.app.inject({
+        method: "DELETE",
+        url: `/api/mcp-servers/${createdMcp.id}`,
+        headers,
+      })
+      assert.equal(delMcp.statusCode, 200)
     } finally {
       await bundle.close()
     }

@@ -153,15 +153,35 @@ export function trimToolResultForPrompt(
 export function trimToolResultCacheStable(
   raw: string,
   maxChars: number = CONTEXT_COMPACT_DEFAULTS.cacheStableToolResultChars,
-  note = "результат инструмента сокращён"
+  note = "результат инструмента сокращён",
+  opts?: { preserveMedia?: boolean }
 ): string {
-  return trimToolResultWithCap(raw, maxChars, note)
+  return trimToolResultWithCap(raw, maxChars, note, opts)
+}
+
+function extractToolMediaObj(obj: Record<string, unknown>): {
+  container: Record<string, unknown>
+  media: { mimeType?: string; dataUrl?: string }
+} | null {
+  const direct = obj.media as { mimeType?: string; dataUrl?: string } | undefined
+  if (direct && typeof direct === "object" && typeof direct.dataUrl === "string" && direct.dataUrl.startsWith("data:")) {
+    return { container: obj, media: direct }
+  }
+  const nestedData = obj.data as Record<string, unknown> | undefined
+  if (nestedData && typeof nestedData === "object" && !Array.isArray(nestedData)) {
+    const nestedMedia = nestedData.media as { mimeType?: string; dataUrl?: string } | undefined
+    if (nestedMedia && typeof nestedMedia === "object" && typeof nestedMedia.dataUrl === "string" && nestedMedia.dataUrl.startsWith("data:")) {
+      return { container: nestedData, media: nestedMedia }
+    }
+  }
+  return null
 }
 
 function trimToolResultWithCap(
   raw: string,
   maxChars: number,
-  note = "результат инструмента сокращён"
+  note = "результат инструмента сокращён",
+  opts?: { preserveMedia?: boolean }
 ): string {
   if (!raw || raw.length <= maxChars) return raw
 
@@ -170,15 +190,40 @@ function trimToolResultWithCap(
     try {
       const parsed = JSON.parse(raw) as Record<string, unknown>
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const shrinkableKeys = ["content", "output", "stdout", "stderr", "diff", "text", "body"]
         const copy: Record<string, unknown> = { ...parsed }
+        if (copy.data && typeof copy.data === "object" && !Array.isArray(copy.data)) {
+          copy.data = { ...(copy.data as Record<string, unknown>) }
+        }
+        const mediaRef = extractToolMediaObj(copy)
+        let strippedFallback: string | null = null
+        if (mediaRef) {
+          if (opts?.preserveMedia) {
+            // Keep inline multimodal payload intact so Gemini/Claude receive the actual image/PDF/audio/video!
+            return JSON.stringify(copy)
+          }
+          const mime = mediaRef.media.mimeType || "application/octet-stream"
+          delete mediaRef.container.media
+          mediaRef.container._mediaAnalyzed = true
+          mediaRef.container.mediaNote = `[Медиафайл (${mime}) уже был загружен и проанализирован на предыдущем шаге]`
+          strippedFallback = JSON.stringify(copy)
+          if (strippedFallback.length <= maxChars + 512) {
+            return strippedFallback
+          }
+        }
+        const shrinkableKeys = ["content", "output", "stdout", "stderr", "diff", "text", "body"]
         const fieldCap = Math.max(800, Math.floor(maxChars * 0.78))
         let changed = false
-        for (const k of shrinkableKeys) {
-          const val = copy[k]
-          if (typeof val === "string" && val.length > fieldCap) {
-            copy[k] = trimForPrompt(val, fieldCap, note)
-            changed = true
+        const targets: Array<Record<string, unknown>> = [copy]
+        if (copy.data && typeof copy.data === "object" && !Array.isArray(copy.data)) {
+          targets.push(copy.data as Record<string, unknown>)
+        }
+        for (const targetObj of targets) {
+          for (const k of shrinkableKeys) {
+            const val = targetObj[k]
+            if (typeof val === "string" && val.length > fieldCap) {
+              targetObj[k] = trimForPrompt(val, fieldCap, note)
+              changed = true
+            }
           }
         }
         if (changed) {
@@ -187,6 +232,10 @@ function trimToolResultWithCap(
           if (serialized.length <= maxChars + 512) {
             return serialized
           }
+          return trimForPrompt(serialized, maxChars, note)
+        }
+        if (strippedFallback) {
+          return trimForPrompt(strippedFallback, maxChars, note)
         }
       }
     } catch {
@@ -218,7 +267,11 @@ export function estimateMessageTokens(
   }
   if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
     for (const att of msg.attachments) {
-      if (att.kind === "image" || att.mimeType === "application/pdf") {
+      if (att.mimeType?.startsWith("video/")) {
+        tokens += 4_000
+      } else if (att.mimeType?.startsWith("audio/")) {
+        tokens += 1_500
+      } else if (att.kind === "image" || att.mimeType === "application/pdf") {
         tokens += 1_000
       } else if (typeof att.textContent === "string") {
         const cappedLen = Math.min(att.textContent.length, CONTEXT_COMPACT_DEFAULTS.maxMessageChars)

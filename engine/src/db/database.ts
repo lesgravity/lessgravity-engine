@@ -196,7 +196,6 @@ export interface EffectiveAgentSettings {
 }
 
 export interface UserQuotas {
-  maxRequestsPerMinute: number
   maxDailyTokens: number
   maxMonthlyTokens: number
   allowedProviders: string[]
@@ -211,8 +210,7 @@ export interface UserQuotas {
 }
 
 export const DEFAULT_USER_QUOTAS: UserQuotas = {
-  /** 0 = unlimited (no artificial RPM / token caps by default) */
-  maxRequestsPerMinute: 0,
+  /** 0 = unlimited (no artificial token caps by default) */
   maxDailyTokens: 0,
   maxMonthlyTokens: 0,
   allowedProviders: ["*"],
@@ -224,6 +222,53 @@ export const DEFAULT_USER_QUOTAS: UserQuotas = {
   canManageOwnProxies: true,
   canUseGitAuth: true,
   maxConcurrentSessions: 5,
+}
+
+export function normalizeUserQuotas(raw: unknown): UserQuotas {
+  const src = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {}
+  const toNonNegInt = (v: unknown, fallback: number): number => {
+    const n = Number(v)
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback
+  }
+  const toStringList = (v: unknown, fallback: string[]): string[] =>
+    Array.isArray(v)
+      ? v.map((item) => String(item).trim()).filter(Boolean)
+      : [...fallback]
+
+  return {
+    maxDailyTokens: toNonNegInt(src.maxDailyTokens, DEFAULT_USER_QUOTAS.maxDailyTokens),
+    maxMonthlyTokens: toNonNegInt(src.maxMonthlyTokens, DEFAULT_USER_QUOTAS.maxMonthlyTokens),
+    allowedProviders: toStringList(src.allowedProviders, DEFAULT_USER_QUOTAS.allowedProviders),
+    allowedModels: toStringList(src.allowedModels, DEFAULT_USER_QUOTAS.allowedModels),
+    canUseSharedAccounts:
+      typeof src.canUseSharedAccounts === "boolean"
+        ? src.canUseSharedAccounts
+        : DEFAULT_USER_QUOTAS.canUseSharedAccounts,
+    canAddOwnAccounts:
+      typeof src.canAddOwnAccounts === "boolean"
+        ? src.canAddOwnAccounts
+        : DEFAULT_USER_QUOTAS.canAddOwnAccounts,
+    canUseSandbox:
+      typeof src.canUseSandbox === "boolean"
+        ? src.canUseSandbox
+        : DEFAULT_USER_QUOTAS.canUseSandbox,
+    canUsePcBridge:
+      typeof src.canUsePcBridge === "boolean"
+        ? src.canUsePcBridge
+        : DEFAULT_USER_QUOTAS.canUsePcBridge,
+    canManageOwnProxies:
+      typeof src.canManageOwnProxies === "boolean"
+        ? src.canManageOwnProxies
+        : DEFAULT_USER_QUOTAS.canManageOwnProxies,
+    canUseGitAuth:
+      typeof src.canUseGitAuth === "boolean"
+        ? src.canUseGitAuth
+        : DEFAULT_USER_QUOTAS.canUseGitAuth,
+    maxConcurrentSessions:
+      typeof src.maxConcurrentSessions === "number" && Number.isFinite(src.maxConcurrentSessions) && src.maxConcurrentSessions >= 0
+        ? Math.floor(src.maxConcurrentSessions)
+        : DEFAULT_USER_QUOTAS.maxConcurrentSessions,
+  }
 }
 
 export class EngineDatabase {
@@ -658,6 +703,27 @@ export class EngineDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_prompt_templates_user ON prompt_templates(user_id, updated_at DESC);
 
+      CREATE TABLE IF NOT EXISTS mcp_servers (
+        id TEXT PRIMARY KEY,
+        owner_user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+        is_shared INTEGER NOT NULL DEFAULT 0,
+        name TEXT NOT NULL,
+        label TEXT NOT NULL DEFAULT '',
+        description TEXT NOT NULL DEFAULT '',
+        transport TEXT NOT NULL DEFAULT 'stdio',
+        target TEXT NOT NULL DEFAULT 'server',
+        command TEXT NOT NULL DEFAULT '',
+        args_json TEXT NOT NULL DEFAULT '[]',
+        url TEXT NOT NULL DEFAULT '',
+        env_enc TEXT NOT NULL DEFAULT '',
+        headers_enc TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_mcp_servers_owner ON mcp_servers(owner_user_id, enabled);
+
       ${HARNESS_TABLES_DDL}
     `)
 
@@ -781,9 +847,8 @@ export class EngineDatabase {
     if (!rootUser) {
       const adminQuotas: UserQuotas = {
         ...DEFAULT_USER_QUOTAS,
-        maxRequestsPerMinute: 10000,
-        maxDailyTokens: 1_000_000_000,
-        maxMonthlyTokens: 30_000_000_000,
+        maxDailyTokens: 0,
+        maxMonthlyTokens: 0,
         maxConcurrentSessions: 100,
       }
       await this.execute(

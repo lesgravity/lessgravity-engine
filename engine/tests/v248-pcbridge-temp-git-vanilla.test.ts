@@ -222,7 +222,6 @@ describe("v2.48: PC Bridge race/ACK/RBAC, temp ghost elimination, encrypted Git 
       apiKeyId: "env",
       scopes: ["*"],
       quotas: {
-        maxRequestsPerMinute: 0,
         maxDailyTokens: 0,
         maxMonthlyTokens: 0,
         allowedProviders: ["*"],

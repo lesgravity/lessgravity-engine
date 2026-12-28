@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto"
 import type { FastifyReply, FastifyRequest } from "fastify"
 import type { EngineEnv } from "../config/env.js"
-import { DEFAULT_USER_QUOTAS, type EngineDatabase, type UserQuotas } from "../db/database.js"
+import { DEFAULT_USER_QUOTAS, normalizeUserQuotas, type EngineDatabase, type UserQuotas } from "../db/database.js"
 import type { CanonicalUsage, CostSource, ProviderId } from "../providers/types.js"
 import { constantTimeEquals, sha256Hex } from "./crypto.js"
 
@@ -77,6 +77,7 @@ export interface AuthContext {
   role: "admin" | "user"
   isMasterAdmin: boolean
   apiKeyId: string | null
+  apiKeyExpiresAt?: string | null
   scopes: string[]
   quotas: UserQuotas
   gatewayOnly?: boolean
@@ -144,7 +145,6 @@ declare module "fastify" {
 }
 
 export class AuthService {
-  private readonly rpmBuckets = new Map<string, { windowStart: number; count: number }>()
   private readonly ephemeralTokens = new Map<string, EphemeralGatewayTokenEntry>()
   private readonly lastUsedWriteAt = new Map<string, number>()
 
@@ -253,7 +253,7 @@ export class AuthService {
       let quotas: UserQuotas = { ...DEFAULT_USER_QUOTAS }
       if (userRow?.quotas_json) {
         try {
-          quotas = { ...DEFAULT_USER_QUOTAS, ...JSON.parse(userRow.quotas_json) }
+          quotas = normalizeUserQuotas(JSON.parse(userRow.quotas_json))
         } catch {
           // fallback to safe defaults
         }
@@ -305,7 +305,7 @@ export class AuthService {
         display_name: string
         quotas_json: string
       }>("SELECT id, username, display_name, quotas_json FROM users WHERE id = 'admin'")
-      const quotas = row ? { ...DEFAULT_USER_QUOTAS, ...JSON.parse(row.quotas_json) } : DEFAULT_USER_QUOTAS
+      const quotas = row ? normalizeUserQuotas(JSON.parse(row.quotas_json)) : DEFAULT_USER_QUOTAS
       return {
         userId: "admin",
         username: row?.username || "admin",
@@ -313,10 +313,10 @@ export class AuthService {
         role: "admin",
         isMasterAdmin: true,
         apiKeyId: "env_master_key",
+        apiKeyExpiresAt: null,
         scopes: ["*"],
         quotas: {
           ...quotas,
-          maxRequestsPerMinute: 100000,
           canUseSharedAccounts: true,
           canAddOwnAccounts: true,
           canUseSandbox: true,
@@ -358,7 +358,10 @@ export class AuthService {
     )
 
     if (!row || row.revoked || !row.enabled) return null
-    if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) return null
+    if (row.expires_at) {
+      const expMs = Date.parse(row.expires_at)
+      if (Number.isFinite(expMs) && expMs <= Date.now()) return null
+    }
 
     const nowMs = Date.now()
     const lastWriteMs = this.lastUsedWriteAt.get(row.key_id) || 0
@@ -378,7 +381,7 @@ export class AuthService {
 
     let quotas: UserQuotas = { ...DEFAULT_USER_QUOTAS }
     try {
-      quotas = { ...DEFAULT_USER_QUOTAS, ...JSON.parse(row.quotas_json) }
+      quotas = normalizeUserQuotas(JSON.parse(row.quotas_json))
     } catch {
       // default
     }
@@ -397,6 +400,7 @@ export class AuthService {
       role: row.role === "admin" ? "admin" : "user",
       isMasterAdmin: false,
       apiKeyId: row.key_id,
+      apiKeyExpiresAt: row.expires_at || null,
       scopes,
       quotas,
     }
@@ -433,7 +437,7 @@ export class AuthService {
     if (!row.enabled) return null
     let quotas: UserQuotas = { ...DEFAULT_USER_QUOTAS }
     try {
-      quotas = { ...DEFAULT_USER_QUOTAS, ...JSON.parse(row.quotas_json || "{}") }
+      quotas = normalizeUserQuotas(JSON.parse(row.quotas_json || "{}"))
     } catch {
       // default quotas
     }
@@ -499,24 +503,6 @@ export class AuthService {
     provider?: string
   ): Promise<{ allowed: boolean; reason?: string; statusCode?: number }> {
     if (auth.isMasterAdmin) return { allowed: true }
-
-    if (auth.quotas.maxRequestsPerMinute > 0) {
-      const now = Date.now()
-      const bucketKey = `${auth.userId}:${auth.apiKeyId}`
-      const existing = this.rpmBuckets.get(bucketKey)
-      if (!existing || now - existing.windowStart >= 60_000) {
-        this.rpmBuckets.set(bucketKey, { windowStart: now, count: 1 })
-      } else {
-        if (existing.count >= auth.quotas.maxRequestsPerMinute) {
-          return {
-            allowed: false,
-            statusCode: 429,
-            reason: `User RPM limit exceeded (${auth.quotas.maxRequestsPerMinute}/min)`,
-          }
-        }
-        existing.count++
-      }
-    }
 
     if (
       provider &&

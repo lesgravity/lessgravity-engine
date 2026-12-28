@@ -120,6 +120,8 @@ export interface PluginAgentDef {
 
 export interface PluginMcpServer {
   name: string
+  /** Where to execute stdio MCP commands: `"server"` (default, inside Engine) or `"pc"` (on user's Desktop PC via PC Bridge — e.g. DaVinci Resolve, Blender, Xcode). */
+  target?: "server" | "pc"
   command?: string
   args?: string[]
   url?: string

@@ -333,7 +333,6 @@ describe("v2.15 Roadmap — Graph Orchestrator, Plugin Updates, Update Policies 
         apiKeyId: null,
         scopes: ["*"],
         quotas: {
-          maxRequestsPerMinute: 0,
           maxDailyTokens: 0,
           maxMonthlyTokens: 0,
           allowedProviders: ["*"],

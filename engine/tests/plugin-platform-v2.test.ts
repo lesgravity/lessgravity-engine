@@ -598,15 +598,15 @@ export default {
       const alice = await createUserAndKey(bundle, "alice_prefs")
       const bob = await createUserAndKey(bundle, "bob_prefs")
 
-      // Default quotas should be unlimited (0) for RPM / daily / monthly tokens
+      // Default quotas should be unlimited (0) for daily / monthly tokens and have no RPM field
       const aliceMe = await bundle.app.inject({
         method: "GET",
         url: "/api/auth/me",
         headers: { authorization: `Bearer ${alice.apiKey}` },
       })
       assert.equal(aliceMe.statusCode, 200)
-      const aliceQuotas = (aliceMe.json() as { user: { quotas: { maxRequestsPerMinute: number; maxDailyTokens: number; maxMonthlyTokens: number } } }).user.quotas
-      assert.equal(aliceQuotas.maxRequestsPerMinute, 0)
+      const aliceQuotas = (aliceMe.json() as { user: { quotas: Record<string, unknown> } }).user.quotas
+      assert.equal("maxRequestsPerMinute" in aliceQuotas, false)
       assert.equal(aliceQuotas.maxDailyTokens, 0)
       assert.equal(aliceQuotas.maxMonthlyTokens, 0)
 

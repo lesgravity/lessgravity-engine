@@ -1,8 +1,27 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { createHash } from "node:crypto"
+import type { PcBridgeHub, PcPermissionMode } from "../agent/pc-bridge.js"
 import { buildSanitizedSandboxEnv } from "../agent/sandbox-jail.js"
 import type { CanonicalToolDefinition } from "../providers/types.js"
 import type { InstalledPlugin, PluginMcpServer } from "./types.js"
+
+export interface StandaloneMcpSource {
+  id: string
+  name: string
+  label?: string
+  server: PluginMcpServer
+}
+
+export interface McpPcBridgeContext {
+  pcBridge: PcBridgeHub
+  userId: string
+  actorUserId?: string
+  isAdmin?: boolean
+  sessionId?: string
+  runId?: string
+  preferredClientId?: string
+  permissionMode?: PcPermissionMode
+}
 
 interface McpDiscoveredTool {
   qualifiedName: string
@@ -348,6 +367,58 @@ class StdioMcpPool {
 
 const stdioPool = new StdioMcpPool()
 
+async function callPcBridgeMcpJsonRpc(
+  server: PluginMcpServer,
+  settingsValues: Record<string, unknown>,
+  method: string,
+  params: Record<string, unknown>,
+  pcCtx: McpPcBridgeContext,
+  signal?: AbortSignal,
+  timeoutMs = 90_000
+): Promise<unknown> {
+  const command = interpolatePluginSettings(server.command || "", settingsValues).trim()
+  if (!command) {
+    throw new Error(`PC MCP server '${server.name}' has no command configured`)
+  }
+  const args = (server.args || []).map((a) => interpolatePluginSettings(a, settingsValues))
+  const env: Record<string, string> = {}
+  if (server.env) {
+    for (const [k, v] of Object.entries(server.env)) {
+      env[k] = interpolatePluginSettings(v, settingsValues)
+    }
+  }
+  const isDiscovery = method === "tools/list"
+  const rpc = await pcCtx.pcBridge.requestAndExecutePcTool({
+    userId: pcCtx.userId,
+    actorUserId: pcCtx.actorUserId,
+    isAdmin: pcCtx.isAdmin,
+    preferredClientId: pcCtx.preferredClientId,
+    sessionId: pcCtx.sessionId || "mcp",
+    runId: pcCtx.runId || "mcp",
+    toolCallId: `pcmcp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    toolName: "pc_mcp_call",
+    args: {
+      serverName: server.name,
+      command,
+      args,
+      env,
+      method,
+      params,
+      timeoutMs,
+    },
+    reason: isDiscovery
+      ? `Discover MCP tools from '${server.name}' on PC`
+      : `Call PC MCP tool '${server.name}/${String(params.name || method)}'`,
+    permissionMode: isDiscovery ? "full_access" : pcCtx.permissionMode || "ask_always",
+    signal,
+    timeoutMs: Math.max(timeoutMs + 10_000, 20_000),
+  })
+  if (!rpc.ok) {
+    throw new Error(rpc.error || `PC MCP server '${server.name}' call failed`)
+  }
+  return rpc.data
+}
+
 async function rpcCall(
   server: PluginMcpServer,
   settingsValues: Record<string, unknown>,
@@ -355,10 +426,17 @@ async function rpcCall(
   method: string,
   params: Record<string, unknown>,
   signal?: AbortSignal,
-  timeoutMs = 20_000
+  timeoutMs = 20_000,
+  pcCtx?: McpPcBridgeContext
 ): Promise<unknown> {
   if (server.url) {
     return await callHttpMcpJsonRpc(server, settingsValues, method, params, signal, timeoutMs)
+  }
+  if (server.target === "pc") {
+    if (!pcCtx) {
+      throw new Error(`PC MCP server '${server.name}' requires an online PC Bridge connection`)
+    }
+    return await callPcBridgeMcpJsonRpc(server, settingsValues, method, params, pcCtx, signal, timeoutMs)
   }
   return await stdioPool.call(server, settingsValues, workspaceDir, method, params, signal, timeoutMs)
 }
@@ -374,7 +452,7 @@ export class PluginMcpRuntime {
   private static readonly DISCOVER_TIMEOUT_MS = 3_000
 
   private mapDiscoveredTools(
-    plugin: InstalledPlugin,
+    source: { slug: string; name: string; settingsValues?: Record<string, unknown> },
     srv: PluginMcpServer,
     res: unknown
   ): McpDiscoveredTool[] {
@@ -382,7 +460,7 @@ export class PluginMcpRuntime {
       ? ((res as { tools: Array<Record<string, unknown>> }).tools)
       : []
     const discovered: McpDiscoveredTool[] = []
-    for (const t of rawTools.slice(0, 24)) {
+    for (const t of rawTools.slice(0, 48)) {
       const rawName = String(t.name || "").trim()
       if (!rawName) continue
       const qName = `mcp__${slugPart(srv.name)}__${slugPart(rawName)}`
@@ -392,15 +470,15 @@ export class PluginMcpRuntime {
           : { type: "object", properties: {} }
       discovered.push({
         qualifiedName: qName,
-        pluginSlug: plugin.slug,
-        pluginName: plugin.name,
+        pluginSlug: source.slug,
+        pluginName: source.name,
         serverName: srv.name,
         toolName: rawName,
         server: srv,
-        settingsValues: plugin.settingsValues || {},
+        settingsValues: source.settingsValues || {},
         definition: {
           name: qName,
-          description: `[MCP ${plugin.name}/${srv.name}] ${String(t.description || rawName)}`.slice(0, 500),
+          description: `[MCP ${source.name}/${srv.name}] ${String(t.description || rawName)}`.slice(0, 500),
           parameters: inputSchema,
         },
       })
@@ -408,10 +486,64 @@ export class PluginMcpRuntime {
     return discovered
   }
 
+  invalidateCache(prefixOrId?: string): void {
+    if (!prefixOrId) {
+      this.listCache.clear()
+      return
+    }
+    for (const k of Array.from(this.listCache.keys())) {
+      if (k.includes(prefixOrId)) {
+        this.listCache.delete(k)
+      }
+    }
+  }
+
+  async testServer(
+    server: PluginMcpServer,
+    settingsValues: Record<string, unknown>,
+    workspaceDir: string,
+    signal?: AbortSignal,
+    pcCtx?: McpPcBridgeContext
+  ): Promise<{
+    ok: boolean
+    latencyMs: number
+    tools: Array<{ name: string; description: string }>
+    error?: string
+  }> {
+    const t0 = Date.now()
+    try {
+      const timeoutMs = server.target === "pc" ? 15_000 : 12_000
+      const res = await rpcCall(server, settingsValues, workspaceDir, "tools/list", {}, signal, timeoutMs, pcCtx)
+      const rawTools = Array.isArray((res as { tools?: unknown[] })?.tools)
+        ? ((res as { tools: Array<Record<string, unknown>> }).tools)
+        : []
+      const tools = rawTools
+        .map((t) => ({
+          name: String(t.name || "").trim(),
+          description: String(t.description || "").split(/\r?\n/)[0].slice(0, 180),
+        }))
+        .filter((t) => Boolean(t.name))
+      return {
+        ok: true,
+        latencyMs: Date.now() - t0,
+        tools,
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - t0,
+        tools: [],
+        error: err instanceof Error ? err.message : String(err),
+      }
+    }
+  }
+
   async discoverTools(
     activePlugins: InstalledPlugin[],
     workspaceDir: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    pcCtx?: McpPcBridgeContext,
+    standaloneServers?: StandaloneMcpSource[]
   ): Promise<{
     definitions: CanonicalToolDefinition[]
     lookup: Map<string, McpDiscoveredTool>
@@ -420,53 +552,92 @@ export class PluginMcpRuntime {
     const definitions: CanonicalToolDefinition[] = []
 
     const tasks: Array<Promise<McpDiscoveredTool[]>> = []
-    for (const plugin of activePlugins) {
-      if (!plugin.enabled || !Array.isArray(plugin.mcpServers)) continue
-      for (const srv of plugin.mcpServers) {
-        if (!srv || (!srv.url && !srv.command)) continue
-        const cacheKey = `${plugin.id}:${srv.name}:${srv.url || srv.command}:${JSON.stringify(plugin.settingsValues || {})}`
-        const cached = this.listCache.get(cacheKey)
-        if (cached) {
-          if (Date.now() - cached.at >= PluginMcpRuntime.CACHE_TTL_MS && !this.refreshInflight.has(cacheKey)) {
-            // Stale-while-revalidate: serve instantly and refresh in background!
-            this.refreshInflight.add(cacheKey)
-            rpcCall(
-              srv,
-              plugin.settingsValues || {},
-              workspaceDir,
-              "tools/list",
-              {},
-              undefined,
-              PluginMcpRuntime.DISCOVER_TIMEOUT_MS
-            )
-              .then((res) => {
-                this.listCache.set(cacheKey, {
-                  at: Date.now(),
-                  tools: this.mapDiscoveredTools(plugin, srv, res),
-                })
-              })
-              .catch(() => {})
-              .finally(() => this.refreshInflight.delete(cacheKey))
-          }
-          tasks.push(Promise.resolve(cached.tools))
-          continue
-        }
-        tasks.push(
+
+    const enqueueServer = (
+      sourceId: string,
+      source: { slug: string; name: string; settingsValues?: Record<string, unknown> },
+      srv: PluginMcpServer
+    ) => {
+      if (!srv || (!srv.url && !srv.command)) return
+      if (srv.target === "pc") {
+        const online = Boolean(
+          pcCtx &&
+            pcCtx.pcBridge.isPcOnlineForUser(pcCtx.userId, {
+              userId: pcCtx.actorUserId || pcCtx.userId,
+              isAdmin: Boolean(pcCtx.isAdmin),
+            })
+        )
+        if (!online) return
+      }
+      const discoverTimeout = srv.target === "pc" ? 8_000 : PluginMcpRuntime.DISCOVER_TIMEOUT_MS
+      const cacheKey = `${sourceId}:${srv.target || "server"}:${srv.name}:${srv.url || srv.command}:${JSON.stringify(srv.args || [])}:${JSON.stringify(source.settingsValues || {})}`
+      const cached = this.listCache.get(cacheKey)
+      if (cached) {
+        if (Date.now() - cached.at >= PluginMcpRuntime.CACHE_TTL_MS && !this.refreshInflight.has(cacheKey)) {
+          this.refreshInflight.add(cacheKey)
           rpcCall(
             srv,
-            plugin.settingsValues || {},
+            source.settingsValues || {},
             workspaceDir,
             "tools/list",
             {},
-            signal,
-            PluginMcpRuntime.DISCOVER_TIMEOUT_MS
+            undefined,
+            discoverTimeout,
+            pcCtx
           )
             .then((res) => {
-              const discovered = this.mapDiscoveredTools(plugin, srv, res)
-              this.listCache.set(cacheKey, { at: Date.now(), tools: discovered })
-              return discovered
+              const mapped = this.mapDiscoveredTools(source, srv, res)
+              if (mapped.length > 0) {
+                this.listCache.set(cacheKey, { at: Date.now(), tools: mapped })
+              }
             })
-            .catch(() => [])
+            .catch(() => {})
+            .finally(() => this.refreshInflight.delete(cacheKey))
+        }
+        tasks.push(Promise.resolve(cached.tools))
+        return
+      }
+      tasks.push(
+        rpcCall(
+          srv,
+          source.settingsValues || {},
+          workspaceDir,
+          "tools/list",
+          {},
+          signal,
+          discoverTimeout,
+          pcCtx
+        )
+          .then((res) => {
+            const discovered = this.mapDiscoveredTools(source, srv, res)
+            if (discovered.length > 0) {
+              this.listCache.set(cacheKey, { at: Date.now(), tools: discovered })
+            }
+            return discovered
+          })
+          .catch(() => [])
+      )
+    }
+
+    // 1. Standalone user/shared MCP servers (priority so user-configured MCPs work without any plugin!)
+    if (Array.isArray(standaloneServers)) {
+      for (const item of standaloneServers) {
+        enqueueServer(
+          `standalone:${item.id}`,
+          { slug: item.name, name: item.label || item.name, settingsValues: {} },
+          item.server
+        )
+      }
+    }
+
+    // 2. Plugin-declared MCP servers
+    for (const plugin of activePlugins) {
+      if (!plugin.enabled || !Array.isArray(plugin.mcpServers)) continue
+      for (const srv of plugin.mcpServers) {
+        enqueueServer(
+          plugin.id,
+          { slug: plugin.slug, name: plugin.name, settingsValues: plugin.settingsValues || {} },
+          srv
         )
       }
     }
@@ -486,8 +657,10 @@ export class PluginMcpRuntime {
     tool: McpDiscoveredTool,
     args: Record<string, unknown>,
     workspaceDir: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    pcCtx?: McpPcBridgeContext
   ): Promise<unknown> {
+    const callTimeout = tool.server.target === "pc" ? 90_000 : 30_000
     const res = await rpcCall(
       tool.server,
       tool.settingsValues,
@@ -495,7 +668,8 @@ export class PluginMcpRuntime {
       "tools/call",
       { name: tool.toolName, arguments: args || {} },
       signal,
-      20_000
+      callTimeout,
+      pcCtx
     )
     return res
   }

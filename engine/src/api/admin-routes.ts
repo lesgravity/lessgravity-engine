@@ -7,6 +7,7 @@ import type { EngineEnv } from "../config/env.js"
 import { ENGINE_VERSION } from "../config/version.js"
 import {
   DEFAULT_USER_QUOTAS,
+  normalizeUserQuotas,
   type EngineDatabase,
   type ServerSettings,
   type UserAgentPreferences,
@@ -217,8 +218,9 @@ export function registerAdminAndManagementRoutes(
         displayName: auth.displayName,
         role: auth.role,
         isMasterAdmin: auth.isMasterAdmin,
+        apiKeyExpiresAt: auth.apiKeyExpiresAt ?? null,
         scopes: auth.scopes,
-        quotas: auth.quotas,
+        quotas: normalizeUserQuotas(auth.quotas),
         onlinePcs,
       },
       server: {
@@ -2435,12 +2437,44 @@ export function registerAdminAndManagementRoutes(
     return { logs: rows }
   })
 
+  const parseOptionalExpiresAt = (
+    raw: unknown
+  ): { ok: true; value: string | null } | { ok: false; message: string } => {
+    if (raw === undefined || raw === null || raw === "") {
+      return { ok: true, value: null }
+    }
+    if (typeof raw !== "string") {
+      return { ok: false, message: "expiresAt must be an ISO date string or null" }
+    }
+    const trimmed = raw.trim()
+    if (!trimmed) return { ok: true, value: null }
+    const ms = Date.parse(trimmed)
+    if (!Number.isFinite(ms)) {
+      return { ok: false, message: "Invalid expiresAt date format" }
+    }
+    return { ok: true, value: new Date(ms).toISOString() }
+  }
+
   // --- Admin: Users & Scoped User API Keys ---
   app.get("/api/users", { preHandler: authService.requireAdmin }, async () => {
     const users = await database.query<Record<string, unknown>>("SELECT * FROM users ORDER BY created_at ASC")
     const keys = await database.query<Record<string, unknown>>(
       "SELECT id, user_id, name, key_prefix, scopes_json, revoked, expires_at, last_used_at, created_at FROM api_keys ORDER BY created_at DESC"
     )
+    const startOfMonth = new Date()
+    startOfMonth.setUTCDate(1)
+    startOfMonth.setUTCHours(0, 0, 0, 0)
+    const monthlyRows = await database.query<{ user_id: string; total: number }>(
+      `SELECT user_id, COALESCE(SUM(input_tokens + output_tokens), 0) as total
+       FROM request_logs
+       WHERE timestamp >= ?
+       GROUP BY user_id`,
+      [startOfMonth.toISOString()]
+    )
+    const monthlyUsageByUser = new Map<string, number>()
+    for (const row of monthlyRows) {
+      monthlyUsageByUser.set(String(row.user_id), Number(row.total || 0))
+    }
 
     return {
       users: users.map((u) => {
@@ -2448,13 +2482,20 @@ export function registerAdminAndManagementRoutes(
         const onlinePcs = pcBridge
           .getClientsForUser(uid)
           .filter((c) => c.userId === uid)
+        let parsedQuotas: unknown = {}
+        try {
+          parsedQuotas = JSON.parse(String(u.quotas_json || "{}"))
+        } catch {
+          parsedQuotas = {}
+        }
         return {
           id: u.id,
           username: u.username,
           displayName: u.display_name,
           role: u.role,
-          enabled: Boolean(u.enabled),
-          quotas: JSON.parse(String(u.quotas_json || "{}")),
+          enabled: u.enabled === true || u.enabled === 1 || u.enabled === "1" || u.enabled === "true",
+          quotas: normalizeUserQuotas(parsedQuotas),
+          monthlyTokensUsed: monthlyUsageByUser.get(uid) || 0,
           notes: u.notes,
           createdAt: u.created_at,
           onlinePcs,
@@ -2466,7 +2507,7 @@ export function registerAdminAndManagementRoutes(
               keyPrefix: k.key_prefix,
               scopes: JSON.parse(String(k.scopes_json || '["*"]')),
               revoked: Boolean(k.revoked),
-              expiresAt: k.expires_at,
+              expiresAt: k.expires_at ? String(k.expires_at) : null,
               lastUsedAt: k.last_used_at,
               createdAt: k.created_at,
             })),
@@ -2504,13 +2545,18 @@ export function registerAdminAndManagementRoutes(
       quotas?: Partial<UserQuotas>
       notes?: string
       createInitialKey?: boolean
+      initialKeyExpiresAt?: string | null
     }
     if (!body.username?.trim()) {
       return reply.code(400).send({ error: { message: "username is required" } })
     }
+    const parsedInitialExp = parseOptionalExpiresAt(body.initialKeyExpiresAt)
+    if (!parsedInitialExp.ok) {
+      return reply.code(400).send({ error: { message: parsedInitialExp.message } })
+    }
     const id = generateId("usr")
     const now = new Date().toISOString()
-    const quotas: UserQuotas = { ...DEFAULT_USER_QUOTAS, ...(body.quotas || {}) }
+    const quotas: UserQuotas = normalizeUserQuotas({ ...DEFAULT_USER_QUOTAS, ...(body.quotas || {}) })
 
     try {
       await database.execute(
@@ -2531,16 +2577,16 @@ export function registerAdminAndManagementRoutes(
       return reply.code(409).send({ error: { message: err instanceof Error ? err.message : "Username exists" } })
     }
 
-    let initialApiKey: { id: string; key: string; prefix: string } | null = null
+    let initialApiKey: { id: string; key: string; prefix: string; expiresAt: string | null } | null = null
     if (body.createInitialKey !== false) {
       const gen = generateUserApiKey()
       const keyId = generateId("key")
       await database.execute(
-        `INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, scopes_json, revoked, created_at)
-         VALUES (?, ?, 'Default Key', ?, ?, '["*"]', 0, ?)`,
-        [keyId, id, gen.prefix, gen.hash, now]
+        `INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, scopes_json, revoked, expires_at, created_at)
+         VALUES (?, ?, 'Default Key', ?, ?, '["*"]', 0, ?, ?)`,
+        [keyId, id, gen.prefix, gen.hash, parsedInitialExp.value, now]
       )
-      initialApiKey = { id: keyId, key: gen.plaintext, prefix: gen.prefix }
+      initialApiKey = { id: keyId, key: gen.plaintext, prefix: gen.prefix, expiresAt: parsedInitialExp.value }
     }
 
     await database.addAuditLog({
@@ -2548,7 +2594,12 @@ export function registerAdminAndManagementRoutes(
       action: "user.create",
       targetType: "user",
       targetId: id,
-      details: { username: body.username, role: body.role || "user" },
+      details: {
+        username: body.username,
+        role: body.role || "user",
+        maxMonthlyTokens: quotas.maxMonthlyTokens,
+        initialKeyExpiresAt: parsedInitialExp.value,
+      },
       ipAddress: req.ip,
     })
 
@@ -2569,11 +2620,11 @@ export function registerAdminAndManagementRoutes(
       quotas?: Partial<UserQuotas>
       notes?: string
     }
-    const mergedQuotas = {
+    const mergedQuotas = normalizeUserQuotas({
       ...DEFAULT_USER_QUOTAS,
       ...JSON.parse(String(existing.quotas_json || "{}")),
       ...(body.quotas || {}),
-    }
+    })
     await database.execute(
       `UPDATE users SET display_name = ?, role = ?, enabled = ?, quotas_json = ?, notes = ?, updated_at = ? WHERE id = ?`,
       [
@@ -2601,6 +2652,10 @@ export function registerAdminAndManagementRoutes(
     const user = await database.queryOne<{ id: string }>("SELECT id FROM users WHERE id = ?", [id])
     if (!user) return reply.code(404).send({ error: { message: "User not found" } })
     const body = (req.body || {}) as { name?: string; scopes?: string[]; expiresAt?: string | null }
+    const parsedExp = parseOptionalExpiresAt(body.expiresAt)
+    if (!parsedExp.ok) {
+      return reply.code(400).send({ error: { message: parsedExp.message } })
+    }
     const gen = generateUserApiKey()
     const keyId = generateId("key")
     const now = new Date().toISOString()
@@ -2615,7 +2670,7 @@ export function registerAdminAndManagementRoutes(
         gen.prefix,
         gen.hash,
         JSON.stringify(body.scopes || ["*"]),
-        body.expiresAt ?? null,
+        parsedExp.value,
         now,
       ]
     )
@@ -2625,12 +2680,40 @@ export function registerAdminAndManagementRoutes(
       action: "api_key.create",
       targetType: "api_key",
       targetId: keyId,
-      details: { userId: id, prefix: gen.prefix },
+      details: { userId: id, prefix: gen.prefix, expiresAt: parsedExp.value },
       ipAddress: req.ip,
     })
 
     // Returned ONCE in plaintext on creation!
-    return { id: keyId, key: gen.plaintext, prefix: gen.prefix }
+    return { id: keyId, key: gen.plaintext, prefix: gen.prefix, expiresAt: parsedExp.value }
+  })
+
+  app.patch("/api/api-keys/:keyId", { preHandler: authService.requireAdmin }, async (req, reply) => {
+    const { keyId } = req.params as { keyId: string }
+    const existing = await database.queryOne<Record<string, unknown>>(
+      "SELECT id, name, expires_at FROM api_keys WHERE id = ?",
+      [keyId]
+    )
+    if (!existing) return reply.code(404).send({ error: { message: "API key not found" } })
+    const body = (req.body || {}) as { name?: string; expiresAt?: string | null }
+    let nextExpiresAt: string | null = existing.expires_at ? String(existing.expires_at) : null
+    if (body.expiresAt !== undefined) {
+      const parsedExp = parseOptionalExpiresAt(body.expiresAt)
+      if (!parsedExp.ok) {
+        return reply.code(400).send({ error: { message: parsedExp.message } })
+      }
+      nextExpiresAt = parsedExp.value
+    }
+    const nextName =
+      typeof body.name === "string" && body.name.trim()
+        ? body.name.trim()
+        : String(existing.name || "API Key")
+    await database.execute("UPDATE api_keys SET name = ?, expires_at = ? WHERE id = ?", [
+      nextName,
+      nextExpiresAt,
+      keyId,
+    ])
+    return { ok: true, id: keyId, name: nextName, expiresAt: nextExpiresAt }
   })
 
   app.delete("/api/api-keys/:keyId", { preHandler: authService.requireAdmin }, async (req) => {

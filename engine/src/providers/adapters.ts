@@ -1216,28 +1216,48 @@ export function buildAnthropicBody(
         }
         toolContent = blocks.length > 0 ? blocks : ""
       } else {
-        // Unpack multimodal `media: { mimeType, dataUrl }` returned by workspace media reads (images/PDFs)
+        // Unpack multimodal `media: { mimeType, dataUrl }` returned by workspace/PC media reads (images/PDFs)
         let extractedBlocks: Array<Record<string, unknown>> | null = null
         if (typeof m.content === "string" && m.content.includes('"dataUrl"')) {
           try {
             const parsed = JSON.parse(m.content) as Record<string, unknown>
-            const media = parsed?.media as { mimeType?: string; dataUrl?: string } | undefined
+            const nestedData =
+              parsed?.data && typeof parsed.data === "object" && !Array.isArray(parsed.data)
+                ? { ...(parsed.data as Record<string, unknown>) }
+                : null
+            const media =
+              (parsed?.media as { mimeType?: string; dataUrl?: string } | undefined) ||
+              (nestedData?.media as { mimeType?: string; dataUrl?: string } | undefined)
             if (media && typeof media.dataUrl === "string") {
               const parsedMedia = parseDataUrl(media.dataUrl)
               if (parsedMedia) {
-                const { media: _omitted, ...rest } = parsed
+                const rest: Record<string, unknown> = { ...parsed }
+                delete rest.media
+                if (nestedData && "media" in nestedData) {
+                  delete nestedData.media
+                  rest.data = nestedData
+                }
                 const mime = parsedMedia.mimeType || media.mimeType || "image/png"
-                const mediaBlock: Record<string, unknown> =
-                  mime === "application/pdf"
-                    ? {
-                        type: "document",
-                        source: { type: "base64", media_type: mime, data: parsedMedia.data },
-                      }
-                    : {
-                        type: "image",
-                        source: { type: "base64", media_type: mime, data: parsedMedia.data },
-                      }
-                extractedBlocks = [{ type: "text", text: JSON.stringify(rest) }, mediaBlock]
+                if (mime === "application/pdf") {
+                  extractedBlocks = [
+                    { type: "text", text: JSON.stringify(rest) },
+                    {
+                      type: "document",
+                      source: { type: "base64", media_type: mime, data: parsedMedia.data },
+                    },
+                  ]
+                } else if (mime.startsWith("image/")) {
+                  extractedBlocks = [
+                    { type: "text", text: JSON.stringify(rest) },
+                    {
+                      type: "image",
+                      source: { type: "base64", media_type: mime, data: parsedMedia.data },
+                    },
+                  ]
+                } else {
+                  rest.mediaNotice = `Native ${mime} inspection requires a Gemini model; current Claude model does not accept raw audio/video blocks.`
+                  extractedBlocks = [{ type: "text", text: JSON.stringify(rest) }]
+                }
               }
             }
           } catch {
@@ -1479,7 +1499,7 @@ export function buildAnthropicBody(
   return body
 }
 
-function buildGeminiBody(
+export function buildGeminiBody(
   req: CanonicalChatRequest,
   upstreamModel?: string,
   accountProvider?: AccountRecord["provider"],
@@ -1532,17 +1552,34 @@ function buildGeminiBody(
         const j = JSON.parse(messageText(m.content))
         if (j && typeof j === "object" && !Array.isArray(j)) {
           const obj = { ...(j as Record<string, unknown>) }
-          const media = obj.media as { mimeType?: string; dataUrl?: string } | undefined
+          const nestedData =
+            obj.data && typeof obj.data === "object" && !Array.isArray(obj.data)
+              ? { ...(obj.data as Record<string, unknown>) }
+              : null
+          const media =
+            (obj.media as { mimeType?: string; dataUrl?: string } | undefined) ||
+            (nestedData?.media as { mimeType?: string; dataUrl?: string } | undefined)
           if (media && typeof media.dataUrl === "string") {
             const parsedMedia = parseDataUrl(media.dataUrl)
-            if (parsedMedia && (parsedMedia.mimeType.startsWith("image/") || parsedMedia.mimeType === "application/pdf")) {
+            const mime = parsedMedia?.mimeType || ""
+            const supportsInline =
+              mime.startsWith("image/") ||
+              mime === "application/pdf" ||
+              (!isClaudeModel && (mime.startsWith("audio/") || mime.startsWith("video/")))
+            delete obj.media
+            if (nestedData && "media" in nestedData) {
+              delete nestedData.media
+              obj.data = nestedData
+            }
+            if (parsedMedia && supportsInline) {
               inlineMediaPart = {
                 inlineData: {
                   mimeType: parsedMedia.mimeType,
                   data: parsedMedia.data,
                 },
               }
-              delete obj.media
+            } else if (parsedMedia) {
+              obj.mediaNotice = `Native ${mime} inspection requires a Gemini model; current model (${req.model}) does not accept raw audio/video inlineData.`
             }
           }
           parsedResp = obj
@@ -1631,7 +1668,12 @@ function buildGeminiBody(
           if (p.text) userParts.push({ text: p.text })
         } else {
           const parsed = parseDataUrl(p.url)
-          if (parsed && (parsed.mimeType.startsWith("image/") || parsed.mimeType === "application/pdf")) {
+          const supportsInline =
+            Boolean(parsed) &&
+            (parsed!.mimeType.startsWith("image/") ||
+              parsed!.mimeType === "application/pdf" ||
+              (!isClaudeModel && (parsed!.mimeType.startsWith("audio/") || parsed!.mimeType.startsWith("video/"))))
+          if (parsed && supportsInline) {
             userParts.push({
               inlineData: {
                 mimeType: parsed.mimeType,

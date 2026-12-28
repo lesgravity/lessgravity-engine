@@ -411,7 +411,6 @@ describe("Lessgravity Engine — Full E2E Integration Suite", () => {
         username: "alice",
         displayName: "Alice Dev",
         quotas: {
-          maxRequestsPerMinute: 10,
           canUseSharedAccounts: true,
           canAddOwnAccounts: true,
           canUseSandbox: true,

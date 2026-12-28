@@ -799,6 +799,23 @@ export function buildSanitizedSandboxEnv(
     process.platform === "darwin"
       ? "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
       : "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  const interactiveColorEnv: Record<string, string> = opts?.interactive
+    ? {
+        TERM: "xterm-256color",
+        COLORTERM: "truecolor",
+        CLICOLOR: "1",
+        CLICOLOR_FORCE: "1",
+        FORCE_COLOR: "1",
+        NPM_CONFIG_COLOR: "always",
+        PY_COLORS: "1",
+        CARGO_TERM_COLOR: "always",
+        LS_COLORS:
+          "di=1;36:ln=1;35:so=1;32:pi=33:ex=1;32:bd=34;46:cd=34;43:su=30;41:sg=30;46:tw=30;42:ow=30;43",
+      }
+    : {
+        TERM: "dumb",
+        NO_COLOR: "1",
+      }
   return {
     PATH: basePath,
     HOME: home,
@@ -806,8 +823,7 @@ export function buildSanitizedSandboxEnv(
     TMPDIR: tmpDir,
     LANG: "C.UTF-8",
     LC_ALL: "C.UTF-8",
-    TERM: opts?.interactive ? "xterm-256color" : "dumb",
-    ...(opts?.interactive ? { CLICOLOR: "1", COLORTERM: "truecolor" } : { NO_COLOR: "1" }),
+    ...interactiveColorEnv,
     LESSGRAVITY_SANDBOX: "1",
     SANDBOX_ROOT: home,
   }
@@ -1096,7 +1112,32 @@ function buildBwrapBaseArgs(
     "TERM",
     interactive ? "xterm-256color" : "dumb",
     ...(interactive
-      ? ["--setenv", "CLICOLOR", "1", "--setenv", "COLORTERM", "truecolor"]
+      ? [
+          "--setenv",
+          "COLORTERM",
+          "truecolor",
+          "--setenv",
+          "CLICOLOR",
+          "1",
+          "--setenv",
+          "CLICOLOR_FORCE",
+          "1",
+          "--setenv",
+          "FORCE_COLOR",
+          "1",
+          "--setenv",
+          "NPM_CONFIG_COLOR",
+          "always",
+          "--setenv",
+          "PY_COLORS",
+          "1",
+          "--setenv",
+          "CARGO_TERM_COLOR",
+          "always",
+          "--setenv",
+          "LS_COLORS",
+          "di=1;36:ln=1;35:so=1;32:pi=33:ex=1;32:bd=34;46:cd=34;43:su=30;41:sg=30;46:tw=30;42:ow=30;43",
+        ]
       : ["--setenv", "NO_COLOR", "1"]),
     "--setenv",
     "LESSGRAVITY_SANDBOX",
