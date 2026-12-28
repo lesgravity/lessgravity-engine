@@ -4682,8 +4682,11 @@ export class ProxyManager {
     const maxPhase1Attempts = 10
     let allowCrossCountry = false
     let ipIsolationError: unknown = null
+    let phase1ProxyAttempts = 0
     for (let attempt = 0; attempt < maxPhase1Attempts; attempt++) {
-      if (attempt > 0 && !hasBudget()) break
+      // Always allow at least 3 healthy same-country proxy attempts even if Attempt #0 spent >22s
+      // stalling on a bad VPN node — never dump straight to Phase 3 `direct` after 1 proxy timeout!
+      if (attempt > 0 && !hasBudget() && phase1ProxyAttempts >= 3) break
       let route: ResolvedRoute
       try {
         const usablePreRoute =
@@ -4800,6 +4803,7 @@ export class ProxyManager {
       }
 
       attemptCounter++
+      if (route.proxy) phase1ProxyAttempts++
 
       const attemptOpts: RoutedFetchOptions =
         attempt > 0 && route.proxy && route.proxy.healthStatus !== "healthy"
@@ -4991,10 +4995,13 @@ export class ProxyManager {
 
     // PHASE 3: Parallel bounded software Smart-DNS bypass (direct substituted IPv4 + carrier-SNI in <= 6.5s!)
     // Smart-DNS routes through external shared SNI proxy IPs (never the blocked VPN IP or raw ISP IP).
+    // Respect strictCountry and blockDirectForSameService so accounts pinned to a country/proxy never leak direct!
     if (
       this.database.getSettings().smartDnsBypassEnabled !== false &&
       geoRestrictedTarget &&
       parsedUrl.protocol === "https:" &&
+      !options.strictCountry &&
+      !options.blockDirectForSameService &&
       !options.signal?.aborted
     ) {
       const excludedSmart = new Set<string>(triedSmartDnsIps)
@@ -5485,13 +5492,13 @@ export class ProxyManager {
             }, delayMs)
           }
           if (timeoutMs > 8_000) {
-            scheduleH2LivenessPing(reused && idleBeforeReqMs > 15_000 ? 2_500 : 12_000)
+            scheduleH2LivenessPing(reused && idleBeforeReqMs > 10_000 ? 2_500 : 7_000)
           }
 
-          // Upload-flush deadline: on healthy tunnels 378KB flushes in 200-650ms. If a choked proxy or
-          // Smart-DNS upload pipe cannot even push 20 KB/s (min 15s), abort immediately and fail over!
+          // Upload-flush deadline: on healthy tunnels 1.5MB flushes in 0.5-3s. If a choked proxy or
+          // Smart-DNS upload pipe cannot even sustain 40 KB/s (capped at 35s), abort fast and fail over!
           if (wireBody && wireBody.length > 0 && timeoutMs > 12_000) {
-            const uploadFlushBudgetMs = Math.min(timeoutMs, Math.max(15_000, Math.ceil(wireBody.length / 20)))
+            const uploadFlushBudgetMs = Math.min(timeoutMs, Math.min(35_000, Math.max(12_000, Math.ceil(wireBody.length / 40))))
             uploadFlushTimer = setTimeout(() => {
               if (settled) return
               settled = true
@@ -5603,7 +5610,7 @@ export class ProxyManager {
             // started flowing so xhigh/max thinking models & large atomic Gemini functionCall payloads
             // are NEVER prematurely killed while the HTTP/2 tunnel is actively answering PINGs!
             const initialSilenceMs =
-              timeoutMs >= 150_000 ? timeoutMs : Math.max(60_000, Math.min(timeoutMs, 90_000))
+              timeoutMs >= 150_000 ? timeoutMs : Math.max(45_000, Math.min(timeoutMs, 55_000))
             const activeStreamSilenceMs = Math.max(initialSilenceMs, 240_000)
             const attachPostHeadersWatchdog = (onStall: (err: Error) => void) => {
               let stopped = false

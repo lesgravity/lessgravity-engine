@@ -1071,6 +1071,8 @@ export class AgentSessionRunner {
     patch: Partial<{
       name: string
       rootPath: string
+      pcId: string
+      localFolder: string | null
       description: string
       defaultModel: string
       defaultSystemPrompt: string
@@ -1080,6 +1082,16 @@ export class AgentSessionRunner {
     const existing = await this.getProject(id)
     if (!existing) return null
     const now = new Date().toISOString()
+    const cleanPcId = typeof patch.pcId === "string" ? patch.pcId.trim() : ""
+    const hasLocalFolder = typeof patch.localFolder === "string"
+    const nextLocalFolder = hasLocalFolder ? patch.localFolder!.trim() : undefined
+    const nextRootPath =
+      patch.rootPath !== undefined
+        ? patch.rootPath.trim()
+        : nextLocalFolder !== undefined
+          ? nextLocalFolder
+          : existing.rootPath
+
     await this.database.execute(
       `UPDATE projects SET
         name = ?, root_path = ?, description = ?, default_model = ?,
@@ -1087,7 +1099,7 @@ export class AgentSessionRunner {
        WHERE id = ?`,
       [
         patch.name !== undefined ? patch.name.trim() || existing.name : existing.name,
-        patch.rootPath !== undefined ? patch.rootPath.trim() : existing.rootPath,
+        nextRootPath,
         patch.description !== undefined ? patch.description.trim() : existing.description,
         patch.defaultModel !== undefined ? patch.defaultModel.trim() : existing.defaultModel,
         patch.defaultSystemPrompt !== undefined ? patch.defaultSystemPrompt : existing.defaultSystemPrompt,
@@ -1096,6 +1108,64 @@ export class AgentSessionRunner {
         id,
       ]
     )
+
+    // Propagate updated project folder to sessions in this project on the same PC so Files/Git/Terminals
+    // and running agents immediately see the new folder without waiting for a new message.
+    if ((cleanPcId && nextLocalFolder !== undefined) || nextRootPath !== existing.rootPath) {
+      const attached = await this.database.query<{ id: string; metadata_json: string | null }>(
+        "SELECT id, metadata_json FROM sessions WHERE project_id = ?",
+        [id]
+      )
+      for (const row of attached) {
+        let meta: Record<string, unknown> = {}
+        try {
+          meta = row.metadata_json ? (JSON.parse(row.metadata_json) as Record<string, unknown>) : {}
+        } catch {
+          meta = {}
+        }
+        let changed = false
+        if (cleanPcId && nextLocalFolder !== undefined) {
+          const prevMap =
+            meta.pcLocalDirs && typeof meta.pcLocalDirs === "object" && !Array.isArray(meta.pcLocalDirs)
+              ? { ...(meta.pcLocalDirs as Record<string, string>) }
+              : {}
+          const curForPc = prevMap[cleanPcId]
+          if (curForPc === undefined || curForPc === "" || curForPc === existing.rootPath) {
+            prevMap[cleanPcId] = nextLocalFolder
+            meta.pcLocalDirs = prevMap
+            changed = true
+          }
+          const lastCtx =
+            meta.lastClientContext && typeof meta.lastClientContext === "object"
+              ? ({ ...(meta.lastClientContext as Record<string, unknown>) } as Record<string, unknown>)
+              : null
+          if (lastCtx && lastCtx.pcId === cleanPcId) {
+            const curCtxDir = typeof lastCtx.localWorkingDir === "string" ? lastCtx.localWorkingDir.trim() : ""
+            if (!curCtxDir || curCtxDir === existing.rootPath) {
+              lastCtx.localWorkingDir = nextLocalFolder
+              meta.lastClientContext = lastCtx
+              changed = true
+            }
+          }
+        }
+        if (nextRootPath !== existing.rootPath) {
+          const curWd = typeof meta.workingDir === "string" ? meta.workingDir.trim() : ""
+          if (!curWd || curWd === existing.rootPath) {
+            if (nextRootPath) meta.workingDir = nextRootPath
+            else delete meta.workingDir
+            changed = true
+          }
+        }
+        if (changed) {
+          await this.database.execute("UPDATE sessions SET metadata_json = ?, updated_at = ? WHERE id = ?", [
+            JSON.stringify(meta),
+            now,
+            row.id,
+          ])
+        }
+      }
+      this.pcRootExistsCache.clear()
+    }
     return (await this.getProject(id))!
   }
 
@@ -1420,6 +1490,7 @@ export class AgentSessionRunner {
       permissionMode?: PcPermissionMode
       reasoningEffort?: EffortLevel
       workingDir?: string
+      clientContext?: RequestClientContext
       gitRepoUrl?: string
       gitBranch?: string
     }
@@ -1458,8 +1529,17 @@ export class AgentSessionRunner {
       // non-fatal
     }
     initialMeta.sandboxInstanceId = sandboxInstanceId
+    const normClientCtx = normalizeRequestClientContext(params.clientContext)
+    if (normClientCtx) {
+      initialMeta.lastClientContext = normClientCtx
+      if (normClientCtx.pcId && normClientCtx.localWorkingDir !== undefined) {
+        initialMeta.pcLocalDirs = { [normClientCtx.pcId]: normClientCtx.localWorkingDir.trim() }
+      }
+    }
     if (params.workingDir?.trim()) {
       initialMeta.workingDir = params.workingDir.trim()
+    } else if (normClientCtx?.localWorkingDir?.trim()) {
+      initialMeta.workingDir = normClientCtx.localWorkingDir.trim()
     } else if (project?.rootPath) {
       initialMeta.workingDir = project.rootPath
     }
@@ -1502,7 +1582,7 @@ export class AgentSessionRunner {
     })
 
     // Auto-sync project context in background when a session is opened inside a Project
-    if (resolvedProjectId && (project?.rootPath || initialMeta.workingDir)) {
+    if (resolvedProjectId && (project?.rootPath || initialMeta.workingDir || normClientCtx?.localWorkingDir)) {
       this.maybeAutoSyncProjectSession(id).catch(() => {})
     }
     return session
@@ -1534,6 +1614,7 @@ export class AgentSessionRunner {
       permissionMode: PcPermissionMode
       reasoningEffort: EffortLevel | ""
       workingDir: string
+      clientContext?: RequestClientContext
     }>,
     actorAuth?: AuthContext
   ): Promise<SessionRecord | null> {
@@ -1562,6 +1643,21 @@ export class AgentSessionRunner {
       const cleaned = patch.workingDir.trim()
       if (cleaned) nextMeta.workingDir = cleaned
       else delete nextMeta.workingDir
+    }
+    const normClientCtx = normalizeRequestClientContext(patch.clientContext)
+    if (normClientCtx) {
+      nextMeta.lastClientContext = normClientCtx
+      if (normClientCtx.pcId && normClientCtx.localWorkingDir !== undefined) {
+        const prevMap =
+          nextMeta.pcLocalDirs &&
+          typeof nextMeta.pcLocalDirs === "object" &&
+          !Array.isArray(nextMeta.pcLocalDirs)
+            ? { ...(nextMeta.pcLocalDirs as Record<string, string>) }
+            : {}
+        prevMap[normClientCtx.pcId] = normClientCtx.localWorkingDir.trim()
+        nextMeta.pcLocalDirs = prevMap
+        this.pcRootExistsCache.clear()
+      }
     }
     let nextProjectId = existing.projectId
     if (patch.projectId !== undefined) {
@@ -9722,10 +9818,24 @@ export class AgentSessionRunner {
           }
         }
 
-        // Cap live WebSocket `session.tool_result` preview payload at 24KB AND strip inline base64 media
-        // so reading audio/video/images never floods WebSocket or freezes Electron UI (full payload goes to LLM!).
+        // Cap live WebSocket `session.tool_result` preview payload while preserving lightweight inline
+        // image previews (<= 650 KB) so the UI immediately renders what the model sees!
         const liveResultPreview = (() => {
           const MAX_LIVE_RESULT_CHARS = 24_000
+          const MAX_LIVE_IMAGE_DATAURL_CHARS = 900_000 // ~650 KB raw image
+          const sanitizeMediaObj = (raw: unknown): Record<string, unknown> => {
+            const m = (raw && typeof raw === "object" ? raw : {}) as { mimeType?: string; dataUrl?: string }
+            const mime = String(m.mimeType || "media")
+            if (
+              mime.startsWith("image/") &&
+              typeof m.dataUrl === "string" &&
+              m.dataUrl.startsWith("data:image/") &&
+              m.dataUrl.length <= MAX_LIVE_IMAGE_DATAURL_CHARS
+            ) {
+              return { mimeType: mime, dataUrl: m.dataUrl, inline: true }
+            }
+            return { mimeType: mime, inline: true }
+          }
           if (typeof toolResult === "string") {
             return toolResult.length > MAX_LIVE_RESULT_CHARS
               ? `${toolResult.slice(0, MAX_LIVE_RESULT_CHARS)}\n… [truncated live preview; full output persisted]`
@@ -9733,24 +9843,28 @@ export class AgentSessionRunner {
           }
           try {
             let previewObj: unknown = toolResult
+            let hasKeptInlineImage = false
             if (toolResult && typeof toolResult === "object" && !Array.isArray(toolResult)) {
               const copy = { ...(toolResult as Record<string, unknown>) }
               if (copy.media && typeof copy.media === "object") {
-                const m = copy.media as { mimeType?: string }
-                copy.media = { mimeType: m.mimeType || "media", inline: true }
+                const sm = sanitizeMediaObj(copy.media)
+                if (typeof sm.dataUrl === "string") hasKeptInlineImage = true
+                copy.media = sm
               }
               if (copy.data && typeof copy.data === "object" && !Array.isArray(copy.data)) {
                 const dCopy = { ...(copy.data as Record<string, unknown>) }
                 if (dCopy.media && typeof dCopy.media === "object") {
-                  const m = dCopy.media as { mimeType?: string }
-                  dCopy.media = { mimeType: m.mimeType || "media", inline: true }
+                  const sm = sanitizeMediaObj(dCopy.media)
+                  if (typeof sm.dataUrl === "string") hasKeptInlineImage = true
+                  dCopy.media = sm
                 }
                 copy.data = dCopy
               }
               previewObj = copy
             }
             const serialized = JSON.stringify(previewObj)
-            if (serialized && serialized.length > MAX_LIVE_RESULT_CHARS) {
+            const cap = hasKeptInlineImage ? MAX_LIVE_IMAGE_DATAURL_CHARS + MAX_LIVE_RESULT_CHARS : MAX_LIVE_RESULT_CHARS
+            if (serialized && serialized.length > cap) {
               return `${serialized.slice(0, MAX_LIVE_RESULT_CHARS)}…`
             }
             return previewObj

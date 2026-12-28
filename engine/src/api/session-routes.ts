@@ -177,6 +177,7 @@ export function registerSessionAndBridgeRoutes(
       permissionMode?: "ask_always" | "ask_smart" | "full_access"
       reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
       workingDir?: string
+      clientContext?: import("../agent/runner.js").RequestClientContext
       gitRepoUrl?: string
       gitBranch?: string
     }
@@ -362,6 +363,7 @@ export function registerSessionAndBridgeRoutes(
       permissionMode: "ask_always" | "ask_smart" | "full_access"
       reasoningEffort: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | ""
       workingDir: string
+      clientContext: import("../agent/runner.js").RequestClientContext
     }> = {}
     if (typeof rawBody.title === "string") allowedPatch.title = rawBody.title
     if (rawBody.projectId === null || typeof rawBody.projectId === "string") allowedPatch.projectId = rawBody.projectId
@@ -382,6 +384,9 @@ export function registerSessionAndBridgeRoutes(
       allowedPatch.reasoningEffort = rawBody.reasoningEffort as typeof allowedPatch.reasoningEffort
     }
     if (typeof rawBody.workingDir === "string") allowedPatch.workingDir = rawBody.workingDir
+    if (rawBody.clientContext && typeof rawBody.clientContext === "object") {
+      allowedPatch.clientContext = rawBody.clientContext as import("../agent/runner.js").RequestClientContext
+    }
 
     let updated: SessionRecord | null
     try {

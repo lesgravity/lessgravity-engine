@@ -20,6 +20,7 @@ import {
   fetchGitHubRepoTree,
   isGenericDescription,
   parseGitHubRepoSpec,
+  rankPluginSearchResults,
   resolveRepoIconUrl,
   searchGitHubRepos,
   type GitHubSearchRepoItem,
@@ -2138,56 +2139,90 @@ export class HarnessManager {
     const trimmed = String(query || "").trim()
 
     let queries: string[]
+    let harnessKeywords: string[] = []
+    let isDirectRepoLookup = false
+
     if (!trimmed) {
       queries = [...entry.nativeSearchQueries]
     } else {
       const repoSpec = parseGitHubRepoSpec(trimmed)
       if (repoSpec && (trimmed.includes("/") || trimmed.includes("github.com"))) {
+        isDirectRepoLookup = true
         queries = [
           `repo:${repoSpec.owner}/${repoSpec.repo}`,
           `${repoSpec.owner} ${repoSpec.repo} in:name,description`,
         ]
       } else {
+        const nameFallback = page === 1 ? [`${trimmed} in:name`] : []
         switch (harnessId) {
           case "claude-code":
+            harnessKeywords = ["claude-code", "claude code", "claude-plugin", "claude"]
             queries = [
-              `${trimmed} claude-code plugin in:name,description,topics`,
-              `${trimmed} claude skill in:name,description,topics`,
+              `${trimmed} claude-code OR "claude code" in:name,description,topics`,
+              `${trimmed} claude-code OR "claude code" in:name,description,topics,readme`,
+              `${trimmed} claude plugin OR skill OR mcp in:name,description,topics`,
+              ...nameFallback,
             ]
             break
           case "codex":
+            harnessKeywords = ["codex", "openai-codex", "agent-skills", "codex-skills"]
             queries = [
-              `${trimmed} codex skill in:name,description,topics`,
-              `${trimmed} agent skill codex in:name,description`,
+              `${trimmed} codex in:name,description,topics`,
+              `${trimmed} codex in:name,description,topics,readme`,
+              `${trimmed} skill OR plugin OR agent-skills in:name,description,topics`,
+              ...nameFallback,
             ]
             break
           case "opencode":
+            harnessKeywords = ["opencode", "open-code"]
             queries = [
-              `${trimmed} opencode plugin in:name,description,topics`,
-              `${trimmed} opencode in:name,description`,
+              `${trimmed} opencode in:name,description,topics`,
+              `${trimmed} opencode in:name,description,topics,readme`,
+              `${trimmed} plugin OR skill OR mcp in:name,description,topics`,
+              ...nameFallback,
             ]
             break
           case "gemini-cli":
+            harnessKeywords = ["gemini-cli", "gemini cli", "gemini-extension", "gemini"]
             queries = [
-              `${trimmed} gemini-cli extension in:name,description,topics`,
-              `${trimmed} gemini cli in:name,description`,
+              `${trimmed} gemini-cli OR "gemini cli" in:name,description,topics`,
+              `${trimmed} gemini-cli OR "gemini cli" in:name,description,topics,readme`,
+              `${trimmed} gemini extension OR plugin OR skill in:name,description,topics`,
+              ...nameFallback,
             ]
             break
           default:
+            harnessKeywords = ["lessgravity", "lessgravity-plugin"]
             queries = [
-              `${trimmed} lessgravity plugin in:name,description,topics`,
-              `${trimmed} lessgravity in:name,description`,
+              `${trimmed} lessgravity in:name,description,topics`,
+              `${trimmed} lessgravity in:name,description,topics,readme`,
+              `${trimmed} plugin OR skill OR mcp in:name,description,topics`,
+              ...nameFallback,
             ]
             break
         }
       }
     }
 
-    return searchGitHubRepos({
+    const searchRes = await searchGitHubRepos({
       queries,
       page,
       perPage: 15,
       sort,
     })
+
+    if (!trimmed || isDirectRepoLookup) {
+      return searchRes
+    }
+
+    return {
+      ...searchRes,
+      items: rankPluginSearchResults(searchRes.items, {
+        query: trimmed,
+        harnessKeywords,
+        sort,
+        page,
+      }),
+    }
   }
 }

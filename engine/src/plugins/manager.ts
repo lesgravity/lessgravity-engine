@@ -9,6 +9,7 @@ import {
   fetchGitHubRepoTree,
   isGenericDescription,
   parseGitHubRepoSpec,
+  rankPluginSearchResults,
   resolveRepoIconUrl,
   searchGitHubRepos,
   type GitHubSearchSort,
@@ -1741,8 +1742,9 @@ export class PluginManager {
     } else {
       queries = [
         `${q} topic:lessgravity-plugin`,
-        `${q} lessgravity plugin in:name,description,readme`,
+        `${q} lessgravity in:name,description,topics,readme`,
         `${q} "lessgravity-plugin.json"`,
+        ...(page === 1 ? [`${q} in:name`] : []),
       ]
     }
 
@@ -1755,15 +1757,22 @@ export class PluginManager {
 
     if (q && !directSpec && searchRes.items.length === 0 && page === 1 && !searchRes.rateLimited) {
       searchRes = await searchGitHubRepos({
-        queries: [`${q} lessgravity in:name,description,readme`],
+        queries: [`${q} lessgravity in:name,description,readme`, `${q} skill OR plugin in:name,description,topics`],
         page,
         perPage,
         sort: metaSort,
       })
     }
 
-    const items = [...searchRes.items]
-    if (sort === "forks") {
+    let items = [...searchRes.items]
+    if (q && !directSpec) {
+      items = rankPluginSearchResults(items, {
+        query: q,
+        harnessKeywords: ["lessgravity", "lessgravity-plugin"],
+        sort: metaSort,
+        page,
+      })
+    } else if (sort === "forks") {
       items.sort((a, b) => b.forks - a.forks || b.stars - a.stars)
     } else if (sort === "stars" && page === 1) {
       const hasLgTopic = (topics: string[]) =>

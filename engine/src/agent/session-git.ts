@@ -432,26 +432,36 @@ export class SessionGitManager {
     if (!isOnline) return []
 
     const roots = new Set<string>()
+    const addRoot = (raw?: string | null) => {
+      const clean = String(raw || "").trim()
+      if (
+        clean &&
+        clean !== "/workspace" &&
+        !clean.startsWith("/workspace/") &&
+        !clean.startsWith("/data/workspaces/")
+      ) {
+        roots.add(clean)
+      }
+    }
+    try {
+      const resolved = await this.sessions.getResolvedProjectRoot(session, {
+        actor: { userId: auth.userId, isAdmin: auth.role === "admin" },
+      })
+      addRoot(resolved.rootPath)
+      addRoot(resolved.project?.rootPath)
+    } catch {
+      // fallback below
+    }
     if (session.projectId) {
       try {
         const project = await this.sessions.getProject(session.projectId)
-        const pr = project?.rootPath?.trim()
-        if (pr && pr !== "/workspace" && !pr.startsWith("/workspace/") && !pr.startsWith("/data/workspaces/")) {
-          roots.add(pr)
-        }
+        addRoot(project?.rootPath)
       } catch {
         // ignore project lookup errors
       }
     }
-    const workingDir =
-      typeof session.metadata?.workingDir === "string" ? session.metadata.workingDir.trim() : ""
-    if (
-      workingDir &&
-      workingDir !== "/workspace" &&
-      !workingDir.startsWith("/workspace/") &&
-      !workingDir.startsWith("/data/workspaces/")
-    ) {
-      roots.add(workingDir)
+    if (typeof session.metadata?.workingDir === "string") {
+      addRoot(session.metadata.workingDir)
     }
     if (roots.size === 0) return []
 

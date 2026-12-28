@@ -2537,7 +2537,7 @@ export async function invokeUpstreamChat(params: UpstreamChatCallParams): Promis
         accountId: params.account.id,
         accountLabel: params.account.label,
         proxyId: route.proxy?.id || null,
-        proxyName: route.proxy?.name || "direct",
+        proxyName: route.proxy?.name || (route.smartDnsIp ? `smart-dns:${route.smartDnsIp}` : "direct"),
         content,
         thinking: thinking || undefined,
         toolCalls,
@@ -2682,7 +2682,7 @@ export async function invokeUpstreamChat(params: UpstreamChatCallParams): Promis
       accountId: params.account.id,
       accountLabel: params.account.label,
       proxyId: route.proxy?.id || null,
-      proxyName: route.proxy?.name || "direct",
+      proxyName: route.proxy?.name || (route.smartDnsIp ? `smart-dns:${route.smartDnsIp}` : "direct"),
       content,
       thinking: thinking || undefined,
       thinkingSignature: thinkingSignature || undefined,
@@ -2729,7 +2729,7 @@ export async function* streamUpstreamChat(params: UpstreamChatCallParams): Async
     accountId: params.account.id,
     accountLabel: params.account.label,
     proxyId: route.proxy?.id || null,
-    proxyName: route.proxy?.name || "direct",
+    proxyName: route.proxy?.name || (route.smartDnsIp ? `smart-dns:${route.smartDnsIp}` : "direct"),
   }
 
   const usage: CanonicalUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 }

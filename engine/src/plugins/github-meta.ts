@@ -486,6 +486,101 @@ export function isGenericDescription(text: string): boolean {
   return GENERIC_DESCRIPTION_PATTERNS.some((re) => re.test(s))
 }
 
+const PLUGIN_SIGNAL_KEYWORDS: readonly string[] = [
+  "plugin",
+  "plugins",
+  "skill",
+  "skills",
+  "extension",
+  "extensions",
+  "mcp",
+  "agent-skill",
+  "agent-skills",
+  "claude",
+  "codex",
+  "opencode",
+  "gemini",
+  "lessgravity",
+  "slash-command",
+]
+
+export function rankPluginSearchResults(
+  items: GitHubSearchRepoItem[],
+  opts: {
+    query: string
+    harnessKeywords: string[]
+    sort: GitHubSearchSort
+    page?: number
+  }
+): GitHubSearchRepoItem[] {
+  const queryLower = String(opts.query || "").trim().toLowerCase()
+  if (!queryLower || items.length === 0) return items
+
+  const tokens = queryLower
+    .split(/[\s/_-]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2)
+  const harnessKws = opts.harnessKeywords.map((k) => k.toLowerCase()).filter(Boolean)
+  const userAskedAwesome = queryLower.includes("awesome")
+
+  const scored = items
+    .map((item) => {
+      const nameLower = item.name.toLowerCase()
+      const fullLower = item.fullName.toLowerCase()
+      const descLower = item.description.toLowerCase()
+      const topicsLower = item.topics.map((t) => t.toLowerCase())
+      const metaText = `${nameLower} ${fullLower} ${descLower} ${topicsLower.join(" ")}`
+
+      const exactName = nameLower === queryLower || fullLower === queryLower
+      const nameMatches =
+        exactName ||
+        nameLower.includes(queryLower) ||
+        (tokens.length > 0 && tokens.every((t) => nameLower.includes(t) || fullLower.includes(t)))
+      const metaMatches =
+        nameMatches ||
+        descLower.includes(queryLower) ||
+        topicsLower.some((t) => t.includes(queryLower)) ||
+        (tokens.length > 0 && tokens.every((t) => metaText.includes(t)))
+
+      const hasHarnessSignal = harnessKws.some((kw) => metaText.includes(kw))
+      const hasPluginSignal = PLUGIN_SIGNAL_KEYWORDS.some((kw) => metaText.includes(kw))
+
+      const isAwesomeNoise =
+        !userAskedAwesome &&
+        !nameMatches &&
+        (nameLower.startsWith("awesome-") || nameLower.endsWith("-awesome") || nameLower === "awesome")
+
+      if (isAwesomeNoise) return null
+      if (!metaMatches && !hasHarnessSignal) return null
+
+      let score = Math.log10(Math.max(1, item.stars) + 1) * 18
+      if (exactName) score += 160
+      else if (nameMatches) score += 95
+      else if (metaMatches) score += 35
+
+      if (hasHarnessSignal) score += 135
+      if (hasPluginSignal) score += 65
+      if (exactName && (hasHarnessSignal || hasPluginSignal)) score += 180
+      if (nameMatches && hasHarnessSignal) score += 110
+
+      return { item, score }
+    })
+    .filter((entry): entry is { item: GitHubSearchRepoItem; score: number } => entry !== null)
+
+  if (opts.sort === "forks") {
+    scored.sort((a, b) => b.item.forks - a.item.forks || b.score - a.score)
+  } else if (opts.sort === "updated") {
+    scored.sort(
+      (a, b) =>
+        (Date.parse(b.item.updatedAt) || 0) - (Date.parse(a.item.updatedAt) || 0) || b.score - a.score
+    )
+  } else {
+    scored.sort((a, b) => b.score - a.score || b.item.stars - a.item.stars)
+  }
+
+  return scored.map((s) => s.item)
+}
+
 /**
  * Searches GitHub repositories across one or more query strings, deduplicates,
  * ranks results, includes `iconUrl: owner.avatar_url`, and detects API rate limits.

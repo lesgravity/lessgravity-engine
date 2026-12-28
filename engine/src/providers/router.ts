@@ -2329,7 +2329,9 @@ export class GatewayRouter {
             if (next.done) {
               usage = next.value.usage
               proxyId = next.value.route.proxy?.id || null
-              proxyName = next.value.route.proxy?.name || "direct"
+              proxyName =
+                next.value.route.proxy?.name ||
+                (next.value.route.smartDnsIp ? `smart-dns:${next.value.route.smartDnsIp}` : "direct")
               rateLimit = next.value.rateLimit
               rawFinishReason = next.value.rawFinishReason
               routeRef = next.value.route
