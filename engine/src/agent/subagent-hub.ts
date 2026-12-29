@@ -9,7 +9,8 @@ export interface SubagentTranscriptEntry {
   content: string
   thinking?: string
   toolName?: string
-  toolCalls?: Array<{ id: string; name: string; argumentsPreview: string }>
+  toolCallId?: string
+  toolCalls?: Array<{ id: string; name: string; argumentsPreview: string; arguments?: string }>
   fromId?: string
   fromName?: string
   fromRole?: string
@@ -18,6 +19,7 @@ export interface SubagentTranscriptEntry {
 
 export interface SubagentRunSummary {
   subagentId: string
+  parentToolCallId?: string
   name: string
   role: string
   model: string
@@ -36,6 +38,7 @@ export interface SubagentRunSummary {
 
 export interface SubagentRunRecord {
   subagentId: string
+  parentToolCallId?: string
   sessionId: string
   agentName: string
   role: string
@@ -181,6 +184,7 @@ export class SubagentCollaborationHub {
     params: {
       sessionId: string
       subagentId: string
+      parentToolCallId?: string
       agentName: string
       role: string
       model: string
@@ -194,6 +198,7 @@ export class SubagentCollaborationHub {
     const st = this.getState(params.sessionId, storageDir)
     const record: SubagentRunRecord = {
       subagentId: params.subagentId,
+      ...(params.parentToolCallId ? { parentToolCallId: params.parentToolCallId } : {}),
       sessionId: params.sessionId,
       agentName: params.agentName,
       role: params.role,
@@ -251,9 +256,10 @@ export class SubagentCollaborationHub {
       index: nextIdx,
       timestamp: new Date().toISOString(),
       role: entry.role,
-      content: truncate(entry.content, entry.role === "tool" ? 2400 : 6000),
-      ...(entry.thinking && entry.thinking.trim() ? { thinking: truncate(entry.thinking, 4000) } : {}),
+      content: truncate(entry.content, entry.role === "tool" ? 12000 : 24000),
+      ...(entry.thinking && entry.thinking.trim() ? { thinking: truncate(entry.thinking, 12000) } : {}),
       ...(entry.toolName ? { toolName: entry.toolName } : {}),
+      ...(entry.toolCallId ? { toolCallId: entry.toolCallId } : {}),
       ...(entry.toolCalls && entry.toolCalls.length > 0 ? { toolCalls: entry.toolCalls } : {}),
       ...(entry.fromId ? { fromId: entry.fromId } : {}),
       ...(entry.fromName ? { fromName: entry.fromName } : {}),
@@ -276,6 +282,7 @@ export class SubagentCollaborationHub {
       .reverse()
       .map((r) => ({
         subagentId: r.subagentId,
+        ...(r.parentToolCallId ? { parentToolCallId: r.parentToolCallId } : {}),
         name: r.agentName,
         role: r.role,
         model: r.model,

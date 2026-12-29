@@ -185,6 +185,7 @@ interface SandboxTerminalState {
     commandEntry: InternalCommandRecord
     resolve: (res: { exitCode: number; cwd: string }) => void
   } | null
+  completionWaiters: Set<() => void>
 }
 
 interface PcTerminalRecord {
@@ -543,6 +544,19 @@ export class TerminalManager {
     }
   }
 
+  private notifySandboxCompletion(state: SandboxTerminalState): void {
+    if (state.completionWaiters.size === 0) return
+    const waiters = Array.from(state.completionWaiters)
+    state.completionWaiters.clear()
+    for (const notify of waiters) {
+      try {
+        notify()
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   private countActiveForSession(sessionId: string, projectId?: string | null): number {
     return this.listForSession(sessionId, projectId).filter((t) => t.status !== "closed").length
   }
@@ -860,6 +874,7 @@ export class TerminalManager {
           commands: [],
           nextCommandIndex: 1,
           activeSentinel: null,
+          completionWaiters: new Set(),
         }
         this.sandboxTerminals.set(terminalId, state)
 
@@ -915,6 +930,10 @@ export class TerminalManager {
                 entry.status = state.info.lastExitCode === 0 ? "done" : "error"
               }
               waiter.resolve({ exitCode: state.info.lastExitCode, cwd: nextCwd })
+              if (entry.index > 0) {
+                this.emitUpdate(state.userId, state.info.sessionId, "idle", { ...state.info }, state.info.projectId)
+              }
+              this.notifySandboxCompletion(state)
             } else if (state.activeSentinel.commandEntry.index > 0) {
               const liveRaw = sliceFrom.slice(-MAX_COMMAND_RAW_CHARS)
               state.activeSentinel.commandEntry.rawOutput = liveRaw
@@ -954,6 +973,7 @@ export class TerminalManager {
             state.activeSentinel = null
             w.resolve({ exitCode: state.info.lastExitCode ?? 1, cwd: state.info.cwd })
           }
+          this.notifySandboxCompletion(state)
           this.emitUpdate(params.userId, params.sessionId, "closed", { ...state.info }, params.projectId)
         })
         child.on("error", (err) => {
@@ -973,6 +993,7 @@ export class TerminalManager {
             state.activeSentinel = null
             w.resolve({ exitCode: 1, cwd: state.info.cwd })
           }
+          this.notifySandboxCompletion(state)
         })
 
         // Verify live SSH handshake & detect initial remote working directory
@@ -1171,6 +1192,7 @@ export class TerminalManager {
       commands: [],
       nextCommandIndex: 1,
       activeSentinel: null,
+      completionWaiters: new Set(),
     }
     this.sandboxTerminals.set(terminalId, state)
 
@@ -1223,6 +1245,10 @@ export class TerminalManager {
             entry.status = state.info.lastExitCode === 0 ? "done" : "error"
           }
           waiter.resolve({ exitCode: state.info.lastExitCode, cwd: nextCwd })
+          if (entry.index > 0) {
+            this.emitUpdate(state.userId, state.info.sessionId, "idle", { ...state.info }, state.info.projectId)
+          }
+          this.notifySandboxCompletion(state)
         } else if (state.activeSentinel.commandEntry.index > 0) {
           const liveRaw = sliceFrom.slice(-MAX_COMMAND_RAW_CHARS)
           state.activeSentinel.commandEntry.rawOutput = liveRaw
@@ -1245,6 +1271,7 @@ export class TerminalManager {
         state.activeSentinel = null
         w.resolve({ exitCode: state.info.lastExitCode ?? 1, cwd: state.info.cwd })
       }
+      this.notifySandboxCompletion(state)
       this.emitUpdate(params.userId, params.sessionId, "closed", { ...state.info })
     })
     child.on("error", (err) => {
@@ -1256,6 +1283,7 @@ export class TerminalManager {
         state.activeSentinel = null
         w.resolve({ exitCode: 1, cwd: state.info.cwd })
       }
+      this.notifySandboxCompletion(state)
     })
 
     // Initialize jailed cd/pushd preamble inside the bash terminal silently
@@ -1426,6 +1454,7 @@ export class TerminalManager {
     terminalId: string
     command: string
     source?: TerminalCommandSource
+    background?: boolean
     waitMs?: number
     maxChars?: number
     filterPattern?: string
@@ -1468,7 +1497,9 @@ export class TerminalManager {
       headLines: params.headLines,
       tailLines: params.tailLines,
     }
-    const waitMs = Math.max(300, Math.min(180_000, Number(params.waitMs || 15_000)))
+    const waitMs = params.background
+      ? 350
+      : Math.max(300, Math.min(180_000, Number(params.waitMs || 15_000)))
     const source: TerminalCommandSource = params.source || "agent"
 
     // 1. PC Terminal via PC Bridge
@@ -2092,6 +2123,7 @@ export class TerminalManager {
         w.resolve({ exitCode: 130, cwd: sb.info.cwd })
       }
       sb.info.status = "idle"
+      this.notifySandboxCompletion(sb)
     } else if (typeof params.input === "string" && sb.child.stdin?.writable) {
       const settings = this.database.getSettings()
       if (sb.info.target === "sandbox" && settings.sandboxStrictIsolation !== false && params.input.trim()) {
@@ -2223,6 +2255,260 @@ export class TerminalManager {
     }
   }
 
+  async waitForTerminals(params: {
+    sessionId: string
+    projectId?: string | null
+    userId: string
+    actorUserId?: string
+    isAdmin?: boolean
+    terminalIds: string[]
+    mode?: "any" | "all"
+    timeoutMs?: number
+    maxChars?: number
+    tailLines?: number
+    filterPattern?: string
+    caseInsensitive?: boolean
+    permissionMode?: PcPermissionMode
+    signal?: AbortSignal
+  }): Promise<{
+    ok: boolean
+    mode: "any" | "all"
+    timedOut: boolean
+    aborted?: boolean
+    waitedMs: number
+    completedIds: string[]
+    stillRunningIds: string[]
+    missingIds: string[]
+    results: Array<{
+      terminalId: string
+      name: string
+      target: TerminalTarget
+      status: TerminalStatus
+      command: string
+      commandIndex: number
+      exitCode: number | null
+      durationMs: number | null
+      cwd: string
+      output: string
+      offset: number
+    }>
+  }> {
+    const startedAt = Date.now()
+    const mode: "any" | "all" = params.mode === "all" ? "all" : "any"
+    const timeoutMs = Math.max(1_000, Math.min(600_000, Number(params.timeoutMs || 60_000)))
+    const maxChars =
+      typeof params.maxChars === "number" && Number.isFinite(params.maxChars)
+        ? Math.max(1000, Math.min(32_000, Math.floor(params.maxChars)))
+        : 10_000
+    const compactOpts = {
+      maxChars,
+      tailLines: params.tailLines,
+      filterPattern: params.filterPattern,
+      filterCaseInsensitive: params.caseInsensitive,
+    }
+    const uniqueIds = Array.from(
+      new Set(params.terminalIds.map((item) => String(item || "").trim()).filter(Boolean))
+    )
+    const missingIds: string[] = []
+    const validIds: string[] = []
+    for (const termId of uniqueIds) {
+      const info = this.getInfo(params.sessionId, termId, params.projectId)
+      if (!info) missingIds.push(termId)
+      else validIds.push(termId)
+    }
+
+    const isRunning = (termId: string): boolean => {
+      const sb = this.sandboxTerminals.get(termId)
+      if (sb && this.matchesScope(sb.scopeKey, params.sessionId, params.projectId)) {
+        return sb.info.status === "running" || Boolean(sb.activeSentinel)
+      }
+      const pc = this.pcTerminals.get(termId)
+      if (pc && this.matchesScope(pc.scopeKey, params.sessionId, params.projectId)) {
+        return pc.info.status === "running"
+      }
+      return false
+    }
+
+    const pollPcTerminal = async (termId: string): Promise<void> => {
+      const pc = this.pcTerminals.get(termId)
+      if (!pc || !this.matchesScope(pc.scopeKey, params.sessionId, params.projectId)) return
+      if (pc.info.status !== "running") return
+      try {
+        await this.readTerminal({
+          sessionId: params.sessionId,
+          projectId: params.projectId,
+          userId: params.userId,
+          actorUserId: params.actorUserId,
+          isAdmin: params.isAdmin,
+          terminalId: termId,
+          fromOffset: pc.lastReadCursor,
+          permissionMode: params.permissionMode || "ask_smart",
+          signal: params.signal,
+        })
+      } catch {
+        // transient PC read error while waiting; retry on next poll tick
+      }
+    }
+
+    const checkConditionMet = (): boolean => {
+      if (validIds.length === 0) return true
+      const doneCount = validIds.filter((termId) => !isRunning(termId)).length
+      return mode === "all" ? doneCount === validIds.length : doneCount > 0
+    }
+
+    // Immediate PC poll if any target is currently marked running on PC
+    const pcTargetIds = validIds.filter((termId) => this.pcTerminals.has(termId))
+    if (pcTargetIds.length > 0 && !checkConditionMet()) {
+      await Promise.all(pcTargetIds.map((termId) => pollPcTerminal(termId)))
+    }
+
+    let timedOut = false
+    let aborted = false
+    if (!checkConditionMet()) {
+      await new Promise<void>((resolveWait) => {
+        let settled = false
+        let pcPollTimer: ReturnType<typeof setTimeout> | null = null
+        let pcPollDelay = 600
+        const unsubscribers: Array<() => void> = []
+
+        const finish = (opts?: { timedOut?: boolean; aborted?: boolean }) => {
+          if (settled) return
+          settled = true
+          clearTimeout(deadlineTimer)
+          if (pcPollTimer) clearTimeout(pcPollTimer)
+          params.signal?.removeEventListener("abort", onAbort)
+          for (const unsub of unsubscribers) unsub()
+          if (opts?.timedOut) timedOut = true
+          if (opts?.aborted) aborted = true
+          resolveWait()
+        }
+
+        const onStateChange = () => {
+          if (checkConditionMet()) {
+            finish()
+          }
+        }
+
+        const onAbort = () => finish({ aborted: true })
+        if (params.signal?.aborted) {
+          onAbort()
+          return
+        }
+        params.signal?.addEventListener("abort", onAbort, { once: true })
+
+        const deadlineTimer = setTimeout(() => finish({ timedOut: true }), timeoutMs)
+
+        for (const termId of validIds) {
+          const sb = this.sandboxTerminals.get(termId)
+          if (sb && this.matchesScope(sb.scopeKey, params.sessionId, params.projectId)) {
+            sb.completionWaiters.add(onStateChange)
+            unsubscribers.push(() => sb.completionWaiters.delete(onStateChange))
+          }
+        }
+
+        const schedulePcPoll = () => {
+          if (settled) return
+          const runningPcIds = pcTargetIds.filter((termId) => isRunning(termId))
+          if (runningPcIds.length === 0) {
+            onStateChange()
+            return
+          }
+          pcPollTimer = setTimeout(async () => {
+            if (settled) return
+            await Promise.all(runningPcIds.map((termId) => pollPcTerminal(termId)))
+            if (checkConditionMet()) {
+              finish()
+              return
+            }
+            pcPollDelay = Math.min(1500, pcPollDelay + 150)
+            schedulePcPoll()
+          }, pcPollDelay)
+        }
+        if (pcTargetIds.length > 0) {
+          schedulePcPoll()
+        }
+      })
+    }
+
+    const completedIds: string[] = []
+    const stillRunningIds: string[] = []
+    const results: Array<{
+      terminalId: string
+      name: string
+      target: TerminalTarget
+      status: TerminalStatus
+      command: string
+      commandIndex: number
+      exitCode: number | null
+      durationMs: number | null
+      cwd: string
+      output: string
+      offset: number
+    }> = []
+
+    for (const termId of validIds) {
+      const runningNow = isRunning(termId)
+      if (runningNow) stillRunningIds.push(termId)
+      else completedIds.push(termId)
+
+      const sb = this.sandboxTerminals.get(termId)
+      if (sb && this.matchesScope(sb.scopeKey, params.sessionId, params.projectId)) {
+        const lastCmd = sb.commands.length > 0 ? sb.commands[sb.commands.length - 1] : null
+        const rawOut = lastCmd
+          ? this.redact(params.actorUserId || params.userId, lastCmd.rawOutput || lastCmd.output || "")
+          : ""
+        sb.lastReadCursor = sb.buffer.length
+        results.push({
+          terminalId: termId,
+          name: sb.info.name,
+          target: sb.info.target,
+          status: sb.info.status,
+          command: lastCmd?.command || sb.info.lastCommand || "",
+          commandIndex: lastCmd?.index || sb.info.commandCount,
+          exitCode: lastCmd ? lastCmd.exitCode : sb.info.lastExitCode,
+          durationMs: lastCmd?.durationMs ?? null,
+          cwd: sb.info.cwd,
+          output: compactTerminalOutput(rawOut, compactOpts),
+          offset: sb.lastReadCursor,
+        })
+        continue
+      }
+
+      const pc = this.pcTerminals.get(termId)
+      if (pc && this.matchesScope(pc.scopeKey, params.sessionId, params.projectId)) {
+        const lastCmd = pc.commands.length > 0 ? pc.commands[pc.commands.length - 1] : null
+        const rawOut = lastCmd
+          ? this.redact(params.actorUserId || params.userId, lastCmd.rawOutput || lastCmd.output || "")
+          : ""
+        results.push({
+          terminalId: termId,
+          name: pc.info.name,
+          target: pc.info.target,
+          status: pc.info.status,
+          command: lastCmd?.command || pc.info.lastCommand || "",
+          commandIndex: lastCmd?.index || pc.info.commandCount,
+          exitCode: lastCmd ? lastCmd.exitCode : pc.info.lastExitCode,
+          durationMs: lastCmd?.durationMs ?? null,
+          cwd: pc.info.cwd,
+          output: compactTerminalOutput(rawOut, compactOpts),
+          offset: pc.lastReadCursor,
+        })
+      }
+    }
+
+    return {
+      ok: true,
+      mode,
+      timedOut,
+      ...(aborted ? { aborted: true } : {}),
+      waitedMs: Date.now() - startedAt,
+      completedIds,
+      stillRunningIds,
+      missingIds,
+      results,
+    }
+  }
+
   private killSandboxTerminal(sb: SandboxTerminalState): void {
     const child = sb.child
     sb.child = null
@@ -2239,6 +2525,7 @@ export class TerminalManager {
       sb.activeSentinel = null
       w.resolve({ exitCode: 130, cwd: sb.info.cwd })
     }
+    this.notifySandboxCompletion(sb)
     if (!child) return
     try {
       if (process.platform !== "win32" && typeof child.pid === "number") {

@@ -89,6 +89,7 @@ const READONLY_PC_TOOLS = new Set([
   "pc_glob",
   "pc_terminal_read",
   "pc_terminal_close",
+  "pc_git_detect_credentials",
 ])
 // Only per-session AppData temp mirroring and strictly project-scoped read-only sync scans
 // are auto-approved; PC writes/deletes via followg MUST respect session permissionMode!
@@ -474,7 +475,8 @@ export class PcBridgeHub {
           waiter.resolve({
             ok: false,
             data: null,
-            error: "PC Bridge disconnected while tool was executing.",
+            error:
+              "PC Bridge disconnected while tool was executing. Continue writing/editing/testing code inside `/workspace` via `sandbox_*` and `terminal_exec(target='sandbox')`; tracked `.followg` changes in `/workspace` will auto-sync back to the PC once PC Bridge reconnects.",
           })
         } catch {
           // already settled
@@ -1180,7 +1182,7 @@ export class PcBridgeHub {
         status: "pc_offline",
         error:
           resolvedInitial.error ||
-          "User's PC is currently OFFLINE. Continue working inside the server sandbox without local PC access.",
+          "User's PC is currently OFFLINE. Continue coding, editing, and testing inside the server sandbox (`/workspace` via `sandbox_*` and `terminal_exec(target='sandbox')`); tracked `.followg` changes will auto-sync back to the PC when PC Bridge reconnects.",
       }
     }
     const pinnedClientId = client.clientId

@@ -308,6 +308,7 @@ export async function createEngineServer(envOverride?: Partial<EngineEnv>): Prom
     authService,
     gitAuth,
     database,
+    pcBridge,
     sessions,
     sessionGit,
   })

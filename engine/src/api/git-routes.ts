@@ -1,9 +1,11 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
+import type { PcBridgeHub } from "../agent/pc-bridge.js"
 import type { AgentSessionRunner } from "../agent/runner.js"
 import type { SessionGitManager } from "../agent/session-git.js"
 import type { EngineDatabase } from "../db/database.js"
 import type { AuthService } from "../security/auth.js"
 import type { GitAuthService } from "../security/git-auth.js"
+import { generateId } from "../security/crypto.js"
 
 function isLoopbackIp(ip: string | undefined): boolean {
   const clean = String(ip || "").trim()
@@ -16,11 +18,12 @@ export function registerGitRoutes(
     authService: AuthService
     gitAuth: GitAuthService
     database: EngineDatabase
+    pcBridge?: PcBridgeHub
     sessions?: AgentSessionRunner
     sessionGit?: SessionGitManager
   }
 ): void {
-  const { authService, gitAuth, database, sessions, sessionGit } = deps
+  const { authService, gitAuth, database, pcBridge, sessions, sessionGit } = deps
 
   // Loopback-only internal Git askpass broker (called by /usr/local/bin/lg-git-askpass inside sandbox)
   app.post("/internal/git-auth", async (req, reply) => {
@@ -146,6 +149,42 @@ export function registerGitRoutes(
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       return reply.code(msg.includes("Forbidden") ? 403 : 400).send({ error: msg })
+    }
+  })
+
+  app.post("/api/git/credentials/detect-pc", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const auth = req.auth!
+    if (!pcBridge) {
+      return reply.code(400).send({ error: "PC Bridge is not enabled on this server" })
+    }
+    const body = (req.body || {}) as { pcId?: string; hosts?: string[] }
+    const actor = { userId: auth.userId, isAdmin: auth.role === "admin" }
+    if (!pcBridge.isPcOnlineForUser(auth.userId, actor)) {
+      return reply.code(400).send({ error: "Нет подключённого ПК через PC Bridge" })
+    }
+    try {
+      const rpc = await pcBridge.requestAndExecutePcTool({
+        userId: auth.userId,
+        actorUserId: auth.userId,
+        isAdmin: auth.role === "admin",
+        targetClientId: typeof body.pcId === "string" && body.pcId.trim() ? body.pcId.trim() : undefined,
+        sessionId: "settings_git_import",
+        runId: "settings_git_import",
+        toolCallId: generateId("pcgit"),
+        toolName: "pc_git_detect_credentials",
+        args: {
+          ...(Array.isArray(body.hosts) ? { hosts: body.hosts } : {}),
+        },
+        reason: "Импорт локальных Git-настроек и токенов с ПК в настройки песочницы",
+        permissionMode: "full_access",
+        timeoutMs: 25_000,
+      })
+      if (!rpc.ok) {
+        return reply.code(400).send({ error: rpc.error || "Не удалось прочитать настройки Git с ПК" })
+      }
+      return { ok: true, ...(typeof rpc.data === "object" && rpc.data ? rpc.data : {}) }
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) })
     }
   })
 

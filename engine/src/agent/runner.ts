@@ -191,6 +191,7 @@ export class AgentSessionRunner {
   private readonly activeAbortControllers = new Map<string, AbortController>()
   /** sessionId -> runId of the run that currently owns the session (guards stale runs from clobbering state) */
   private readonly activeRunIds = new Map<string, string>()
+  private readonly workToolsSincePlanUpdate = new Map<string, number>()
   private readonly liveRuns = new LiveRunTracker()
   private readonly syncingSessions = new Set<string>()
   private readonly subagentHub = new SubagentCollaborationHub()
@@ -4237,6 +4238,7 @@ export class AgentSessionRunner {
   private releaseRun(sessionId: string, runId: string): void {
     if (this.activeRunIds.get(sessionId) !== runId) return
     this.activeRunIds.delete(sessionId)
+    this.workToolsSincePlanUpdate.delete(sessionId)
     this.liveRuns.clear(sessionId)
     this.activeAbortControllers.delete(sessionId)
   }
@@ -4836,16 +4838,26 @@ export class AgentSessionRunner {
       matchLength: number
       createdAt: string
     }>
+    sessionMatches: Array<{
+      sessionId: string
+      matchCount: number
+      bestSeq: number | null
+      role: "session" | "user" | "assistant" | "tool"
+      snippet: string
+      matchStart: number
+      matchLength: number
+      createdAt: string
+    }>
     total: number
   }> {
     const rawQuery = String(opts.query || "").trim()
-    if (!rawQuery) return { results: [], total: 0 }
+    if (!rawQuery) return { results: [], sessionMatches: [], total: 0 }
     const tokens = rawQuery
       .split(/\s+/)
       .map((t) => t.trim())
       .filter(Boolean)
       .slice(0, 6)
-    if (tokens.length === 0) return { results: [], total: 0 }
+    if (tokens.length === 0) return { results: [], sessionMatches: [], total: 0 }
 
     const limit = Math.max(1, Math.min(80, Math.floor(Number(opts.limit) || 40)))
     const escapeLike = (s: string) => s.replace(/[%_\\]/g, "\\$&")
@@ -4887,7 +4899,7 @@ export class AgentSessionRunner {
       createdAt: string
     }> = []
 
-    // 1. Search matching session titles first (when role === "all" or unset)
+    // 1. Search matching session titles / models first (when role === "all" or unset)
     if ((!opts.role || opts.role === "all") && !opts.sessionId) {
       const whereParts: string[] = []
       const params: unknown[] = []
@@ -4900,10 +4912,11 @@ export class AgentSessionRunner {
         params.push(opts.projectId)
       }
       for (const tok of tokens) {
-        whereParts.push("LOWER(title) LIKE LOWER(?) ESCAPE '\\'")
-        params.push(`%${escapeLike(tok)}%`)
+        const pattern = `%${escapeLike(tok)}%`
+        whereParts.push("(LOWER(title) LIKE LOWER(?) ESCAPE '\\' OR LOWER(COALESCE(model, '')) LIKE LOWER(?) ESCAPE '\\')")
+        params.push(pattern, pattern)
       }
-      const titleLimit = Math.min(8, limit)
+      const titleLimit = Math.min(12, limit)
       const titleRows = await this.database.query<{
         id: string
         title: string
@@ -4934,7 +4947,7 @@ export class AgentSessionRunner {
       }
     }
 
-    // 2. Search across session_messages (content, tool_name, tool_calls_json)
+    // 2. Search across session_messages (content, thinking, tool_name, tool_calls_json)
     const msgWhere: string[] = ["m.role IN ('user', 'assistant', 'tool')"]
     const msgParams: unknown[] = []
     if (auth.role !== "admin") {
@@ -4956,9 +4969,9 @@ export class AgentSessionRunner {
     for (const tok of tokens) {
       const pattern = `%${escapeLike(tok)}%`
       msgWhere.push(
-        "(LOWER(m.content) LIKE LOWER(?) ESCAPE '\\' OR LOWER(COALESCE(m.tool_name, '')) LIKE LOWER(?) ESCAPE '\\' OR LOWER(COALESCE(m.tool_calls_json, '')) LIKE LOWER(?) ESCAPE '\\')"
+        "(LOWER(m.content) LIKE LOWER(?) ESCAPE '\\' OR LOWER(COALESCE(m.thinking, '')) LIKE LOWER(?) ESCAPE '\\' OR LOWER(COALESCE(m.tool_name, '')) LIKE LOWER(?) ESCAPE '\\' OR LOWER(COALESCE(m.tool_calls_json, '')) LIKE LOWER(?) ESCAPE '\\')"
       )
-      msgParams.push(pattern, pattern, pattern)
+      msgParams.push(pattern, pattern, pattern, pattern)
     }
 
     const remainingLimit = Math.max(0, limit - results.length)
@@ -4970,13 +4983,14 @@ export class AgentSessionRunner {
             seq: number
             role: string
             content: string
+            thinking: string | null
             tool_name: string | null
             tool_calls_json: string | null
             created_at: string
             session_title: string
             project_id: string | null
           }>(
-            `SELECT m.id, m.session_id, m.seq, m.role, m.content, m.tool_name, m.tool_calls_json, m.created_at,
+            `SELECT m.id, m.session_id, m.seq, m.role, m.content, m.thinking, m.tool_name, m.tool_calls_json, m.created_at,
                     s.title AS session_title, s.project_id
              FROM session_messages m
              JOIN sessions s ON s.id = m.session_id
@@ -4987,13 +5001,24 @@ export class AgentSessionRunner {
           )
         : []
 
+    const lowerTok = tokens[0].toLowerCase()
+    const pickBestHaystack = (row: {
+      content: string
+      thinking: string | null
+      tool_name: string | null
+      tool_calls_json: string | null
+    }) => {
+      const primaryText = row.content || ""
+      if (primaryText.toLowerCase().includes(lowerTok)) return primaryText
+      const thinkingText = row.thinking || ""
+      if (thinkingText.toLowerCase().includes(lowerTok)) return thinkingText
+      return [row.tool_name || "", row.tool_calls_json || "", primaryText, thinkingText]
+        .filter(Boolean)
+        .join(" ")
+    }
+
     for (const r of msgRows) {
-      const primaryText = r.content || ""
-      const lowerTok = tokens[0].toLowerCase()
-      const hay = primaryText.toLowerCase().includes(lowerTok)
-        ? primaryText
-        : [r.tool_name || "", r.tool_calls_json || "", primaryText].filter(Boolean).join(" ")
-      const sn = buildSnippet(hay)
+      const sn = buildSnippet(pickBestHaystack(r))
       results.push({
         sessionId: r.session_id,
         sessionTitle: r.session_title,
@@ -5010,7 +5035,111 @@ export class AgentSessionRunner {
       })
     }
 
-    return { results, total: results.length }
+    // 3. Per-session grouped matches across ALL matching sessions so sidebar search finds every chat
+    //    even if one large session has dozens of message hits.
+    const sessionMatchMap = new Map<
+      string,
+      {
+        sessionId: string
+        matchCount: number
+        bestSeq: number | null
+        role: "session" | "user" | "assistant" | "tool"
+        snippet: string
+        matchStart: number
+        matchLength: number
+        createdAt: string
+      }
+    >()
+
+    const groupedRows = await this.database.query<{
+      session_id: string
+      match_count: number
+      latest_seq: number
+      latest_at: string
+    }>(
+      `SELECT m.session_id, COUNT(*) AS match_count, MAX(m.seq) AS latest_seq, MAX(m.created_at) AS latest_at
+       FROM session_messages m
+       JOIN sessions s ON s.id = m.session_id
+       WHERE ${msgWhere.join(" AND ")}
+       GROUP BY m.session_id
+       ORDER BY latest_at DESC
+       LIMIT 150`,
+      msgParams
+    )
+
+    const hitBySession = new Map<string, (typeof results)[number]>()
+    for (const hit of results) {
+      if (hit.role !== "session" && !hitBySession.has(hit.sessionId)) {
+        hitBySession.set(hit.sessionId, hit)
+      }
+    }
+
+    const missingSnippetPairs: Array<{ sessionId: string; seq: number }> = []
+    for (const g of groupedRows) {
+      const existingHit = hitBySession.get(g.session_id)
+      if (existingHit) {
+        sessionMatchMap.set(g.session_id, {
+          sessionId: g.session_id,
+          matchCount: Number(g.match_count || 1),
+          bestSeq: existingHit.seq,
+          role: existingHit.role,
+          snippet: existingHit.snippet,
+          matchStart: existingHit.matchStart,
+          matchLength: existingHit.matchLength,
+          createdAt: existingHit.createdAt,
+        })
+      } else {
+        missingSnippetPairs.push({ sessionId: g.session_id, seq: Number(g.latest_seq) })
+        sessionMatchMap.set(g.session_id, {
+          sessionId: g.session_id,
+          matchCount: Number(g.match_count || 1),
+          bestSeq: Number(g.latest_seq) || null,
+          role: "assistant",
+          snippet: "",
+          matchStart: -1,
+          matchLength: 0,
+          createdAt: g.latest_at || "",
+        })
+      }
+    }
+
+    if (missingSnippetPairs.length > 0) {
+      const pairs = missingSnippetPairs.slice(0, 60)
+      const pairWhere = pairs.map(() => "(session_id = ? AND seq = ?)").join(" OR ")
+      const pairParams = pairs.flatMap((p) => [p.sessionId, p.seq])
+      const snippetRows = await this.database.query<{
+        session_id: string
+        seq: number
+        role: string
+        content: string
+        thinking: string | null
+        tool_name: string | null
+        tool_calls_json: string | null
+        created_at: string
+      }>(
+        `SELECT session_id, seq, role, content, thinking, tool_name, tool_calls_json, created_at
+         FROM session_messages
+         WHERE ${pairWhere}`,
+        pairParams
+      )
+      for (const r of snippetRows) {
+        const cur = sessionMatchMap.get(r.session_id)
+        if (!cur) continue
+        const sn = buildSnippet(pickBestHaystack(r))
+        cur.bestSeq = Number(r.seq)
+        cur.role = r.role === "user" || r.role === "assistant" || r.role === "tool" ? r.role : "assistant"
+        cur.snippet = sn.snippet
+        cur.matchStart = sn.matchStart
+        cur.matchLength = sn.matchLength
+        if (r.created_at) cur.createdAt = r.created_at
+      }
+    }
+
+    return {
+      results,
+      sessionMatches: Array.from(sessionMatchMap.values()),
+      total: results.length,
+    }
   }
 
   /**
@@ -5752,6 +5881,144 @@ export class AgentSessionRunner {
   private formatPlanMarkdown(plan: SessionPlan): string {
     return formatPlanMarkdown(plan)
   }
+
+  private normalizePlanStepStatus(rawStatus: unknown): SessionPlanStepStatus {
+    const clean = String(rawStatus || "pending")
+      .trim()
+      .toLowerCase()
+      .replace(/[\s-]+/g, "_")
+    if (clean === "done" || clean === "completed" || clean === "complete" || clean === "finished") {
+      return "done"
+    }
+    if (clean === "in_progress" || clean === "running" || clean === "active" || clean === "working") {
+      return "in_progress"
+    }
+    if (clean === "failed" || clean === "error" || clean === "blocked") {
+      return "failed"
+    }
+    if (clean === "skipped" || clean === "cancelled" || clean === "canceled") {
+      return "skipped"
+    }
+    return "pending"
+  }
+
+  private async applyPlanUpdate(
+    session: SessionRecord,
+    args: Record<string, unknown>
+  ): Promise<{ ok: boolean; error?: string; plan?: SessionPlan; completed?: number; total?: number }> {
+    const rawSteps = Array.isArray(args.steps)
+      ? args.steps
+      : Array.isArray(args.todos)
+        ? args.todos
+        : Array.isArray(args.plan)
+          ? args.plan
+          : []
+    const steps: SessionPlanStep[] = rawSteps
+      .slice(0, 20)
+      .map((item, idx) => {
+        const obj = item && typeof item === "object" ? (item as Record<string, unknown>) : {}
+        const rawTitle = obj.title ?? obj.content ?? obj.step ?? obj.text ?? obj.activeForm ?? ""
+        const title = String(rawTitle).replace(/\s+/g, " ").trim().slice(0, 140)
+        const status = this.normalizePlanStepStatus(obj.status)
+        const rawDetail = obj.detail ?? obj.description ?? obj.note
+        const detail =
+          typeof rawDetail === "string" && rawDetail.trim()
+            ? rawDetail.replace(/\s+/g, " ").trim().slice(0, 220)
+            : undefined
+        const id =
+          typeof obj.id === "string" && obj.id.trim() ? obj.id.trim().slice(0, 32) : String(idx + 1)
+        return { id, title, status, ...(detail ? { detail } : {}) }
+      })
+      .filter((step) => step.title.length > 0)
+
+    if (steps.length === 0) {
+      return { ok: false, error: "At least one plan step with a non-empty title is required" }
+    }
+
+    const latestSession = (await this.getSession(session.id)) || session
+    const existingPlan = this.extractSessionPlan(latestSession)
+    const rawPlanTitle = args.title ?? args.explanation
+    const planTitle =
+      typeof rawPlanTitle === "string" && rawPlanTitle.trim()
+        ? rawPlanTitle.replace(/\s+/g, " ").trim().slice(0, 90)
+        : existingPlan?.title || "План выполнения"
+
+    const plan: SessionPlan = {
+      title: planTitle,
+      steps,
+      updatedAt: new Date().toISOString(),
+    }
+
+    await this.patchSessionMetadata(session.id, { plan })
+    this.workToolsSincePlanUpdate.set(session.id, 0)
+    try {
+      await this.writeTempFileMirrored(session, "PLAN.md", this.formatPlanMarkdown(plan))
+    } catch {
+      // non-fatal if temp mirror is unavailable
+    }
+    this.bus.publish({
+      type: "session.plan",
+      userId: session.userId,
+      sessionId: session.id,
+      payload: { plan },
+    })
+    return {
+      ok: true,
+      plan,
+      completed: steps.filter((step) => step.status === "done").length,
+      total: steps.length,
+    }
+  }
+
+  private async finalizeActivePlanOnCompletion(
+    session: SessionRecord,
+    runStartedAt: number
+  ): Promise<void> {
+    const existingPlan = this.extractSessionPlan(session)
+    if (!existingPlan || existingPlan.steps.length === 0) return
+
+    const workCallsSinceUpdate = this.workToolsSincePlanUpdate.get(session.id) || 0
+    if (workCallsSinceUpdate < 2) return
+
+    const updatedMs = Date.parse(existingPlan.updatedAt || "")
+    const updatedDuringRun = Number.isFinite(updatedMs) && updatedMs >= runStartedAt - 1_500
+    const hasFailed = existingPlan.steps.some((step) => step.status === "failed")
+    const hasInProgress = existingPlan.steps.some((step) => step.status === "in_progress")
+    const hasPending = existingPlan.steps.some((step) => step.status === "pending")
+
+    if (!hasInProgress && !(updatedDuringRun && hasPending && !hasFailed)) {
+      return
+    }
+
+    const nextSteps: SessionPlanStep[] = existingPlan.steps.map((step) => {
+      if (step.status === "in_progress") {
+        return { ...step, status: "done" }
+      }
+      if (updatedDuringRun && !hasFailed && step.status === "pending") {
+        return { ...step, status: "done" }
+      }
+      return step
+    })
+
+    const finalizedPlan: SessionPlan = {
+      title: existingPlan.title,
+      steps: nextSteps,
+      updatedAt: new Date().toISOString(),
+    }
+
+    await this.patchSessionMetadata(session.id, { plan: finalizedPlan })
+    try {
+      await this.writeTempFileMirrored(session, "PLAN.md", this.formatPlanMarkdown(finalizedPlan))
+    } catch {
+      // non-fatal
+    }
+    this.bus.publish({
+      type: "session.plan",
+      userId: session.userId,
+      sessionId: session.id,
+      payload: { plan: finalizedPlan },
+    })
+  }
   private async isLocalOnlyModel(auth: AuthContext, modelRef: string): Promise<boolean> {
     try {
       const raw = String(modelRef || "").trim()
@@ -6034,7 +6301,7 @@ export class AgentSessionRunner {
       ? [
           "ENGINEERING_DISCIPLINE:",
           "1. Read minimally (`file_outline`/`grep`/line ranges) and edit surgically (`edit_file` or `apply_patch`).",
-          "2. Run commands in 1 call via `terminal_exec(command=...)` (auto-reuses or opens a terminal) and inspect returned output + `exitCode` directly.",
+          "2. Run commands in 1 call via `terminal_exec(command=...)` (auto-reuses or opens a terminal) and inspect returned output + `exitCode` directly. For long builds/tests/servers, pass `background: true` to run in background while continuing other work, then await completion via `terminal_wait`.",
           "3. Never repeat a failed path or dead `terminal_id`; read the error and adjust.",
           "4. Verify code runs cleanly, report observed output, and match the user's language.",
         ].join("\n")
@@ -6043,7 +6310,7 @@ export class AgentSessionRunner {
           "1. Explore minimally: use `file_outline`, `glob`, and `grep(output_mode='files'|'count', offset=...)` before full reads. Read targeted ranges (`start_line`/`end_line`, `ranges`, `pattern`) or batch up to 8 files via `read_files`. `sandbox_read_file` also renders workspace images & PDFs directly.",
           "2. Edit surgically & fast: prefer `edit_file` or `apply_patch` with SHORT minimal `old_text` anchors (2–5 unique lines) or `start_line`/`end_line` — NEVER copy hundreds of unchanged lines into `old_text`/`new_text` or pack 1000+ lines into a single huge tool-call turn (split large multi-file edits across smaller fast turns so progress streams immediately).",
           "3. Execute in 1 turn: call `terminal_exec(command=..., target='sandbox'|'pc'|'ssh')` directly — it automatically reuses an active terminal or opens one (no extra `terminal_open` turn needed), returning stdout/stderr and `exitCode` immediately. For remote SSH servers, choose `ssh_via='server'` (direct from Engine without PC Bridge), `ssh_via='pc'` (via PC Bridge for local ~/.ssh/VPN/LAN), or `ssh_via='auto'`, and pass `ssh_terminal_id` to any file/git tool to edit/read remote files over the same live connection.",
-          "4. Parallelize & isolate: batch independent read/search calls in one turn; use `agent_delegate` / `agent_delegate_parallel` for heavy multi-file exploration or independent subtasks.",
+          "4. Parallelize & isolate: batch independent read/search calls in one turn; use `agent_delegate` / `agent_delegate_parallel` for heavy multi-file exploration or independent subtasks; use `terminal_exec(..., background=true, name=...)` to kick off long builds/tests/servers in dedicated background terminals while continuing other work, and await their finish cleanly via `terminal_wait(terminal_ids=[...], mode='any'|'all')` without busy polling.",
           "5. Anti-thrashing & verification: if an edit or command fails twice identically, stop and diagnose root cause. Verify fixes with real commands/tests, report actual observed results, and match the user's language.",
         ].join("\n")
 
@@ -6051,15 +6318,20 @@ export class AgentSessionRunner {
       ? [
           project ? `ACTIVE_PROJECT: ${project.name}${project.description ? ` — ${project.description}` : ""}` : "",
           `PROJECT_ROOT_PATH (on USER PC): ${rootPath}`,
-          "TWO SEPARATE FILESYSTEMS: `sandbox_*` / `terminal_exec(target='sandbox')` run in isolated Linux `/workspace`; `pc_*` / `terminal_exec(target='pc')` run on the user's PC (`PROJECT_ROOT_PATH`). Never mix `/workspace` into `pc_*` or host paths into `sandbox_*`.",
+          "TWO SEPARATE FILESYSTEMS (NEVER MIX PATHS): `sandbox_*` / `terminal_exec(target='sandbox')` run in isolated Linux `/workspace`; `pc_*` / `terminal_exec(target='pc')` run on the user's PC (`PROJECT_ROOT_PATH`). Never pass `/workspace` to `pc_*` or host paths to `sandbox_*`.",
+          "EXECUTION PRIORITY — SANDBOX FIRST, PC BRIDGE FOR HOST/HEAVY/EXTERNAL TASKS:",
+          "1. PRIORITY 1 — SERVER SANDBOX (`/workspace`, `sandbox_*`, `terminal_exec(target='sandbox')`): Default environment for software engineering — reading/analyzing/searching code, writing & refactoring source files, running unit tests, typechecks, linters, scripts, data processing, docs, and preparing git diffs. For a PC project, sync needed files/folders into `/workspace` via `followg_sync_paths` or `pc_copy_to_sandbox` (or work on attached sandbox git repos). Edits made in `/workspace` on tracked `.followg` files automatically sync to the user's PC while online and safely queue (`dirtyInSandbox`) if PC Bridge disconnects mid-task — so coding continues uninterrupted.",
+          "2. PRIORITY 2 — USER PC BRIDGE (`pc_*`, `terminal_exec(target='pc')`): Use specifically for tasks that belong on the user's machine — launching local apps, dev servers, browsers, or emulators; heavy/native builds & packaging (Xcode/Swift, Electron/DMG, Docker image builds, native Rust/C++ toolchains, GPU/Metal/CUDA workloads); accessing files or data outside the project (`~/Desktop`, `~/Downloads`, `/Applications`, external drives, local DBs, OS configs, `~/.ssh`, VPN/LAN services); and host hardware/OS diagnostics.",
+          "3. PC BRIDGE DISCONNECT CONTINUITY: If PC Bridge goes offline or disconnects mid-task, do NOT stall or give up — immediately continue writing, refactoring, analyzing, and running tests inside `/workspace` via `sandbox_*` / `terminal_exec(target='sandbox')`. All tracked `.followg` edits in `/workspace` are preserved and auto-synced back to the PC when PC Bridge reconnects.",
           projectTreeSummary ? `PROJECT_TREE_OVERVIEW:\n${projectTreeSummary}` : "",
         ]
           .filter(Boolean)
           .join("\n")
       : [
           "ENVIRONMENTS (TWO SEPARATE MACHINES — NEVER MIX PATHS):",
-          "- SANDBOX (default, Linux container `/workspace`): `sandbox_*`, `terminal_exec(target='sandbox')`. No host `/Users` or `/Applications`; create standalone code/scripts here.",
-          "- USER PC (`pc_*`, `terminal_exec(target='pc')`): user's computer (`/Users`, `/Applications`, `~`). No `/workspace`. Use `pc_copy_to_sandbox` to copy files between them.",
+          "- PRIORITY 1 — SANDBOX (default, Linux container `/workspace`): `sandbox_*`, `terminal_exec(target='sandbox')`. Default for code writing, refactoring, static analysis, unit tests, typechecks, linters, scripts, and data processing. No host `/Users` or `/Applications`.",
+          "- PRIORITY 2 — USER PC (`pc_*`, `terminal_exec(target='pc')`): user's computer (`/Users`, `/Applications`, `~`). Use for launching local apps/servers/browsers, heavy native builds (Xcode, Electron, Docker, GPU/Metal/CUDA), host diagnostics, or reading/writing files outside the project. Use `pc_copy_to_sandbox` to bring PC files into `/workspace`.",
+          "- PC BRIDGE DISCONNECT CONTINUITY: If PC Bridge disconnects mid-task, continue coding and testing inside `/workspace` via `sandbox_*`; tracked edits will sync back to PC on reconnect.",
         ].join("\n")
 
     const configuredGitHosts = this.gitAuth
@@ -6112,7 +6384,7 @@ export class AgentSessionRunner {
           ...(attachedReposLine ? [attachedReposLine] : []),
         ].join("\n")
       : [
-          "PLAN & QUESTIONS: For multi-step tasks (3+ steps), use `session_update_plan` to track progress; skip it for trivial 1–2 step tasks. Use `session_ask_user` only for genuine ambiguity.",
+          "PLAN & QUESTIONS: For multi-step tasks (3+ steps), use `session_update_plan` to track progress — update step statuses (`done` / `in_progress` / `failed`) as you complete each step and mark all completed steps `done` before your final answer; skip it for trivial 1–2 step tasks. Use `session_ask_user` only for genuine ambiguity.",
           "LINKS IN RESPONSES (STRICT): Whenever you mention ANY file, folder, app bundle, or URL in your reply (including final summary), ALWAYS write a clickable Markdown link — NEVER bare text or plain `` `path` ``! Use `[name](file:///abs/path)` for PC files/folders/apps (e.g. `[Lessgravity.app](file:///Applications/Lessgravity.app)`), `[name](sandbox:///rel/path)` for `/workspace` sandbox files/folders, and `[label](https://...)` for web links.",
           "STRICT SANDBOX ISOLATION: Server tools access only your session workspace and `temp/`. Host `/data`, `/app`, `/etc`, `/root`, and other sessions are inaccessible.",
           `SESSION_TEMP_DIR: ${tempInfo.path} (Explorer 'temp/'). Personal notes via \`session_temp_*\` live in \`temp/<sessionId>/\`; only \`.followg\`/\`.ignoreg\` are project-shared.`,
@@ -7374,6 +7646,23 @@ export class AgentSessionRunner {
         sessionId,
         payload: { runId, toolCallId: call.id, name: resolvedName, args: mergedArgs },
       })
+      const planToolLower = resolvedName.toLowerCase()
+      if (
+        planToolLower === "todowrite" ||
+        planToolLower === "todo_write" ||
+        planToolLower === "update_plan" ||
+        planToolLower === "session_update_plan" ||
+        planToolLower.endsWith(":todowrite") ||
+        planToolLower.endsWith(":update_plan") ||
+        planToolLower.endsWith("__session_update_plan")
+      ) {
+        this.applyPlanUpdate(session, mergedArgs).catch(() => {})
+      } else {
+        this.workToolsSincePlanUpdate.set(
+          sessionId,
+          (this.workToolsSincePlanUpdate.get(sessionId) || 0) + 1
+        )
+      }
       // If the harness streamed intermediate narration text right before invoking this tool,
       // clear the live final-answer stream so it does NOT stay pinned at the bottom while tools execute!
       if (stepTextBuf.trim()) {
@@ -7579,7 +7868,7 @@ export class AgentSessionRunner {
         `The user's local PC is ONLINE via Lessgravity PC Bridge${pcClient?.platform ? ` (${pcClient.platform})` : ""}${pcClient?.homeDir ? `, home: ${pcClient.homeDir}` : ""}.`,
         ...(pcRootPath ? [`Active PC project root: ${pcRootPath}`] : []),
         `PC permission mode: ${permMode}.`,
-        "To inspect, edit, or execute commands on the user's PC, ALWAYS use the `lessgravity` MCP tools (`pc_list_dir`, `pc_read_file`, `pc_read_files`, `pc_file_outline`, `pc_grep`, `pc_glob`, `pc_write_file`, `pc_edit_file`, `pc_apply_patch`, `pc_delete_file`, `pc_run_command`, `pc_copy_to_sandbox`, `terminal_open` with `target=\"pc\"`) — never search for host PC paths inside `/workspace`.",
+        "Priority policy: prefer `/workspace` (sandbox) as the primary workspace for writing/refactoring code, analysis, scripts, and unit tests (sync needed project files via `followg_sync_paths` / `pc_copy_to_sandbox` so tracked `.followg` edits auto-sync to PC and continue uninterrupted if PC Bridge disconnects). Use `lessgravity` MCP PC tools (`pc_*`, `terminal_open` with `target=\"pc\"`) for host-specific, resource-intensive, or out-of-project tasks (launching apps/servers, heavy native/Docker/Xcode/Electron/GPU builds, reading external PC files/data, or direct edits on untracked host repos) — never search for host PC paths inside `/workspace`.",
       ]
       effectiveSystemPrompt = effectiveSystemPrompt
         ? `${effectiveSystemPrompt}\n\n${pcHintLines.join("\n")}`
@@ -7996,6 +8285,8 @@ export class AgentSessionRunner {
         })
       } else if (finishedNaturally) {
         await this.patchSessionMetadata(sessionId, { interrupted: null })
+        const latestBeforePlanFinalize = (await this.getSession(sessionId)) || session
+        await this.finalizeActivePlanOnCompletion(latestBeforePlanFinalize, runStartedAt).catch(() => {})
         const pendingQueue = await this.getQueuedMessages(sessionId)
         // ONLY auto-drain plain (non-triggered) & non-paused (not being edited) queued messages.
         const plainIdx = pendingQueue.findIndex((q) => !q.trigger && !q.paused)
@@ -9436,65 +9727,14 @@ export class AgentSessionRunner {
 
     // 0a2. Live Execution Plan Tracker (stored in session.metadata.plan + mirrored to temp/PLAN.md + WS event)
     if (name === "session_update_plan") {
-      const rawSteps = Array.isArray(args.steps) ? args.steps : []
-      const validStatuses = new Set<SessionPlanStepStatus>([
-        "pending",
-        "in_progress",
-        "done",
-        "failed",
-        "skipped",
-      ])
-      const steps: SessionPlanStep[] = rawSteps
-        .slice(0, 20)
-        .map((item, idx) => {
-          const obj = item && typeof item === "object" ? (item as Record<string, unknown>) : {}
-          const title = String(obj.title || "").replace(/\s+/g, " ").trim().slice(0, 140)
-          const stRaw = String(obj.status || "pending") as SessionPlanStepStatus
-          const status: SessionPlanStepStatus = validStatuses.has(stRaw) ? stRaw : "pending"
-          const detail =
-            typeof obj.detail === "string" && obj.detail.trim()
-              ? obj.detail.replace(/\s+/g, " ").trim().slice(0, 220)
-              : undefined
-          const id =
-            typeof obj.id === "string" && obj.id.trim() ? obj.id.trim().slice(0, 32) : String(idx + 1)
-          return { id, title, status, ...(detail ? { detail } : {}) }
-        })
-        .filter((s) => s.title.length > 0)
+      return await this.applyPlanUpdate(session, args)
+    }
 
-      if (steps.length === 0) {
-        return { ok: false, error: "At least one plan step with a non-empty title is required" }
-      }
-
-      const existingPlan = this.extractSessionPlan(session)
-      const planTitle =
-        typeof args.title === "string" && args.title.trim()
-          ? args.title.replace(/\s+/g, " ").trim().slice(0, 90)
-          : existingPlan?.title || "План выполнения"
-
-      const plan: SessionPlan = {
-        title: planTitle,
-        steps,
-        updatedAt: new Date().toISOString(),
-      }
-
-      await this.patchSessionMetadata(session.id, { plan })
-      try {
-        await this.writeTempFileMirrored(session, "PLAN.md", this.formatPlanMarkdown(plan))
-      } catch {
-        // non-fatal if temp mirror is unavailable
-      }
-      this.bus.publish({
-        type: "session.plan",
-        userId: session.userId,
-        sessionId: session.id,
-        payload: { plan },
-      })
-      return {
-        ok: true,
-        plan,
-        completed: steps.filter((s) => s.status === "done").length,
-        total: steps.length,
-      }
+    if (!runCtx?.isSubagent) {
+      this.workToolsSincePlanUpdate.set(
+        session.id,
+        (this.workToolsSincePlanUpdate.get(session.id) || 0) + 1
+      )
     }
 
     // 0a3. Interactive Agent Questionnaire (pauses execution cleanly until the user picks choices)
@@ -9890,6 +10130,7 @@ export class AgentSessionRunner {
           ? (rawPreset as SubagentToolPreset)
           : undefined
       return await this.runDelegatedSubagent(auth, session, runId, {
+        parentToolCallId: toolCallId,
         task: String(args.task || ""),
         agentName: typeof args.agent_name === "string" ? args.agent_name : undefined,
         role: typeof args.role === "string" ? args.role : undefined,
@@ -9951,6 +10192,7 @@ export class AgentSessionRunner {
         prepared.map((p) =>
           this.runDelegatedSubagent(auth, session, runId, {
             subagentId: p.subagentId,
+            parentToolCallId: toolCallId,
             task: String(p.item.task || ""),
             agentName: typeof p.item.agent_name === "string" ? p.item.agent_name : undefined,
             role: p.role,
@@ -10179,14 +10421,18 @@ export class AgentSessionRunner {
         case "terminal_exec": {
           let terminalId = String(args.terminal_id || "").trim()
           const command = String(args.command || "")
+          const runInBackground = Boolean(args.background)
+          const requestedName = typeof args.name === "string" && args.name.trim() ? args.name.trim().slice(0, 40) : ""
           const explicitPcId = typeof args.pc_id === "string" && args.pc_id.trim() ? args.pc_id.trim() : undefined
           const lastCtx = this.getLastClientContext(session)
           if (!command.trim()) {
             return { ok: false, error: "command is required" }
           }
-          // 1-turn execution: if terminal_id is omitted, reuse an idle terminal of the requested target
-          // (matching ssh_host for SSH terminals!) or auto-open a persistent terminal on the fly.
           let info = terminalId ? this.terminals.getInfo(session.id, terminalId, session.projectId) : null
+          if (runInBackground && info && info.status === "running") {
+            terminalId = ""
+            info = null
+          }
           if (!terminalId) {
             const sshCfg = extractSshArgs()
             const desiredTarget: "sandbox" | "pc" | "ssh" =
@@ -10207,17 +10453,18 @@ export class AgentSessionRunner {
             const pcBridgePermitted =
               auth.quotas.canUsePcBridge && this.database.getSettings().allowPcBridge !== false
             const serverSshPermitted = auth.quotas.canUseSandbox || auth.role === "admin"
-            const reusable = !args.cwd
-              ? this.terminals.findReusableTerminal(
-                  session.id,
-                  desiredTarget,
-                  desiredTarget === "pc" ? explicitPcId || lastCtx?.pcId : undefined,
-                  session.projectId,
-                  desiredSshTarget,
-                  desiredSshVia
-                )
-              : null
-            if (reusable) {
+            const reusable =
+              !args.cwd && !(runInBackground && requestedName)
+                ? this.terminals.findReusableTerminal(
+                    session.id,
+                    desiredTarget,
+                    desiredTarget === "pc" ? explicitPcId || lastCtx?.pcId : undefined,
+                    session.projectId,
+                    desiredSshTarget,
+                    desiredSshVia
+                  )
+                : null
+            if (reusable && reusable.status === "idle") {
               terminalId = reusable.id
               info = reusable
             } else {
@@ -10283,11 +10530,20 @@ export class AgentSessionRunner {
                 targetClientId: explicitPcId,
                 preferredClientId: lastCtx?.pcId,
                 name:
-                  desiredTarget === "ssh"
-                    ? undefined
-                    : desiredTarget === "pc"
-                      ? "pc-main"
-                      : "main",
+                  requestedName ||
+                  (runInBackground
+                    ? `bg-${command
+                        .trim()
+                        .split(/\s+/)
+                        .slice(0, 2)
+                        .join("-")
+                        .replace(/[^a-zA-Z0-9_-]+/g, "")
+                        .slice(0, 20) || "task"}`
+                    : desiredTarget === "ssh"
+                      ? undefined
+                      : desiredTarget === "pc"
+                        ? "pc-main"
+                        : "main"),
                 cwd: autoCwd || undefined,
                 runId,
                 toolCallId,
@@ -10327,6 +10583,7 @@ export class AgentSessionRunner {
               terminalId,
               command,
               source: "agent",
+              background: runInBackground,
               waitMs: typeof args.wait_ms === "number" ? args.wait_ms : undefined,
               maxChars: typeof args.max_chars === "number" ? args.max_chars : undefined,
               filterPattern: typeof args.filter_pattern === "string" ? args.filter_pattern : undefined,
@@ -10360,12 +10617,67 @@ export class AgentSessionRunner {
                 hint: "'/workspace' exists ONLY inside the isolated Linux server sandbox (use sandbox_* tools or terminal_exec(target='sandbox')), NOT on the user's PC.",
               }
             }
-            return execRes
+            return runInBackground
+              ? {
+                  ...execRes,
+                  background: true,
+                  terminalName: info.name,
+                  ...(execRes.status === "running"
+                    ? {
+                        hint: `Background task is running in terminal '${info.name}' (${terminalId}). Continue other work and call terminal_wait(terminal_id="${terminalId}") or terminal_read(terminal_id="${terminalId}") when ready.`,
+                      }
+                    : {}),
+                }
+              : execRes
           } finally {
             if (infoUsesPc && this.isRunActive(session.id, runId) && !signal?.aborted) {
               await this.setSessionStatus(session.id, session.userId, "running", runId)
             }
           }
+        }
+        case "terminal_wait": {
+          const idList: string[] = []
+          if (typeof args.terminal_id === "string" && args.terminal_id.trim()) {
+            idList.push(args.terminal_id.trim())
+          }
+          if (Array.isArray(args.terminal_ids)) {
+            for (const rawItem of args.terminal_ids) {
+              const cleaned = String(rawItem || "").trim()
+              if (cleaned) idList.push(cleaned)
+            }
+          }
+          if (idList.length === 0) {
+            const runningTerminals = this.terminals
+              .listForSession(session.id, session.projectId)
+              .filter((term) => term.status === "running")
+            for (const term of runningTerminals) {
+              idList.push(term.id)
+            }
+          }
+          if (idList.length === 0) {
+            return {
+              ok: false,
+              error: "No terminal_id/terminal_ids specified and no currently running background terminals found.",
+              activeTerminals: listActiveTerminalsSummary(),
+            }
+          }
+          const waitMode: "any" | "all" = args.mode === "all" ? "all" : "any"
+          return await this.terminals.waitForTerminals({
+            sessionId: session.id,
+            projectId: session.projectId,
+            userId: session.userId,
+            actorUserId: auth.userId,
+            isAdmin: auth.role === "admin",
+            terminalIds: idList,
+            mode: waitMode,
+            timeoutMs: typeof args.timeout_ms === "number" ? args.timeout_ms : undefined,
+            maxChars: typeof args.max_chars === "number" ? args.max_chars : undefined,
+            tailLines: typeof args.tail_lines === "number" ? args.tail_lines : undefined,
+            filterPattern: typeof args.filter_pattern === "string" ? args.filter_pattern : undefined,
+            caseInsensitive: typeof args.case_insensitive === "boolean" ? args.case_insensitive : undefined,
+            permissionMode: permMode,
+            signal,
+          })
         }
         case "terminal_read": {
           const terminalId = String(args.terminal_id || "").trim()
@@ -11506,6 +11818,7 @@ export class AgentSessionRunner {
     parentRunId: string,
     opts: {
       subagentId?: string
+      parentToolCallId?: string
       task: string
       agentName?: string
       role?: string
@@ -11685,6 +11998,7 @@ export class AgentSessionRunner {
       {
         sessionId: session.id,
         subagentId,
+        parentToolCallId: opts.parentToolCallId,
         agentName: agentLabel,
         role: roleLabel,
         model: subModel,
@@ -11756,6 +12070,7 @@ export class AgentSessionRunner {
       payload: {
         runId: parentRunId,
         subagentId,
+        ...(opts.parentToolCallId ? { parentToolCallId: opts.parentToolCallId } : {}),
         agent: agentLabel,
         role: roleLabel,
         model: subModel,
@@ -12001,6 +12316,7 @@ export class AgentSessionRunner {
             id: tc.id,
             name: tc.name,
             argumentsPreview: String(tc.arguments || "").slice(0, 300),
+            arguments: String(tc.arguments || "").slice(0, 16000),
           })),
         })
         if (calls.length === 0) {
@@ -12094,6 +12410,7 @@ export class AgentSessionRunner {
             emitTranscriptEntry({
               role: "tool",
               toolName: tc.name,
+              toolCallId: tc.id,
               content: trimmedOut,
             })
           }

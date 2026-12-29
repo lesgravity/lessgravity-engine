@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto"
+import { randomBytes, randomUUID } from "node:crypto"
 import { isIP } from "node:net"
 import type { FastifyInstance } from "fastify"
 import type { PcBridgeHub } from "../agent/pc-bridge.js"
@@ -32,6 +32,10 @@ import type { GatewayRouter } from "../providers/router.js"
 import type { AccountTier, ProviderId } from "../providers/types.js"
 import type { AuthContext, AuthService } from "../security/auth.js"
 import { generateId, generateUserApiKey } from "../security/crypto.js"
+
+function generateDefaultApiKeyName(): string {
+  return randomUUID().slice(0, 8)
+}
 
 function escapeHtml(input: string): string {
   return String(input)
@@ -539,6 +543,7 @@ export function registerAdminAndManagementRoutes(
       errors: number
       avg_latency: number
       max_latency: number
+      first_at?: string | null
       last_at: string | null
     }
     const AGG_SQL = `SELECT account_id,
@@ -556,10 +561,28 @@ export function registerAdminAndManagementRoutes(
       WHERE account_id IS NOT NULL AND timestamp >= ?${userFilter}
       GROUP BY account_id`
 
+    const AGG_ALL_SQL = `SELECT account_id,
+        COUNT(*) as requests,
+        COALESCE(SUM(input_tokens), 0) as input_tokens,
+        COALESCE(SUM(output_tokens), 0) as output_tokens,
+        COALESCE(SUM(cached_tokens), 0) as cached_tokens,
+        COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+        COALESCE(SUM(cost_native), 0) as cost_native,
+        COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0) as errors,
+        COALESCE(AVG(latency_ms), 0) as avg_latency,
+        COALESCE(MAX(latency_ms), 0) as max_latency,
+        MIN(timestamp) as first_at,
+        MAX(timestamp) as last_at
+      FROM request_logs
+      WHERE account_id IS NOT NULL${userFilter}
+      GROUP BY account_id`
+
     const agg24 = await database.query<AggRow>(AGG_SQL, withUser(since24h))
     const agg7d = await database.query<AggRow>(AGG_SQL, withUser(since7d))
-    const by24h = new Map(agg24.map((r) => [r.account_id, r]))
-    const by7d = new Map(agg7d.map((r) => [r.account_id, r]))
+    const aggAll = await database.query<AggRow>(AGG_ALL_SQL, withUser())
+    const by24h = new Map(agg24.map((row) => [row.account_id, row]))
+    const by7d = new Map(agg7d.map((row) => [row.account_id, row]))
+    const byAll = new Map(aggAll.map((row) => [row.account_id, row]))
 
     const seriesRows = await database.query<{
       account_id: string
@@ -716,6 +739,200 @@ export function registerAdminAndManagementRoutes(
       })
     }
 
+    const rawAllTimeSummary = await database.query<{
+      requests: number
+      input_tokens: number
+      output_tokens: number
+      cached_tokens: number
+      cost_usd: number
+      errors: number
+      avg_latency: number
+      first_at: string | null
+    }>(
+      `SELECT COUNT(*) as requests,
+          COALESCE(SUM(input_tokens), 0) as input_tokens,
+          COALESCE(SUM(output_tokens), 0) as output_tokens,
+          COALESCE(SUM(cached_tokens), 0) as cached_tokens,
+          COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+          COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0) as errors,
+          COALESCE(AVG(latency_ms), 0) as avg_latency,
+          MIN(timestamp) as first_at
+       FROM request_logs
+       WHERE 1=1${userFilter}`,
+      withUser()
+    )
+    const allTimeSummaryRow = rawAllTimeSummary[0]
+
+    const rawAllTimeDaily = await database.query<{
+      day_key: string
+      requests: number
+      input_tokens: number
+      output_tokens: number
+      cached_tokens: number
+      cost_usd: number
+      errors: number
+      avg_latency: number
+    }>(
+      `SELECT substr(timestamp, 1, 10) as day_key,
+          COUNT(*) as requests,
+          COALESCE(SUM(input_tokens), 0) as input_tokens,
+          COALESCE(SUM(output_tokens), 0) as output_tokens,
+          COALESCE(SUM(cached_tokens), 0) as cached_tokens,
+          COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+          COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0) as errors,
+          COALESCE(AVG(latency_ms), 0) as avg_latency
+       FROM request_logs
+       WHERE 1=1${userFilter}
+       GROUP BY day_key
+       ORDER BY day_key ASC`,
+      withUser()
+    )
+    const allTimeSeries: Array<{
+      day: string
+      label: string
+      requests: number
+      inputTokens: number
+      outputTokens: number
+      cachedTokens: number
+      tokens: number
+      costUsd: number
+      errors: number
+      avgLatencyMs: number
+    }> = []
+    if (rawAllTimeDaily.length > 0) {
+      const allDailyMap = new Map(rawAllTimeDaily.map((row) => [row.day_key, row]))
+      const firstDayKey = rawAllTimeDaily[0].day_key
+      const todayKey = new Date(now).toISOString().slice(0, 10)
+      const firstDayMs = Date.parse(`${firstDayKey}T00:00:00.000Z`)
+      const todayMs = Date.parse(`${todayKey}T00:00:00.000Z`)
+      const totalSpanDays =
+        Number.isFinite(firstDayMs) && Number.isFinite(todayMs) && todayMs >= firstDayMs
+          ? Math.floor((todayMs - firstDayMs) / 86400_000) + 1
+          : rawAllTimeDaily.length
+
+      if (totalSpanDays <= 31 && Number.isFinite(firstDayMs)) {
+        for (let offset = 0; offset < totalSpanDays; offset++) {
+          const dayDate = new Date(firstDayMs + offset * 86400_000)
+          const dayKey = dayDate.toISOString().slice(0, 10)
+          const row = allDailyMap.get(dayKey)
+          const inTok = Number(row?.input_tokens) || 0
+          const outTok = Number(row?.output_tokens) || 0
+          allTimeSeries.push({
+            day: dayKey,
+            label: `${dayKey.slice(8, 10)}.${dayKey.slice(5, 7)}`,
+            requests: Number(row?.requests) || 0,
+            inputTokens: inTok,
+            outputTokens: outTok,
+            cachedTokens: Number(row?.cached_tokens) || 0,
+            tokens: inTok + outTok,
+            costUsd: Number(row?.cost_usd) || 0,
+            errors: Number(row?.errors) || 0,
+            avgLatencyMs: Math.round(Number(row?.avg_latency) || 0),
+          })
+        }
+      } else if (totalSpanDays <= 180 && Number.isFinite(firstDayMs)) {
+        const bucketDays = Math.max(2, Math.ceil(totalSpanDays / 26))
+        for (let startOffset = 0; startOffset < totalSpanDays; startOffset += bucketDays) {
+          const endOffset = Math.min(totalSpanDays - 1, startOffset + bucketDays - 1)
+          const startDate = new Date(firstDayMs + startOffset * 86400_000)
+          const startKey = startDate.toISOString().slice(0, 10)
+          let requests = 0
+          let inputTokens = 0
+          let outputTokens = 0
+          let cachedTokens = 0
+          let costUsd = 0
+          let errors = 0
+          let latWeighted = 0
+          let latReqs = 0
+          for (let offset = startOffset; offset <= endOffset; offset++) {
+            const key = new Date(firstDayMs + offset * 86400_000).toISOString().slice(0, 10)
+            const row = allDailyMap.get(key)
+            if (!row) continue
+            const rowReqs = Number(row.requests) || 0
+            requests += rowReqs
+            inputTokens += Number(row.input_tokens) || 0
+            outputTokens += Number(row.output_tokens) || 0
+            cachedTokens += Number(row.cached_tokens) || 0
+            costUsd += Number(row.cost_usd) || 0
+            errors += Number(row.errors) || 0
+            const rowLat = Number(row.avg_latency) || 0
+            if (rowReqs > 0 && rowLat > 0) {
+              latWeighted += rowLat * rowReqs
+              latReqs += rowReqs
+            }
+          }
+          allTimeSeries.push({
+            day: startKey,
+            label: `${startKey.slice(8, 10)}.${startKey.slice(5, 7)}`,
+            requests,
+            inputTokens,
+            outputTokens,
+            cachedTokens,
+            tokens: inputTokens + outputTokens,
+            costUsd,
+            errors,
+            avgLatencyMs: latReqs > 0 ? Math.round(latWeighted / latReqs) : 0,
+          })
+        }
+      } else {
+        const monthMap = new Map<
+          string,
+          {
+            requests: number
+            inputTokens: number
+            outputTokens: number
+            cachedTokens: number
+            costUsd: number
+            errors: number
+            latWeighted: number
+            latReqs: number
+          }
+        >()
+        for (const row of rawAllTimeDaily) {
+          const monthKey = row.day_key.slice(0, 7)
+          const bucket = monthMap.get(monthKey) || {
+            requests: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            cachedTokens: 0,
+            costUsd: 0,
+            errors: 0,
+            latWeighted: 0,
+            latReqs: 0,
+          }
+          const rowReqs = Number(row.requests) || 0
+          bucket.requests += rowReqs
+          bucket.inputTokens += Number(row.input_tokens) || 0
+          bucket.outputTokens += Number(row.output_tokens) || 0
+          bucket.cachedTokens += Number(row.cached_tokens) || 0
+          bucket.costUsd += Number(row.cost_usd) || 0
+          bucket.errors += Number(row.errors) || 0
+          const rowLat = Number(row.avg_latency) || 0
+          if (rowReqs > 0 && rowLat > 0) {
+            bucket.latWeighted += rowLat * rowReqs
+            bucket.latReqs += rowReqs
+          }
+          monthMap.set(monthKey, bucket)
+        }
+        for (const [monthKey, bucket] of Array.from(monthMap.entries()).sort(([left], [right]) =>
+          left.localeCompare(right)
+        )) {
+          allTimeSeries.push({
+            day: monthKey,
+            label: `${monthKey.slice(5, 7)}.${monthKey.slice(2, 4)}`,
+            requests: bucket.requests,
+            inputTokens: bucket.inputTokens,
+            outputTokens: bucket.outputTokens,
+            cachedTokens: bucket.cachedTokens,
+            tokens: bucket.inputTokens + bucket.outputTokens,
+            costUsd: bucket.costUsd,
+            errors: bucket.errors,
+            avgLatencyMs: bucket.latReqs > 0 ? Math.round(bucket.latWeighted / bucket.latReqs) : 0,
+          })
+        }
+      }
+    }
+
     // Top models breakdown (last 14d + 24h)
     const rawModels = await database.query<{
       model: string
@@ -765,7 +982,55 @@ export function registerAdminAndManagementRoutes(
       costUsd24h: Number(r.cost_usd_24h) || 0,
     }))
 
-    // Cost source transparency breakdown (last 24h)
+    const rawModelsAll = await database.query<{
+      model: string
+      provider: string
+      requests: number
+      input_tokens: number
+      output_tokens: number
+      cached_tokens: number
+      cost_usd: number
+      avg_latency: number
+      requests_24h: number
+      tokens_24h: number
+      cost_usd_24h: number
+    }>(
+      `SELECT resolved_model as model,
+          provider,
+          COUNT(*) as requests,
+          COALESCE(SUM(input_tokens), 0) as input_tokens,
+          COALESCE(SUM(output_tokens), 0) as output_tokens,
+          COALESCE(SUM(cached_tokens), 0) as cached_tokens,
+          COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+          COALESCE(AVG(latency_ms), 0) as avg_latency,
+          SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END) as requests_24h,
+          COALESCE(SUM(CASE WHEN timestamp >= ? THEN input_tokens + output_tokens ELSE 0 END), 0) as tokens_24h,
+          COALESCE(SUM(CASE WHEN timestamp >= ? THEN estimated_cost_usd ELSE 0 END), 0) as cost_usd_24h
+       FROM request_logs
+       WHERE 1=1${userFilter}
+       GROUP BY resolved_model, provider
+       ORDER BY (COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(output_tokens), 0)) DESC
+       LIMIT 12`,
+      !strictLogUserId
+        ? [since24h, since24h, since24h]
+        : [since24h, since24h, since24h, strictLogUserId]
+    )
+    const byModelAll = rawModelsAll.map((row) => ({
+      model: row.model,
+      provider: row.provider,
+      requests: Number(row.requests) || 0,
+      inputTokens: Number(row.input_tokens) || 0,
+      outputTokens: Number(row.output_tokens) || 0,
+      cachedTokens: Number(row.cached_tokens) || 0,
+      tokens: (Number(row.input_tokens) || 0) + (Number(row.output_tokens) || 0),
+      costUsd: Number(row.cost_usd) || 0,
+      avgLatencyMs: Math.round(Number(row.avg_latency) || 0),
+      requests24h: Number(row.requests_24h) || 0,
+      tokens24h: Number(row.tokens_24h) || 0,
+      costUsd24h: Number(row.cost_usd_24h) || 0,
+    }))
+
+    // Cost source transparency breakdown (last 24h & all time)
     const rawCostSources = await database.query<{ src: string; cnt: number }>(
       `SELECT COALESCE(NULLIF(cost_source, ''), 'estimated') as src, COUNT(*) as cnt
        FROM request_logs
@@ -783,10 +1048,28 @@ export function registerAdminAndManagementRoutes(
       costSourceBreakdown24h[r.src] = (costSourceBreakdown24h[r.src] || 0) + (Number(r.cnt) || 0)
     }
 
+    const rawCostSourcesAll = await database.query<{ src: string; cnt: number }>(
+      `SELECT COALESCE(NULLIF(cost_source, ''), 'estimated') as src, COUNT(*) as cnt
+       FROM request_logs
+       WHERE 1=1${userFilter}
+       GROUP BY src`,
+      withUser()
+    )
+    const costSourceBreakdownAll: Record<string, number> = {
+      subscription: 0,
+      api_response: 0,
+      api_catalog: 0,
+      estimated: 0,
+    }
+    for (const row of rawCostSourcesAll) {
+      costSourceBreakdownAll[row.src] = (costSourceBreakdownAll[row.src] || 0) + (Number(row.cnt) || 0)
+    }
+
     const stats = await Promise.all(visible.map(async (acc) => {
       const sanitized = await sanitizeAccountForActor(acc, req.auth!)
       const d24 = by24h.get(acc.id)
       const d7 = by7d.get(acc.id)
+      const dAll = byAll.get(acc.id)
       const windows: Array<{
         group: string
         id: string
@@ -875,6 +1158,20 @@ export function registerAdminAndManagementRoutes(
               ? Number(d7?.cost_native)
               : pricingRegistry.convertCurrency(Number(d7?.cost_usd) || 0, "USD", nativeCurrency),
           errors7d: Number(d7?.errors) || 0,
+          requestsAll: Number(dAll?.requests) || 0,
+          inputTokensAll: Number(dAll?.input_tokens) || 0,
+          outputTokensAll: Number(dAll?.output_tokens) || 0,
+          cachedTokensAll: Number(dAll?.cached_tokens) || 0,
+          tokensAll: (Number(dAll?.input_tokens) || 0) + (Number(dAll?.output_tokens) || 0),
+          costUsdAll: Number(dAll?.cost_usd) || 0,
+          costNativeAll:
+            Number(dAll?.cost_native) > 0
+              ? Number(dAll?.cost_native)
+              : pricingRegistry.convertCurrency(Number(dAll?.cost_usd) || 0, "USD", nativeCurrency),
+          errorsAll: Number(dAll?.errors) || 0,
+          avgLatencyMsAll: Math.round(Number(dAll?.avg_latency) || 0),
+          maxLatencyMsAll: Math.round(Number(dAll?.max_latency) || 0),
+          firstRequestAt: dAll?.first_at ?? null,
           totalRequests: acc.totalRequests,
           totalTokens: acc.totalTokens,
           series: seriesByAccount.get(acc.id) || [],
@@ -905,6 +1202,10 @@ export function registerAdminAndManagementRoutes(
         requests7d: number
         tokens7d: number
         costUsd7d: number
+        requestsAll: number
+        tokensAll: number
+        cachedTokensAll: number
+        costUsdAll: number
       }
     >()
     for (const a of stats) {
@@ -929,6 +1230,10 @@ export function registerAdminAndManagementRoutes(
         requests7d: 0,
         tokens7d: 0,
         costUsd7d: 0,
+        requestsAll: 0,
+        tokensAll: 0,
+        cachedTokensAll: 0,
+        costUsdAll: 0,
       }
       cur.accounts += 1
       if (a.healthStatus === "healthy") cur.healthy += 1
@@ -956,6 +1261,10 @@ export function registerAdminAndManagementRoutes(
       cur.requests7d += a.stats.requests7d
       cur.tokens7d += a.stats.tokens7d
       cur.costUsd7d += a.stats.costUsd7d
+      cur.requestsAll += a.stats.requestsAll
+      cur.tokensAll += a.stats.tokensAll
+      cur.cachedTokensAll += a.stats.cachedTokensAll
+      cur.costUsdAll += a.stats.costUsdAll
       providerMap.set(a.provider, cur)
     }
     const byProvider = Array.from(providerMap.values())
@@ -978,6 +1287,10 @@ export function registerAdminAndManagementRoutes(
         requests7d: p.requests7d,
         tokens7d: p.tokens7d,
         costUsd7d: Number(p.costUsd7d.toFixed(6)),
+        requestsAll: p.requestsAll,
+        tokensAll: p.tokensAll,
+        cachedTokensAll: p.cachedTokensAll,
+        costUsdAll: Number(p.costUsdAll.toFixed(6)),
       }))
       .sort((a, b) => b.tokens7d - a.tokens7d || b.accounts - a.accounts)
 
@@ -1050,6 +1363,12 @@ export function registerAdminAndManagementRoutes(
           ? 100
           : 0
 
+    const requestsAll = Number(allTimeSummaryRow?.requests) || 0
+    const inputTokensAll = Number(allTimeSummaryRow?.input_tokens) || 0
+    const outputTokensAll = Number(allTimeSummaryRow?.output_tokens) || 0
+    const cachedTokensAll = Number(allTimeSummaryRow?.cached_tokens) || 0
+    const errorsAll = Number(allTimeSummaryRow?.errors) || 0
+
     return {
       generatedAt: new Date().toISOString(),
       fxRates: pricingRegistry.getFxRates(),
@@ -1079,6 +1398,16 @@ export function registerAdminAndManagementRoutes(
         requests7d: totals.requests7d,
         tokens7d: totals.tokens7d,
         costUsd7d: totals.costUsd7d,
+        requestsAll,
+        inputTokensAll,
+        outputTokensAll,
+        cachedTokensAll,
+        tokensAll: inputTokensAll + outputTokensAll,
+        costUsdAll: Number(allTimeSummaryRow?.cost_usd) || 0,
+        errorsAll,
+        avgLatencyMsAll: Math.round(Number(allTimeSummaryRow?.avg_latency) || 0),
+        errorRateAll: requestsAll > 0 ? errorsAll / requestsAll : 0,
+        firstLogAt: allTimeSummaryRow?.first_at ?? null,
         quotaSum: totals.quotaSum,
         critical: totals.critical,
         low: totals.low,
@@ -1089,9 +1418,12 @@ export function registerAdminAndManagementRoutes(
       },
       hourly24h,
       daily14d,
+      allTimeSeries,
       byModel,
+      byModelAll,
       byProvider,
       costSourceBreakdown24h,
+      costSourceBreakdownAll,
       accounts: stats,
     }
   })
@@ -2545,6 +2877,7 @@ export function registerAdminAndManagementRoutes(
       quotas?: Partial<UserQuotas>
       notes?: string
       createInitialKey?: boolean
+      initialKeyName?: string
       initialKeyExpiresAt?: string | null
     }
     if (!body.username?.trim()) {
@@ -2577,16 +2910,23 @@ export function registerAdminAndManagementRoutes(
       return reply.code(409).send({ error: { message: err instanceof Error ? err.message : "Username exists" } })
     }
 
-    let initialApiKey: { id: string; key: string; prefix: string; expiresAt: string | null } | null = null
+    let initialApiKey: { id: string; name: string; key: string; prefix: string; expiresAt: string | null } | null = null
     if (body.createInitialKey !== false) {
       const gen = generateUserApiKey()
       const keyId = generateId("key")
+      const initialKeyName = body.initialKeyName?.trim() || generateDefaultApiKeyName()
       await database.execute(
         `INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, scopes_json, revoked, expires_at, created_at)
-         VALUES (?, ?, 'Default Key', ?, ?, '["*"]', 0, ?, ?)`,
-        [keyId, id, gen.prefix, gen.hash, parsedInitialExp.value, now]
+         VALUES (?, ?, ?, ?, ?, '["*"]', 0, ?, ?)`,
+        [keyId, id, initialKeyName, gen.prefix, gen.hash, parsedInitialExp.value, now]
       )
-      initialApiKey = { id: keyId, key: gen.plaintext, prefix: gen.prefix, expiresAt: parsedInitialExp.value }
+      initialApiKey = {
+        id: keyId,
+        name: initialKeyName,
+        key: gen.plaintext,
+        prefix: gen.prefix,
+        expiresAt: parsedInitialExp.value,
+      }
     }
 
     await database.addAuditLog({
@@ -2658,6 +2998,7 @@ export function registerAdminAndManagementRoutes(
     }
     const gen = generateUserApiKey()
     const keyId = generateId("key")
+    const keyName = body.name?.trim() || generateDefaultApiKeyName()
     const now = new Date().toISOString()
 
     await database.execute(
@@ -2666,7 +3007,7 @@ export function registerAdminAndManagementRoutes(
       [
         keyId,
         id,
-        body.name?.trim() || "API Key",
+        keyName,
         gen.prefix,
         gen.hash,
         JSON.stringify(body.scopes || ["*"]),
@@ -2680,12 +3021,12 @@ export function registerAdminAndManagementRoutes(
       action: "api_key.create",
       targetType: "api_key",
       targetId: keyId,
-      details: { userId: id, prefix: gen.prefix, expiresAt: parsedExp.value },
+      details: { userId: id, name: keyName, prefix: gen.prefix, expiresAt: parsedExp.value },
       ipAddress: req.ip,
     })
 
     // Returned ONCE in plaintext on creation!
-    return { id: keyId, key: gen.plaintext, prefix: gen.prefix, expiresAt: parsedExp.value }
+    return { id: keyId, name: keyName, key: gen.plaintext, prefix: gen.prefix, expiresAt: parsedExp.value }
   })
 
   app.patch("/api/api-keys/:keyId", { preHandler: authService.requireAdmin }, async (req, reply) => {
@@ -2707,7 +3048,7 @@ export function registerAdminAndManagementRoutes(
     const nextName =
       typeof body.name === "string" && body.name.trim()
         ? body.name.trim()
-        : String(existing.name || "API Key")
+        : String(existing.name || generateDefaultApiKeyName())
     await database.execute("UPDATE api_keys SET name = ?, expires_at = ? WHERE id = ?", [
       nextName,
       nextExpiresAt,
@@ -2718,6 +3059,121 @@ export function registerAdminAndManagementRoutes(
 
   app.delete("/api/api-keys/:keyId", { preHandler: authService.requireAdmin }, async (req) => {
     const { keyId } = req.params as { keyId: string }
+    await database.execute("UPDATE api_keys SET revoked = 1 WHERE id = ?", [keyId])
+    return { ok: true }
+  })
+
+  // --- Self-Service Personal API Keys (multiple named tokens per account, default 8-char UUID) ---
+  app.get("/api/user/api-keys", { preHandler: authService.requireAuth }, async (req) => {
+    const userId = req.auth!.userId
+    const rows = await database.query<Record<string, unknown>>(
+      "SELECT id, name, key_prefix, scopes_json, revoked, expires_at, last_used_at, created_at FROM api_keys WHERE user_id = ? ORDER BY created_at DESC",
+      [userId]
+    )
+    return {
+      currentApiKeyId: req.auth!.apiKeyId || null,
+      isMasterAdmin: Boolean(req.auth!.isMasterAdmin),
+      apiKeys: rows.map((k) => {
+        let scopes: string[] = ["*"]
+        try {
+          scopes = JSON.parse(String(k.scopes_json || '["*"]'))
+        } catch {
+          scopes = ["*"]
+        }
+        return {
+          id: String(k.id),
+          name: String(k.name || ""),
+          keyPrefix: String(k.key_prefix || ""),
+          scopes,
+          revoked: Boolean(k.revoked),
+          expiresAt: k.expires_at ? String(k.expires_at) : null,
+          lastUsedAt: k.last_used_at ? String(k.last_used_at) : null,
+          createdAt: String(k.created_at || ""),
+        }
+      }),
+    }
+  })
+
+  app.post("/api/user/api-keys", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const userId = req.auth!.userId
+    const body = (req.body || {}) as { name?: string; scopes?: string[]; expiresAt?: string | null }
+    const parsedExp = parseOptionalExpiresAt(body.expiresAt)
+    if (!parsedExp.ok) {
+      return reply.code(400).send({ error: { message: parsedExp.message } })
+    }
+    const gen = generateUserApiKey()
+    const keyId = generateId("key")
+    const keyName = body.name?.trim() || generateDefaultApiKeyName()
+    const now = new Date().toISOString()
+
+    await database.execute(
+      `INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, scopes_json, revoked, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+      [
+        keyId,
+        userId,
+        keyName,
+        gen.prefix,
+        gen.hash,
+        JSON.stringify(body.scopes || req.auth!.scopes || ["*"]),
+        parsedExp.value,
+        now,
+      ]
+    )
+
+    await database.addAuditLog({
+      actorUserId: userId,
+      action: "api_key.create_self",
+      targetType: "api_key",
+      targetId: keyId,
+      details: { userId, name: keyName, prefix: gen.prefix, expiresAt: parsedExp.value },
+      ipAddress: req.ip,
+    })
+
+    return { id: keyId, name: keyName, key: gen.plaintext, prefix: gen.prefix, expiresAt: parsedExp.value }
+  })
+
+  app.patch("/api/user/api-keys/:keyId", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const { keyId } = req.params as { keyId: string }
+    const existing = await database.queryOne<Record<string, unknown>>(
+      "SELECT id, user_id, name, expires_at FROM api_keys WHERE id = ?",
+      [keyId]
+    )
+    if (!existing) return reply.code(404).send({ error: { message: "API key not found" } })
+    if (String(existing.user_id) !== req.auth!.userId && req.auth!.role !== "admin") {
+      return reply.code(403).send({ error: { message: "Forbidden" } })
+    }
+    const body = (req.body || {}) as { name?: string; expiresAt?: string | null }
+    let nextExpiresAt: string | null = existing.expires_at ? String(existing.expires_at) : null
+    if (body.expiresAt !== undefined) {
+      const parsedExp = parseOptionalExpiresAt(body.expiresAt)
+      if (!parsedExp.ok) {
+        return reply.code(400).send({ error: { message: parsedExp.message } })
+      }
+      nextExpiresAt = parsedExp.value
+    }
+    const nextName =
+      typeof body.name === "string" && body.name.trim()
+        ? body.name.trim()
+        : String(existing.name || generateDefaultApiKeyName())
+    await database.execute("UPDATE api_keys SET name = ?, expires_at = ? WHERE id = ?", [
+      nextName,
+      nextExpiresAt,
+      keyId,
+    ])
+    return { ok: true, id: keyId, name: nextName, expiresAt: nextExpiresAt }
+  })
+
+  app.delete("/api/user/api-keys/:keyId", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const { keyId } = req.params as { keyId: string }
+    const existing = await database.queryOne<{ id: string; user_id: string }>(
+      "SELECT id, user_id FROM api_keys WHERE id = ?",
+      [keyId]
+    )
+    if (!existing) return reply.code(404).send({ error: { message: "API key not found" } })
+    if (String(existing.user_id) !== req.auth!.userId && req.auth!.role !== "admin") {
+      return reply.code(403).send({ error: { message: "Forbidden" } })
+    }
     await database.execute("UPDATE api_keys SET revoked = 1 WHERE id = ?", [keyId])
     return { ok: true }
   })

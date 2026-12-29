@@ -809,11 +809,15 @@ export const TERMINAL_TOOLS: CanonicalToolDefinition[] = [
   {
     name: "terminal_exec",
     description:
-      "Run a shell command in a persistent terminal (auto-reuses an idle terminal for `target` / `ssh_host` or opens one when `terminal_id` is omitted). Use `target='ssh'` + `ssh_host` to stay connected to a remote server across multiple commands without reconnecting.",
+      "Run a shell command in a persistent terminal (auto-reuses an idle terminal for `target` / `ssh_host` or opens one when `terminal_id` is omitted). Set `background: true` to launch a long-running build/test/server task in its own background terminal immediately and continue working, then await completion via `terminal_wait`. Use `target='ssh'` + `ssh_host` to stay connected to a remote server across multiple commands without reconnecting.",
     parameters: {
       type: "object",
       properties: {
         terminal_id: { type: "string", description: "Optional existing terminal ID" },
+        name: {
+          type: "string",
+          description: "Optional short label when auto-opening a terminal (especially useful with background=true, e.g. 'build-engine', 'tests')",
+        },
         target: {
           type: "string",
           enum: ["sandbox", "pc", "ssh"],
@@ -840,7 +844,12 @@ export const TERMINAL_TOOLS: CanonicalToolDefinition[] = [
         ssh_password: { type: "string" },
         ssh_jump_host: { type: "string" },
         command: { type: "string" },
-        wait_ms: { type: "number", description: "Wait ms before returning running status (default 15000)" },
+        background: {
+          type: "boolean",
+          description:
+            "If true, launch the command as a non-blocking background task (auto-opening a dedicated terminal if busy) and return immediately so you can do other work and later await completion with `terminal_wait`.",
+        },
+        wait_ms: { type: "number", description: "Wait ms before returning running status (default 15000; ignored when background=true)" },
         filter_pattern: { type: "string", description: "Regex/text filter over output lines" },
         case_insensitive: { type: "boolean" },
         head_lines: { type: "number" },
@@ -849,6 +858,39 @@ export const TERMINAL_TOOLS: CanonicalToolDefinition[] = [
         reason: { type: "string" },
       },
       required: ["command"],
+    },
+  },
+  {
+    name: "terminal_wait",
+    description:
+      "Wait for one or more background terminal tasks (started via `terminal_exec(background=true)` or still running) to finish, returning their exit codes, durations, and final output without busy-polling.",
+    parameters: {
+      type: "object",
+      properties: {
+        terminal_id: {
+          type: "string",
+          description: "Single terminal ID to wait for (use either `terminal_id` or `terminal_ids`).",
+        },
+        terminal_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Multiple terminal IDs to wait for concurrently.",
+        },
+        mode: {
+          type: "string",
+          enum: ["any", "all"],
+          description: "'any' (default) returns as soon as any targeted terminal finishes; 'all' waits until every targeted terminal finishes.",
+        },
+        timeout_ms: {
+          type: "number",
+          description: "Max wait time in milliseconds (default 60000, min 1000, max 600000).",
+        },
+        filter_pattern: { type: "string", description: "Optional regex/text filter over returned command output" },
+        case_insensitive: { type: "boolean" },
+        tail_lines: { type: "number", description: "Optional tail line cap per terminal result" },
+        max_chars: { type: "number", description: "Max output chars per terminal result (1000-32000, default 10000)" },
+        reason: { type: "string" },
+      },
     },
   },
   {
@@ -1268,6 +1310,7 @@ const TOOL_STAGE_LABELS: Record<string, { label: string; detailKey?: string }> =
   pc_copy_to_sandbox: { label: "Копирование файла в песочницу...", detailKey: "path" },
   terminal_open: { label: "Открытие терминала...", detailKey: "name" },
   terminal_exec: { label: "Команда в терминале...", detailKey: "command" },
+  terminal_wait: { label: "Ожидание фоновых задач...", detailKey: "terminal_id" },
   terminal_read: { label: "Чтение вывода терминала...", detailKey: "terminal_id" },
   terminal_write: { label: "Ввод в терминал...", detailKey: "terminal_id" },
   terminal_list: { label: "Список терминалов сессии..." },
@@ -1375,8 +1418,12 @@ const LOCAL_COMPACT_SPECS: Record<
   },
   terminal_exec: {
     description:
-      "Run a command in a terminal (auto-reuses idle terminal for `target`/`ssh_host` or opens one if `terminal_id` is omitted). Returns output, `exitCode`, and `cwd`.",
-    keepProps: ["terminal_id", "target", "cwd", "ssh_host", "ssh_user", "ssh_port", "ssh_via", "ssh_password", "command", "wait_ms", "filter_pattern", "tail_lines", "reason"],
+      "Run a command in a terminal (auto-reuses idle terminal or opens one if `terminal_id` is omitted). Pass `background: true` to run in background and await later via `terminal_wait`.",
+    keepProps: ["terminal_id", "name", "target", "cwd", "ssh_host", "ssh_user", "ssh_port", "ssh_via", "ssh_password", "command", "background", "wait_ms", "filter_pattern", "tail_lines", "reason"],
+  },
+  terminal_wait: {
+    description: "Wait for background terminal command(s) (`terminal_id` or `terminal_ids`) to finish (`mode`: 'any' or 'all') and return exit codes and output.",
+    keepProps: ["terminal_id", "terminal_ids", "mode", "timeout_ms", "tail_lines", "filter_pattern", "reason"],
   },
   terminal_read: {
     description: "Read past command output by `command_index` (1=first, -1=latest) or `last_commands`, or stream running background output.",

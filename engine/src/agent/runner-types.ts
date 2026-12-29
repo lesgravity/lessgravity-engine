@@ -45,6 +45,7 @@ const ALWAYS_PARALLEL_SAFE_TOOLS: ReadonlySet<string> = new Set([
   "skill_load",
   "terminal_list",
   "terminal_read",
+  "terminal_wait",
   "subagent_list",
   "subagent_read_chat",
   "subagent_read_messages",

@@ -393,16 +393,26 @@ export class AuthService {
       scopes = ["*"]
     }
 
+    const isAdminRole = row.role === "admin"
     return {
       userId: row.user_id,
       username: row.username,
       displayName: row.display_name,
-      role: row.role === "admin" ? "admin" : "user",
+      role: isAdminRole ? "admin" : "user",
       isMasterAdmin: false,
       apiKeyId: row.key_id,
       apiKeyExpiresAt: row.expires_at || null,
       scopes,
-      quotas,
+      quotas: isAdminRole
+        ? {
+            ...quotas,
+            canUseSharedAccounts: true,
+            canAddOwnAccounts: true,
+            canUseSandbox: true,
+            canUsePcBridge: true,
+            canManageOwnProxies: true,
+          }
+        : quotas,
     }
   }
 
