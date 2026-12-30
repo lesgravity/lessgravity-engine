@@ -1403,6 +1403,35 @@ function rewritePathPrefix(value: string, fromDir: string, toDir: string): strin
  * ONLY whitelisted harness gateway env vars, and drops all privileges.
  * Falls back cleanly to uid_jail (Linux) or sanitized `spawn` (macOS/Windows).
  */
+export const SANDBOX_SESSION_TEMP_MOUNT = "/lg-temp"
+
+function chmodReadOnlyTreeBestEffort(rootDir: string, maxDepth: number): void {
+  if (maxDepth < 0 || !existsSync(rootDir)) return
+  try {
+    chmodSync(rootDir, 0o755)
+  } catch {
+    return
+  }
+  let entries: Array<{ name: string; isDirectory(): boolean; isFile(): boolean }> = []
+  try {
+    entries = readdirSync(rootDir, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const entry of entries) {
+    const full = join(rootDir, entry.name)
+    try {
+      if (entry.isDirectory()) {
+        chmodReadOnlyTreeBestEffort(full, maxDepth - 1)
+      } else if (entry.isFile()) {
+        chmodSync(full, 0o644)
+      }
+    } catch {
+      // best effort
+    }
+  }
+}
+
 export async function runJailedHarnessProcess(
   spec: SandboxHarnessExecSpec,
   opts: { dataDir: string }
@@ -1411,13 +1440,19 @@ export async function runJailedHarnessProcess(
   const workspaceReal = realpathSync(spec.cwd)
   const harnessesBaseRaw = resolve(opts.dataDir, "harnesses")
   const harnessesBase = existsSync(harnessesBaseRaw) ? realpathSync(harnessesBaseRaw) : harnessesBaseRaw
+  const sessionTempBaseRaw = resolve(opts.dataDir, "session-temp")
+  const sessionTempBase = existsSync(sessionTempBaseRaw) ? realpathSync(sessionTempBaseRaw) : sessionTempBaseRaw
   const pkgRaw = spec.pkgDir ? resolve(spec.pkgDir) : ""
   const homeRaw = spec.homeDir ? resolve(spec.homeDir) : ""
+  const tempRaw = spec.sessionTempDir ? resolve(spec.sessionTempDir) : ""
   const pkgReal = pkgRaw && existsSync(pkgRaw) ? realpathSync(pkgRaw) : ""
   const homeReal = homeRaw ? (mkdirSync(homeRaw, { recursive: true }), realpathSync(homeRaw)) : ""
+  const tempReal = tempRaw && existsSync(tempRaw) ? realpathSync(tempRaw) : ""
 
   const isUnderHarnessesRoot = (p: string) =>
     Boolean(p) && (p === harnessesBase || p.startsWith(`${harnessesBase}${sep}`))
+  const isUnderSessionTempRoot = (p: string) =>
+    Boolean(p) && (p === sessionTempBase || p.startsWith(`${sessionTempBase}${sep}`))
 
   // Normalize symlinked pkgDir / homeDir prefixes in command, args, and env so bwrap bind mounts always match!
   const normalizePathStr = (val: string): string => {
@@ -1448,6 +1483,10 @@ export async function runJailedHarnessProcess(
         if (homeReal && isUnderHarnessesRoot(homeReal)) {
           chmodHarnessTreeBestEffort(homeReal, 5)
         }
+        if (tempReal && isUnderSessionTempRoot(tempReal)) {
+          if (existsSync(sessionTempBase)) chmodSync(sessionTempBase, 0o711)
+          chmodReadOnlyTreeBestEffort(tempReal, 3)
+        }
       } catch {
         // non-fatal best effort
       }
@@ -1466,6 +1505,9 @@ export async function runJailedHarnessProcess(
       }
       if (homeReal && isUnderHarnessesRoot(homeReal)) {
         bwrapArgs.push("--bind", homeReal, homeReal)
+      }
+      if (tempReal && isUnderSessionTempRoot(tempReal)) {
+        bwrapArgs.push("--ro-bind", tempReal, SANDBOX_SESSION_TEMP_MOUNT)
       }
       // Inject ONLY the explicitly prepared harness env vars (never host secrets!),
       // keeping harness dotfiles in isolated `homeReal` (never polluting `/workspace`) while PWD stays `/workspace`.

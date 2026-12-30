@@ -578,6 +578,7 @@ export class EngineDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_session_messages_sess ON session_messages(session_id, seq ASC);
+      CREATE INDEX IF NOT EXISTS idx_session_messages_sess_role_seq ON session_messages(session_id, role, seq DESC);
 
       CREATE TABLE IF NOT EXISTS pc_approval_requests (
         id TEXT PRIMARY KEY,

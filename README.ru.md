@@ -45,16 +45,16 @@
 
 - **Единый мультипротокольный AI-шлюз:** `/v1/models` (единый каталог моделей и оркестраторов), `/v1/messages` + `/v1/messages/count_tokens` (Anthropic / Claude Code), `/v1/responses` (OpenAI Responses / Codex), `/v1/chat/completions` (OpenAI / OpenCode) и `/v1beta/models/:action` (Gemini CLI) — с единым роутингом, прокси, квотами и авто-переключением аккаунтов.
 - **Платформа харнессов (`Vanilla` + внешние CLI):** встроенный нативный движок **Vanilla** по умолчанию плюс установка/обновление по желанию **Claude Code**, **OpenAI Codex**, **OpenCode** и **Gemini CLI** со своими нативными плагинами. В управляемых сессиях движок выдаёт одноразовый токен `lg_gw_*` (`gateway_only`, без доступа к `/api/*`) и принудительно маршрутизирует все запросы харнесса через выбранную модель сессии.
-- **Строгая изоляция песочницы (`bwrap` + UID jail + Fail-Closed):** в Linux Docker процессы песочницы и харнессов запускаются под уникальным непривилегированным UID на каждую сессию в изолированном mount/PID/IPC/UTS namespace (`bubblewrap` с `--cap-drop ALL`, `/workspace`, `/tmp`, строгим фильтром `env` и защитой от симлинков); диагностика изоляции видна прямо в `GET /health`.
-- **Мульти-терминалы и токен-эффективные инструменты:** постоянные терминалы на сессию (`sandbox` и `pc`), чтение вывода по индексации команд (прямой и обратный порядок), моментальный возврат ответа, компактное сжатие ANSI/прогресс-баров/длинных строк и гибкие файловые инструменты (`outline`, диапазоны, патч, поиск по шаблону).
-- **Субагенты с совместной работой:** выбор модели для субагентов (или наследование модели родителя), параллельное делегирование, обмен сообщениями и чтение чатов соседних субагентов (`SubagentCollaborationHub`).
-- **Обязательные плагины:** манифест может содержать `"required": true` и `riskWarning`. Движок сам ставит `antigravity-fix` при первом запуске (старый `lessgravity-antigravity-fix` переносится на месте), а отключение или удаление такого плагина через API требует `confirmRisk` — иначе ответ `409 PLUGIN_REQUIRED_CONFIRM`.
+- **Строгая изоляция песочницы (`bwrap` + UID jail + Fail-Closed):** в Linux Docker процессы песочницы и харнессов запускаются под уникальным непривилегированным UID на каждую сессию в изолированном mount/PID/IPC/UTS namespace (`bubblewrap` с `--cap-drop ALL`, `/workspace`, `/tmp`, read-only `/lg-temp` для вложений сессии, строгим фильтром `env` и защитой от симлинков); диагностика изоляции видна прямо в `GET /health`.
+- **Мульти-терминалы (Sandbox, ПК и SSH) и токен-эффективные инструменты:** постоянные терминалы на сессию (`sandbox`, локальный `pc` с фоновым отслеживанием завершения и удалённый `ssh`), чтение вывода по индексации команд (прямой и обратный порядок), компактное сжатие ANSI/прогресс-баров, нативные MCP-блоки изображений, мульти-репозиторный Git и гибкие файловые инструменты (`outline`, диапазоны, патч, поиск по шаблону).
+- **Субагенты, полнотекстовый поиск и оконная история:** выбор модели для субагентов (или наследование модели родителя), параллельное делегирование, обмен сообщениями и поиск/сортировка по транскриптам субагентов (`SubagentCollaborationHub`), восстановление `liveRun` после перезапуска и быстрая оконная пагинация сообщений (`aroundSeq` / `afterSeq`) для больших чатов.
+- **Standalone MCP-серверы и обязательные плагины:** встроенный менеджер независимых MCP-серверов наряду с манифестами плагинов (`"required": true` и `riskWarning`). Движок сам ставит `antigravity-fix` при первом запуске (старый `lessgravity-antigravity-fix` переносится на месте), а отключение или удаление такого плагина через API требует `confirmRisk` — иначе ответ `409 PLUGIN_REQUIRED_CONFIRM`.
 - **Несколько ПК через PC Bridge:** к одному аккаунту можно подключить любое число компьютеров; агент выбирает ПК параметром `pc_id` (`pc_list_devices`), видит источник запроса, а локальные папки проектов хранятся по каждому ПК отдельно (если пути нет — работа идёт в папке сессии).
 - **Нативные плагины Lessgravity (Platform v2):** формат `lessgravity-plugin.json` с 24/7-сервисами, провайдерными хуками (`provider.beforeRequest`), кастомными HTTP-маршрутами, MCP, правилами, скиллами, `settingsSchema`, автообновлением и автоподгрузкой иконок с GitHub.
 - **Прокси, `sing-box` / `xray` и изоляция «1 IP на провайдера»:** HTTP/SOCKS5, VLESS Reality (`finalmask`), VMess, Shadowsocks, Trojan, Hysteria2, подписки с поддержкой `x-hwid` и фильтрацией заглушек; строгий запрет использовать один выходной IP одновременно для двух аккаунтов одного сервиса (при разрешении разных провайдеров на одном IP), fallback по стране и DoH.
 - **Локальные LLM и пулы подписок:** автообнаружение локальных API (`Ollama`, `LM Studio`, `vLLM`, `llama.cpp`) на хосте движка и на ПК пользователя, плюс Antigravity, Claude, Codex, GitHub Copilot (точный парсер AI-кредитов), Gemini, GLM, Kimi, ZCode, DeepSeek, OpenRouter, xAI.
 - **Автономное самообновление сервера и автосборка Web UI:** встроенный цикл фонового обновления (при политике `always`) и ручное обновление через Docker Engine API с автоматической очисткой старых контейнеров/образов и откатом при ошибке.
-- **PostgreSQL + безопасность:** AES-256-GCM vault для секретов, мастер-ключ `LESSGRAVITY_ADMIN_KEY` только из `.env`, пользовательские ключи `lg_usr_...` с персональными квотами, аудит-логи и SSRF-защита.
+- **PostgreSQL + безопасность:** AES-256-GCM vault для секретов, мастер-ключ `LESSGRAVITY_ADMIN_KEY` только из `.env`, пользовательские мульти-токены `lg_usr_...` со сроком действия и лимитами токенов, аудит-логи и SSRF-защита.
 
 ## Быстрый старт
 
@@ -67,7 +67,7 @@ git clone https://github.com/lesgravity/lessgravity-engine.git
 cd lessgravity-engine
 
 cp .env.example .env
-# обязательно задайте сильный LESSGRAVITY_ADMIN_KEY
+# задайте сильный LESSGRAVITY_ADMIN_KEY (docker-compose.yml также работает и без .env)
 docker compose up -d
 ```
 
@@ -109,7 +109,7 @@ curl -s -H "Authorization: Bearer $LESSGRAVITY_ADMIN_KEY" http://127.0.0.1:8787/
 | `LESSGRAVITY_ADMIN_KEY` | — | Мастер-ключ с полными правами (задаётся **только** в `.env` на хосте) |
 | `LESSGRAVITY_ENCRYPTION_SECRET` | авто | Секрет AES-256-GCM хранилища OAuth-токенов, API-ключей и прокси |
 | `DATABASE_URL` | пусто (`PGlite`) | Строка подключения к PostgreSQL (`postgres:17-alpine` в `docker-compose.yml`) |
-| `LESSGRAVITY_IMAGE_TAG` | `latest` | Тег Docker-образа (`latest`, `2.30`…) для управления версией |
+| `LESSGRAVITY_IMAGE_TAG` | `latest` | Тег Docker-образа (`latest`, `2.48`…) для управления версией |
 | `HOST` / `PORT` / `PUBLIC_URL` | `0.0.0.0` / `8787` / — | HTTP + WebSocket листенер и внешний адрес для OAuth-редиректов |
 | `DATA_DIR` | `./data` | Каталог данных (`pgdata/`, `harnesses/`, `plugins/`, vault) |
 | `SANDBOX_ROOT` | `./data/workspaces` | Изолированные рабочие папки проектов, `temp/` и сессий агента |
@@ -124,11 +124,11 @@ curl -s -H "Authorization: Bearer $LESSGRAVITY_ADMIN_KEY" http://127.0.0.1:8787/
 | --- | --- |
 | Шлюз | `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /v1beta/models/:action`, `GET /v1/models` |
 | Харнессы и их плагины | `GET /api/harnesses`, `POST /api/harnesses/check-updates`, `POST /api/harnesses/:id/{install,update}`, `DELETE /api/harnesses/:id`, `GET /api/harnesses/:id/plugins/search`, `POST /api/harnesses/:id/plugins/import-github`, `GET /api/harnesses/:id/plugins/:pid/details`, `PATCH /api/harnesses/:id/plugins/:pid{/config}` |
-| Плагины Lessgravity | `GET/POST /api/plugins`, `POST /api/plugins/import-github`, `GET /api/plugins/github-search`, `POST /api/plugins/{check-updates,update-all}`, `PATCH/DELETE /api/plugins/:id` (для обязательных плагинов — `confirmRisk`) |
+| Плагины и MCP | `GET/POST /api/plugins`, `POST /api/plugins/import-github`, `GET /api/plugins/github-search`, `POST /api/plugins/{check-updates,update-all}`, `PATCH/DELETE /api/plugins/:id` (`confirmRisk` для обязательных), `/api/mcp/*` (standalone MCP) |
 | Аккаунты, локальные API, квоты | `GET/POST /api/accounts`, `POST /api/accounts/discover-local`, `GET /api/accounts/stats`, `GET /api/pricing/fx`, `POST /api/accounts/refresh-all`, `/api/accounts/oauth/*` |
 | Прокси и обход | `/api/proxies`, `/api/proxies/:id/probe`, `/api/proxies/canary-sweep`, `/api/proxy-subscriptions`, `/api/bypass-rules`, `POST /api/singbox/reload`, `POST /api/doh/test` |
-| Проекты, сессии и очередь | `/api/projects`, `/api/sessions`, `/api/import/sessions`, `/api/sessions/:id/messages`, `/api/sessions/:id/queue(+/:itemId,/reorder,/run-next)`, `/api/sessions/:id/questions/:qId/answer`, `/api/sessions/:id/{stop,continue}` |
-| Терминалы, превью, контекст | `/api/sessions/:id/terminals(+/:tid/{exec,output,write})`, `GET /api/sessions/:id/files/raw`, `GET /api/sessions/:id/context`, `POST /api/sessions/:id/context/compact`, `/api/sessions/:id/followg(+/sync)` |
+| Проекты, сессии, поиск и очередь | `/api/projects`, `/api/sessions`, `/api/import/sessions`, `/api/templates/*`, `/api/sessions/:id/messages` (`aroundSeq`/`afterSeq`), `/api/sessions/:id/subagents`, `/api/sessions/:id/queue(+/:itemId,/reorder,/run-next)`, `/api/sessions/:id/questions/:qId/answer`, `/api/sessions/:id/{stop,continue}` |
+| Терминалы, Git, превью, контекст | `/api/sessions/:id/terminals(+/:tid/{exec,output,write})`, `/api/git/*`, `GET /api/sessions/:id/files/raw`, `GET /api/sessions/:id/context`, `POST /api/sessions/:id/context/compact`, `/api/sessions/:id/followg(+/sync)` |
 | Версии и самообновление | `GET /api/updates/status`, `GET /api/updates/server-progress`, `POST /api/updates/apply-server`, `PATCH /api/updates/config` |
 | PC Bridge | `GET /api/pc-bridge/status` (все ПК аккаунта), `DELETE /api/pc-bridge/binding?clientId=` (отключить ПК), `GET /api/pc-approvals`, `POST /api/pc-approvals/:id/decision`, `WS /ws/pc-bridge` |
 | Админ и события | `/api/users`, `/api/admin/settings`, `/api/model-routes`, `/api/dashboard/overview`, `/api/stats/tokens`, `/api/logs/{requests,audit}`, `GET /health`, `WS /ws/events` |
@@ -149,16 +149,18 @@ engine/
 │   ├── providers/               # catalog, pricing, copilot-quota, accounts, oauth, router, adapters, orchestrator, local-api-scanner
 │   ├── network/                 # proxy-manager (1-IP изоляция), sing-box / xray, DoH
 │   ├── agent/
-│   │   ├── runner.ts            # агентный цикл Vanilla + slim-обёртка внешних харнессов + коллаборация субагентов
+│   │   ├── runner.ts            # агентный цикл Vanilla + slim-обёртка внешних харнессов + liveRun снимки
+│   │   ├── subagent-hub.ts      # коллаборация субагентов, peer-чаты, полнотекстовый поиск и сортировка
 │   │   ├── sandbox.ts           # workspace проекта/сессии, diffStats, temp, .followg / .ignoreg
-│   │   ├── sandbox-jail.ts      # bwrap + unique-UID изоляция + fail-closed + symlink guard
-│   │   ├── terminal-manager.ts  # мульти-терминалы с индексацией команд и сжатием вывода
-│   │   ├── tools.ts             # схемы инструментов агента
+│   │   ├── sandbox-jail.ts      # bwrap + unique-UID изоляция + /lg-temp ro + fail-closed + symlink guard
+│   │   ├── terminal-manager.ts  # мульти-терминалы (sandbox/ПК/SSH) с индексацией, watchers и сжатием вывода
+│   │   ├── session-git.ts       # мульти-репозиторный Git в песочнице и на ПК
+│   │   ├── tools.ts             # схемы инструментов агента, web-tools, cross-session и SSH file ops
 │   │   ├── context.ts           # оценка токенов, скользящая и mid-turn суммаризация
 │   │   └── pc-bridge.ts         # Local PC Bridge + запуск харнессов и локального сканера на ПК
-│   ├── api/                     # admin-routes, session-routes, plugin-routes, harness-routes, update-routes
+│   ├── api/                     # admin, session, plugin, harness, mcp, git, template и update роуты
 │   └── events/bus.ts            # pub/sub для WebSocket-событий
-├── tests/                       # 142+ E2E и юнит-тестов (node:test + tsx на PostgreSQL)
+├── tests/                       # 209+ E2E и юнит-тестов (node:test + tsx на PostgreSQL)
 └── web-dist/                    # встроенный Web UI (собирается в Docker из lesgravity/Lessgravity)
 ```
 
@@ -169,7 +171,7 @@ cd engine
 npm ci
 npm run typecheck  # tsc --noEmit
 npm run build      # tsc -> engine/dist
-npm test           # node:test (180+ E2E и юнит-тестов)
+npm test           # node:test (209+ E2E и юнит-тестов)
 ```
 
 Сборка multi-arch образа (`linux/amd64`, `linux/arm64`) выполняется автоматически в `.github/workflows/docker-publish.yml` после прохождения всех Linux-тестов.

@@ -309,6 +309,36 @@ function readTailLinesLargeFile(
  * Unified, token-efficient file reader supporting up to 64 MB files, in-file regex/literal search
  * (with match-centered windowing on minified lines!), multi-range reads, head/tail, and column slices.
  */
+export function detectImageMimeFromBuffer(buf: Buffer, fallbackMime: string): string {
+  if (buf.length >= 12) {
+    if (
+      buf[0] === 0x52 &&
+      buf[1] === 0x49 &&
+      buf[2] === 0x46 &&
+      buf[3] === 0x46 &&
+      buf[8] === 0x57 &&
+      buf[9] === 0x45 &&
+      buf[10] === 0x42 &&
+      buf[11] === 0x50
+    ) {
+      return "image/webp"
+    }
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+      return "image/png"
+    }
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+      return "image/jpeg"
+    }
+    if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) {
+      return "image/gif"
+    }
+    if (buf[0] === 0x42 && buf[1] === 0x4d) {
+      return "image/bmp"
+    }
+  }
+  return fallbackMime
+}
+
 export function smartReadFileOnDisk(
   fullPath: string,
   displayPath: string,
@@ -325,10 +355,14 @@ export function smartReadFileOnDisk(
   }
 
   const extLower = extname(fullPath).toLowerCase()
-  const mediaMime = MULTIMODAL_EXT_MIME[extLower]
-  if (mediaMime && !opts?.pattern && opts?.startLine === undefined && opts?.tailLines === undefined && opts?.headLines === undefined) {
+  const rawMediaMime = MULTIMODAL_EXT_MIME[extLower]
+  if (rawMediaMime && !opts?.pattern && opts?.startLine === undefined && opts?.tailLines === undefined && opts?.headLines === undefined) {
     if (st.size <= MAX_MULTIMODAL_READ_BYTES) {
-      const b64 = readFileSync(fullPath).toString("base64")
+      const rawBuf = readFileSync(fullPath)
+      const mediaMime = rawMediaMime.startsWith("image/")
+        ? detectImageMimeFromBuffer(rawBuf, rawMediaMime)
+        : rawMediaMime
+      const b64 = rawBuf.toString("base64")
       const mediaKind = mediaMime.startsWith("video/")
         ? "Video"
         : mediaMime.startsWith("audio/")
@@ -350,7 +384,7 @@ export function smartReadFileOnDisk(
       mode: "binary",
       size: st.size,
       isBinary: true,
-      content: `[Media file ${displayPath} (${mediaMime}) is ${(st.size / (1024 * 1024)).toFixed(1)} MB, exceeding the ${Math.round(MAX_MULTIMODAL_READ_BYTES / (1024 * 1024))} MB inline multimodal limit.]`,
+      content: `[Media file ${displayPath} (${rawMediaMime}) is ${(st.size / (1024 * 1024)).toFixed(1)} MB, exceeding the ${Math.round(MAX_MULTIMODAL_READ_BYTES / (1024 * 1024))} MB inline multimodal limit.]`,
       truncated: false,
       hasMore: false,
     }

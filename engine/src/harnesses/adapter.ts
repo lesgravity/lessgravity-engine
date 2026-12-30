@@ -27,6 +27,7 @@ export interface SandboxHarnessExecSpec {
   cwd: string
   pkgDir: string
   homeDir: string
+  sessionTempDir?: string
   signal: AbortSignal
   onStdoutLine: (line: string) => void
   onStderrLine: (line: string) => void
@@ -42,7 +43,9 @@ export interface HarnessRunParams {
   reasoningEffort?: string | null
   prompt: string
   systemPrompt?: string | null
+  imagePaths?: string[]
   sandboxPath: string
+  sessionTempDir?: string | null
   pcWorkingDir?: string | null
   permissionMode: "ask_always" | "ask_smart" | "full_access"
   harnessSessionId?: string | null
@@ -79,6 +82,7 @@ export interface BuildHarnessCommandSpecInput {
   model: string
   prompt: string
   systemPrompt?: string | null
+  imagePaths?: string[]
   permissionMode: "ask_always" | "ask_smart" | "full_access"
   harnessSessionId?: string | null
   gatewayBaseUrl: string
@@ -390,9 +394,20 @@ export function buildHarnessCommandSpec(params: BuildHarnessCommandSpecInput): H
         args.push(...safeExtraArgs)
       }
 
+      const safeImagePaths = (params.imagePaths || [])
+        .map((p) => String(p || "").trim())
+        .filter((p) => p.length > 0 && !/[\r\n\0]/.test(p))
+        .slice(0, 8)
       if (params.harnessSessionId) {
-        args.push("resume", params.harnessSessionId, "--", params.prompt)
+        args.push("resume")
+        for (const imgPath of safeImagePaths) {
+          args.push(`--image=${imgPath}`)
+        }
+        args.push(params.harnessSessionId, "--", params.prompt)
       } else {
+        for (const imgPath of safeImagePaths) {
+          args.push(`--image=${imgPath}`)
+        }
         args.push("--", params.prompt)
       }
 
@@ -1571,6 +1586,7 @@ export async function executeHarnessTurn(params: HarnessRunParams): Promise<Harn
     model: params.model,
     prompt: params.prompt,
     systemPrompt: params.systemPrompt,
+    imagePaths: params.imagePaths,
     permissionMode: params.permissionMode,
     harnessSessionId: params.harnessSessionId,
     gatewayBaseUrl: params.gatewayBaseUrl,
@@ -1760,6 +1776,7 @@ export async function executeHarnessTurn(params: HarnessRunParams): Promise<Harn
       cwd: cmdSpec.cwd,
       pkgDir: cmdSpec.pkgDir,
       homeDir: cmdSpec.homeDir,
+      ...(params.sessionTempDir ? { sessionTempDir: params.sessionTempDir } : {}),
       signal: params.signal,
       onStdoutLine: handleStdoutLine,
       onStderrLine: handleStderrLine,

@@ -245,7 +245,9 @@ export function registerSessionAndBridgeRoutes(
     let messages: Awaited<ReturnType<typeof sessions.listMessages>>
     let totalMessages: number
     let hasMoreMessages: boolean
+    let hasNewerMessages = false
     let oldestSeq: number | null
+    let newestSeq: number | null
     let usageSummary: { tokens: number; costUsd: number } | undefined
     let turnIndex: Awaited<ReturnType<typeof sessions.listSessionTurnIndex>>
 
@@ -261,7 +263,9 @@ export function registerSessionAndBridgeRoutes(
       messages = page.messages
       totalMessages = page.totalMessages
       hasMoreMessages = page.hasMoreMessages
+      hasNewerMessages = page.hasNewerMessages
       oldestSeq = page.oldestSeq
+      newestSeq = page.newestSeq
       usageSummary = totals
       turnIndex = idxList
     } else {
@@ -272,7 +276,9 @@ export function registerSessionAndBridgeRoutes(
       messages = allMsgs
       totalMessages = messages.length
       hasMoreMessages = false
+      hasNewerMessages = false
       oldestSeq = messages.length > 0 ? messages[0].seq : null
+      newestSeq = messages.length > 0 ? messages[messages.length - 1].seq : null
       turnIndex = idxList
     }
 
@@ -295,7 +301,9 @@ export function registerSessionAndBridgeRoutes(
       messages,
       totalMessages,
       hasMoreMessages,
+      hasNewerMessages,
       oldestSeq,
+      newestSeq,
       turnIndex,
       ...(usageSummary ? { usageSummary } : {}),
       pendingApprovals,
@@ -315,12 +323,34 @@ export function registerSessionAndBridgeRoutes(
     const { id } = req.params as { id: string }
     const session = await requireOwnedSession(req, reply, id)
     if (!session) return
-    const q = req.query as { beforeSeq?: string; limit?: string; turns?: string; downToSeq?: string }
+    const q = req.query as {
+      beforeSeq?: string
+      afterSeq?: string
+      limit?: string
+      turns?: string
+      downToSeq?: string
+      aroundSeq?: string
+      turnsBefore?: string
+      turnsAfter?: string
+    }
     const beforeSeq = q.beforeSeq !== undefined ? Number(q.beforeSeq) : undefined
+    const afterSeq = q.afterSeq !== undefined ? Number(q.afterSeq) : undefined
     const limit = q.limit !== undefined ? Number(q.limit) : undefined
     const turns = q.turns !== undefined ? Number(q.turns) : undefined
     const downToSeq = q.downToSeq !== undefined ? Number(q.downToSeq) : undefined
-    return await sessions.listMessagesPage(id, { limit, turns, beforeSeq, downToSeq })
+    const aroundSeq = q.aroundSeq !== undefined ? Number(q.aroundSeq) : undefined
+    const turnsBefore = q.turnsBefore !== undefined ? Number(q.turnsBefore) : undefined
+    const turnsAfter = q.turnsAfter !== undefined ? Number(q.turnsAfter) : undefined
+    return await sessions.listMessagesPage(id, {
+      limit,
+      turns,
+      beforeSeq,
+      afterSeq,
+      downToSeq,
+      aroundSeq,
+      turnsBefore,
+      turnsAfter,
+    })
   })
 
   app.get("/api/sessions/:id/subagents", { preHandler: authService.requireAuth }, async (req, reply) => {
@@ -328,6 +358,14 @@ export function registerSessionAndBridgeRoutes(
     const session = await requireOwnedSession(req, reply, id)
     if (!session) return
     return sessions.listSessionSubagents(session)
+  })
+
+  app.get("/api/sessions/:id/subagents/search", { preHandler: authService.requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const session = await requireOwnedSession(req, reply, id)
+    if (!session) return
+    const q = String((req.query as { q?: string } | undefined)?.q || "").trim()
+    return sessions.searchSessionSubagents(session, q)
   })
 
   app.get("/api/sessions/:id/subagents/:subagentId", { preHandler: authService.requireAuth }, async (req, reply) => {

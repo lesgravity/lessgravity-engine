@@ -341,6 +341,98 @@ export class SubagentCollaborationHub {
   }
 
   /**
+   * Full-content search across all subagent runs in a session (metadata, task, summary, error,
+   * full transcript content/thinking/tool calls, and related peer messages).
+   */
+  searchRuns(
+    sessionId: string,
+    query: string,
+    storageDir?: string
+  ): Array<{ subagentId: string; matchCount: number; snippet: string }> {
+    const cleanQuery = String(query || "").trim()
+    if (!cleanQuery) return []
+    const needle = cleanQuery.toLowerCase()
+    const st = this.getState(sessionId, storageDir)
+
+    const extractSnippet = (raw: string, pos: number): string => {
+      const flat = raw.replace(/\s+/g, " ")
+      const idx = flat.toLowerCase().indexOf(needle)
+      const at = idx >= 0 ? idx : Math.max(0, pos)
+      const start = Math.max(0, at - 42)
+      const end = Math.min(flat.length, at + needle.length + 78)
+      return `${start > 0 ? "…" : ""}${flat.slice(start, end).trim()}${end < flat.length ? "…" : ""}`
+    }
+
+    const countIn = (raw: string | undefined): { count: number; firstIdx: number } => {
+      if (!raw) return { count: 0, firstIdx: -1 }
+      const lower = raw.toLowerCase()
+      let idx = lower.indexOf(needle)
+      if (idx < 0) return { count: 0, firstIdx: -1 }
+      const firstIdx = idx
+      let count = 0
+      while (idx >= 0 && count < 999) {
+        count++
+        idx = lower.indexOf(needle, idx + needle.length)
+      }
+      return { count, firstIdx }
+    }
+
+    const results: Array<{ subagentId: string; matchCount: number; snippet: string }> = []
+    for (const run of st.runs.values()) {
+      let matchCount = 0
+      let snippet = ""
+      const scanField = (val: string | undefined) => {
+        if (!val) return
+        const hit = countIn(val)
+        if (hit.count > 0) {
+          matchCount += hit.count
+          if (!snippet) {
+            snippet = extractSnippet(val, hit.firstIdx)
+          }
+        }
+      }
+
+      scanField(run.role)
+      scanField(run.agentName)
+      scanField(run.model)
+      scanField(run.toolPreset)
+      scanField(run.task)
+      scanField(run.summary)
+      scanField(run.error)
+
+      for (const entry of run.transcript) {
+        scanField(entry.content)
+        scanField(entry.thinking)
+        scanField(entry.toolName)
+        if (Array.isArray(entry.toolCalls)) {
+          for (const tc of entry.toolCalls) {
+            scanField(tc.name)
+            scanField(tc.arguments || tc.argumentsPreview)
+          }
+        }
+      }
+
+      const nameKey = run.agentName.toLowerCase()
+      for (const pm of st.messages) {
+        if (
+          pm.fromId === run.subagentId ||
+          pm.to.toLowerCase() === run.subagentId.toLowerCase() ||
+          pm.to.toLowerCase() === nameKey ||
+          pm.fromName.toLowerCase() === nameKey
+        ) {
+          scanField(pm.message)
+        }
+      }
+
+      if (matchCount > 0) {
+        results.push({ subagentId: run.subagentId, matchCount, snippet })
+      }
+    }
+
+    return results
+  }
+
+  /**
    * Resolves a target subagent by exact `subagentId`, exact `agentName` (latest matching run),
    * or case-insensitive role/name match.
    */

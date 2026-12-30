@@ -87,10 +87,15 @@ import {
   IGNOREG_FILENAME,
   IgnoregMatcher,
 } from "./ignoreg.js"
-import type { SmartReadOptions } from "./file-tools-core.js"
+import { detectImageMimeFromBuffer, type SmartReadOptions } from "./file-tools-core.js"
 import type { PcBridgeHub, PcPermissionMode } from "./pc-bridge.js"
 import { computeNextCronDate, type QueueTriggerScheduler } from "./queue-scheduler.js"
-import { getVisibleSandboxWorkspace, resolveStrictSandboxPath, runJailedHarnessProcess } from "./sandbox-jail.js"
+import {
+  getVisibleSandboxWorkspace,
+  resolveStrictSandboxPath,
+  runJailedHarnessProcess,
+  SANDBOX_SESSION_TEMP_MOUNT,
+} from "./sandbox-jail.js"
 import type { SandboxFileChange, SandboxFileEntry, SandboxManager } from "./sandbox.js"
 import {
   sshApplyPatch,
@@ -1259,6 +1264,23 @@ export class AgentSessionRunner {
       runs: this.subagentHub.listRuns(session.id, storageDir),
       peerMessages: this.subagentHub.listPeerMessages(session.id, storageDir),
       customSubagents: this.extractCustomSubagents(session),
+    }
+  }
+
+  searchSessionSubagents(
+    session: SessionRecord,
+    query: string
+  ): {
+    query: string
+    totalMatched: number
+    matches: Array<{ subagentId: string; matchCount: number; snippet: string }>
+  } {
+    const storageDir = this.sandbox.getSessionPersonalTempDir(session.id)
+    const matches = this.subagentHub.searchRuns(session.id, query, storageDir)
+    return {
+      query: String(query || "").trim(),
+      totalMatched: matches.length,
+      matches,
     }
   }
 
@@ -3433,29 +3455,61 @@ export class AgentSessionRunner {
    */
   async listMessagesPage(
     sessionId: string,
-    opts: { limit?: number; turns?: number; beforeSeq?: number; downToSeq?: number } = {}
+    opts: {
+      limit?: number
+      turns?: number
+      beforeSeq?: number
+      afterSeq?: number
+      downToSeq?: number
+      aroundSeq?: number
+      turnsBefore?: number
+      turnsAfter?: number
+    } = {}
   ): Promise<{
     messages: SessionMessageRecord[]
     totalMessages: number
     hasMoreMessages: boolean
+    hasNewerMessages: boolean
     oldestSeq: number | null
+    newestSeq: number | null
   }> {
-    const countRow = await this.database.queryOne<{ cnt: number }>(
-      "SELECT COUNT(*) AS cnt FROM session_messages WHERE session_id = ?",
+    const boundsRow = await this.database.queryOne<{
+      cnt: number
+      min_seq: number | null
+      max_seq: number | null
+    }>(
+      "SELECT COUNT(*) AS cnt, MIN(seq) AS min_seq, MAX(seq) AS max_seq FROM session_messages WHERE session_id = ?",
       [sessionId]
     )
-    const totalMessages = Number(countRow?.cnt || 0)
+    const totalMessages = Number(boundsRow?.cnt || 0)
+    const sessionMinSeq = boundsRow?.min_seq !== null && boundsRow?.min_seq !== undefined ? Number(boundsRow.min_seq) : null
+    const sessionMaxSeq = boundsRow?.max_seq !== null && boundsRow?.max_seq !== undefined ? Number(boundsRow.max_seq) : null
     if (totalMessages === 0) {
-      return { messages: [], totalMessages: 0, hasMoreMessages: false, oldestSeq: null }
+      return {
+        messages: [],
+        totalMessages: 0,
+        hasMoreMessages: false,
+        hasNewerMessages: false,
+        oldestSeq: null,
+        newestSeq: null,
+      }
     }
 
     const beforeSeq =
       typeof opts.beforeSeq === "number" && Number.isFinite(opts.beforeSeq) && opts.beforeSeq > 0
         ? Math.floor(opts.beforeSeq)
         : null
+    const afterSeq =
+      typeof opts.afterSeq === "number" && Number.isFinite(opts.afterSeq) && opts.afterSeq > 0
+        ? Math.floor(opts.afterSeq)
+        : null
     const downToSeq =
       typeof opts.downToSeq === "number" && Number.isFinite(opts.downToSeq) && opts.downToSeq > 0
         ? Math.floor(opts.downToSeq)
+        : null
+    const aroundSeq =
+      typeof opts.aroundSeq === "number" && Number.isFinite(opts.aroundSeq) && opts.aroundSeq > 0
+        ? Math.floor(opts.aroundSeq)
         : null
     const requestedTurns =
       typeof opts.turns === "number" && Number.isFinite(opts.turns) && opts.turns > 0
@@ -3463,7 +3517,154 @@ export class AgentSessionRunner {
         : null
 
     let rows: Array<Record<string, unknown>>
-    if (downToSeq !== null) {
+    if (aroundSeq !== null) {
+      // Direct windowed jump centered around `aroundSeq` so jumping to message #1 in a 25k-row chat
+      // returns ~5-6 turns in ONE fast query instead of downloading 100 MB of intermediate history!
+      const turnsBefore =
+        typeof opts.turnsBefore === "number" && Number.isFinite(opts.turnsBefore)
+          ? Math.max(0, Math.min(12, Math.floor(opts.turnsBefore)))
+          : 2
+      const turnsAfter =
+        typeof opts.turnsAfter === "number" && Number.isFinite(opts.turnsAfter)
+          ? Math.max(1, Math.min(12, Math.floor(opts.turnsAfter)))
+          : 4
+
+      const [prevUserRows, nextUserRows] = await Promise.all([
+        this.database.query<{ seq: number }>(
+          `SELECT seq FROM session_messages
+           WHERE session_id = ? AND role = 'user' AND seq <= ?
+           ORDER BY seq DESC
+           LIMIT ?`,
+          [sessionId, aroundSeq, turnsBefore + 1]
+        ),
+        this.database.query<{ seq: number }>(
+          `SELECT seq FROM session_messages
+           WHERE session_id = ? AND role = 'user' AND seq > ?
+           ORDER BY seq ASC
+           LIMIT ?`,
+          [sessionId, aroundSeq, turnsAfter + 1]
+        ),
+      ])
+
+      const targetTurnStart =
+        prevUserRows.length > 0 ? Number(prevUserRows[0].seq) : Math.max(1, aroundSeq)
+      let startSeq =
+        prevUserRows.length > 0
+          ? Number(prevUserRows[prevUserRows.length - 1].seq)
+          : Math.max(1, aroundSeq - 40)
+      let endExclusiveSeq: number | null =
+        nextUserRows.length > turnsAfter ? Number(nextUserRows[turnsAfter].seq) : null
+
+      // Keep the window snappy (~500 rows max) while ALWAYS including the full target turn
+      const MAX_AROUND_ROWS = 500
+      const windowCountRow = endExclusiveSeq !== null
+        ? await this.database.queryOne<{ cnt: number }>(
+            "SELECT COUNT(*) AS cnt FROM session_messages WHERE session_id = ? AND seq >= ? AND seq < ?",
+            [sessionId, startSeq, endExclusiveSeq]
+          )
+        : await this.database.queryOne<{ cnt: number }>(
+            "SELECT COUNT(*) AS cnt FROM session_messages WHERE session_id = ? AND seq >= ?",
+            [sessionId, startSeq]
+          )
+
+      if (Number(windowCountRow?.cnt || 0) > MAX_AROUND_ROWS) {
+        // First trim trailing turns beyond 1 turn after target
+        const tighterAfterIdx = Math.min(1, nextUserRows.length - 1)
+        const tighterEnd =
+          nextUserRows.length > 0 ? Number(nextUserRows[tighterAfterIdx].seq) : endExclusiveSeq
+        const tighterStart =
+          prevUserRows.length > 1 ? Number(prevUserRows[1].seq) : targetTurnStart
+        startSeq = tighterStart
+        endExclusiveSeq = tighterEnd
+        const check2 = endExclusiveSeq !== null
+          ? await this.database.queryOne<{ cnt: number }>(
+              "SELECT COUNT(*) AS cnt FROM session_messages WHERE session_id = ? AND seq >= ? AND seq < ?",
+              [sessionId, startSeq, endExclusiveSeq]
+            )
+          : await this.database.queryOne<{ cnt: number }>(
+              "SELECT COUNT(*) AS cnt FROM session_messages WHERE session_id = ? AND seq >= ?",
+              [sessionId, startSeq]
+            )
+        if (Number(check2?.cnt || 0) > MAX_AROUND_ROWS) {
+          startSeq = targetTurnStart
+          endExclusiveSeq = nextUserRows.length > 0 ? Number(nextUserRows[0].seq) : null
+        }
+      }
+
+      rows = endExclusiveSeq !== null
+        ? await this.database.query<Record<string, unknown>>(
+            `SELECT * FROM session_messages
+             WHERE session_id = ? AND seq >= ? AND seq < ?
+             ORDER BY seq ASC
+             LIMIT 2500`,
+            [sessionId, startSeq, endExclusiveSeq]
+          )
+        : await this.database.query<Record<string, unknown>>(
+            `SELECT * FROM session_messages
+             WHERE session_id = ? AND seq >= ?
+             ORDER BY seq ASC
+             LIMIT 2500`,
+            [sessionId, startSeq]
+          )
+    } else if (afterSeq !== null) {
+      // Forward pagination from a historical window toward newer turns
+      const turnsToLoad = requestedTurns ?? 6
+      const nextUserRows = await this.database.query<{ seq: number }>(
+        `SELECT seq FROM session_messages
+         WHERE session_id = ? AND role = 'user' AND seq > ?
+         ORDER BY seq ASC
+         LIMIT ?`,
+        [sessionId, afterSeq, turnsToLoad + 1]
+      )
+      if (nextUserRows.length > 0) {
+        const MAX_FORWARD_ROWS = 450
+        let endExclusiveSeq: number | null =
+          nextUserRows.length > turnsToLoad ? Number(nextUserRows[turnsToLoad].seq) : null
+        const cntCheck = endExclusiveSeq !== null
+          ? await this.database.queryOne<{ cnt: number }>(
+              "SELECT COUNT(*) AS cnt FROM session_messages WHERE session_id = ? AND seq > ? AND seq < ?",
+              [sessionId, afterSeq, endExclusiveSeq]
+            )
+          : await this.database.queryOne<{ cnt: number }>(
+              "SELECT COUNT(*) AS cnt FROM session_messages WHERE session_id = ? AND seq > ?",
+              [sessionId, afterSeq]
+            )
+        if (Number(cntCheck?.cnt || 0) > MAX_FORWARD_ROWS && nextUserRows.length > 1) {
+          for (let idx = Math.min(nextUserRows.length - 1, turnsToLoad - 1); idx >= 1; idx--) {
+            const candEnd = Number(nextUserRows[idx].seq)
+            const cRow = await this.database.queryOne<{ cnt: number }>(
+              "SELECT COUNT(*) AS cnt FROM session_messages WHERE session_id = ? AND seq > ? AND seq < ?",
+              [sessionId, afterSeq, candEnd]
+            )
+            endExclusiveSeq = candEnd
+            if (Number(cRow?.cnt || 0) <= MAX_FORWARD_ROWS) break
+          }
+        }
+        rows = endExclusiveSeq !== null
+          ? await this.database.query<Record<string, unknown>>(
+              `SELECT * FROM session_messages
+               WHERE session_id = ? AND seq > ? AND seq < ?
+               ORDER BY seq ASC
+               LIMIT 2500`,
+              [sessionId, afterSeq, endExclusiveSeq]
+            )
+          : await this.database.query<Record<string, unknown>>(
+              `SELECT * FROM session_messages
+               WHERE session_id = ? AND seq > ?
+               ORDER BY seq ASC
+               LIMIT 2500`,
+              [sessionId, afterSeq]
+            )
+      } else {
+        rows = await this.database.query<Record<string, unknown>>(
+          `SELECT * FROM session_messages
+           WHERE session_id = ? AND seq > ?
+           ORDER BY seq ASC
+           LIMIT 160`,
+          [sessionId, afterSeq]
+        )
+      }
+    } else if (downToSeq !== null) {
       // Fetch newest rows first down toward `downToSeq`, then reverse so the loaded slice is ALWAYS
       // 100% contiguous with `beforeSeq` (never leaving an unreachable middle gap in huge sessions!).
       const descRows = beforeSeq
@@ -3501,9 +3702,9 @@ export class AgentSessionRunner {
           )
 
       if (userSeqRows.length > 0) {
-        // Pick the earliest user turn in this batch that keeps total rows within a fast cap (~900 rows),
-        // ALWAYS guaranteeing at least 2 turns when available (or 1 if a single turn exceeds 1800 rows).
-        const MAX_TURN_BATCH_ROWS = 900
+        // Pick the earliest user turn in this batch that keeps total rows within a fast cap (~450 rows),
+        // ALWAYS guaranteeing at least 2 turns when available (or 1 if a single turn is huge).
+        const MAX_TURN_BATCH_ROWS = 450
         let chosenStartSeq = Number(userSeqRows[userSeqRows.length - 1].seq)
         const cntCheck = beforeSeq
           ? await this.database.queryOne<{ cnt: number }>(
@@ -3515,7 +3716,6 @@ export class AgentSessionRunner {
               [sessionId, chosenStartSeq]
             )
         if (Number(cntCheck?.cnt || 0) > MAX_TURN_BATCH_ROWS && userSeqRows.length > 2) {
-          // Binary/step shrink from oldest back toward newer turns while keeping >= 2 user turns
           for (let idx = userSeqRows.length - 2; idx >= 1; idx--) {
             const candSeq = Number(userSeqRows[idx].seq)
             const cRow = beforeSeq
@@ -3595,6 +3795,8 @@ export class AgentSessionRunner {
     if (
       requestedTurns === null &&
       downToSeq === null &&
+      aroundSeq === null &&
+      afterSeq === null &&
       messages.length > 0 &&
       messages[0].role !== "user" &&
       messages[0].seq > 1
@@ -3616,15 +3818,12 @@ export class AgentSessionRunner {
     }
 
     const oldestSeq = messages.length > 0 ? messages[0].seq : null
-    let hasMoreMessages = false
-    if (oldestSeq !== null && oldestSeq > 1) {
-      const olderRow = await this.database.queryOne<{ cnt: number }>(
-        "SELECT COUNT(*) AS cnt FROM session_messages WHERE session_id = ? AND seq < ?",
-        [sessionId, oldestSeq]
-      )
-      hasMoreMessages = Number(olderRow?.cnt || 0) > 0
-    }
-    return { messages, totalMessages, hasMoreMessages, oldestSeq }
+    const newestSeq = messages.length > 0 ? messages[messages.length - 1].seq : null
+    const hasMoreMessages =
+      oldestSeq !== null && sessionMinSeq !== null ? oldestSeq > sessionMinSeq : false
+    const hasNewerMessages =
+      newestSeq !== null && sessionMaxSeq !== null ? newestSeq < sessionMaxSeq : false
+    return { messages, totalMessages, hasMoreMessages, hasNewerMessages, oldestSeq, newestSeq }
   }
 
   /**
@@ -6320,7 +6519,7 @@ export class AgentSessionRunner {
           `PROJECT_ROOT_PATH (on USER PC): ${rootPath}`,
           "TWO SEPARATE FILESYSTEMS (NEVER MIX PATHS): `sandbox_*` / `terminal_exec(target='sandbox')` run in isolated Linux `/workspace`; `pc_*` / `terminal_exec(target='pc')` run on the user's PC (`PROJECT_ROOT_PATH`). Never pass `/workspace` to `pc_*` or host paths to `sandbox_*`.",
           "EXECUTION PRIORITY — SANDBOX FIRST, PC BRIDGE FOR HOST/HEAVY/EXTERNAL TASKS:",
-          "1. PRIORITY 1 — SERVER SANDBOX (`/workspace`, `sandbox_*`, `terminal_exec(target='sandbox')`): Default environment for software engineering — reading/analyzing/searching code, writing & refactoring source files, running unit tests, typechecks, linters, scripts, data processing, docs, and preparing git diffs. For a PC project, sync needed files/folders into `/workspace` via `followg_sync_paths` or `pc_copy_to_sandbox` (or work on attached sandbox git repos). Edits made in `/workspace` on tracked `.followg` files automatically sync to the user's PC while online and safely queue (`dirtyInSandbox`) if PC Bridge disconnects mid-task — so coding continues uninterrupted.",
+          "1. PRIORITY 1 — SERVER SANDBOX (`/workspace`, `sandbox_*`, `terminal_exec(target='sandbox')`): Default environment for software engineering — writing & refactoring source files, running unit tests, typechecks, linters, scripts, data processing, docs, and preparing git diffs. Edits made in `/workspace` on tracked `.followg` files automatically sync to the user's PC while online and safely queue (`dirtyInSandbox`) if PC Bridge disconnects mid-task. User attachments and images are automatically available (`session_temp_read` / `sandbox_read_file` / `pc_read_file` render images natively) — NEVER copy images or read-only files into `/workspace` just to inspect or analyze them.",
           "2. PRIORITY 2 — USER PC BRIDGE (`pc_*`, `terminal_exec(target='pc')`): Use specifically for tasks that belong on the user's machine — launching local apps, dev servers, browsers, or emulators; heavy/native builds & packaging (Xcode/Swift, Electron/DMG, Docker image builds, native Rust/C++ toolchains, GPU/Metal/CUDA workloads); accessing files or data outside the project (`~/Desktop`, `~/Downloads`, `/Applications`, external drives, local DBs, OS configs, `~/.ssh`, VPN/LAN services); and host hardware/OS diagnostics.",
           "3. PC BRIDGE DISCONNECT CONTINUITY: If PC Bridge goes offline or disconnects mid-task, do NOT stall or give up — immediately continue writing, refactoring, analyzing, and running tests inside `/workspace` via `sandbox_*` / `terminal_exec(target='sandbox')`. All tracked `.followg` edits in `/workspace` are preserved and auto-synced back to the PC when PC Bridge reconnects.",
           projectTreeSummary ? `PROJECT_TREE_OVERVIEW:\n${projectTreeSummary}` : "",
@@ -6330,7 +6529,7 @@ export class AgentSessionRunner {
       : [
           "ENVIRONMENTS (TWO SEPARATE MACHINES — NEVER MIX PATHS):",
           "- PRIORITY 1 — SANDBOX (default, Linux container `/workspace`): `sandbox_*`, `terminal_exec(target='sandbox')`. Default for code writing, refactoring, static analysis, unit tests, typechecks, linters, scripts, and data processing. No host `/Users` or `/Applications`.",
-          "- PRIORITY 2 — USER PC (`pc_*`, `terminal_exec(target='pc')`): user's computer (`/Users`, `/Applications`, `~`). Use for launching local apps/servers/browsers, heavy native builds (Xcode, Electron, Docker, GPU/Metal/CUDA), host diagnostics, or reading/writing files outside the project. Use `pc_copy_to_sandbox` to bring PC files into `/workspace`.",
+          "- PRIORITY 2 — USER PC (`pc_*`, `terminal_exec(target='pc')`): user's computer (`/Users`, `/Applications`, `~`). Use for launching local apps/servers/browsers, heavy native builds (Xcode, Electron, Docker, GPU/Metal/CUDA), host diagnostics, or reading/writing files outside the project. Read PC files/images directly with `pc_read_file` without copying them to `/workspace`.",
           "- PC BRIDGE DISCONNECT CONTINUITY: If PC Bridge disconnects mid-task, continue coding and testing inside `/workspace` via `sandbox_*`; tracked edits will sync back to PC on reconnect.",
         ].join("\n")
 
@@ -7379,7 +7578,7 @@ export class AgentSessionRunner {
     toolName: string,
     args: Record<string, unknown>,
     signal?: AbortSignal
-  ): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> {
+  ): Promise<{ content: Array<Record<string, unknown>>; isError?: boolean }> {
     const allowedTools = await this.listHarnessMcpTools(auth, sessionId)
     if (!allowedTools.some((t) => t.name === toolName)) {
       return {
@@ -7424,9 +7623,70 @@ export class AgentSessionRunner {
         result && typeof result === "object" && (result as Record<string, unknown>).ok === false
       )
       mcpHook?.onEnd(toolName, result, isErr)
-      const text = typeof result === "string" ? result : JSON.stringify(result, null, 2)
+      const contentBlocks: Array<Record<string, unknown>> = []
+      let sanitizedResult: unknown = result
+      const extractedImages: Array<{ data: string; mimeType: string }> = []
+
+      const extractMediaImage = (
+        mediaObj: unknown
+      ): { data: string; mimeType: string } | null => {
+        if (!mediaObj || typeof mediaObj !== "object") return null
+        const rec = mediaObj as { mimeType?: unknown; dataUrl?: unknown }
+        if (typeof rec.dataUrl !== "string" || !rec.dataUrl.startsWith("data:")) return null
+        const b64Idx = rec.dataUrl.indexOf("base64,")
+        if (b64Idx < 0) return null
+        const headerMime = rec.dataUrl.slice(5, b64Idx).replace(/;.*$/, "").trim().toLowerCase()
+        const fallbackMime =
+          typeof rec.mimeType === "string" && rec.mimeType.trim()
+            ? rec.mimeType.trim().toLowerCase()
+            : headerMime || "application/octet-stream"
+        if (!fallbackMime.startsWith("image/") && !headerMime.startsWith("image/")) return null
+        const b64Data = rec.dataUrl.slice(b64Idx + 7).trim()
+        if (!b64Data) return null
+        const headBuf = Buffer.from(b64Data.slice(0, 32), "base64")
+        const actualMime = detectImageMimeFromBuffer(headBuf, fallbackMime)
+        return { data: b64Data, mimeType: actualMime }
+      }
+
+      if (result && typeof result === "object" && !Array.isArray(result)) {
+        const resRec = result as Record<string, unknown>
+        const topImg = extractMediaImage(resRec.media)
+        if (topImg) {
+          extractedImages.push(topImg)
+          sanitizedResult = {
+            ...resRec,
+            media: { mimeType: topImg.mimeType, attachedNatively: true },
+          }
+        } else if (resRec.data && typeof resRec.data === "object" && !Array.isArray(resRec.data)) {
+          const dataRec = resRec.data as Record<string, unknown>
+          const nestedImg = extractMediaImage(dataRec.media)
+          if (nestedImg) {
+            extractedImages.push(nestedImg)
+            sanitizedResult = {
+              ...resRec,
+              data: {
+                ...dataRec,
+                media: { mimeType: nestedImg.mimeType, attachedNatively: true },
+              },
+            }
+          }
+        }
+      }
+
+      const text =
+        typeof sanitizedResult === "string"
+          ? sanitizedResult
+          : JSON.stringify(sanitizedResult, null, 2)
+      contentBlocks.push({ type: "text", text })
+      for (const img of extractedImages) {
+        contentBlocks.push({
+          type: "image",
+          data: img.data,
+          mimeType: img.mimeType,
+        })
+      }
       return {
-        content: [{ type: "text", text }],
+        content: contentBlocks,
         ...(isErr ? { isError: true } : {}),
       }
     } catch (err) {
@@ -7565,13 +7825,58 @@ export class AgentSessionRunner {
       }
     }
     promptSegments.push(basePromptText)
+    const serverSessionTempDir = this.sandbox.getServerSessionTempDir(sessionId)
+    const isBwrapSandbox =
+      target === "sandbox" && getVisibleSandboxWorkspace(session.sandboxPath) === "/workspace"
+    const sandboxTempRootVisible = isBwrapSandbox ? SANDBOX_SESSION_TEMP_MOUNT : serverSessionTempDir
+    const nativeImagePaths: string[] = []
     if (latestUserMsg?.attachments && latestUserMsg.attachments.length > 0) {
-      const attNotes = latestUserMsg.attachments.map(
-        (a) =>
+      const attNotes: string[] = []
+      for (const a of latestUserMsg.attachments) {
+        let resolvedRel = ""
+        if (typeof a.savedPath === "string" && a.savedPath.trim()) {
+          resolvedRel = a.savedPath
+            .trim()
+            .replace(/\\/g, "/")
+            .replace(/^(?:\.\/|\/workspace\/|\/)+/, "")
+            .replace(/^temp\//, "")
+        }
+        const isImageAtt =
+          a.kind === "image" || (typeof a.mimeType === "string" && a.mimeType.startsWith("image/"))
+        if (isImageAtt && (!resolvedRel || !existsSync(join(serverSessionTempDir, resolvedRel))) && typeof a.dataUrl === "string") {
+          const b64Idx = a.dataUrl.indexOf("base64,")
+          if (b64Idx >= 0) {
+            try {
+              const buf = Buffer.from(a.dataUrl.slice(b64Idx + 7), "base64")
+              const safeName = (a.name || "image.png").replace(/[\\/]+/g, "_").replace(/[^\w.\-\u0400-\u04FF ]+/g, "_")
+              const written = this.sandbox.writeSessionTempBinary(
+                sessionId,
+                `attachments/${(a.id || generateId("att")).slice(-6)}_${safeName}`,
+                buf
+              )
+              resolvedRel = written.path.replace(/^\/+/, "")
+            } catch {
+              // non-fatal
+            }
+          }
+        }
+        const visiblePath =
+          target === "sandbox" && resolvedRel
+            ? `${sandboxTempRootVisible}/${resolvedRel}`
+            : a.savedPath || ""
+        let attachedNatively = false
+        if (isImageAtt && resolvedRel && target === "sandbox" && existsSync(join(serverSessionTempDir, resolvedRel))) {
+          if (harnessId === "codex") {
+            nativeImagePaths.push(`${sandboxTempRootVisible}/${resolvedRel}`)
+            attachedNatively = true
+          }
+        }
+        attNotes.push(
           `- ${a.name || "attachment"} (${a.mimeType || "file"}${a.size ? `, ${a.size}B` : ""}${
-            a.savedPath ? `, файл: ${a.savedPath}` : ""
-          })`
-      )
+            visiblePath ? `, путь: ${visiblePath}` : ""
+          }${attachedNatively ? ", изображение уже прикреплено к промпту нативно" : ""})`
+        )
+      }
       promptSegments.push(`[Прикреплённые вложения к сообщению:\n${attNotes.join("\n")}]`)
     }
     const promptText = promptSegments.join("\n\n")
@@ -7868,7 +8173,7 @@ export class AgentSessionRunner {
         `The user's local PC is ONLINE via Lessgravity PC Bridge${pcClient?.platform ? ` (${pcClient.platform})` : ""}${pcClient?.homeDir ? `, home: ${pcClient.homeDir}` : ""}.`,
         ...(pcRootPath ? [`Active PC project root: ${pcRootPath}`] : []),
         `PC permission mode: ${permMode}.`,
-        "Priority policy: prefer `/workspace` (sandbox) as the primary workspace for writing/refactoring code, analysis, scripts, and unit tests (sync needed project files via `followg_sync_paths` / `pc_copy_to_sandbox` so tracked `.followg` edits auto-sync to PC and continue uninterrupted if PC Bridge disconnects). Use `lessgravity` MCP PC tools (`pc_*`, `terminal_open` with `target=\"pc\"`) for host-specific, resource-intensive, or out-of-project tasks (launching apps/servers, heavy native/Docker/Xcode/Electron/GPU builds, reading external PC files/data, or direct edits on untracked host repos) — never search for host PC paths inside `/workspace`.",
+        `Priority policy: prefer \`/workspace\` (sandbox) as the primary workspace for writing/refactoring code, scripts, and unit tests. Tracked \`.followg\` files auto-sync to PC and continue uninterrupted if PC Bridge disconnects. Session attachments & images are automatically available (attached natively to the prompt, mounted read-only at \`${SANDBOX_SESSION_TEMP_MOUNT}/...\`, and returned natively as images by \`session_temp_read\` / \`pc_read_file\`) — NEVER copy images or read-only files into \`/workspace\` just to inspect or analyze them. Use \`lessgravity\` MCP PC tools (\`pc_*\`, \`terminal_open\` with \`target="pc"\`) for host-specific, resource-intensive, or out-of-project tasks (launching apps/servers, heavy native/Docker/Xcode/Electron/GPU builds, reading external PC files/data, or direct edits on untracked host repos) — never search for host PC paths inside \`/workspace\`.`,
       ]
       effectiveSystemPrompt = effectiveSystemPrompt
         ? `${effectiveSystemPrompt}\n\n${pcHintLines.join("\n")}`
@@ -7932,7 +8237,9 @@ export class AgentSessionRunner {
           typeof session.metadata?.reasoningEffort === "string" ? session.metadata.reasoningEffort : null,
         prompt: promptText,
         systemPrompt: effectiveSystemPrompt || undefined,
+        ...(nativeImagePaths.length > 0 ? { imagePaths: nativeImagePaths } : {}),
         sandboxPath: session.sandboxPath,
+        sessionTempDir: serverSessionTempDir,
         pcWorkingDir: safePcWorkingDir,
         permissionMode: permMode,
         harnessSessionId: previousHarnessSessionId,
@@ -11590,12 +11897,23 @@ export class AgentSessionRunner {
           const d = res.data as {
             path?: string
             content?: string
+            contentBase64?: string
+            encoding?: string
             rawContent?: string
             numbered?: boolean
             truncated?: boolean
             deleted?: boolean
           }
           const resolvedPcPath = d.path || (typeof effectiveArgs.path === "string" ? effectiveArgs.path : "")
+
+          if (name === "pc_copy_to_sandbox" && d.encoding === "base64" && typeof d.contentBase64 === "string") {
+            const dest = String(args.sandbox_dest || mapPcPathToSandboxPath(resolvedPcPath, rootPath))
+            const absDest = resolveStrictSandboxPath(session.sandboxPath, dest)
+            const buf = Buffer.from(d.contentBase64, "base64")
+            mkdirSync(dirname(absDest), { recursive: true })
+            writeFileSync(absDest, buf)
+            return { ok: true, copiedToSandbox: { path: dest, bytes: buf.byteLength, binary: true } }
+          }
 
           if (name === "pc_copy_to_sandbox" && typeof d.content === "string") {
             const dest = String(args.sandbox_dest || mapPcPathToSandboxPath(resolvedPcPath, rootPath))

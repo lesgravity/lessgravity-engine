@@ -219,6 +219,7 @@ const MAX_COMMAND_RAW_CHARS = 48_000
 export class TerminalManager {
   private readonly sandboxTerminals = new Map<string, SandboxTerminalState>() // key = terminalId
   private readonly pcTerminals = new Map<string, PcTerminalRecord>() // key = terminalId
+  private readonly pcBackgroundWatchers = new Map<string, ReturnType<typeof setTimeout>>()
   /** Per-terminal mutex so concurrent SSH file tool calls serialize cleanly over one live SSH channel. */
   private readonly silentLocks = new Map<string, Promise<void>>()
   private sandboxEnvProvider:
@@ -1660,6 +1661,15 @@ export class TerminalManager {
         cmdEntry.finishedAt = finishedAt
         cmdEntry.durationMs = Math.max(0, Date.parse(finishedAt) - Date.parse(startedAt))
         cmdEntry.status = pcTerm.info.lastExitCode === 0 ? "done" : "error"
+        this.stopPcBackgroundWatch(params.terminalId)
+      } else {
+        this.startPcBackgroundWatch(pcTerm, {
+          sessionId: params.sessionId,
+          projectId: params.projectId,
+          userId: params.userId,
+          actorUserId: params.actorUserId ?? pcTerm.actorUserId,
+          isAdmin: params.isAdmin ?? pcTerm.isAdmin,
+        })
       }
       pcTerm.info.updatedAt = finishedAt
       this.emitUpdate(params.userId, params.sessionId, pcTerm.info.status, { ...pcTerm.info })
@@ -2143,6 +2153,69 @@ export class TerminalManager {
     return { ok: true, terminalId: params.terminalId, status: sb.info.status }
   }
 
+  private stopPcBackgroundWatch(terminalId: string): void {
+    const existing = this.pcBackgroundWatchers.get(terminalId)
+    if (existing) {
+      clearTimeout(existing)
+      this.pcBackgroundWatchers.delete(terminalId)
+    }
+  }
+
+  private startPcBackgroundWatch(
+    pcTerm: PcTerminalRecord,
+    ctx: {
+      sessionId: string
+      projectId?: string | null
+      userId: string
+      actorUserId?: string
+      isAdmin?: boolean
+    }
+  ): void {
+    const termId = pcTerm.info.id
+    this.stopPcBackgroundWatch(termId)
+    const startedAtMs = Date.now()
+    const maxWatchMs = 20 * 60 * 1000
+    let delayMs = 1500
+    let consecutiveErrors = 0
+
+    const tick = async () => {
+      this.pcBackgroundWatchers.delete(termId)
+      const current = this.pcTerminals.get(termId)
+      if (!current || current.info.status !== "running") return
+      if (Date.now() - startedAtMs > maxWatchMs) return
+      try {
+        await this.readTerminal({
+          sessionId: ctx.sessionId,
+          projectId: ctx.projectId,
+          userId: ctx.userId,
+          actorUserId: ctx.actorUserId,
+          isAdmin: ctx.isAdmin,
+          terminalId: termId,
+          fromOffset: current.lastReadCursor,
+          permissionMode: "full_access",
+        })
+        consecutiveErrors = 0
+      } catch {
+        consecutiveErrors++
+        if (consecutiveErrors >= 5) return
+      }
+      const after = this.pcTerminals.get(termId)
+      if (!after || after.info.status !== "running") return
+      delayMs = Math.min(4000, Math.round(delayMs * 1.25))
+      const timer = setTimeout(() => {
+        tick().catch(() => {})
+      }, delayMs)
+      timer.unref?.()
+      this.pcBackgroundWatchers.set(termId, timer)
+    }
+
+    const timer = setTimeout(() => {
+      tick().catch(() => {})
+    }, delayMs)
+    timer.unref?.()
+    this.pcBackgroundWatchers.set(termId, timer)
+  }
+
   async closeTerminal(params: {
     sessionId: string
     projectId?: string | null
@@ -2151,6 +2224,7 @@ export class TerminalManager {
     isAdmin?: boolean
     terminalId: string
   }): Promise<{ ok: boolean; terminalId: string }> {
+    this.stopPcBackgroundWatch(params.terminalId)
     const pcTerm = this.pcTerminals.get(params.terminalId)
     if (pcTerm && this.matchesScope(pcTerm.scopeKey, params.sessionId, params.projectId)) {
       this.pcTerminals.delete(params.terminalId)

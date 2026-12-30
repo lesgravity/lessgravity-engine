@@ -45,16 +45,16 @@
 
 - **Unified Multi-Protocol AI Gateway:** `/v1/models` (unified catalog of models and orchestrators), `/v1/messages` + `/v1/messages/count_tokens` (Anthropic / Claude Code), `/v1/responses` (OpenAI Responses / Codex), `/v1/chat/completions` (OpenAI / OpenCode), and `/v1beta/models/:action` (Gemini CLI) — all backed by unified routing, proxies, quotas, and automatic account failover.
 - **Harness Platform (`Vanilla` + External CLIs):** Built-in native **Vanilla** engine by default, plus on-demand installation and updates for **Claude Code**, **OpenAI Codex**, **OpenCode**, and **Gemini CLI** along with their native plugins. In managed sessions, the engine issues ephemeral `lg_gw_*` tokens (`gateway_only`, with no access to `/api/*`) and routes all harness traffic through the session's selected model.
-- **Strict Sandbox Isolation (`bwrap` + UID Jail + Fail-Closed):** In Linux Docker, sandbox and harness processes run under a unique unprivileged UID per session inside isolated mount/PID/IPC/UTS namespaces (`bubblewrap` with `--cap-drop ALL`, `/workspace`, `/tmp`, strict `env` filtering, and symlink guards); live isolation diagnostics are exposed via `GET /health`.
-- **Multi-Terminals & Token-Efficient Tools:** Persistent per-session terminals (`sandbox` and `pc`), command-indexed output reading (forward and reverse order), immediate responses, compact compression of ANSI sequences / progress bars / long lines, and flexible file tools (`outline`, line ranges, patch, pattern search).
-- **Collaborative Subagents:** Per-subagent model selection (or parent model inheritance), parallel delegation, inter-agent messaging, and reading peer subagent chats (`SubagentCollaborationHub`).
-- **Required Plugins:** Plugin manifests can declare `"required": true` and `riskWarning`. The engine automatically installs `antigravity-fix` on first startup (migrating the legacy `lessgravity-antigravity-fix` in place), and disabling or removing a required plugin via API requires `confirmRisk` — otherwise returning `409 PLUGIN_REQUIRED_CONFIRM`.
+- **Strict Sandbox Isolation (`bwrap` + UID Jail + Fail-Closed):** In Linux Docker, sandbox and harness processes run under a unique unprivileged UID per session inside isolated mount/PID/IPC/UTS namespaces (`bubblewrap` with `--cap-drop ALL`, `/workspace`, `/tmp`, read-only `/lg-temp` session attachments, strict `env` filtering, and symlink guards); live isolation diagnostics are exposed via `GET /health`.
+- **Multi-Terminals (Sandbox, PC & SSH) & Token-Efficient Tools:** Persistent per-session terminals across `sandbox`, local `pc` (with automatic background completion watchers), and remote `ssh`, command-indexed output reading (forward and reverse order), compact ANSI/progress-bar compression, native MCP image blocks, shared project Git operations, and flexible file tools (`outline`, line ranges, patch, pattern search).
+- **Collaborative Subagents, Fast Search & Windowed History:** Per-subagent model selection (or parent model inheritance), parallel delegation, inter-agent messaging, peer chat transcripts with full-content search/sorting (`SubagentCollaborationHub`), `liveRun` restart recovery, and fast windowed message pagination (`aroundSeq` / `afterSeq`) for massive sessions.
+- **Standalone MCP Servers & Required Plugins:** Built-in standalone MCP server manager alongside native plugin manifests (`"required": true` + `riskWarning`). The engine automatically installs `antigravity-fix` on first startup (migrating the legacy `lessgravity-antigravity-fix` in place), and disabling or removing a required plugin via API requires `confirmRisk` — otherwise returning `409 PLUGIN_REQUIRED_CONFIRM`.
 - **Multi-PC Support via PC Bridge:** Connect any number of computers to a single account; the agent selects targets via `pc_id` (`pc_list_devices`) and sees which machine originated a request, while local project directories are stored per PC (falling back to the session folder when unset).
 - **Native Lessgravity Plugins (Platform v2):** `lessgravity-plugin.json` format supporting 24/7 services, provider hooks (`provider.beforeRequest`), custom HTTP routes, MCP servers, rules, skills, `settingsSchema`, auto-updates, and automatic GitHub icon fetching.
 - **Proxies, `sing-box` / `xray` & "1 IP per Provider" Isolation:** HTTP/SOCKS5, VLESS Reality (`finalmask`), VMess, Shadowsocks, Trojan, Hysteria2, subscriptions with `x-hwid` support and placeholder filtering; strictly prevents two accounts of the same provider from sharing an egress IP simultaneously (while allowing different providers on the same IP), with country fallback and DoH.
 - **Local LLMs & Subscription Pools:** Auto-discovery of local APIs (`Ollama`, `LM Studio`, `vLLM`, `llama.cpp`) on both the Engine host and the user's PC, plus Antigravity, Claude, Codex, GitHub Copilot (exact AI credit parser), Gemini, GLM, Kimi, ZCode, DeepSeek, OpenRouter, and xAI.
 - **Autonomous Server Self-Updates & Web UI Builds:** Built-in background update loop (under the `always` policy) and manual updates through the Docker Engine API with automatic cleanup of old containers/images and automatic rollback on failure.
-- **PostgreSQL + Security:** AES-256-GCM vault for secrets, host-only `LESSGRAVITY_ADMIN_KEY` master key via `.env`, per-user `lg_usr_...` API keys with individual quotas, audit logs, and SSRF protection.
+- **PostgreSQL + Security:** AES-256-GCM vault for secrets, host-only `LESSGRAVITY_ADMIN_KEY` master key via `.env`, multi-token per-user `lg_usr_...` API keys with expiry dates and token limits, audit logs, and SSRF protection.
 
 ## Quick Start
 
@@ -67,7 +67,7 @@ git clone https://github.com/lesgravity/lessgravity-engine.git
 cd lessgravity-engine
 
 cp .env.example .env
-# be sure to set a strong LESSGRAVITY_ADMIN_KEY
+# set a strong LESSGRAVITY_ADMIN_KEY (docker-compose.yml also starts cleanly if .env is omitted)
 docker compose up -d
 ```
 
@@ -109,7 +109,7 @@ All settings are read from `.env` (see [`.env.example`](./.env.example)); most r
 | `LESSGRAVITY_ADMIN_KEY` | — | Full-access master key (configured **only** in the host `.env`) |
 | `LESSGRAVITY_ENCRYPTION_SECRET` | auto | Secret for the AES-256-GCM vault storing OAuth tokens, API keys, and proxies |
 | `DATABASE_URL` | empty (`PGlite`) | PostgreSQL connection string (`postgres:17-alpine` in `docker-compose.yml`) |
-| `LESSGRAVITY_IMAGE_TAG` | `latest` | Docker image tag (`latest`, `2.30`…) for version pinning |
+| `LESSGRAVITY_IMAGE_TAG` | `latest` | Docker image tag (`latest`, `2.48`…) for version pinning |
 | `HOST` / `PORT` / `PUBLIC_URL` | `0.0.0.0` / `8787` / — | HTTP + WebSocket listener and external URL for OAuth redirects |
 | `DATA_DIR` | `./data` | Data directory (`pgdata/`, `harnesses/`, `plugins/`, vault) |
 | `SANDBOX_ROOT` | `./data/workspaces` | Isolated project workspaces, `temp/`, and agent session directories |
@@ -124,11 +124,11 @@ All settings are read from `.env` (see [`.env.example`](./.env.example)); most r
 | --- | --- |
 | Gateway | `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /v1beta/models/:action`, `GET /v1/models` |
 | Harnesses & Native Plugins | `GET /api/harnesses`, `POST /api/harnesses/check-updates`, `POST /api/harnesses/:id/{install,update}`, `DELETE /api/harnesses/:id`, `GET /api/harnesses/:id/plugins/search`, `POST /api/harnesses/:id/plugins/import-github`, `GET /api/harnesses/:id/plugins/:pid/details`, `PATCH /api/harnesses/:id/plugins/:pid{/config}` |
-| Lessgravity Plugins | `GET/POST /api/plugins`, `POST /api/plugins/import-github`, `GET /api/plugins/github-search`, `POST /api/plugins/{check-updates,update-all}`, `PATCH/DELETE /api/plugins/:id` (`confirmRisk` required for required plugins) |
+| Lessgravity Plugins & MCP | `GET/POST /api/plugins`, `POST /api/plugins/import-github`, `GET /api/plugins/github-search`, `POST /api/plugins/{check-updates,update-all}`, `PATCH/DELETE /api/plugins/:id` (`confirmRisk` for required), `/api/mcp/*` (standalone MCP servers) |
 | Accounts, Local APIs & Quotas | `GET/POST /api/accounts`, `POST /api/accounts/discover-local`, `GET /api/accounts/stats`, `GET /api/pricing/fx`, `POST /api/accounts/refresh-all`, `/api/accounts/oauth/*` |
 | Proxies & Bypass | `/api/proxies`, `/api/proxies/:id/probe`, `/api/proxies/canary-sweep`, `/api/proxy-subscriptions`, `/api/bypass-rules`, `POST /api/singbox/reload`, `POST /api/doh/test` |
-| Projects, Sessions & Queue | `/api/projects`, `/api/sessions`, `/api/import/sessions`, `/api/sessions/:id/messages`, `/api/sessions/:id/queue(+/:itemId,/reorder,/run-next)`, `/api/sessions/:id/questions/:qId/answer`, `/api/sessions/:id/{stop,continue}` |
-| Terminals, Previews & Context | `/api/sessions/:id/terminals(+/:tid/{exec,output,write})`, `GET /api/sessions/:id/files/raw`, `GET /api/sessions/:id/context`, `POST /api/sessions/:id/context/compact`, `/api/sessions/:id/followg(+/sync)` |
+| Projects, Sessions, Search & Queue | `/api/projects`, `/api/sessions`, `/api/import/sessions`, `/api/templates/*`, `/api/sessions/:id/messages` (`aroundSeq`/`afterSeq`), `/api/sessions/:id/subagents`, `/api/sessions/:id/queue(+/:itemId,/reorder,/run-next)`, `/api/sessions/:id/questions/:qId/answer`, `/api/sessions/:id/{stop,continue}` |
+| Terminals, Git, Previews & Context | `/api/sessions/:id/terminals(+/:tid/{exec,output,write})`, `/api/git/*`, `GET /api/sessions/:id/files/raw`, `GET /api/sessions/:id/context`, `POST /api/sessions/:id/context/compact`, `/api/sessions/:id/followg(+/sync)` |
 | Versions & Self-Update | `GET /api/updates/status`, `GET /api/updates/server-progress`, `POST /api/updates/apply-server`, `PATCH /api/updates/config` |
 | PC Bridge | `GET /api/pc-bridge/status` (all PCs for the account), `DELETE /api/pc-bridge/binding?clientId=` (disconnect a PC), `GET /api/pc-approvals`, `POST /api/pc-approvals/:id/decision`, `WS /ws/pc-bridge` |
 | Admin & Events | `/api/users`, `/api/admin/settings`, `/api/model-routes`, `/api/dashboard/overview`, `/api/stats/tokens`, `/api/logs/{requests,audit}`, `GET /health`, `WS /ws/events` |
@@ -149,16 +149,18 @@ engine/
 │   ├── providers/               # catalog, pricing, copilot-quota, accounts, oauth, router, adapters, orchestrator, local-api-scanner
 │   ├── network/                 # proxy-manager (1-IP isolation), sing-box / xray, DoH
 │   ├── agent/
-│   │   ├── runner.ts            # Vanilla agent loop + slim external harness wrapper + subagent collaboration
+│   │   ├── runner.ts            # Vanilla agent loop + slim external harness wrapper + liveRun snapshots
+│   │   ├── subagent-hub.ts      # Collaborative subagents, peer messages, transcript search & sorting
 │   │   ├── sandbox.ts           # Project/session workspaces, diffStats, temp, .followg / .ignoreg
-│   │   ├── sandbox-jail.ts      # bwrap + unique-UID isolation + fail-closed + symlink guard
-│   │   ├── terminal-manager.ts  # Multi-terminals with command indexing and output compression
-│   │   ├── tools.ts             # Agent tool schemas
+│   │   ├── sandbox-jail.ts      # bwrap + unique-UID isolation + /lg-temp ro mount + fail-closed + symlink guard
+│   │   ├── terminal-manager.ts  # Multi-terminals (sandbox/PC/SSH) with command indexing, watchers & compression
+│   │   ├── session-git.ts       # Multi-repo Git operations across sandbox and PC workspaces
+│   │   ├── tools.ts             # Agent tool schemas, web-tools, cross-session & SSH file ops
 │   │   ├── context.ts           # Token estimation, sliding-window and mid-turn compaction
 │   │   └── pc-bridge.ts         # Local PC Bridge + remote harness launcher and local API scanner
-│   ├── api/                     # admin-routes, session-routes, plugin-routes, harness-routes, update-routes
+│   ├── api/                     # admin, session, plugin, harness, mcp, git, template & update routes
 │   └── events/bus.ts            # Pub/sub bus for WebSocket events
-├── tests/                       # 142+ E2E and unit tests (node:test + tsx on PostgreSQL)
+├── tests/                       # 209+ E2E and unit tests (node:test + tsx on PostgreSQL)
 └── web-dist/                    # Embedded Web UI (built inside Docker from lesgravity/Lessgravity)
 ```
 
@@ -169,7 +171,7 @@ cd engine
 npm ci
 npm run typecheck  # tsc --noEmit
 npm run build      # tsc -> engine/dist
-npm test           # node:test (180+ E2E and unit tests)
+npm test           # node:test (209+ E2E and unit tests)
 ```
 
 Multi-arch images (`linux/amd64`, `linux/arm64`) are built and published automatically via `.github/workflows/docker-publish.yml` after all Linux tests pass.
