@@ -162,6 +162,10 @@ export interface UserAgentPreferences {
   displayCurrency?: "USD" | "EUR" | "RUB" | "CNY"
   /** Rich per-event app notification settings (synced across Desktop & Web). */
   notificationPrefs?: Record<string, unknown>
+  /** Last opened workspace session ID (synced across Desktop & Web launches). */
+  lastSessionId?: string
+  /** Epoch ms when lastSessionId was last updated. */
+  lastSessionUpdatedAt?: number
 }
 
 export interface EffectiveAgentSettings {
@@ -1148,6 +1152,14 @@ export class EngineDatabase {
         mergedNp.events = cleanEvents
       }
       next.notificationPrefs = mergedNp
+    }
+    if (typeof patch.lastSessionId === "string") {
+      const cleanSid = patch.lastSessionId.trim().slice(0, 128)
+      if (cleanSid) next.lastSessionId = cleanSid
+      else delete next.lastSessionId
+    }
+    if (typeof patch.lastSessionUpdatedAt === "number" && Number.isFinite(patch.lastSessionUpdatedAt) && patch.lastSessionUpdatedAt >= 0) {
+      next.lastSessionUpdatedAt = Math.floor(patch.lastSessionUpdatedAt)
     }
 
     await this.execute("UPDATE users SET preferences_json = ?, updated_at = ? WHERE id = ?", [
